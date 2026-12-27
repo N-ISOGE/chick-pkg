@@ -445,23 +445,59 @@ public final class KuboClient implements AutoCloseable {
      * in IPFS Desktop's Files tab without duplicating any stored blocks.
      */
     public String mfsLink(String mfsDir, String entryName, String cid) throws IOException {
-        if (!isValidCid(cid)) throw new IOException("Invalid CID for MFS link: " + cid);
         String safeEntry = PathSafety.validatePackageName(entryName);
         String dir = mfsDir == null || mfsDir.isBlank() ? "/chick-pkg" : mfsDir.trim();
         if (!dir.startsWith("/")) dir = "/" + dir;
         while (dir.length() > 1 && dir.endsWith("/")) dir = dir.substring(0, dir.length() - 1);
-        String target = "/".equals(dir) ? "/" + safeEntry : dir + "/" + safeEntry;
+        return mfsLinkPath("/".equals(dir) ? "/" + safeEntry : dir + "/" + safeEntry, cid);
+    }
+
+    private static String normalizeMfsPath(String mfsPath, boolean allowRoot) throws IOException {
+        if (mfsPath == null || !mfsPath.startsWith("/") || mfsPath.contains("\\")
+                || mfsPath.contains("//") || mfsPath.chars().anyMatch(c -> c < 0x20)
+                || (!allowRoot && mfsPath.equals("/"))) {
+            throw new IOException("Invalid MFS path");
+        }
+        for (String segment : mfsPath.split("/")) {
+            if (segment.equals(".") || segment.equals("..")) throw new IOException("Invalid MFS segment");
+        }
+        return mfsPath.length() > 1 && mfsPath.endsWith("/")
+                ? mfsPath.substring(0, mfsPath.length() - 1) : mfsPath;
+    }
+
+    private static boolean missingMfsEntry(HttpResponse<String> res) {
+        if (res.statusCode() == 404) return true;
+        String msg = res.body().toLowerCase(Locale.ROOT);
+        return res.statusCode() == 500 && (msg.contains("does not exist") || msg.contains("not found"));
+    }
+
+    public Optional<String> filesStat(String mfsPath) throws IOException {
+        String path = normalizeMfsPath(mfsPath, true);
+        var res = sendRaw(buildPost("/api/v0/files/stat?arg=" + enc(path), controlTimeout));
+        if (missingMfsEntry(res)) return Optional.empty();
+        String hash = MiniJson.asString(responseJson(res, "files/stat"), "Hash");
+        if (!isValidCid(hash)) throw new IOException("Invalid CID in files/stat response");
+        return Optional.of(hash);
+    }
+
+    public void filesRm(String mfsPath) throws IOException {
+        String path = normalizeMfsPath(mfsPath, false);
+        var res = sendRaw(buildPost("/api/v0/files/rm?arg=" + enc(path) + "&recursive=true", controlTimeout));
+        if (res.statusCode() != 200 && !missingMfsEntry(res)) {
+            throw new IOException("Kubo files/rm failed: HTTP " + res.statusCode() + " " + truncate(res.body()));
+        }
+    }
+
+    public String mfsLinkPath(String targetPath, String cid) throws IOException {
+        if (!isValidCid(cid)) throw new IOException("Invalid CID for MFS link: " + cid);
+        String target = normalizeMfsPath(targetPath, false);
+        String dir = target.substring(0, Math.max(1, target.lastIndexOf('/')));
 
         var mkdir = sendRaw(buildPost("/api/v0/files/mkdir?arg=" + enc(dir) + "&parents=true", controlTimeout));
         if (mkdir.statusCode() != 200) {
             throw new IOException("Kubo files/mkdir failed: HTTP " + mkdir.statusCode() + " " + truncate(mkdir.body()));
         }
-        var rm = sendRaw(buildPost("/api/v0/files/rm?arg=" + enc(target) + "&recursive=true", controlTimeout));
-        String rmMsg = rm.body() == null ? "" : rm.body().toLowerCase(Locale.ROOT);
-        if (rm.statusCode() != 200 && rm.statusCode() != 404
-                && !(rm.statusCode() == 500 && (rmMsg.contains("does not exist") || rmMsg.contains("not found")))) {
-            throw new IOException("Kubo files/rm failed: HTTP " + rm.statusCode() + " " + truncate(rm.body()));
-        }
+        filesRm(target);
         var cp = sendRaw(buildPost("/api/v0/files/cp?arg=" + enc("/ipfs/" + cid) + "&arg=" + enc(target), controlTimeout));
         if (cp.statusCode() != 200) {
             throw new IOException("Kubo files/cp failed: HTTP " + cp.statusCode() + " " + truncate(cp.body()));
@@ -508,14 +544,20 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public void pinAddFile(String cid) throws IOException {
-        postJson("/api/v0/pin/add?arg=" + enc(cid) + "&recursive=false", DEFAULT_RESOLVE_TIMEOUT);
+        pinAdd(cid, false);
     }
 
     public String peerId() throws IOException {
-        Map<String, Object> obj = postJson("/api/v0/id", controlTimeout);
+        return tryPeerId().orElseThrow(() -> new IOException("Kubo /api/v0/id unavailable"));
+    }
+
+    public Optional<String> tryPeerId() throws IOException {
+        var res = sendRaw(buildPost("/api/v0/id", controlTimeout));
+        if (res.statusCode() == 404 || res.statusCode() == 405 || res.statusCode() == 501) return Optional.empty();
+        var obj = responseJson(res, "id");
         String id = MiniJson.asString(obj, "ID");
         if (id == null || id.isBlank()) throw new IOException("Missing ID in /api/v0/id response");
-        return id;
+        return Optional.of(id);
     }
 
     public String resolveName(String nameOrPath) throws IOException {
@@ -652,26 +694,43 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public boolean isRecursivelyPinned(String cid) throws IOException {
-        if (!isValidCid(cid)) return false;
-        HttpRequest req = buildPost("/api/v0/pin/ls?arg=" + enc(cid) + "&type=recursive", controlTimeout);
+        return isValidCid(cid) && pinKeys(cid, true).containsKey(cid);
+    }
+
+    public boolean isPinned(String cidOrPath, boolean recursiveOnly) throws IOException {
+        return !pinKeys(cidOrPath, recursiveOnly).isEmpty();
+    }
+
+    private Map<String, Object> pinKeys(String cid, boolean recursiveOnly) throws IOException {
+        if (cid == null || cid.isBlank()) throw new IOException("Missing pin target");
+        String type = recursiveOnly ? "recursive" : "all";
+        HttpRequest req = buildPost("/api/v0/pin/ls?arg=" + enc(cid) + "&type=" + type, controlTimeout);
         HttpResponse<String> res = sendRaw(req);
         if (res.statusCode() == 500 && res.body() != null && res.body().toLowerCase(Locale.ROOT).contains("not pinned")) {
-            return false;
+            return Map.of();
         }
-        if (res.statusCode() != 200) {
-            throw new IOException("Kubo pin/ls failed: HTTP " + res.statusCode() + " " + truncate(res.body()));
-        }
-        Map<String, Object> obj = MiniJson.parseObject(res.body());
+        Map<String, Object> obj = responseJson(res, "pin/ls");
         Map<String, Object> keys = MiniJson.asObject(obj, "Keys");
-        return keys != null && keys.containsKey(cid);
+        return keys == null ? Map.of() : keys;
     }
 
     public void pinAdd(String cid) throws IOException {
-        postJson("/api/v0/pin/add?arg=" + enc(cid) + "&recursive=true", DEFAULT_RESOLVE_TIMEOUT);
+        pinAdd(cid, true);
+    }
+
+    public void pinAdd(String cidOrPath, boolean recursive) throws IOException {
+        var res = sendRaw(buildPost("/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive,
+                DEFAULT_RESOLVE_TIMEOUT));
+        if (res.statusCode() == 500 && res.body().toLowerCase(Locale.ROOT).contains("already pinned")) return;
+        responseJson(res, "pin/add");
     }
 
     public void pinRemove(String cid) throws IOException {
-        HttpRequest req = buildPost("/api/v0/pin/rm?arg=" + enc(cid) + "&recursive=true", controlTimeout);
+        pinRemove(cid, true);
+    }
+
+    public void pinRemove(String cidOrPath, boolean recursive) throws IOException {
+        HttpRequest req = buildPost("/api/v0/pin/rm?arg=" + enc(cidOrPath) + "&recursive=" + recursive, controlTimeout);
         HttpResponse<String> res = sendRaw(req);
         if (res.statusCode() == 200) return;
         if (res.statusCode() == 500 && res.body() != null && res.body().toLowerCase(Locale.ROOT).contains("not pinned")) {
@@ -730,10 +789,18 @@ public final class KuboClient implements AutoCloseable {
     private Map<String, Object> postJson(String pathAndQuery, Duration timeout) throws IOException {
         HttpRequest req = buildPost(pathAndQuery, timeout);
         HttpResponse<String> res = sendRaw(req);
+        return responseJson(res, pathAndQuery);
+    }
+
+    private static Map<String, Object> responseJson(HttpResponse<String> res, String pathAndQuery) throws IOException {
         if (res.statusCode() != 200) {
             throw new KuboHttpException("Kubo HTTP " + res.statusCode() + " at " + pathAndQuery + ": " + truncate(res.body()));
         }
-        return MiniJson.parseObject(res.body());
+        try {
+            return MiniJson.parseObject(res.body());
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Invalid JSON at " + pathAndQuery, e);
+        }
     }
 
     private HttpResponse<String> sendRaw(HttpRequest req) throws IOException {

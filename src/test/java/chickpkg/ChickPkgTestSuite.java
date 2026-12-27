@@ -55,6 +55,7 @@ public final class ChickPkgTestSuite {
         run("Append collision, rollback and numbered backups", ChickPkgTestSuite::testAppendCommit);
         run("StdioDaemon protocol v1 initialize, download, BOM bmson diff, append mismatch rollback, library/added 1MiB chunking", ChickPkgTestSuite::testStdioDaemon);
         run("JSON subscription sync, offline cache and unpin", ChickPkgTestSuite::testPackageServiceSync);
+        run("Kubo primitives, peer state migration and rollback", ChickPkgTestSuite::testStateAndKubo);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1090,6 +1091,147 @@ public final class ChickPkgTestSuite {
         }
     }
 
+    private static void testStateAndKubo() throws Exception {
+        record Reply(String request, int status, String body) {}
+        Queue<Reply> replies = new ConcurrentLinkedQueue<>();
+        String path = "/chick-pkg/pub/item";
+        String stat = "files/stat?arg=" + path;
+        String rm = "files/rm?arg=" + path + "&recursive=true";
+        String source = "/ipfs/" + ROOT_CID;
+        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
+        replies.add(new Reply(stat, 404, "missing"));
+        replies.add(new Reply(stat, 500, "does not exist"));
+        replies.add(new Reply(stat, 200, "{\"Hash\":\"invalid\"}"));
+        replies.add(new Reply(rm, 200, "{}"));
+        replies.add(new Reply(rm, 404, "missing"));
+        replies.add(new Reply(rm, 500, "not found"));
+        replies.add(new Reply(rm, 500, "permission denied"));
+        replies.add(new Reply("files/mkdir?arg=/chick-pkg/pub&parents=true", 200, "{}"));
+        replies.add(new Reply(rm, 500, "does not exist"));
+        replies.add(new Reply("files/cp?arg=" + source + "&arg=" + path, 200, "{}"));
+        replies.add(new Reply("pin/ls?arg=" + source + "&type=all", 200,
+                MiniJson.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
+        replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=recursive", 500, "not pinned"));
+        replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=all", 200, "{\"Keys\":{}}"));
+        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=true", 500, "already pinned"));
+        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=false", 500, "already pinned"));
+        replies.add(new Reply("pin/rm?arg=" + source + "&recursive=false", 500, "not pinned"));
+        replies.add(new Reply("id", 200, "{\"ID\":\"peer\"}"));
+        for (int status : List.of(404, 405, 501, 500)) replies.add(new Reply("id", status, "unavailable"));
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/v0/", ex -> {
+            Reply reply = replies.poll();
+            String actual = URLDecoder.decode(ex.getRequestURI().toString(), StandardCharsets.UTF_8);
+            if (reply == null || !ex.getRequestMethod().equals("POST") || !actual.equals("/api/v0/" + reply.request())) {
+                sendText(ex, 400, "Unexpected " + actual + ", expected " + reply);
+            } else {
+                sendText(ex, reply.status(), reply.body());
+            }
+        });
+        server.start();
+        try (var client = new KuboClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "")) {
+            for (String bad : Arrays.asList(null, "", " ", "/", "relative", "/a\\b", "/a\0", "/a\n", "/./a", "/a/..", "//a")) {
+                expectThrows(IOException.class, "unsafe path", () -> client.filesRm(bad));
+            }
+            check(client.filesStat(path).orElseThrow().equals(ROOT_CID), "stat hash");
+            check(client.filesStat(path).isEmpty() && client.filesStat(path).isEmpty(), "missing stat");
+            expectIOException("Invalid CID", () -> client.filesStat(path));
+            for (int i = 0; i < 3; i++) client.filesRm(path);
+            expectIOException("permission denied", () -> client.filesRm(path));
+            check(path.equals(client.mfsLinkPath(path, ROOT_CID)), "MFS link target");
+            check(client.isPinned(source, false), "targeted path lookup");
+            check(!client.isPinned(ROOT_CID, true) && !client.isPinned(ROOT_CID, false), "absent pins");
+            client.pinAdd(ROOT_CID);
+            client.pinAddFile(ROOT_CID);
+            client.pinRemove(source, false);
+            check(client.tryPeerId().orElseThrow().equals("peer"), "peer ID");
+            for (int i = 0; i < 3; i++) check(client.tryPeerId().isEmpty(), "unsupported ID");
+            expectIOException("500", client::tryPeerId);
+            check(replies.isEmpty(), "all requests received");
+
+            Path dir = Files.createTempDirectory("state-test");
+            try {
+                testStateMigration(dir, client);
+            } finally {
+                WalUpdater.deleteTree(dir);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void testStateMigration(Path dir, KuboClient client) throws Exception {
+        Path file = dir.resolve("state.json");
+        Path backup = dir.resolve("state.json.v1.bak");
+        String legacy = """
+                {"schemaVersion":1,"packages":{"sub":{"pinnedCid":"old"},
+                "cid-item":{"directPins":["direct"]},"empty":{}}}
+                """;
+        Files.writeString(file, legacy);
+        var state = ChickPkgConfig.State.load(dir);
+        check(state.loadedSchemaVersion == 1 && Files.notExists(backup) && Files.readString(file).equals(legacy),
+                "read-only migration");
+        check(state.packages.get("sub").origin.equals("SUBSCRIPTION")
+                && state.packages.get("cid-item").origin.equals("ON_DEMAND"), "legacy origins");
+        check(state.isCidPinnedByOther("", "sub", "direct"), "flat fallback");
+        state.packages.get("cid-item").directPins.clear();
+        check(state.kuboPeers.isEmpty() && state.legacyUnattributed.size() == 2
+                && state.legacyUnattributed.get("sub").pinnedCid.equals("old")
+                && state.legacyUnattributed.get("cid-item").directPins.equals(List.of("direct")), "independent legacy pins");
+        state.save(dir);
+        check(state.loadedSchemaVersion == 2 && Files.readString(backup).equals(legacy)
+                && MiniJson.asLong(MiniJson.parseObject(Files.readString(file)), "schemaVersion") == 2L, "first save");
+
+        var installed = new ChickPkgConfig.State.PeerPinRecord();
+        check(installed.isEmpty(), "empty peer pin");
+        installed.pinnedCid = ROOT_CID;
+        installed.mfsPath = "/installed";
+        installed.mfsCid = ROOT_CID;
+        var published = new ChickPkgConfig.State.PeerPinRecord();
+        published.directPins.add("leaf");
+        published.mfsPath = "/published";
+        state.peerState("A").packages.put("sub", installed);
+        state.peerState("B").published.put("pub", published);
+        check(state.isCidPinnedByOther("A", "pub", ROOT_CID) && state.isMfsPathUsedByOther("A", "pub", "/installed")
+                && !state.isCidPinnedByOther("B", "pub", ROOT_CID) && !state.isMfsPathUsedByOther("B", "pub", "/installed"),
+                "isolated package pins");
+        check(state.isCidPinnedByOther("B", "sub", "leaf") && state.isMfsPathUsedByOther("B", "sub", "/published")
+                && !state.isCidPinnedByOther("A", "sub", "leaf") && !state.isMfsPathUsedByOther("A", "sub", "/published"),
+                "isolated publication pins");
+        check(!state.isCidPinnedByOther("A", "sub", ROOT_CID) && !state.isMfsPathUsedByOther("B", "pub", "/published")
+                && !state.isCidPinnedByOther("A", "pub", "old"), "exclude self and legacy ownership");
+        var pub = new ChickPkgConfig.State.PublishedRecord();
+        pub.id = "pub";
+        pub.cid = ROOT_CID;
+        pub.ipnsPublished = true;
+        pub.publishedAtEpochMs = 12;
+        state.published.put(pub.id, pub);
+        state.lastActivePeerId = "B";
+        state.lastReconciledEpochMs = 42;
+        var updater = new WalUpdater(dir, Files.createDirectory(dir.resolve("content")), client);
+        for (int version : List.of(3, 2)) {
+            state.packages.get("sub").lastCid = "after";
+            state.save(dir);
+            Files.writeString(updater.journalFile(), MiniJson.stringify(Map.of("schemaVersion", version,
+                    "stage", "MOVED_NEW", "packageId", "sub", "packageName", "Pack",
+                    "prevRecord", Map.of("lastCid", "before", "pinnedCid", "stale"))));
+            check(updater.recoverIfNeeded(), "rollback");
+            var recovered = ChickPkgConfig.State.load(dir);
+            var sub = recovered.packages.get("sub");
+            check(sub.lastCid.equals("before") && sub.pinnedCid.equals("old"), "only local fields rolled back");
+            check(recovered.kuboPeers.get("A").toMap().equals(state.kuboPeers.get("A").toMap())
+                    && recovered.kuboPeers.get("B").toMap().equals(state.kuboPeers.get("B").toMap())
+                    && recovered.published.get("pub").toMap().equals(pub.toMap())
+                    && recovered.legacyUnattributed.get("cid-item").directPins.equals(List.of("direct"))
+                    && recovered.lastActivePeerId.equals("B") && recovered.lastReconciledEpochMs == 42,
+                    "rollback preserves peer and publication state");
+        }
+        check(Files.readString(backup).equals(legacy), "original backup retained");
+        Files.writeString(file, "{\"schemaVersion\":99}");
+        expectIOException("Unsupported state.json schemaVersion: 99", () -> ChickPkgConfig.State.load(dir));
+    }
+
     private static void testWalUpdater() throws Exception {
         String cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
         String cidV2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
@@ -1138,6 +1280,8 @@ public final class ChickPkgTestSuite {
             check(ChickPkgConfig.State.load(dataDir).packages.get("p1").lifecycle
                     == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING, "pending rollback");
             check(Files.exists(crashingUpdater.journalFile()), "journal persisted on crash");
+            check(MiniJson.asLong(MiniJson.parseObject(Files.readString(crashingUpdater.journalFile())),
+                    "schemaVersion") == 3L, "journal version");
 
             if (File.separatorChar == '\\') {
                 try (var lock = java.nio.channels.FileChannel.open(ipfsRoot.resolve("PackOne/s/new.bms"),

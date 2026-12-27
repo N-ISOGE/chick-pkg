@@ -381,6 +381,7 @@ public final class ChickPkgConfig {
 
         public static final class PackageRecord {
             public String id;
+            public String origin = "SUBSCRIPTION";
             public String name;
             public String address;
             public String lastCid;
@@ -405,6 +406,7 @@ public final class ChickPkgConfig {
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("id", id);
+                m.put("origin", origin);
                 m.put("name", name);
                 m.put("address", address == null ? "" : address);
                 m.put("lifecycle", lifecycle.name());
@@ -428,6 +430,7 @@ public final class ChickPkgConfig {
             public static PackageRecord fromMap(String key, Map<String, Object> pm) throws IOException {
                 PackageRecord r = new PackageRecord();
                 r.id = nonBlank(MiniJson.asString(pm, "id"), key);
+                r.origin = nonBlank(MiniJson.asString(pm, "origin"), r.id.startsWith("cid-") ? "ON_DEMAND" : "SUBSCRIPTION");
                 r.name = nonBlank(MiniJson.asString(pm, "name"), r.id);
                 r.address = nonNull(MiniJson.asString(pm, "address"));
                 r.lastCid = nonNull(MiniJson.asString(pm, "lastCid"));
@@ -438,8 +441,7 @@ public final class ChickPkgConfig {
                 r.keyScope = nonNull(MiniJson.asString(pm, "keyScope"));
                 r.lifecycle = PackageLifecycle.valueOf(nonBlank(MiniJson.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));
-                if (pm.get("directPins") instanceof List<?> pins)
-                    for (Object pin : pins) if (pin instanceof String cid) r.directPins.add(cid);
+                r.directPins = readPins(pm);
                 r.pinnedCid = nonNull(MiniJson.asString(pm, "pinnedCid"));
                 r.tracksExclusions = Boolean.TRUE.equals(pm.get("tracksExclusions"));
                 r.includeBga = boolOr(MiniJson.asBoolean(pm, "includeBga"), true);
@@ -468,6 +470,183 @@ public final class ChickPkgConfig {
                 }
                 return r;
             }
+        }
+
+        public static final int STATE_SCHEMA_VERSION = 2;
+
+        private static long number(Map<String, Object> m, String key) {
+            Long value = MiniJson.asLong(m, key);
+            return value == null ? 0L : value;
+        }
+
+        private static List<String> readPins(Map<String, Object> m) {
+            List<String> result = new ArrayList<>();
+            if (m.get("directPins") instanceof List<?> pins) {
+                for (Object pin : pins) if (pin instanceof String cid) result.add(cid);
+            }
+            return result;
+        }
+
+        private static <T> Map<String, Object> encode(Map<String, T> records,
+                java.util.function.Function<T, Map<String, Object>> writer) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            records.forEach((key, record) -> result.put(key, writer.apply(record)));
+            return result;
+        }
+
+        private static <T> void decode(Map<String, Object> root, String field, Map<String, T> target,
+                java.util.function.BiFunction<String, Map<String, Object>, T> reader) {
+            var records = MiniJson.asObject(root, field);
+            if (records == null) return;
+            for (String key : records.keySet()) {
+                var record = MiniJson.asObject(records, key);
+                if (record != null) target.put(key, reader.apply(key, record));
+            }
+        }
+
+        public static final class PublishedRecord {
+            public String id = "";
+            public String name = "";
+            public String version = "";
+            public String localDir = "";
+            public String cid = "";
+            public String ipnsId = "";
+            public boolean ipnsPublished;
+            public String keyName = "";
+            public long publishedAtEpochMs;
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", id);
+                m.put("name", name);
+                m.put("version", version);
+                m.put("localDir", localDir);
+                m.put("cid", cid);
+                m.put("ipnsId", ipnsId);
+                m.put("ipnsPublished", ipnsPublished);
+                m.put("keyName", keyName);
+                m.put("publishedAtEpochMs", publishedAtEpochMs);
+                return m;
+            }
+
+            public static PublishedRecord fromMap(String key, Map<String, Object> m) {
+                var r = new PublishedRecord();
+                r.id = nonBlank(MiniJson.asString(m, "id"), key);
+                r.name = nonNull(MiniJson.asString(m, "name"));
+                r.version = nonNull(MiniJson.asString(m, "version"));
+                r.localDir = nonNull(MiniJson.asString(m, "localDir"));
+                r.cid = nonNull(MiniJson.asString(m, "cid"));
+                r.ipnsId = nonNull(MiniJson.asString(m, "ipnsId"));
+                r.ipnsPublished = Boolean.TRUE.equals(m.get("ipnsPublished"));
+                r.keyName = nonNull(MiniJson.asString(m, "keyName"));
+                r.publishedAtEpochMs = number(m, "publishedAtEpochMs");
+                return r;
+            }
+        }
+
+        public static final class PeerPinRecord {
+            public String pinnedCid = "";
+            public List<String> directPins = new ArrayList<>();
+            public String mfsPath = "";
+            public String mfsCid = "";
+
+            public boolean isEmpty() {
+                return pinnedCid.isBlank() && directPins.isEmpty() && mfsPath.isBlank() && mfsCid.isBlank();
+            }
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("pinnedCid", pinnedCid);
+                m.put("directPins", List.copyOf(directPins));
+                m.put("mfsPath", mfsPath);
+                m.put("mfsCid", mfsCid);
+                return m;
+            }
+
+            public static PeerPinRecord fromMap(Map<String, Object> m) {
+                var r = new PeerPinRecord();
+                r.pinnedCid = nonNull(MiniJson.asString(m, "pinnedCid"));
+                r.directPins = readPins(m);
+                r.mfsPath = nonNull(MiniJson.asString(m, "mfsPath"));
+                r.mfsCid = nonNull(MiniJson.asString(m, "mfsCid"));
+                return r;
+            }
+        }
+
+        public static final class PeerKuboState {
+            public final Map<String, PeerPinRecord> packages = new LinkedHashMap<>();
+            public final Map<String, PeerPinRecord> published = new LinkedHashMap<>();
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("packages", encode(packages, PeerPinRecord::toMap));
+                m.put("published", encode(published, PeerPinRecord::toMap));
+                return m;
+            }
+
+            public static PeerKuboState fromMap(Map<String, Object> m) {
+                var peer = new PeerKuboState();
+                decode(m, "packages", peer.packages, (key, item) -> PeerPinRecord.fromMap(item));
+                decode(m, "published", peer.published, (key, item) -> PeerPinRecord.fromMap(item));
+                return peer;
+            }
+        }
+
+        public static final class LegacyPinRecord {
+            public String pinnedCid = "";
+            public List<String> directPins = new ArrayList<>();
+
+            public LegacyPinRecord() {}
+
+            public LegacyPinRecord(String pinnedCid, List<String> directPins) {
+                this.pinnedCid = nonNull(pinnedCid);
+                this.directPins = new ArrayList<>(directPins);
+            }
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("pinnedCid", pinnedCid);
+                m.put("directPins", List.copyOf(directPins));
+                return m;
+            }
+
+            public static LegacyPinRecord fromMap(Map<String, Object> m) {
+                return new LegacyPinRecord(MiniJson.asString(m, "pinnedCid"), readPins(m));
+            }
+        }
+
+        public int loadedSchemaVersion = STATE_SCHEMA_VERSION;
+        public String lastActivePeerId = "";
+        public long lastReconciledEpochMs = 0L;
+        public final Map<String, PublishedRecord> published = new LinkedHashMap<>();
+        public final Map<String, PeerKuboState> kuboPeers = new LinkedHashMap<>();
+        public final Map<String, LegacyPinRecord> legacyUnattributed = new LinkedHashMap<>();
+
+        public PeerKuboState peerState(String peerId) {
+            if (peerId == null || peerId.isBlank()) return null;
+            return kuboPeers.computeIfAbsent(peerId, key -> new PeerKuboState());
+        }
+
+        private boolean anyOther(String peerId, String excludeId, java.util.function.Predicate<PeerPinRecord> matches) {
+            if (peerId == null || peerId.isBlank()) return false;
+            var peer = kuboPeers.get(peerId);
+            if (peer == null) return false;
+            for (var records : List.of(peer.packages, peer.published)) {
+                for (var e : records.entrySet()) {
+                    if (!e.getKey().equals(excludeId) && matches.test(e.getValue())) return true;
+                }
+            }
+            return false;
+        }
+
+        public boolean isCidPinnedByOther(String peerId, String excludeId, String cid) {
+            if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(excludeId, cid);
+            return cid != null && !cid.isBlank() && anyOther(peerId, excludeId,
+                    r -> cid.equals(r.pinnedCid) || r.directPins.contains(cid));
+        }
+
+        public boolean isMfsPathUsedByOther(String peerId, String excludeId, String mfsPath) {
+            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, excludeId, r -> mfsPath.equals(r.mfsPath));
         }
 
         public final Map<String, PackageRecord> packages = new LinkedHashMap<>();
@@ -511,6 +690,18 @@ public final class ChickPkgConfig {
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;
             Map<String, Object> root = MiniJson.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+            Long sv = MiniJson.asLong(root, "schemaVersion");
+            if (sv != null && (sv < 1L || sv > STATE_SCHEMA_VERSION)) {
+                throw new IOException("Unsupported state.json schemaVersion: " + sv);
+            }
+            st.loadedSchemaVersion = sv == null ? 1 : sv.intValue();
+            if (st.loadedSchemaVersion == 2) {
+                st.lastActivePeerId = nonNull(MiniJson.asString(root, "lastActivePeerId"));
+                st.lastReconciledEpochMs = number(root, "lastReconciledEpochMs");
+                decode(root, "published", st.published, PublishedRecord::fromMap);
+                decode(root, "kuboPeers", st.kuboPeers, (key, m) -> PeerKuboState.fromMap(m));
+                decode(root, "legacyUnattributed", st.legacyUnattributed, (key, m) -> LegacyPinRecord.fromMap(m));
+            }
             Map<String, Object> pkgs = MiniJson.asObject(root, "packages");
             if (pkgs == null) return st;
             for (var e : pkgs.entrySet()) {
@@ -519,17 +710,30 @@ public final class ChickPkgConfig {
                 Map<String, Object> pm = (Map<String, Object>) m;
                 PackageRecord r = PackageRecord.fromMap(e.getKey(), pm);
                 st.packages.put(r.id, r);
+                if (st.loadedSchemaVersion == 1 && (!r.pinnedCid.isBlank() || !r.directPins.isEmpty())) {
+                    st.legacyUnattributed.put(r.id, new LegacyPinRecord(r.pinnedCid, r.directPins));
+                }
             }
             return st;
         }
 
         public void save(Path dataDir) throws IOException {
             Map<String, Object> root = new LinkedHashMap<>();
-            root.put("schemaVersion", 1);
-            Map<String, Object> pkgs = new LinkedHashMap<>();
-            for (var e : packages.entrySet()) pkgs.put(e.getKey(), e.getValue().toMap());
-            root.put("packages", pkgs);
-            writeAtomicDurable(dataDir.resolve("state.json"), MiniJson.stringifyPretty(root));
+            Path file = dataDir.resolve("state.json");
+            Path backup = dataDir.resolve("state.json.v1.bak");
+            if (loadedSchemaVersion == 1 && Files.notExists(backup, LinkOption.NOFOLLOW_LINKS)
+                    && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(file, backup);
+            }
+            root.put("schemaVersion", STATE_SCHEMA_VERSION);
+            root.put("lastActivePeerId", lastActivePeerId);
+            root.put("lastReconciledEpochMs", lastReconciledEpochMs);
+            root.put("packages", encode(packages, PackageRecord::toMap));
+            root.put("published", encode(published, PublishedRecord::toMap));
+            root.put("kuboPeers", encode(kuboPeers, PeerKuboState::toMap));
+            root.put("legacyUnattributed", encode(legacyUnattributed, LegacyPinRecord::toMap));
+            writeAtomicDurable(file, MiniJson.stringifyPretty(root));
+            loadedSchemaVersion = STATE_SCHEMA_VERSION;
         }
     }
 }
