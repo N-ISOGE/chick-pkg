@@ -1,6 +1,8 @@
 package chickpkg.pkg;
 
 import chickpkg.crypto.PackageSigner;
+import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.pkg.ChickPkgConfig.State.PeerPinRecord;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 
@@ -234,24 +236,292 @@ public final class PackageService {
         );
     }
 
-    /**
-     * Release pins owned by this subscription without changing the global seeding policy.
-     */
-    public void unpinSubscription(String id) throws IOException {
-        try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
-            ChickPkgConfig cfg = config();
-            ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
-            ChickPkgConfig.State.PackageRecord rec = state.packages.get(id);
+    public record UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved,
+            boolean mfsDriftBlocked, String warning) {}
 
-            if (rec == null || ((rec.pinnedCid == null || rec.pinnedCid.isBlank()) && rec.directPins.isEmpty())) return;
-            try (KuboClient kubo = openKubo(cfg)) {
-                WalUpdater.reconcilePins(kubo, state, rec, "", Set.of(), null);
+    public UnpinResult unpinSubscription(String id) throws IOException {
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            var state = ChickPkgConfig.State.load(dataDir);
+            var rec = state.packages.get(id);
+            if (rec == null && !state.published.containsKey(id))
+                return new UnpinResult(id, false, false, false, "Unknown target");
+            try (var kubo = openKubo(config())) {
+                String peerId = kubo.tryPeerId().orElse("");
+                var peer = state.peerState(peerId);
+                var targets = new ArrayList<PeerPinRecord>();
+                if (rec != null) {
+                    var pins = WalUpdater.packagePins(state, peerId, rec);
+                    targets.add(pins);
+                    if (!pins.pinnedCid.isBlank() || !pins.directPins.isEmpty()) {
+                        rec.pinnedCid = "";
+                        rec.directPins.clear();
+                    }
+                }
+                if (peer != null && state.published.containsKey(id) && peer.published.containsKey(id))
+                    targets.add(peer.published.get(id));
+                boolean removed = false, unlinked = false, blocked = false;
+                String warning = "";
+                for (var pins : targets) {
+                    removed |= !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
+                    WalUpdater.replacePins(kubo, state, peerId, id, pins, "", Set.of(), null);
+                    if (!pins.mfsPath.isBlank()) {
+                        try {
+                            if (WalUpdater.removeLink(kubo, state, peerId, id, pins)) unlinked = true;
+                            else blocked = true;
+                        } catch (IOException e) {
+                            warning = "MFS removal failed: " + e.getMessage();
+                        }
+                    }
+                }
+                if (!peerId.isBlank()) state.lastActivePeerId = peerId;
+                else if (!state.kuboPeers.isEmpty()) warning = "Peer unavailable, scoped records retained";
+                state.save(dataDir);
+                if (blocked) warning = "DRIFT_MFS: foreign entry retained. " + warning;
+                return new UnpinResult(id, removed, unlinked, blocked, warning.trim());
             }
-            state.save(dataDir);
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    public enum NodeReconcileState { UNCHECKED, CHECKING, ONLINE, DEGRADED, KUBO_OFFLINE }
+    public enum DriftKind { DRIFT_PIN, DRIFT_MFS, DRIFT_KEY, KEY_MISMATCH, PEER_CHANGED }
+
+    public record PackageReconcileEntry(
+            String id, String name, String origin, String lifecycle,
+            String localStatus, boolean localDrift, String seedingState, String lastCid,
+            String pinnedCid, String mfsPath, String mfsCid, String actualMfsCid,
+            EnumSet<DriftKind> drifts, List<String> details) {
+        public Map<String, Object> toMap() {
+            var result = new LinkedHashMap<String, Object>();
+            result.put("id", id);
+            result.put("name", name);
+            result.put("origin", origin);
+            result.put("lifecycle", lifecycle);
+            result.put("localStatus", localStatus);
+            result.put("localDrift", localDrift);
+            result.put("seedingState", seedingState);
+            result.put("lastCid", lastCid);
+            result.put("pinnedCid", pinnedCid);
+            result.put("mfsPath", mfsPath);
+            result.put("mfsCid", mfsCid);
+            result.put("actualMfsCid", actualMfsCid);
+            result.put("drifts", drifts.stream().map(Enum::name).toList());
+            result.put("details", details);
+            return result;
+        }
+    }
+
+    public record PublishedReconcileEntry(
+            String id, String name, String version, String localDir,
+            String localStatus, boolean localDrift, String cid, String pinnedCid,
+            String mfsPath, String actualMfsCid, String keyName, String ipnsId,
+            EnumSet<DriftKind> drifts, List<String> details) {
+        public Map<String, Object> toMap() {
+            var result = new LinkedHashMap<String, Object>();
+            result.put("id", id);
+            result.put("name", name);
+            result.put("version", version);
+            result.put("localDir", localDir);
+            result.put("localStatus", localStatus);
+            result.put("localDrift", localDrift);
+            result.put("cid", cid);
+            result.put("pinnedCid", pinnedCid);
+            result.put("mfsPath", mfsPath);
+            result.put("actualMfsCid", actualMfsCid);
+            result.put("keyName", keyName);
+            result.put("ipnsId", ipnsId);
+            result.put("drifts", drifts.stream().map(Enum::name).toList());
+            result.put("details", details);
+            return result;
+        }
+    }
+
+    public record ReconcileReport(
+            NodeReconcileState nodeState, String kuboVersion, String endpoint, String peerId,
+            String previousPeerId, boolean peerChanged, long checkedAtEpochMs, boolean hasLegacyUnattributed,
+            List<PackageReconcileEntry> packages, List<PublishedReconcileEntry> published,
+            EnumSet<DriftKind> keyDrifts, List<String> keyDetails) {
+        public Map<String, Object> toMap() {
+            var result = new LinkedHashMap<String, Object>();
+            result.put("nodeState", nodeState.name());
+            result.put("kuboVersion", kuboVersion);
+            result.put("endpoint", endpoint);
+            result.put("peerId", peerId);
+            result.put("previousPeerId", previousPeerId);
+            result.put("peerChanged", peerChanged);
+            result.put("checkedAtEpochMs", checkedAtEpochMs);
+            result.put("hasLegacyUnattributed", hasLegacyUnattributed);
+            result.put("packages", packages.stream().map(PackageReconcileEntry::toMap).toList());
+            result.put("published", published.stream().map(PublishedReconcileEntry::toMap).toList());
+            result.put("keyDrifts", keyDrifts.stream().map(Enum::name).toList());
+            result.put("keyDetails", keyDetails);
+            return result;
+        }
+    }
+
+    private static final class Audit {
+        final EnumSet<DriftKind> drifts = EnumSet.noneOf(DriftKind.class);
+        final List<String> details = new ArrayList<>();
+        String actual = "";
+        boolean incomplete;
+
+        void checkKey(Map<String, String> keys, String name, String expected) {
+            if (keys == null || name.isBlank()) return;
+            if (!keys.containsKey(name)) {
+                drifts.add(DriftKind.DRIFT_KEY);
+                details.add("Missing Kubo key: " + name);
+            } else if (!expected.equals(keys.get(name))) {
+                drifts.add(DriftKind.KEY_MISMATCH);
+                details.add("Different Kubo key ID: " + name);
+            }
+        }
+
+        void checkNode(KuboClient kubo, PeerPinRecord pins, boolean changed,
+                KuboClient.CancellationToken token) throws IOException {
+            if (changed) drifts.add(DriftKind.PEER_CHANGED);
+            var targets = new LinkedHashSet<>(pins.directPins);
+            if (!pins.pinnedCid.isBlank()) targets.add(pins.pinnedCid);
+            for (String path : targets) {
+                token.throwIfCancelled();
+                boolean recursive = pins.directPins.isEmpty() || !path.equals(pins.pinnedCid);
+                try {
+                    if (!kubo.isPinned(path, recursive)) {
+                        drifts.add(DriftKind.DRIFT_PIN);
+                        details.add("Missing pin: " + path);
+                    }
+                } catch (IOException e) {
+                    incomplete = true;
+                    details.add("Pin check failed: " + e.getMessage());
+                }
+            }
+            if (!pins.mfsPath.isBlank()) {
+                try {
+                    actual = kubo.filesStat(pins.mfsPath).orElse("");
+                    if (actual.isEmpty() || !actual.equals(pins.mfsCid)) {
+                        drifts.add(DriftKind.DRIFT_MFS);
+                        details.add("Missing or different MFS entry: " + pins.mfsPath);
+                    }
+                } catch (IOException e) {
+                    incomplete = true;
+                    details.add("MFS check failed: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private static String localStatus(ChickPkgConfig.State.PackageRecord rec, Path root,
+            boolean verify, KuboClient.CancellationToken token, List<String> details) throws IOException {
+        switch (rec.lifecycle) {
+            case RECOVERY_PENDING, CLEANUP_PENDING -> { return rec.lifecycle.name(); }
+            default -> {}
+        }
+        boolean drift = false;
+        for (var entry : rec.files.entrySet()) {
+            token.throwIfCancelled();
+            var file = entry.getValue();
+            if (file.state() != ChickPkgConfig.FileState.MANAGED) continue;
+            try {
+                Path dir = PathSafety.resolveContained(root, rec.name);
+                Path path = PathSafety.resolveContained(dir, entry.getKey());
+                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                        && Files.size(path) == file.fileSize()
+                        && (!verify || ThreeWayDiff.sha256OfFile(path).equalsIgnoreCase(file.sha256()))) continue;
+                details.add("Missing or changed file: " + entry.getKey());
+            } catch (IOException e) {
+                details.add("Cannot inspect " + entry.getKey() + ": " + e.getMessage());
+            }
+            drift = true;
+        }
+        return drift ? "DRIFT" : "OK";
+    }
+
+    public ReconcileReport reconcile(String targetIdOrNull, boolean verifyHashes,
+            KuboClient.CancellationToken cancel) throws IOException {
+        var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
+        token.throwIfCancelled();
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            var cfg = config();
+            var state = ChickPkgConfig.State.load(dataDir);
+            Path root = cfg.resolveIpfsRoot(gameBaseDir);
+            String previous = state.lastActivePeerId;
+            var packages = new ArrayList<PackageReconcileEntry>();
+            var published = new ArrayList<PublishedReconcileEntry>();
+            var keys = new Audit();
+            try (var kubo = openKubo(cfg)) {
+                var health = kubo.healthCheck();
+                var node = switch (health.get("nodeState").toString()) {
+                    case "ONLINE" -> NodeReconcileState.ONLINE;
+                    case "OFFLINE" -> NodeReconcileState.KUBO_OFFLINE;
+                    default -> NodeReconcileState.DEGRADED;
+                };
+                boolean reachable = node != NodeReconcileState.KUBO_OFFLINE;
+                String peerId = "";
+                Map<String, String> remote = null;
+                if (reachable) {
+                    try {
+                        peerId = kubo.tryPeerId().orElse("");
+                    } catch (IOException e) {
+                        node = NodeReconcileState.DEGRADED;
+                        keys.details.add("Peer check failed: " + e.getMessage());
+                    }
+                    token.throwIfCancelled();
+                    try {
+                        remote = kubo.keyList();
+                    } catch (IOException e) {
+                        node = NodeReconcileState.DEGRADED;
+                        keys.details.add("Key check failed: " + e.getMessage());
+                    }
+                    if (remote != null) {
+                        for (var key : ChickPkgKeyStore.listKeys(dataDir))
+                            keys.checkKey(remote, key.name(), key.ipnsId());
+                    }
+                }
+                boolean changed = !peerId.isBlank() && !previous.isBlank() && !previous.equals(peerId);
+                var peer = state.kuboPeers.getOrDefault(reachable ? peerId : previous,
+                        new ChickPkgConfig.State.PeerKuboState());
+                for (var rec : state.packages.values()) {
+                    token.throwIfCancelled();
+                    if (targetIdOrNull != null && !targetIdOrNull.equals(rec.id)) continue;
+                    var audit = new Audit();
+                    String status = localStatus(rec, root, verifyHashes, token, audit.details);
+                    var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
+                    if (peerId.isBlank() && state.kuboPeers.isEmpty())
+                        pins = WalUpdater.packagePins(state, "", rec);
+                    if (reachable) audit.checkNode(kubo, pins, changed, token);
+                    if (audit.incomplete) node = NodeReconcileState.DEGRADED;
+                    String seeding = !pins.directPins.isEmpty() ? "PINNED_INSTALLED"
+                            : pins.pinnedCid.isBlank() ? "UNPINNED" : "PINNED_FULL";
+                    packages.add(new PackageReconcileEntry(rec.id, rec.name, rec.origin, rec.lifecycle.name(),
+                            status, !"OK".equals(status), seeding, rec.lastCid, pins.pinnedCid, pins.mfsPath,
+                            pins.mfsCid, audit.actual, audit.drifts, audit.details));
+                }
+                for (var pub : state.published.values()) {
+                    token.throwIfCancelled();
+                    if (targetIdOrNull != null && !targetIdOrNull.equals(pub.id)) continue;
+                    var audit = new Audit();
+                    var pins = peer.published.getOrDefault(pub.id, new PeerPinRecord());
+                    boolean present = !pub.localDir.isBlank()
+                            && Files.isDirectory(Path.of(pub.localDir), LinkOption.NOFOLLOW_LINKS);
+                    if (!present) audit.details.add("Missing publication directory");
+                    if (reachable) {
+                        audit.checkNode(kubo, pins, changed, token);
+                        audit.checkKey(remote, pub.keyName, pub.ipnsId);
+                    }
+                    if (audit.incomplete) node = NodeReconcileState.DEGRADED;
+                    published.add(new PublishedReconcileEntry(pub.id, pub.name, pub.version, pub.localDir,
+                            present ? "OK" : "MISSING", !present, pub.cid, pins.pinnedCid, pins.mfsPath,
+                            audit.actual, pub.keyName, pub.ipnsId, audit.drifts, audit.details));
+                }
+                token.throwIfCancelled();
+                // Keep lifecycle overrides from the journal out of the persisted snapshot.
+                var snapshot = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)
+                        ? ChickPkgConfig.State.loadSnapshot(dataDir) : state;
+                if (!peerId.isBlank()) snapshot.lastActivePeerId = peerId;
+                snapshot.lastReconciledEpochMs = System.currentTimeMillis();
+                snapshot.save(dataDir);
+                return new ReconcileReport(node, health.get("version").toString(), kubo.endpoint().toString(),
+                        peerId, previous, changed, snapshot.lastReconciledEpochMs, !state.legacyUnattributed.isEmpty(),
+                        packages, published, keys.drifts, keys.details);
+            }
         }
     }
 

@@ -56,6 +56,7 @@ public final class ChickPkgTestSuite {
         run("StdioDaemon protocol v1 initialize, download, BOM bmson diff, append mismatch rollback, library/added 1MiB chunking", ChickPkgTestSuite::testStdioDaemon);
         run("JSON subscription sync, offline cache and unpin", ChickPkgTestSuite::testPackageServiceSync);
         run("Kubo primitives, peer state migration and rollback", ChickPkgTestSuite::testStateAndKubo);
+        run("Peer pins, MFS ownership and reconciliation", ChickPkgTestSuite::testReconcile);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -439,13 +440,15 @@ public final class ChickPkgTestSuite {
                         sendText(ex, 200, "{\"Name\":\"chart.bms\",\"Hash\":\"leaf\"}\n"
                                 + "{\"Name\":\"\",\"Hash\":\"" + ROOT_CID + "\"}");
                     }
-                    case "files/mkdir" -> sendText(ex, "/chick-pkg".equals(first(q, "arg"))
+                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", "publisher")));
+                    case "files/stat" -> sendText(ex, 500, "file does not exist");
+                    case "files/mkdir" -> sendText(ex, "/chick-pkg/pub".equals(first(q, "arg"))
                             && "true".equals(first(q, "parents")) ? 200 : 400, "");
-                    case "files/rm" -> sendText(ex, "/chick-pkg/Test".equals(first(q, "arg"))
+                    case "files/rm" -> sendText(ex, "/chick-pkg/pub/test-pack".equals(first(q, "arg"))
                             && "true".equals(first(q, "recursive")) ? 500 : 400, "file does not exist");
                     case "files/cp" -> {
                         List<String> args = q.getOrDefault("arg", List.of());
-                        sendText(ex, args.equals(List.of("/ipfs/" + ROOT_CID, "/chick-pkg/Test")) ? 200 : 400, "");
+                        sendText(ex, args.equals(List.of("/ipfs/" + ROOT_CID, "/chick-pkg/pub/test-pack")) ? 200 : 400, "");
                     }
                     case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
                     case "key/import" -> sendText(ex, body.contains("BEGIN PRIVATE KEY") ? 200 : 400,
@@ -463,10 +466,14 @@ public final class ChickPkgTestSuite {
             var messages = new ArrayList<String>();
             var result = PackagePublisher.publish(data, data, pack, "author", true, null,
                     new KuboClient.CancellationToken(), messages::add);
-            check(calls.equals(List.of("add", "files/mkdir", "files/rm", "files/cp", "key/list", "key/import", "name/publish")),
+            check(calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/rm", "files/cp", "key/list", "key/import", "name/publish")),
                     "publish sequence: " + calls);
+            var publication = ChickPkgConfig.State.load(data);
+            var pins = publication.kuboPeers.get("publisher").published.get(meta.id);
+            check(publication.published.get(meta.id).cid.equals(ROOT_CID) && pins.pinnedCid.equals(ROOT_CID)
+                    && pins.mfsPath.equals(result.mfsPath()) && pins.mfsCid.equals(ROOT_CID), "publication state");
             check(result.cid().equals(ROOT_CID) && result.ipnsPublished() && result.ipnsId().equals(key.ipnsId())
-                    && "/chick-pkg/Test".equals(result.mfsPath())
+                    && "/chick-pkg/pub/test-pack".equals(result.mfsPath())
                     && messages.contains("1 chart.bms") && result.fileCount() == 3
                     && result.totalBytes() == Files.size(chart) + Files.size(toml)
                     + Files.size(pack.resolve(PackageSigner.SIG_FILE_NAME)), "published package");
@@ -475,11 +482,11 @@ public final class ChickPkgTestSuite {
             check(Boolean.TRUE.equals(output.get("ok")) && ROOT_CID.equals(output.get("cid"))
                     && meta.id.equals(output.get("id")) && meta.name.equals(output.get("name"))
                     && meta.version.equals(output.get("version")) && key.ipnsId().equals(output.get("ipnsId"))
-                    && "/chick-pkg/Test".equals(output.get("mfsPath"))
+                    && "/chick-pkg/pub/test-pack".equals(output.get("mfsPath"))
                     && "author".equals(output.get("keyName")) && MiniJson.asLong(output, "fileCount") == result.fileCount()
                     && MiniJson.asLong(output, "totalBytes") > 0
                     && Boolean.FALSE.equals(output.get("ipnsPublished"))
-                    && calls.equals(List.of("add", "files/mkdir", "files/rm", "files/cp")),
+                    && calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/rm", "files/cp")),
                     "CID-only CLI publish");
             calls.clear();
             try (var client = new PackageService(data, data).openKubo()) {
@@ -645,6 +652,162 @@ public final class ChickPkgTestSuite {
         }
     }
 
+    private static void testReconcile() throws Exception {
+        Path root = Files.createTempDirectory("reconcile");
+        Path data = Files.createDirectories(root.resolve("data"));
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Song");
+        var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", ROOT_CID)).toList();
+        var pins = new ConcurrentHashMap<String, String>();
+        var mfs = new ConcurrentHashMap<String, String>();
+        var info = new ConcurrentHashMap<String, String>();
+        var calls = new CopyOnWriteArrayList<String>();
+        info.put("peer", "first");
+        String foreign = "b" + "a".repeat(58);
+        String sub = "/chick-pkg/sub/sub";
+        String pub = "/chick-pkg/pub/sample";
+        server.createContext("/api/v0/", ex -> {
+            var q = parseQuery(ex.getRequestURI().getRawQuery());
+            String arg = first(q, "arg");
+            String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+            calls.add(op);
+            switch (op) {
+                case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", info.get("peer"))));
+                case "version" -> sendText(ex, 200, MiniJson.stringify(Map.of("Version", "test")));
+                case "diag/healthy" -> sendText(ex, 200, "ok");
+                case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                case "cat" -> sendText(ex, 200, content.get(arg.substring(ROOT_CID.length() + 1)));
+                case "add" -> {
+                    ex.getRequestBody().readAllBytes();
+                    info.put("pin", first(q, "pin"));
+                    if ("true".equals(info.get("pin"))) pins.put(ROOT_CID, "true");
+                    sendText(ex, 200, MiniJson.stringify(Map.of("Name", "", "Hash", ROOT_CID)));
+                }
+                case "pin/add" -> {
+                    pins.put(arg, first(q, "recursive"));
+                    sendText(ex, 200, "{}");
+                }
+                case "pin/rm" -> {
+                    pins.remove(arg, first(q, "recursive"));
+                    sendText(ex, 200, "{}");
+                }
+                case "pin/ls" -> {
+                    if (arg == null || arg.isBlank()) calls.add("unfiltered");
+                    boolean found = arg != null && pins.containsKey(arg)
+                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
+                    sendText(ex, 200, MiniJson.stringify(Map.of("Keys", found ? Map.of(arg, Map.of()) : Map.of())));
+                }
+                case "files/stat" -> {
+                    if (mfs.containsKey(arg)) sendText(ex, 200, MiniJson.stringify(Map.of("Hash", mfs.get(arg))));
+                    else sendText(ex, 500, "file does not exist");
+                }
+                case "files/mkdir" -> sendText(ex, 200, "{}");
+                case "files/rm" -> {
+                    mfs.remove(arg);
+                    sendText(ex, 200, "{}");
+                }
+                case "files/cp" -> {
+                    mfs.put(q.get("arg").get(1), arg.substring("/ipfs/".length()));
+                    sendText(ex, 200, "{}");
+                }
+                case "key/list" -> sendText(ex, 200, MiniJson.stringify(Map.of("Keys", info.containsKey("key")
+                        ? List.of(Map.of("Name", "author", "Id", info.get("key"))) : List.of())));
+                default -> sendText(ex, 404, "");
+            }
+        });
+        server.start();
+        try {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID, true));
+            var svc = new PackageService(data, root);
+            for (var mode : List.of(ChickPkgConfig.Seeding.none, ChickPkgConfig.Seeding.installed_only,
+                    ChickPkgConfig.Seeding.full_pack)) {
+                cfg.seeding = mode;
+                cfg.save(data);
+                svc.syncSubscriptions(null, null, null);
+                if (mode != ChickPkgConfig.Seeding.full_pack)
+                    check(mfs.isEmpty() && !calls.contains("files/cp"), "no partial MFS");
+                if (mode == ChickPkgConfig.Seeding.installed_only)
+                    check("false".equals(pins.get(ROOT_CID)) && "true".equals(pins.get(ROOT_CID + "/song.bms")),
+                            "recursive file pin");
+            }
+            check(ROOT_CID.equals(mfs.get(sub)) && pins.equals(Map.of(ROOT_CID, "true")), "full link");
+            var online = svc.reconcile(null, true, null);
+            check(online.nodeState() == PackageService.NodeReconcileState.ONLINE
+                    && !online.packages().get(0).localDrift() && online.packages().get(0).drifts().isEmpty(),
+                    "online: " + online);
+            cfg.seeding = ChickPkgConfig.Seeding.installed_only;
+            cfg.save(data);
+            svc.syncSubscriptions(null, null, null);
+            check(mfs.isEmpty() && "false".equals(pins.get(ROOT_CID)), "downgrade releases link");
+            cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+            cfg.save(data);
+            svc.syncSubscriptions(null, null, null);
+            var removed = svc.unpinSubscription("sub");
+            check(removed.mfsRemoved() && removed.pinsRemoved() && pins.isEmpty() && mfs.isEmpty(), "matched unpin");
+            svc.syncSubscriptions(null, null, null);
+            mfs.put(sub, foreign);
+            calls.clear();
+            var blocked = svc.unpinSubscription("sub");
+            check(blocked.mfsDriftBlocked() && !calls.contains("files/rm") && pins.isEmpty()
+                    && foreign.equals(mfs.get(sub)), "foreign entry protected");
+            check(svc.reconcile("sub", false, null).packages().get(0).drifts()
+                    .contains(PackageService.DriftKind.DRIFT_MFS), "blocked path tracked");
+            var key = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            Path pack = Files.createDirectories(root.resolve("source"));
+            Files.writeString(pack.resolve("chick-pkg.toml"), META);
+            Files.writeString(pack.resolve("song.bms"), "#TITLE Song");
+            calls.clear();
+            var result = PackagePublisher.publish(data, root, pack, "author", false, false, null, null, null);
+            check(result.mfsPath().isEmpty() && "false".equals(info.get("pin")) && !calls.contains("files/cp"),
+                    "unseeded publication");
+            PackagePublisher.publish(data, root, pack, "author", false, null, null, null);
+            check(ROOT_CID.equals(mfs.get(pub)), "publication link");
+            check(svc.reconcile("sample", false, null).keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY),
+                    "missing key");
+            info.put("key", key.ipnsId() + "x");
+            pins.clear();
+            mfs.put(pub, foreign);
+            var faults = svc.reconcile("sample", false, null).published().get(0).drifts();
+            check(faults.containsAll(EnumSet.of(PackageService.DriftKind.DRIFT_PIN,
+                    PackageService.DriftKind.DRIFT_MFS, PackageService.DriftKind.KEY_MISMATCH)), "faults " + faults);
+            var json = MiniJson.parseObject(cli(data, 0, "reconcile", "--id", "sample", "--verify-hashes"));
+            check(Boolean.TRUE.equals(json.get("ok")) && "ONLINE".equals(json.get("nodeState"))
+                    && MiniJson.asList(json, "published").size() == 1 && !calls.contains("unfiltered"), "CLI reconcile");
+            var unpin = MiniJson.parseObject(cli(data, 0, "unpin", "--id", "sample"));
+            check(Boolean.TRUE.equals(unpin.get("mfsDriftBlocked")) && Boolean.TRUE.equals(unpin.get("pinsRemoved"))
+                    && Boolean.FALSE.equals(unpin.get("mfsRemoved")) && foreign.equals(mfs.get(pub)), "CLI unpin");
+            info.put("peer", "second");
+            var changed = svc.reconcile(null, false, null);
+            check(changed.peerChanged() && changed.packages().get(0).drifts()
+                    .contains(PackageService.DriftKind.PEER_CHANGED), "peer changed");
+            info.put("peer", "first");
+            svc.reconcile(null, false, null);
+            server.stop(0);
+            Files.writeString(root.resolve("ipfs/Pack/song.bms"), "#TITLE Edit");
+            var offline = svc.reconcile(null, true, null);
+            check(offline.nodeState() == PackageService.NodeReconcileState.KUBO_OFFLINE
+                    && offline.packages().get(0).localDrift() && offline.published().get(0).drifts().isEmpty(),
+                    "offline local audit");
+            Path journal = data.resolve("tx.journal");
+            for (String stage : List.of("STAGING", "COMMITTED")) {
+                String tx = MiniJson.stringify(Map.of("packageId", "sub", "stage", stage));
+                Files.writeString(journal, tx);
+                var pending = svc.reconcile("sub", false, null).packages().get(0);
+                String expected = stage.equals("STAGING") ? "RECOVERY_PENDING" : "CLEANUP_PENDING";
+                check(pending.localDrift() && expected.equals(pending.localStatus())
+                        && Files.readString(journal).equals(tx), "journal retained");
+            }
+            Files.delete(journal);
+            check(ChickPkgConfig.State.load(data).packages.get("sub").lifecycle
+                    == ChickPkgConfig.PackageLifecycle.INSTALLED, "journal overlay not persisted");
+        } finally {
+            server.stop(0);
+            WalUpdater.deleteTree(root);
+        }
+    }
+
     private static void testPolicies() throws Exception {
         String cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
         var content = Map.of("chick-pkg.toml", META, "song.bms", "#BMP01 frame.mpg", "frame.mpg", "frame",
@@ -704,8 +867,8 @@ public final class ChickPkgTestSuite {
                     && files.get("removed.mp4").state() == ChickPkgConfig.FileState.USER_DELETED
                     && files.get("edit.mp4").state() == ChickPkgConfig.FileState.MODIFIED_BY_USER
                     && files.get("song.bms").state() == ChickPkgConfig.FileState.MANAGED, "four file states");
-            check(Set.copyOf(pins).equals(Set.of("false:" + cid, "false:" + cid + "/song.bms",
-                    "false:" + cid + "/keep.mp4", "false:" + cid + "/chick-pkg.toml")), "installed pins");
+            check(Set.copyOf(pins).equals(Set.of("false:" + cid, "true:" + cid + "/song.bms",
+                    "true:" + cid + "/keep.mp4", "true:" + cid + "/chick-pkg.toml")), "installed pins");
             pins.clear();
             cfg.seeding = ChickPkgConfig.Seeding.full_pack;
             cfg.save(root);
