@@ -414,4 +414,36 @@ flowchart TD
     CLEAN -. "Cleanup locked (>= COMMITTED)" .-> CLN["Remain CLEANUP_PENDING; retry cleanup on next startup"]
 ```
 
+---
+
+## 6. Embedded Launcher Panel (`ToolPanelProvider`)
+
+`tool.json` declares `"panel": { "api": [1], "class": "chickpkg.ui.ChickPkgPanelProvider", "classpath": ["lib/chick-pkg.jar"] }`. The host SPI (`bms.player.beatoraja.tool.ToolPanelProvider` / `ToolPanelContext`, `API_VERSION = 1`) lives in the `hostApi` source set, which is `compileOnly` for `main` and `testImplementation` for tests. The host's parent-first class loader supplies those interfaces, and `verifyJarExcludesHostApi` (part of `check`) fails the build if `chick-pkg.jar` contains any `bms/player/beatoraja/` class.
+
+The panel (`chickpkg.ui`) calls `PackageService`, `PackagePublisher`, `ChickPkgConfig` and `ChickPkgKeyStore` in-process; it does not launch CLI subprocesses. It has four Modena cards (Connection & Storage, Subscriptions / CIDs tree, Policy, collapsed Publish package). Its stylesheet is a `data:` URL, so closing the panel class loader leaves no open jar connection.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Host as Launcher (FX thread)
+    participant Panel as ChickPkgPanelProvider
+    participant Worker as Panel worker (1 daemon thread)
+    participant Svc as PackageService
+    participant Kubo as Kubo RPC
+
+    Host->>Panel: createPanel(context)
+    Panel->>Worker: read config.toml, state.json, keys/
+    Note over Panel,Kubo: No Kubo RPC on open; badge = UNCHECKED
+    User->>Panel: Check Kubo
+    Panel->>Worker: save pending edits, reconcile(null)
+    Worker->>Svc: reconcile()
+    Svc->>Kubo: version, PeerID, key list, pin and MFS checks
+    Svc-->>Worker: ReconcileReport (drift flags per package)
+    Worker-->>Panel: Platform.runLater: badge + tree
+    Host->>Panel: commit()
+    Panel->>Panel: ChickPkgConfig.update (no Kubo RPC)
+    Host->>Panel: dispose()
+    Panel->>Worker: cancel token + shutdownNow()
+```
+
 See also: [README](README.md), [Package Format](package-format.md), [Publishing](publishing.md), [Protocol Contract](protocol.md), [Legacy Table IPFS Rules](legacy-table-ipfs.md).

@@ -19,6 +19,12 @@ Open **External Tools → chick-pkg → Publish** in the launcher to edit metada
    - **Sync / Unpin:** one-shot actions for the selected subscription.
    - **Policy:** include BGA, keep user edits as `.orig`, allow HTTP gateway fallback (independent of the Kubo RPC URL), and seeding (`none` by default).
 
+### Embedded Panel
+`tool.json` declares a `"panel"` block (`api: [1]`, `class: chickpkg.ui.ChickPkgPanelProvider`, `classpath: ["lib/chick-pkg.jar"]`). The launcher loads the panel only after you select the tool and shows it inline; there are no separate windows. The panel implements the host's `ToolPanelProvider` interface, which the launcher supplies at runtime, so `chick-pkg.jar` never contains `bms/player/beatoraja/tool/*` classes.
+- Four cards built from standard JavaFX controls: **Connection & Storage**, **Subscriptions / CIDs** (tree with lifecycle, pins, MFS, local files, PeerID and every drift flag), **Policy**, and a collapsed **Publish package** section.
+- Opening the panel reads only `config.toml`, `state.json` and the keystore. The Kubo badge starts as `UNCHECKED`; **Check Kubo** runs one reconcile pass (version, PeerID, pins, MFS and local files).
+- Kubo, disk and publish work runs on one background worker. **Save** in the launcher writes the edited settings without contacting Kubo. Before a private signing key goes to a non-loopback node or a different PeerID, the panel asks for confirmation.
+
 ### Settings and Data
 - Settings live in `~/.chick-pkg/config.toml` (overridable via `CHICK_PKG_HOME`). The launcher never parses TOML; it exchanges JSON with the plugin (`--cli config-get` / `--cli config-set`). See [protocol.md](protocol.md).
 - Package state and the update journal are stored next to it in `~/.chick-pkg/`.
@@ -79,6 +85,7 @@ Deselect `chick-pkg` in External Tools and delete `tools/chick-pkg/` (and option
 4. Kubo のトークンは値ではなく**環境変数名**（例: `CHICK_PKG_KUBO_TOKEN`）を入力します。トークン自体は保存されません。
 5. 設定は `~/.chick-pkg/config.toml`、楽曲は `ipfs/<パッケージ名>/` に配置されます。シーディングの既定値は `none`（追加容量なし）です。削除された譜面の DB 項目を消すにはランチャーで楽曲 DB 更新を実行してください。
 6. 購読先は CID が基本で、IPNS は任意です。パッケージは Ed25519 署名（`key_algo`・`key_format` を明記）で検証され、改ざん・別パッケージ・古い署名版への巻き戻しは適用前に拒否されます。`[[subpackages]]` の自動再帰ダウンロードは Stage 2 で予定しています。
+7. 設定画面は `tool.json` の `"panel"` でランチャーに埋め込まれます（別ウィンドウなし）。開いた時点では Kubo に接続せず、バッジは `UNCHECKED` です。「Kubo を確認」で版・PeerID・ピン・MFS・ローカルファイルをまとめて照合します。
 
 ---
 
@@ -95,3 +102,4 @@ Deselect `chick-pkg` in External Tools and delete `tools/chick-pkg/` (and option
 4. Kubo 토큰은 값이 아니라 **환경 변수 이름**(예: `CHICK_PKG_KUBO_TOKEN`)을 입력합니다. 토큰 자체는 저장하지 않습니다.
 5. 설정은 `~/.chick-pkg/config.toml`에, 곡은 `ipfs/<패키지 이름>/`에 배치됩니다. 시딩 기본값은 `none`(추가 용량 없음)이며 `installed_only`·`full_pack`을 고를 수 있습니다. 패키지 갱신으로 차트가 삭제되면 런처에서 곡 DB 갱신을 실행해 옛 항목을 정리하세요.
 6. 구독 주소는 CID가 기본이고 IPNS는 선택입니다. 패키지는 Ed25519 서명(`key_algo`·`key_format` 명시)으로 검증하며, 변조·다른 패키지·이전 서명판으로의 되돌리기는 적용 전에 거부합니다. `[[subpackages]]`의 자동 재귀 다운로드는 Stage 2에서 지원할 예정입니다.
+7. 설정 화면은 `tool.json`의 `"panel"`로 런처에 내장됩니다(별도 창 없음). 열 때는 Kubo에 연결하지 않으며 배지는 `UNCHECKED`로 시작합니다. **Kubo 확인**을 누르면 버전·PeerID·핀·MFS·로컬 파일을 한 번에 대조합니다.

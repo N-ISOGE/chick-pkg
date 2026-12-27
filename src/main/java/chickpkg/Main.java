@@ -91,7 +91,8 @@ public final class Main {
         }
     }
 
-    private static Map<String, Object> readMetadata(Path dir) throws IOException {
+    /** Reads chick-pkg.toml, or synthesizes defaults from the folder name when it is absent. */
+    public static Map<String, Object> readMetadata(Path dir) throws IOException {
         if (!Files.isDirectory(dir)) throw new IOException("Select an existing package folder");
         Path file = PathSafety.resolveContained(dir, ChickPkgToml.FILE_NAME);
         if (!Files.notExists(file)) {
@@ -114,6 +115,19 @@ public final class Main {
         return Map.of("ok", true, "exists", false, "id", id, "name", name,
                 "version", LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE) + "-r1",
                 "authors", List.of(), "event", "", "preserve_stagefile", true);
+    }
+
+    /** Imports a keystore key into Kubo; returns true when Kubo already holds the same key. */
+    public static boolean importKeyToKubo(PackageService svc, ChickPkgKeyStore.KeyRecord key) throws IOException {
+        try (var kubo = svc.openKubo()) {
+            String existing = kubo.keyList().get(key.name());
+            if (key.ipnsId().equals(existing)) return true;
+            if (existing != null)
+                throw new IOException("Kubo already has a different key named '" + key.name() + "'");
+            String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
+            if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
+            return false;
+        }
     }
 
     private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
@@ -144,18 +158,7 @@ public final class Main {
             }
             case "key-import-kubo" -> {
                 var key = ChickPkgKeyStore.loadKey(dataDir, options.get("--name"));
-                boolean alreadyPresent = false;
-                try (var kubo = svc.openKubo()) {
-                    String existing = kubo.keyList().get(key.name());
-                    if (key.ipnsId().equals(existing)) {
-                        alreadyPresent = true;
-                    } else if (existing != null) {
-                        throw new IOException("Kubo already has a different key named '" + key.name() + "'");
-                    } else {
-                        String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
-                        if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
-                    }
-                }
+                boolean alreadyPresent = importKeyToKubo(svc, key);
                 resp.put("ok", true);
                 resp.put("already_present", alreadyPresent);
                 resp.putAll(key.toPublicMap());

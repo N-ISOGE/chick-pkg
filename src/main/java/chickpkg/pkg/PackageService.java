@@ -236,14 +236,24 @@ public final class PackageService {
         );
     }
 
+    public enum UnpinScope { BOTH, SUBSCRIPTION_ONLY, PUBLISHED_ONLY }
+
     public record UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved,
             boolean mfsDriftBlocked, String warning) {}
 
     public UnpinResult unpinSubscription(String id) throws IOException {
+        return unpinTarget(id, UnpinScope.BOTH);
+    }
+
+    public UnpinResult unpinTarget(String id, UnpinScope scope) throws IOException {
+        Objects.requireNonNull(scope, "scope");
+        boolean includeSub = scope != UnpinScope.PUBLISHED_ONLY;
+        boolean includePub = scope != UnpinScope.SUBSCRIPTION_ONLY;
         try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
             var state = ChickPkgConfig.State.load(dataDir);
-            var rec = state.packages.get(id);
-            if (rec == null && !state.published.containsKey(id))
+            var rec = includeSub ? state.packages.get(id) : null;
+            boolean hasPub = includePub && state.published.containsKey(id);
+            if (rec == null && !hasPub)
                 return new UnpinResult(id, false, false, false, "Unknown target");
             try (var kubo = openKubo(config())) {
                 String peerId = kubo.tryPeerId().orElse("");
@@ -257,7 +267,7 @@ public final class PackageService {
                         rec.directPins.clear();
                     }
                 }
-                if (peer != null && state.published.containsKey(id) && peer.published.containsKey(id))
+                if (peer != null && hasPub && peer.published.containsKey(id))
                     targets.add(peer.published.get(id));
                 boolean removed = false, unlinked = false, blocked = false;
                 String warning = "";

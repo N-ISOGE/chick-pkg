@@ -15,5 +15,10 @@
       "macos": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--stdio"],
       "linux": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--stdio"]
     }
+  },
+  "panel": {
+    "api": [1],
+    "class": "chickpkg.ui.ChickPkgPanelProvider",
+    "classpath": ["lib/chick-pkg.jar"]
   }
 }

@@ -230,6 +230,20 @@ public final class ChickPkgConfig {
         }
     }
 
+    @FunctionalInterface
+    public interface Edit { void apply(ChickPkgConfig cfg) throws IOException; }
+
+    /** Loads, edits, validates and saves the configuration under the data lock. */
+    public static ChickPkgConfig update(Path dataDir, Edit edit) throws IOException {
+        try (var lock = acquireDataLock(dataDir)) {
+            var cfg = load(dataDir);
+            edit.apply(cfg);
+            fromMap(cfg.toMap(null));
+            cfg.saveLocked(dataDir);
+            return cfg;
+        }
+    }
+
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
         writeAtomicDurable(dataDir.resolve("config.toml"), MiniToml.stringify(toMap(null)));

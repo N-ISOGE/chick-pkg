@@ -8,6 +8,7 @@ import chickpkg.json.MiniJson;
 import chickpkg.toml.MiniToml;
 import chickpkg.pkg.*;
 import chickpkg.rpc.StdioDaemon;
+import chickpkg.ui.PanelText;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -57,6 +58,7 @@ public final class ChickPkgTestSuite {
         run("JSON subscription sync, offline cache and unpin", ChickPkgTestSuite::testPackageServiceSync);
         run("Kubo primitives, peer state migration and rollback", ChickPkgTestSuite::testStateAndKubo);
         run("Peer pins, MFS ownership and reconciliation", ChickPkgTestSuite::testReconcile);
+        run("Embedded panel contract, labels and host SPI packaging", ChickPkgTestSuite::testEmbeddedPanelContract);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1801,5 +1803,167 @@ public final class ChickPkgTestSuite {
     private static String first(Map<String, List<String>> q, String key) {
         List<String> list = q.get(key);
         return list == null || list.isEmpty() ? null : list.get(0);
+    }
+
+    private static void testEmbeddedPanelContract() throws Exception {
+        var manifest = MiniJson.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
+        check(!manifest.containsKey("gui"), "tool.json must not declare a separate gui window");
+        var panel = MiniJson.asObject(manifest, "panel");
+        check(panel != null, "tool.json declares an embedded panel");
+        check(List.of(1L).equals(MiniJson.asList(panel, "api")), "panel api: " + panel.get("api"));
+        check("chickpkg.ui.ChickPkgPanelProvider".equals(MiniJson.asString(panel, "class")), "panel class");
+        check(List.of("lib/chick-pkg.jar").equals(MiniJson.asList(panel, "classpath")), "panel classpath");
+
+        check(bms.player.beatoraja.tool.ToolPanelProvider.API_VERSION == 1, "host SPI version");
+        Class<?> type = Class.forName("chickpkg.ui.ChickPkgPanelProvider", false, ChickPkgTestSuite.class.getClassLoader());
+        check(bms.player.beatoraja.tool.ToolPanelProvider.class.isAssignableFrom(type), "provider implements SPI");
+        var provider = (bms.player.beatoraja.tool.ToolPanelProvider) type.getConstructor().newInstance();
+        provider.commit();
+        provider.dispose();
+
+        Locale en = Locale.ENGLISH, ja = Locale.JAPANESE, ko = Locale.KOREAN;
+        check(PanelText.seedingHint(en, ChickPkgConfig.Seeding.none, true).contains("0 extra"), "none hint");
+        check(PanelText.seedingHint(en, ChickPkgConfig.Seeding.installed_only, false).contains("BGA excluded"),
+                "installed_only hint reflects BGA");
+        check(!PanelText.seedingHint(en, ChickPkgConfig.Seeding.installed_only, true).contains("BGA"), "BGA included hint");
+        check(PanelText.seedingHint(ko, ChickPkgConfig.Seeding.full_pack, true).contains("/chick-pkg/sub/<id>"), "full_pack hint");
+        check(PanelText.t(Locale.GERMAN, "btn.check").equals("Check Kubo"), "English fallback");
+        check(PanelText.t(ja, "badge.unchecked").equals("未確認"), "Japanese labels");
+        check(PanelText.t(ko, "badge.unchecked").equals("미확인"), "Korean labels");
+
+        check(PanelText.subscriptionSummary(en, "200208 behappy1", "INSTALLED", false, List.of(), "full_pack")
+                .equals("200208 behappy1 [UNCHECKED · full_pack]"), "unchecked summary");
+        check(PanelText.subscriptionSummary(en, "a", "INSTALLED", true, List.of(), "full_pack")
+                .equals("a [SYNCED · full_pack]"), "synced summary");
+        check(PanelText.subscriptionSummary(en, "a", "INSTALLED", true,
+                        List.of("DRIFT_MFS", "DRIFT_PIN", "PEER_CHANGED"), "full_pack")
+                .equals("a [DRIFT_MFS, DRIFT_PIN, PEER_CHANGED · full_pack]"), "all drift flags listed");
+        check(PanelText.summaryLine(en, 3, 1, 0).equals("3 subscriptions · 1 seeding"), "summary line");
+        check(PanelText.summaryLine(en, 3, 1, 2).endsWith(" · 2 published"), "published count");
+        check(PanelText.badge(en, null, "", "", false).equals("UNCHECKED"), "initial badge");
+        check(PanelText.badge(en, "KUBO_OFFLINE", "", "", false).equals("KUBO_OFFLINE"), "offline badge");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED"), "peer badge");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("Kubo v0.43.0 · Peer 12D3…efgh"),
+                "online badge");
+
+        check(!PanelText.isRemoteRpc(""), "blank RPC is local discovery");
+        check(!PanelText.isRemoteRpc("http://127.0.0.1:5001"), "loopback RPC");
+        check(!PanelText.isRemoteRpc("http://[::1]:5001"), "IPv6 loopback RPC");
+        check(PanelText.isRemoteRpc("https://kubo.example.org"), "remote RPC");
+        check(PanelText.keyImportNeedsConfirm("https://kubo.example.org", "", ""), "remote key import confirms");
+        check(PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", "peerB"), "changed peer confirms");
+        check(PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", ""), "unknown peer confirms");
+        check(!PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", "peerA"), "same local peer");
+        check(!PanelText.keyImportNeedsConfirm("", "", "peerA"), "first local peer");
+
+        // Verify scoped unpin does not cross-unpin colliding subscription/published IDs
+        Path scopeTmp = Files.createTempDirectory("chick-pkg-unpin-scope-");
+        try {
+            Path dataDir = scopeTmp.resolve("data");
+            Path gameRoot = scopeTmp.resolve("game");
+            Files.createDirectories(dataDir);
+            Files.createDirectories(gameRoot);
+            String subCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String pubCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            var removedPins = Collections.synchronizedList(new ArrayList<String>());
+            var removedMfs = Collections.synchronizedList(new ArrayList<String>());
+            var mfsMap = new ConcurrentHashMap<String, String>(Map.of(
+                    "/chick-pkg/sub/shared-pack", subCid,
+                    "/chick-pkg/pub/shared-pack", pubCid
+            ));
+            HttpServer mock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            mock.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                Map<String, List<String>> q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"12D3KooWScopePeer\"}");
+                    case "/api/v0/pin/rm" -> {
+                        if (arg != null) removedPins.add(arg);
+                        sendText(ex, 200, "{\"Pins\":[]}");
+                    }
+                    case "/api/v0/files/stat" -> {
+                        String hash = arg == null ? null : mfsMap.get(arg);
+                        if (hash == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, "{\"Hash\":\"" + hash + "\",\"Type\":\"directory\"}");
+                    }
+                    case "/api/v0/files/rm" -> {
+                        if (arg != null) {
+                            removedMfs.add(arg);
+                            mfsMap.remove(arg);
+                        }
+                        sendText(ex, 200, "");
+                    }
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            mock.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + mock.getAddress().getPort();
+                cfg.save(dataDir);
+                var st = new ChickPkgConfig.State();
+                st.lastActivePeerId = "12D3KooWScopePeer";
+                var pkgRec = new ChickPkgConfig.State.PackageRecord();
+                pkgRec.id = "shared-pack";
+                pkgRec.name = "Shared Pack";
+                pkgRec.lastCid = subCid;
+                pkgRec.pinnedCid = subCid;
+                st.packages.put("shared-pack", pkgRec);
+                var pubRec = new ChickPkgConfig.State.PublishedRecord();
+                pubRec.id = "shared-pack";
+                pubRec.name = "Shared Pack";
+                pubRec.cid = pubCid;
+                st.published.put("shared-pack", pubRec);
+                var peer = st.peerState("12D3KooWScopePeer");
+                var subPin = new ChickPkgConfig.State.PeerPinRecord();
+                subPin.pinnedCid = subCid;
+                subPin.mfsPath = "/chick-pkg/sub/shared-pack";
+                subPin.mfsCid = subCid;
+                peer.packages.put("shared-pack", subPin);
+                var pubPin = new ChickPkgConfig.State.PeerPinRecord();
+                pubPin.pinnedCid = pubCid;
+                pubPin.mfsPath = "/chick-pkg/pub/shared-pack";
+                pubPin.mfsCid = pubCid;
+                peer.published.put("shared-pack", pubPin);
+                st.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameRoot);
+                var r1 = svc.unpinTarget("shared-pack", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(r1.pinsRemoved() && r1.mfsRemoved(), "sub-only unpin succeeded");
+                check(removedPins.equals(List.of(subCid)), "only sub pin removed: " + removedPins);
+                check(removedMfs.equals(List.of("/chick-pkg/sub/shared-pack")), "only sub mfs removed: " + removedMfs);
+                var stAfterSub = ChickPkgConfig.State.load(dataDir);
+                check(pubCid.equals(stAfterSub.peerState("12D3KooWScopePeer").published.get("shared-pack").pinnedCid),
+                        "published pin untouched after sub-only unpin");
+
+                var r2 = svc.unpinTarget("shared-pack", PackageService.UnpinScope.PUBLISHED_ONLY);
+                check(r2.pinsRemoved() && r2.mfsRemoved(), "pub-only unpin succeeded");
+                check(removedPins.equals(List.of(subCid, pubCid)), "pub pin removed second: " + removedPins);
+                check(removedMfs.equals(List.of("/chick-pkg/sub/shared-pack", "/chick-pkg/pub/shared-pack")),
+                        "pub mfs removed second: " + removedMfs);
+            } finally {
+                mock.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(scopeTmp);
+        }
+
+        check(PanelText.subscriptionId("Be Happy!", "x", List.of("be-happy")).equals("be-happy-2"), "unique ID");
+        check(PanelText.subscriptionId("", "songs.example.org", List.of()).equals("songs-example-org"), "ID from source");
+
+        String url = PanelText.stylesheetDataUrl();
+        check(url.startsWith("data:text/css;base64,"), "stylesheet is a data URL");
+        String css = new String(Base64.getDecoder().decode(url.substring(url.indexOf(',') + 1)), StandardCharsets.UTF_8);
+        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-hint"))
+            check(css.contains(cls), "stylesheet defines " + cls);
+
+        Path jar = Path.of("build", "libs", "chick-pkg.jar");
+        check(Files.isRegularFile(jar), "jar built before tests");
+        try (var zip = new java.util.zip.ZipFile(jar.toFile())) {
+            var names = zip.stream().map(java.util.zip.ZipEntry::getName).toList();
+            check(names.contains("chickpkg/ui/ChickPkgPanelProvider.class"), "jar contains panel provider");
+            check(names.stream().noneMatch(n -> n.startsWith("bms/player/beatoraja/")), "jar excludes host SPI");
+        }
     }
 }
