@@ -64,6 +64,7 @@ public final class ChickPkgTestSuite {
         run("E1 & DIP minimal boundary (zero-trace verify, fallback codes, bmsRoots parent, unknown keys)", ChickPkgTestSuite::testE1AndDipContract);
         run("Round 4 batch pin/ls, sync progress, and DebugLog diagnostics", ChickPkgTestSuite::testRound4BatchAndDebugLog);
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
+        run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1835,7 +1836,6 @@ public final class ChickPkgTestSuite {
 
         Class<?> type = Class.forName("chickpkg.ui.ChickPkgGui", false, ChickPkgTestSuite.class.getClassLoader());
         var ui = (chickpkg.ui.ChickPkgGui) type.getConstructor().newInstance();
-        ui.commit();
         ui.dispose();
 
         Locale en = Locale.ENGLISH, ja = Locale.JAPANESE, ko = Locale.KOREAN;
@@ -2890,6 +2890,189 @@ public final class ChickPkgTestSuite {
                             "R5: 120-file single-stream multipart progress=" + streamedFiles.get()
                                     + " bytes=" + streamedBytes.get() + "/" + expectedBytes);
                 }
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testDesignReviewP0Regressions() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-p0rev-");
+        try {
+            // 1. Secret redaction: private_key_pkcs8 & raw token pasted into auth_token_env
+            check(!DebugLog.sanitize("{\"private_key_pkcs8\":\"SUPERSECRET_B64\"}").contains("SUPERSECRET_B64"),
+                    "P0rev: private_key_pkcs8 redacted");
+            var badCfgErr = expectThrows(IOException.class, "raw secret in auth_token_env",
+                    () -> ChickPkgConfig.fromMap(Map.of(
+                            "kubo", Map.of("rpc_url", "", "auth_token_env", "Bearer my-live-secret-token-999"),
+                            "policy", Map.of(),
+                            "subscriptions", List.of())));
+            check(!badCfgErr.getMessage().contains("my-live-secret-token-999"),
+                    "P0rev: raw token not echoed in auth_token_env error: " + badCfgErr.getMessage());
+
+            // 2. WAL idempotent ROLLED_BACK cleanup (no missing backup failure after partial cleanup)
+            Path walData = Files.createDirectories(root.resolve("wal-data"));
+            Path walIpfs = Files.createDirectories(root.resolve("wal-ipfs"));
+            Files.writeString(walData.resolve("tx.journal"), MiniJson.stringify(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "ROLLED_BACK",
+                    "ipfsRoot", walIpfs.toAbsolutePath().normalize().toString(),
+                    "packageId", "p1",
+                    "packageName", "Pack1",
+                    "targetCid", ROOT_CID,
+                    "backups", List.of("missing-backup.bms"),
+                    "createdTargets", List.of())));
+            check(new WalUpdater(walData, walIpfs, null).recoverIfNeeded(), "P0rev: ROLLED_BACK recovers idempotently");
+            check(Files.notExists(walData.resolve("tx.journal")), "P0rev: ROLLED_BACK deletes tx.journal");
+
+            // 3. .orig collision reservation when package also contains song.bms.orig
+            Path origPkg = Files.createDirectories(root.resolve("orig-pkg"));
+            Path songFile = Files.writeString(origPkg.resolve("song.bms"), "user-edited");
+            Set<String> reserved = new HashSet<>(Set.of("song.bms", "song.bms.orig"));
+            Path chosenOrig = WalUpdater.nextOrigPath(origPkg, songFile, reserved);
+            check(chosenOrig.getFileName().toString().equals("song.bms.orig.1"),
+                    "P0rev: .orig avoids colliding with planned payload song.bms.orig: " + chosenOrig);
+
+            // 4. Shared leaf CID protection + MFS final stat check + pinType("indirect through ...") +
+            //    persistent keyExportPendingPeerId + stale publishIpnsOnly + on-demand tampered sig + Remove installRoot/journal guards
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            String cidA = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lpa";
+            String cidB = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lpb";
+            String cidLeafShared = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lsh";
+            String cidSigned = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lsg";
+            String cidMfsOther = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lmf";
+            String chartBody = "#TITLE SharedLeaf\n";
+            String bgmBody = "IDENTICAL-BGM-BYTES";
+
+            var peerRef = new java.util.concurrent.atomic.AtomicReference<>("PeerOld");
+            var pinRmTargets = Collections.synchronizedList(new ArrayList<String>());
+            var namePublishCalls = new AtomicInteger();
+            var mfsVal = new java.util.concurrent.atomic.AtomicReference<>(cidA);
+
+            var http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                List<String> args = q.getOrDefault("arg", List.of());
+                String arg = args.isEmpty() ? null : args.get(0);
+                switch (op) {
+                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", peerRef.get())));
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "diag/healthy" -> sendText(ex, 200, "ok");
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "key/import" -> { ex.getRequestBody().readAllBytes(); sendText(ex, 200, "{\"Name\":\"k\",\"Id\":\"k51dummy\"}"); }
+                    case "name/publish" -> { namePublishCalls.incrementAndGet(); sendText(ex, 200, "{\"Name\":\"k51dummy\"}"); }
+                    case "pin/add" -> {
+                        String resolved = arg != null && arg.endsWith("/bgm.ogg") ? cidLeafShared : arg;
+                        sendText(ex, 200, MiniJson.stringify(Map.of("Pins", List.of(resolved))));
+                    }
+                    case "pin/ls" -> {
+                        if (cidMfsOther.equals(arg)) {
+                            sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(cidMfsOther, Map.of("Type", "indirect through " + cidA)))));
+                        } else {
+                            sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg == null ? "" : arg, Map.of("Type", "recursive")))));
+                        }
+                    }
+                    case "pin/rm" -> { pinRmTargets.add(arg); sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}"); }
+                    case "files/stat" -> sendText(ex, 200, MiniJson.stringify(Map.of("Hash", mfsVal.get())));
+                    case "files/rm" -> sendText(ex, 200, "");
+                    case "ls" -> {
+                        if (cidSigned.equals(arg)) {
+                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "chick-pkg.toml", "Hash", cidLeafShared, "Type", 2),
+                                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Hash", cidLeafShared, "Type", 2),
+                                    Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2)))))));
+                        } else {
+                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2, "Size", chartBody.length()),
+                                    Map.of("Name", "bgm.ogg", "Hash", cidLeafShared, "Type", 2, "Size", bgmBody.length())))))));
+                        }
+                    }
+                    case "cat" -> {
+                        if (arg != null && arg.endsWith("/chick-pkg.toml")) {
+                            sendText(ex, 200, "schema = 1\nid = \"signed-od\"\nname = \"SignedOD\"\nversion = \"2026-12-28-r1\"\n");
+                        } else if (arg != null && arg.endsWith("/" + PackageSigner.SIG_FILE_NAME)) {
+                            sendText(ex, 200, "{\"schema\":1,\"key_algo\":\"Ed25519\",\"signature\":\"AAAA\"}");
+                        } else if (arg != null && arg.endsWith("/a.bms")) {
+                            sendText(ex, 200, chartBody);
+                        } else if (arg != null && arg.endsWith("/bgm.ogg")) {
+                            sendText(ex, 200, bgmBody);
+                        } else {
+                            sendText(ex, 404, "not found");
+                        }
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                String ep = "http://127.0.0.1:" + http.getAddress().getPort();
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = ep;
+                cfg.seeding = ChickPkgConfig.Seeding.installed_only;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-a", "PackA", cidA, true));
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-b", "PackB", cidB, true));
+                cfg.save(dataDir);
+
+                // P1 pinType("indirect through ...") + P0-07 filesRmIfMatches
+                try (var kubo = new KuboClient(URI.create(ep), "", true, Duration.ofSeconds(5), Duration.ofSeconds(5))) {
+                    check(kubo.pinType(cidMfsOther) == KuboClient.PinKind.INDIRECT, "P0rev: indirect through <cid> parsed as INDIRECT");
+                    mfsVal.set(cidMfsOther);
+                    check(!kubo.filesRmIfMatches("/chick-pkg/sub/pack-a", cidA), "P0rev: filesRmIfMatches blocks changed CID");
+                }
+
+                // P0-01: Sync both pack-a and pack-b (both share cidLeafShared for bgm.ogg), unpin pack-a -> MUST NOT unpin bgm.ogg!
+                var svc = new PackageService(dataDir, gameDir);
+                svc.syncSubscriptions(null, null, null);
+                var afterSync = ChickPkgConfig.State.load(dataDir);
+                check(cidLeafShared.equals(afterSync.peerState("PeerOld").packages.get("pack-a").resolvedPins.get(cidA + "/bgm.ogg")),
+                        "P0rev: resolved leaf CID recorded");
+                check(!afterSync.packages.get("pack-a").installRoot.isBlank(), "P0rev: installRoot recorded");
+                pinRmTargets.clear();
+                svc.unpinTarget("pack-a", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(!pinRmTargets.contains(cidA + "/bgm.ogg") && !pinRmTargets.contains(cidLeafShared),
+                        "P0rev: shared leaf CID NOT unpinned while pack-b owns it: " + pinRmTargets);
+
+                // P0-03 & P0-04: Remove blocked when tx.journal active; Remove protects unrelated folder after save-folder change
+                Path fakeJournal = Files.writeString(dataDir.resolve("tx.journal"), "{\"schemaVersion\":3,\"stage\":\"STAGING\"}");
+                expectIOException("Pending transaction journal", () -> svc.removeSubscription("pack-b", false));
+                Files.delete(fakeJournal);
+
+                Path newRoot = Files.createDirectories(gameDir.resolve("custom-songs"));
+                Path unrelatedDir = Files.createDirectories(newRoot.resolve("PackB"));
+                Path userKeep = Files.writeString(unrelatedDir.resolve("keep.txt"), "precious");
+                ChickPkgConfig.update(dataDir, c -> c.ipfsRoot = newRoot.toString());
+                var remDiffRoot = svc.removeSubscription("pack-b", false);
+                check(!remDiffRoot.filesDeleted() && Files.exists(userKeep)
+                        && remDiffRoot.warning().contains("different root"),
+                        "P0rev: Remove skips deleting unrelated folder under changed root");
+
+                // P0-08: On-demand signed package with tampered signature is rejected
+                expectThrows(IOException.class, "tampered on-demand signature rejected",
+                        () -> svc.downloadByRequest(sha256(chartBody), null, cidSigned, null, List.of(), null, null));
+
+                // P0-09: Stale publishIpnsOnly refused without calling name/publish
+                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.publisher);
+                var st = ChickPkgConfig.State.load(dataDir);
+                var pub = new ChickPkgConfig.State.PublishedRecord();
+                pub.id = "my-pub"; pub.name = "MyPub"; pub.cid = cidB; pub.keyName = "k";
+                st.published.put("my-pub", pub);
+                st.save(dataDir);
+                namePublishCalls.set(0);
+                expectIOException("stale IPNS publish",
+                        () -> PackagePublisher.publishIpnsOnly(dataDir, gameDir, "my-pub", cidA, "k", null, null, null, null));
+                check(namePublishCalls.get() == 0, "P0rev: 0 name/publish calls on stale retry");
+
+                // Claude P0 #1: acknowledgePeer persists keyExportPendingPeerId across fresh service/GUI restart
+                peerRef.set("PeerNew");
+                svc.acknowledgePeer("PeerNew");
+                check("PeerNew".equals(ChickPkgConfig.State.load(dataDir).keyExportPendingPeerId),
+                        "P0rev: keyExportPendingPeerId persisted in state.json");
+                var restartedSvc = new PackageService(dataDir, gameDir);
+                expectIOException("explicit peer confirmation", () -> restartedSvc.importKeyToKubo(key, null));
             } finally {
                 http.stop(0);
             }

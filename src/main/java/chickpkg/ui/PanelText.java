@@ -142,6 +142,9 @@ public final class PanelText {
         put("dlg.removeOffline", "Kubo is unreachable, so pins/MFS on the node could not be released.\n\nDelete local folder (%s) and remove subscription '%s' anyway?",
                 "Kubo に接続できないためノード上のピン・MFS を解除できませんでした。\n\nローカルフォルダー(%s)と購読 '%s' のみ削除を続行しますか?",
                 "Kubo에 연결할 수 없어 노드의 핀·MFS를 해제하지 못했습니다.\n\n로컬 폴더(%s)와 구독 '%s'만 제거를 계속할까요?");
+        put("dlg.busyClose", "An operation (sync/publish) is currently running. Closing will cancel it. Close anyway?",
+                "処理(同期・公開)が実行中です。閉じるとキャンセルされます。閉じますか?",
+                "작업(동기화·게시)이 진행 중입니다. 닫으면 작업이 취소됩니다. 그대로 닫을까요?");
         put("st.checking", "Checking Kubo...", "Kubo を確認中...", "Kubo 확인 중...");
         put("st.checked", "Kubo check complete", "Kubo の確認が完了しました", "Kubo 확인 완료");
         put("st.connApplied", "Kubo verified & connection saved", "Kubo を確認し接続設定を保存しました", "Kubo 확인 및 연결 설정 저장됨");
