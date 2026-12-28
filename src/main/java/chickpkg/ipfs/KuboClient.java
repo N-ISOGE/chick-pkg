@@ -381,21 +381,37 @@ public final class KuboClient implements AutoCloseable {
         Duration timeout = Duration.ofHours(24);
         var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
                 + "&chunker=size-1048576&pin=" + pin, timeout);
+        var activeStream = new java.util.concurrent.atomic.AtomicReference<MultipartDirectoryStream>();
+        AutoCloseable cancelStream = token.onCancel(() -> {
+            MultipartDirectoryStream s = activeStream.getAndSet(null);
+            if (s != null) s.close();
+        });
         var request = HttpRequest.newBuilder(base, (k, v) -> true)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new BufferedInputStream(
-                        new MultipartDirectoryStream(rootDir, normalizedPaths, boundary, token, uploadProgress),
-                        256 * 1024)))
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> {
+                    MultipartDirectoryStream s = new MultipartDirectoryStream(
+                            rootDir, normalizedPaths, boundary, token, uploadProgress);
+                    MultipartDirectoryStream prev = activeStream.getAndSet(s);
+                    if (prev != null) prev.close();
+                    if (token.isCancelled()) s.close();
+                    return new BufferedInputStream(s, 256 * 1024);
+                }))
                 .build();
-        var response = sendStream(request, token, timeout);
-        try (InputStream body = response.body()) {
-            checkStreamErrorHeaders(response);
-            AddResponse lines = new AddResponse(progress);
-            streamWithWatchdog(body, token, lines::accept);
-            lines.finishLine();
-            token.throwIfCancelled();
-            if (lines.root == null || lines.root.isBlank()) throw new IOException("Missing Kubo root CID");
-            return lines.root;
+        try {
+            var response = sendStream(request, token, timeout);
+            try (InputStream body = response.body()) {
+                checkStreamErrorHeaders(response);
+                AddResponse lines = new AddResponse(progress);
+                streamWithWatchdog(body, token, lines::accept);
+                lines.finishLine();
+                token.throwIfCancelled();
+                if (lines.root == null || lines.root.isBlank()) throw new IOException("Missing Kubo root CID");
+                return lines.root;
+            }
+        } finally {
+            try { cancelStream.close(); } catch (Exception ignored) {}
+            MultipartDirectoryStream s = activeStream.getAndSet(null);
+            if (s != null) s.close();
         }
     }
 
@@ -415,7 +431,8 @@ public final class KuboClient implements AutoCloseable {
         private int nextIndex;
         private byte[] buf = new byte[0];
         private int bufPos;
-        private InputStream currentFile;
+        private final java.util.concurrent.atomic.AtomicReference<InputStream> currentFile =
+                new java.util.concurrent.atomic.AtomicReference<>();
         private String currentPath = "";
         private long sentBytes;
         private boolean closingQueued;
@@ -454,8 +471,9 @@ public final class KuboClient implements AutoCloseable {
                         total += n;
                         continue;
                     }
-                    if (currentFile != null) {
-                        int n = currentFile.read(dst, off + total, len - total);
+                    InputStream active = currentFile.get();
+                    if (active != null) {
+                        int n = active.read(dst, off + total, len - total);
                         if (n > 0) {
                             total += n;
                             sentBytes += n;
@@ -481,7 +499,16 @@ public final class KuboClient implements AutoCloseable {
                                 + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + encoded
                                 + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
                         bufPos = 0;
-                        currentFile = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
+                        InputStream opened = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
+                        InputStream prev = currentFile.getAndSet(opened);
+                        if (prev != null) {
+                            try { prev.close(); } catch (IOException ignored) {}
+                        }
+                        if (closed || token.isCancelled()) {
+                            closeCurrentFile();
+                            token.throwIfCancelled();
+                            return total > 0 ? total : -1;
+                        }
                         if (uploadProgress != null) {
                             uploadProgress.onStream(nextIndex, paths.size(), sentBytes, currentPath);
                         }
@@ -503,8 +530,7 @@ public final class KuboClient implements AutoCloseable {
         }
 
         private void closeCurrentFile() {
-            InputStream in = currentFile;
-            currentFile = null;
+            InputStream in = currentFile.getAndSet(null);
             if (in != null) {
                 try { in.close(); } catch (IOException ignored) {}
             }
@@ -598,15 +624,29 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public void filesRm(String mfsPath) throws IOException {
-        String path = normalizeMfsPath(mfsPath, false);
-        if (filesStat(path).isEmpty()) return;
+        filesRmInternal(normalizeMfsPath(mfsPath, false), null);
+    }
+
+    /**
+     * Re-checks files/stat immediately before files/rm and refuses removal if the entry's CID changed.
+     * Returns true when absent or removed, false when blocked by an external CID mismatch.
+     */
+    public boolean filesRmIfMatches(String mfsPath, String expectedCid) throws IOException {
+        return filesRmInternal(normalizeMfsPath(mfsPath, false), Objects.requireNonNull(expectedCid, "expectedCid"));
+    }
+
+    private boolean filesRmInternal(String path, String expectedCid) throws IOException {
+        Optional<String> current = filesStat(path);
+        if (current.isEmpty()) return true;
+        if (expectedCid != null && !expectedCid.equals(current.get())) return false;
         try {
             var res = sendRaw(buildPost("/api/v0/files/rm?arg=" + enc(path) + "&recursive=true", controlTimeout));
             if (res.statusCode() != 200 && !missingMfsEntry(res)) {
                 throw new IOException("Kubo files/rm failed: HTTP " + res.statusCode() + " " + truncate(res.body()));
             }
+            return true;
         } catch (IOException e) {
-            if (isTrailerProtocolError(e) && filesStat(path).isEmpty()) return;
+            if (isTrailerProtocolError(e) && filesStat(path).isEmpty()) return true;
             throw e;
         }
     }
@@ -629,7 +669,9 @@ public final class KuboClient implements AutoCloseable {
             throw new IOException("Kubo files/mkdir failed: HTTP " + mkdir.statusCode() + " " + truncate(mkdir.body()));
         }
         if (existing != null && existing.isPresent()) {
-            filesRm(target);
+            if (!filesRmIfMatches(target, existing.get())) {
+                throw new IOException("DRIFT_MFS: MFS entry changed concurrently at " + target);
+            }
         }
         var cp = sendRaw(buildPost("/api/v0/files/cp?arg=" + enc("/ipfs/" + cid) + "&arg=" + enc(target), controlTimeout));
         if (cp.statusCode() != 200) {
@@ -899,7 +941,9 @@ public final class KuboClient implements AutoCloseable {
             String type = info.get("Type") == null ? "" : info.get("Type").toString().toLowerCase(Locale.ROOT);
             if ("recursive".equals(type)) return PinKind.RECURSIVE;
             if ("direct".equals(type)) found = PinKind.DIRECT;
-            else if ("indirect".equals(type) && found == PinKind.UNKNOWN) found = PinKind.INDIRECT;
+            else if (("indirect".equals(type) || type.startsWith("indirect ")) && found == PinKind.UNKNOWN) {
+                found = PinKind.INDIRECT;
+            }
         }
         return found;
     }
@@ -926,11 +970,26 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public void pinAdd(String cidOrPath, boolean recursive, CancellationToken cancel) throws IOException {
+        pinAddResolved(cidOrPath, recursive, cancel);
+    }
+
+    /** Pins a CID or IPFS path and returns the resolved CIDs reported in Kubo's {@code Pins[]} array. */
+    public List<String> pinAddResolved(String cidOrPath, boolean recursive, CancellationToken cancel) throws IOException {
         HttpRequest req = buildPost("/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive,
                 DEFAULT_RESOLVE_TIMEOUT);
         var res = cancel == null ? sendRaw(req) : sendRawCancellable(req, cancel, DEFAULT_RESOLVE_TIMEOUT);
-        if (res.statusCode() == 500 && res.body().toLowerCase(Locale.ROOT).contains("already pinned")) return;
-        responseJson(res, "pin/add");
+        if (res.statusCode() == 500 && res.body().toLowerCase(Locale.ROOT).contains("already pinned")) {
+            return isValidCid(cidOrPath) ? List.of(cidOrPath) : List.of();
+        }
+        Map<String, Object> obj = responseJson(res, "pin/add");
+        List<Object> rawPins = MiniJson.asList(obj, "Pins");
+        List<String> resolved = new ArrayList<>();
+        if (rawPins != null) {
+            for (Object item : rawPins) {
+                if (item instanceof String s && isValidCid(s)) resolved.add(s);
+            }
+        }
+        return resolved;
     }
 
     public void pinRemove(String cid) throws IOException {

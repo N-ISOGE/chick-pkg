@@ -369,6 +369,7 @@ public final class StdioDaemon {
                     + " hasAppend=" + (appendIpfsHint != null && !appendIpfsHint.isBlank())
                     + " hasFallback=" + (fallbackUrl != null && !fallbackUrl.isBlank()));
             try {
+                token.throwIfCancelled();
                 KuboClient.ProgressCallback progress = bytes -> {
                     long now = System.currentTimeMillis();
                     long prev = lastProgressMs.get();
@@ -407,17 +408,20 @@ public final class StdioDaemon {
                 DebugLog.logError("rpc.download.err id=" + id, t0, e);
                 sendError(id, ERR_PLACEMENT, "Internal error: " + e.getMessage(), fallbackUrl);
             } finally {
-                activeDownloads.remove(id);
+                activeDownloads.remove(id, token);
             }
         });
     }
 
     /**
      * Guarantees every download request receives a response <= 1 MiB:
-     * prefers allCharts, trims to matchedCharts if oversized, or returns -32004 error.
+     * places requested matchedCharts first so capping at MAX_LIBRARY_FILES never drops them.
      */
     private void sendBoundedDownloadResult(Object id, PackageService.DownloadOutcome outcome, String fallbackUrl) {
-        List<String> all = outcome.allCharts().stream().map(Path::toString).limit(MAX_LIBRARY_FILES).toList();
+        LinkedHashSet<String> prioritized = new LinkedHashSet<>();
+        outcome.matchedCharts().forEach(p -> prioritized.add(p.toString()));
+        outcome.allCharts().forEach(p -> prioritized.add(p.toString()));
+        List<String> all = prioritized.stream().limit(MAX_LIBRARY_FILES).toList();
         if (trySendResult(id, Map.of("files", all))) return;
 
         List<String> matchedOnly = outcome.matchedCharts().stream().map(Path::toString).limit(MAX_LIBRARY_FILES).toList();
@@ -438,16 +442,19 @@ public final class StdioDaemon {
     private void handleShutdown(Object id) {
         DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
         shuttingDown.set(true);
-        cancelAllActive();
         downloadWorker.shutdown();
         try {
-            if (!downloadWorker.awaitTermination(2000, TimeUnit.MILLISECONDS)) {
-                cancelAllJobs();
-                downloadWorker.shutdownNow();
-                downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
+            if (!downloadWorker.awaitTermination(250, TimeUnit.MILLISECONDS)) {
+                cancelAllActive();
+                if (!downloadWorker.awaitTermination(1750, TimeUnit.MILLISECONDS)) {
+                    cancelAllJobs();
+                    downloadWorker.shutdownNow();
+                    downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            cancelAllActive();
             cancelAllJobs();
             downloadWorker.shutdownNow();
         }
@@ -541,7 +548,9 @@ public final class StdioDaemon {
         msg.put("jsonrpc", "2.0");
         msg.put("id", id);
         msg.put("error", err);
-        writeRawLine(MiniJson.stringify(msg));
+        if (!writeRawLine(MiniJson.stringify(msg)) && err.remove("data") != null) {
+            writeRawLine(MiniJson.stringify(msg));
+        }
     }
 
     private boolean trySendNotification(String method, Map<String, Object> params) {
@@ -581,7 +590,7 @@ public final class StdioDaemon {
             }
             String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
             if (msg.contains("kubo") || msg.contains("connect") || msg.contains("timed out")
-                    || msg.contains("http ") || msg.contains("stalled") || msg.contains("refused")) {
+                    || msg.contains("http ") || msg.contains("stalled") || msg.contains("connection refused")) {
                 return true;
             }
         }
