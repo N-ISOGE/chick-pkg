@@ -1,14 +1,15 @@
 package chickpkg.ipfs;
 
 import chickpkg.json.MiniJson;
+import chickpkg.util.DebugLog;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.FilterInputStream;
-import java.io.UncheckedIOException;
 import java.util.function.BiConsumer;
 import java.net.InetAddress;
+import java.net.ProtocolException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -68,6 +69,9 @@ public final class KuboClient implements AutoCloseable {
     @FunctionalInterface
     public interface ProgressCallback {
         void onBytes(long bytesWritten);
+        default void onFile(int completedFiles, int totalFiles, long totalBytes) {
+            onBytes(totalBytes);
+        }
     }
 
     /** Thread-safe cancellation token with race-free listener registration. */
@@ -113,6 +117,7 @@ public final class KuboClient implements AutoCloseable {
     }
 
     private final URI endpoint;
+    private final String hostPort;
     private final String bearerToken;
     private final HttpClient http;
     private final ScheduledExecutorService watchdog;
@@ -150,6 +155,7 @@ public final class KuboClient implements AutoCloseable {
             throw new IllegalArgumentException("Refusing to send Bearer token over plain HTTP to non-loopback endpoint: " + endpoint);
         }
         this.endpoint = endpoint;
+        this.hostPort = endpoint.getHost() + (endpoint.getPort() > 0 ? ":" + endpoint.getPort() : "");
         this.bearerToken = tok;
         this.controlTimeout = controlTimeout;
         this.streamIdleTimeout = streamIdleTimeout;
@@ -347,47 +353,40 @@ public final class KuboClient implements AutoCloseable {
         throw new IOException("Invalid key import response");
     }
 
+    @FunctionalInterface
+    public interface UploadProgress {
+        void onStream(int fileIndex, int totalFiles, long bytesSent, String path);
+    }
+
     public String addDirectory(Path rootDir, List<String> relativePaths, boolean pin,
             CancellationToken cancel, BiConsumer<Integer, String> progress) throws IOException {
+        return addDirectory(rootDir, relativePaths, pin, cancel, progress, null);
+    }
+
+    public String addDirectory(Path rootDir, List<String> relativePaths, boolean pin,
+            CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
         CancellationToken token = cancel == null ? new CancellationToken() : cancel;
+        token.throwIfCancelled();
         String boundary = "chickpkg-" + UUID.randomUUID();
-        List<HttpRequest.BodyPublisher> parts = new ArrayList<>();
+        List<String> normalizedPaths = new ArrayList<>(relativePaths.size());
         for (String relative : relativePaths) {
             token.throwIfCancelled();
             String path = PathSafety.normalizeRelativePath(relative);
             Path file = PathSafety.resolveContained(rootDir, path);
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("Expected a regular file: " + path);
-            String encoded = enc(path).replace("%2F", "/").replace("+", "%20")
-                    .replace("*", "%2A").replace("%7E", "~");
-            parts.add(HttpRequest.BodyPublishers.ofString("--" + boundary
-                    + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + encoded
-                    + "\"\r\nContent-Type: application/octet-stream\r\n\r\n"));
-            // concat subscribes sequentially, so only one file is open at a time.
-            parts.add(HttpRequest.BodyPublishers.ofInputStream(() -> {
-                try {
-                    token.throwIfCancelled();
-                    Path current = PathSafety.resolveContained(rootDir, path);
-                    return new FilterInputStream(Files.newInputStream(current, LinkOption.NOFOLLOW_LINKS)) {
-                        @Override public int read(byte[] bytes, int off, int len) throws IOException {
-                            token.throwIfCancelled();
-                            return super.read(bytes, off, len);
-                        }
-                    };
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }));
-            parts.add(HttpRequest.BodyPublishers.ofString("\r\n"));
+            normalizedPaths.add(path);
         }
-        parts.add(HttpRequest.BodyPublishers.ofString("--" + boundary + "--\r\n"));
         // Kubo can wait for the entire upload before returning response headers.
         Duration timeout = Duration.ofHours(24);
         var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
                 + "&chunker=size-1048576&pin=" + pin, timeout);
         var request = HttpRequest.newBuilder(base, (k, v) -> true)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                .POST(HttpRequest.BodyPublishers.concat(parts.toArray(HttpRequest.BodyPublisher[]::new))).build();
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new BufferedInputStream(
+                        new MultipartDirectoryStream(rootDir, normalizedPaths, boundary, token, uploadProgress),
+                        256 * 1024)))
+                .build();
         var response = sendStream(request, token, timeout);
         try (InputStream body = response.body()) {
             checkStreamErrorHeaders(response);
@@ -397,6 +396,124 @@ public final class KuboClient implements AutoCloseable {
             token.throwIfCancelled();
             if (lines.root == null || lines.root.isBlank()) throw new IOException("Missing Kubo root CID");
             return lines.root;
+        }
+    }
+
+    /**
+     * Streams an entire directory multipart/form-data payload through a single InputStream
+     * (one open file at a time, filling caller buffers across small files to eliminate per-file
+     * BodyPublisher overhead while reporting real-time upload progress and honoring cancellation).
+     */
+    private static final class MultipartDirectoryStream extends InputStream {
+        private static final byte[] CRLF = "\r\n".getBytes(StandardCharsets.US_ASCII);
+        private final Path rootDir;
+        private final List<String> paths;
+        private final String boundary;
+        private final byte[] closingBoundary;
+        private final CancellationToken token;
+        private final UploadProgress uploadProgress;
+        private int nextIndex;
+        private byte[] buf = new byte[0];
+        private int bufPos;
+        private InputStream currentFile;
+        private String currentPath = "";
+        private long sentBytes;
+        private boolean closingQueued;
+        private volatile boolean closed;
+
+        MultipartDirectoryStream(Path rootDir, List<String> paths, String boundary,
+                CancellationToken token, UploadProgress uploadProgress) {
+            this.rootDir = rootDir;
+            this.paths = paths;
+            this.boundary = boundary;
+            this.closingBoundary = ("--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII);
+            this.token = token;
+            this.uploadProgress = uploadProgress;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : (one[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] dst, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, dst.length);
+            if (len == 0) return 0;
+            int total = 0;
+            try {
+                while (total < len) {
+                    token.throwIfCancelled();
+                    if (closed) return total > 0 ? total : -1;
+                    if (bufPos < buf.length) {
+                        int n = Math.min(len - total, buf.length - bufPos);
+                        System.arraycopy(buf, bufPos, dst, off + total, n);
+                        bufPos += n;
+                        total += n;
+                        continue;
+                    }
+                    if (currentFile != null) {
+                        int n = currentFile.read(dst, off + total, len - total);
+                        if (n > 0) {
+                            total += n;
+                            sentBytes += n;
+                            if (uploadProgress != null) {
+                                uploadProgress.onStream(nextIndex, paths.size(), sentBytes, currentPath);
+                            }
+                            continue;
+                        }
+                        closeCurrentFile();
+                        buf = CRLF;
+                        bufPos = 0;
+                        continue;
+                    }
+                    if (nextIndex < paths.size()) {
+                        currentPath = paths.get(nextIndex++);
+                        Path file = PathSafety.resolveContained(rootDir, currentPath);
+                        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                            throw new IOException("Expected a regular file: " + currentPath);
+                        }
+                        String encoded = enc(currentPath).replace("%2F", "/").replace("+", "%20")
+                                .replace("*", "%2A").replace("%7E", "~");
+                        buf = ("--" + boundary
+                                + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + encoded
+                                + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+                        bufPos = 0;
+                        currentFile = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
+                        if (uploadProgress != null) {
+                            uploadProgress.onStream(nextIndex, paths.size(), sentBytes, currentPath);
+                        }
+                        continue;
+                    }
+                    if (!closingQueued) {
+                        closingQueued = true;
+                        buf = closingBoundary;
+                        bufPos = 0;
+                        continue;
+                    }
+                    break;
+                }
+            } catch (IOException | RuntimeException e) {
+                closeCurrentFile();
+                throw e;
+            }
+            return total > 0 ? total : -1;
+        }
+
+        private void closeCurrentFile() {
+            InputStream in = currentFile;
+            currentFile = null;
+            if (in != null) {
+                try { in.close(); } catch (IOException ignored) {}
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            closeCurrentFile();
         }
     }
 
@@ -482,22 +599,38 @@ public final class KuboClient implements AutoCloseable {
 
     public void filesRm(String mfsPath) throws IOException {
         String path = normalizeMfsPath(mfsPath, false);
-        var res = sendRaw(buildPost("/api/v0/files/rm?arg=" + enc(path) + "&recursive=true", controlTimeout));
-        if (res.statusCode() != 200 && !missingMfsEntry(res)) {
-            throw new IOException("Kubo files/rm failed: HTTP " + res.statusCode() + " " + truncate(res.body()));
+        if (filesStat(path).isEmpty()) return;
+        try {
+            var res = sendRaw(buildPost("/api/v0/files/rm?arg=" + enc(path) + "&recursive=true", controlTimeout));
+            if (res.statusCode() != 200 && !missingMfsEntry(res)) {
+                throw new IOException("Kubo files/rm failed: HTTP " + res.statusCode() + " " + truncate(res.body()));
+            }
+        } catch (IOException e) {
+            if (isTrailerProtocolError(e) && filesStat(path).isEmpty()) return;
+            throw e;
         }
     }
 
     public String mfsLinkPath(String targetPath, String cid) throws IOException {
         if (!isValidCid(cid)) throw new IOException("Invalid CID for MFS link: " + cid);
         String target = normalizeMfsPath(targetPath, false);
-        String dir = target.substring(0, Math.max(1, target.lastIndexOf('/')));
+        return mfsLinkPathChecked(target, cid, filesStat(target));
+    }
 
+    public String mfsLinkPathChecked(String targetPath, String cid, Optional<String> existing) throws IOException {
+        if (!isValidCid(cid)) throw new IOException("Invalid CID for MFS link: " + cid);
+        String target = normalizeMfsPath(targetPath, false);
+        if (existing != null && existing.isPresent() && cid.equals(existing.get())) {
+            return target;
+        }
+        String dir = target.substring(0, Math.max(1, target.lastIndexOf('/')));
         var mkdir = sendRaw(buildPost("/api/v0/files/mkdir?arg=" + enc(dir) + "&parents=true", controlTimeout));
         if (mkdir.statusCode() != 200) {
             throw new IOException("Kubo files/mkdir failed: HTTP " + mkdir.statusCode() + " " + truncate(mkdir.body()));
         }
-        filesRm(target);
+        if (existing != null && existing.isPresent()) {
+            filesRm(target);
+        }
         var cp = sendRaw(buildPost("/api/v0/files/cp?arg=" + enc("/ipfs/" + cid) + "&arg=" + enc(target), controlTimeout));
         if (cp.statusCode() != 200) {
             throw new IOException("Kubo files/cp failed: HTTP " + cp.statusCode() + " " + truncate(cp.body()));
@@ -693,12 +826,82 @@ public final class KuboClient implements AutoCloseable {
         return new CatResult(written[0], actualSha);
     }
 
+    public enum PinKind { ABSENT, DIRECT, RECURSIVE, INDIRECT, UNKNOWN }
+
     public boolean isRecursivelyPinned(String cid) throws IOException {
         return isValidCid(cid) && pinKeys(cid, true).containsKey(cid);
     }
 
     public boolean isPinned(String cidOrPath, boolean recursiveOnly) throws IOException {
         return !pinKeys(cidOrPath, recursiveOnly).isEmpty();
+    }
+
+    /**
+     * Checks a list of pin targets in multi-arg batches (avoiding unfiltered pin/ls)
+     * and falls back to per-target checks only for chunks reporting a missing pin.
+     */
+    public Set<String> findMissingPins(List<String> targets, boolean recursiveOnly, CancellationToken cancel)
+            throws IOException {
+        Set<String> missing = new LinkedHashSet<>();
+        if (targets == null || targets.isEmpty()) return missing;
+        if (targets.size() == 1) {
+            if (cancel != null) cancel.throwIfCancelled();
+            String single = targets.get(0);
+            if (!isPinned(single, recursiveOnly)) missing.add(single);
+            return missing;
+        }
+        String type = recursiveOnly ? "recursive" : "all";
+        int idx = 0;
+        while (idx < targets.size()) {
+            if (cancel != null) cancel.throwIfCancelled();
+            List<String> chunk = new ArrayList<>();
+            StringBuilder query = new StringBuilder("/api/v0/pin/ls?type=").append(type);
+            while (idx < targets.size() && chunk.size() < 64) {
+                String t = targets.get(idx);
+                String part = "&arg=" + enc(t);
+                if (!chunk.isEmpty() && query.length() + part.length() > 6000) break;
+                query.append(part);
+                chunk.add(t);
+                idx++;
+            }
+            HttpResponse<String> res = sendRaw(buildPost(query.toString(), controlTimeout));
+            if (res.statusCode() == 200) {
+                Map<String, Object> obj = responseJson(res, "pin/ls");
+                Map<String, Object> keys = MiniJson.asObject(obj, "Keys");
+                if (keys != null && !keys.isEmpty()) {
+                    continue;
+                }
+                for (String t : chunk) {
+                    if (cancel != null) cancel.throwIfCancelled();
+                    if (!isPinned(t, recursiveOnly)) missing.add(t);
+                }
+                continue;
+            }
+            String body = res.body() == null ? "" : res.body().toLowerCase(Locale.ROOT);
+            if ((res.statusCode() == 500 && body.contains("not pinned")) || res.statusCode() == 400) {
+                for (String t : chunk) {
+                    if (cancel != null) cancel.throwIfCancelled();
+                    if (!isPinned(t, recursiveOnly)) missing.add(t);
+                }
+            } else {
+                responseJson(res, "pin/ls");
+            }
+        }
+        return missing;
+    }
+
+    public PinKind pinType(String cidOrPath) throws IOException {
+        Map<String, Object> keys = pinKeys(cidOrPath, false);
+        if (keys.isEmpty()) return PinKind.ABSENT;
+        PinKind found = PinKind.UNKNOWN;
+        for (Object value : keys.values()) {
+            if (!(value instanceof Map<?, ?> info)) continue;
+            String type = info.get("Type") == null ? "" : info.get("Type").toString().toLowerCase(Locale.ROOT);
+            if ("recursive".equals(type)) return PinKind.RECURSIVE;
+            if ("direct".equals(type)) found = PinKind.DIRECT;
+            else if ("indirect".equals(type) && found == PinKind.UNKNOWN) found = PinKind.INDIRECT;
+        }
+        return found;
     }
 
     private Map<String, Object> pinKeys(String cid, boolean recursiveOnly) throws IOException {
@@ -715,12 +918,17 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public void pinAdd(String cid) throws IOException {
-        pinAdd(cid, true);
+        pinAdd(cid, true, null);
     }
 
     public void pinAdd(String cidOrPath, boolean recursive) throws IOException {
-        var res = sendRaw(buildPost("/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive,
-                DEFAULT_RESOLVE_TIMEOUT));
+        pinAdd(cidOrPath, recursive, null);
+    }
+
+    public void pinAdd(String cidOrPath, boolean recursive, CancellationToken cancel) throws IOException {
+        HttpRequest req = buildPost("/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive,
+                DEFAULT_RESOLVE_TIMEOUT);
+        var res = cancel == null ? sendRaw(req) : sendRawCancellable(req, cancel, DEFAULT_RESOLVE_TIMEOUT);
         if (res.statusCode() == 500 && res.body().toLowerCase(Locale.ROOT).contains("already pinned")) return;
         responseJson(res, "pin/add");
     }
@@ -803,12 +1011,86 @@ public final class KuboClient implements AutoCloseable {
         }
     }
 
+    private static boolean isTrailerProtocolError(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof ProtocolException) {
+                String msg = cur.getMessage();
+                if (msg != null && (msg.contains("CR expected") || msg.toLowerCase(Locale.ROOT).contains("chunk"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isBulkKuboPath(String path) {
+        return path != null && (path.endsWith("/api/v0/cat")
+                || path.endsWith("/api/v0/pin/add")
+                || path.endsWith("/api/v0/pin/ls"));
+    }
+
+    private void logKuboResponse(String event, long t0, String path, int status) {
+        if (!DebugLog.isEnabled()) return;
+        long ms = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
+        if (status == 200 && isBulkKuboPath(path) && ms < DebugLog.SLOW_THRESHOLD_MS) return;
+        DebugLog.log(event, "host=" + hostPort + " path=" + path + " status=" + status + " elapsedMs=" + ms);
+    }
+
     private HttpResponse<String> sendRaw(HttpRequest req) throws IOException {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        String path = req.uri().getPath();
         try {
-            return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            logKuboResponse("kubo.http", t0, path, res.statusCode());
+            return res;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Interrupted calling Kubo", e);
+        } catch (ProtocolException e) {
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
+            if (isTrailerProtocolError(e)) {
+                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + e.getMessage(), e);
+            }
+            throw e;
+        } catch (IOException e) {
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
+            throw e;
+        }
+    }
+
+    private HttpResponse<String> sendRawCancellable(HttpRequest req, CancellationToken cancel, Duration timeout)
+            throws IOException {
+        if (cancel != null) cancel.throwIfCancelled();
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        String path = req.uri().getPath();
+        CompletableFuture<HttpResponse<String>> fut = http.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        AutoCloseable reg = cancel == null ? () -> {} : cancel.onCancel(() -> fut.cancel(true));
+        try {
+            HttpResponse<String> res = fut.get(timeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
+            logKuboResponse("kubo.http", t0, path, res.statusCode());
+            return res;
+        } catch (CancellationException e) {
+            DebugLog.logElapsed("kubo.http.cancelled", t0, "host=" + hostPort + " path=" + path);
+            throw new CancelledException();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            fut.cancel(true);
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
+            throw new IOException("Interrupted calling Kubo", e);
+        } catch (TimeoutException e) {
+            fut.cancel(true);
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
+            throw new IOException("Timed out calling Kubo");
+        } catch (ExecutionException e) {
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e.getCause());
+            if (e.getCause() instanceof ProtocolException pe && isTrailerProtocolError(pe)) {
+                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + pe.getMessage(), pe);
+            }
+            if (e.getCause() instanceof IOException io) throw io;
+            throw new IOException("Kubo request error: " + e.getCause(), e.getCause());
+        } finally {
+            try { reg.close(); } catch (Exception ignored) {}
         }
     }
 
@@ -818,10 +1100,13 @@ public final class KuboClient implements AutoCloseable {
 
     private HttpResponse<InputStream> sendStream(HttpRequest req, CancellationToken cancel, Duration headerTimeout) throws IOException {
         if (cancel != null) cancel.throwIfCancelled();
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        String path = req.uri().getPath();
         CompletableFuture<HttpResponse<InputStream>> fut = http.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
         AutoCloseable reg = cancel == null ? () -> {} : cancel.onCancel(() -> fut.cancel(true));
         try {
             HttpResponse<InputStream> res = fut.get(headerTimeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
+            logKuboResponse("kubo.stream", t0, path, res.statusCode());
             if (res.statusCode() != 200) {
                 ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
                 try (InputStream body = res.body()) {
@@ -834,15 +1119,19 @@ public final class KuboClient implements AutoCloseable {
             }
             return res;
         } catch (CancellationException e) {
+            DebugLog.logElapsed("kubo.stream.cancelled", t0, "host=" + hostPort + " path=" + path);
             throw new CancelledException();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             fut.cancel(true);
+            DebugLog.logError("kubo.stream host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Interrupted", e);
         } catch (TimeoutException e) {
             fut.cancel(true);
+            DebugLog.logError("kubo.stream host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Timed out waiting for Kubo response headers");
         } catch (ExecutionException e) {
+            DebugLog.logError("kubo.stream host=" + hostPort + " path=" + path, t0, e.getCause());
             if (e.getCause() instanceof IOException io) throw io;
             throw new IOException("Kubo stream error: " + e.getCause(), e.getCause());
         } finally {

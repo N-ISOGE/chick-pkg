@@ -17,7 +17,7 @@ public final class ChickPkgToml {
     public static final int SCHEMA_VERSION = 1;
     public static final String FILE_NAME = "chick-pkg.toml";
     private static final Pattern ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
-    private static final Pattern VERSION_PATTERN = Pattern.compile("\\d{8}(?:-[A-Za-z0-9._-]+)?");
+    private static final Pattern VERSION_PATTERN = Pattern.compile("(?:\\d+-\\d{1,2}-\\d{1,2}|\\d{8})(?:-[A-Za-z0-9._-]+)?");
 
     public enum KeyScope {
         publisher, package_scope;
@@ -140,7 +140,7 @@ public final class ChickPkgToml {
 
         String version = Optional.ofNullable(MiniToml.asString(root, "version")).orElse("").trim();
         if (!version.isEmpty() && !VERSION_PATTERN.matcher(version).matches()) {
-            throw new IOException("Invalid chick-pkg.toml version (expected YYYYMMDD or YYYYMMDD-<tag>): " + version);
+            throw new IOException("Invalid chick-pkg.toml version (expected <year>-<month>-<day>-<tag> or <year>-<month>-<day>): " + version);
         }
 
         Map<String, Object> meta = MiniToml.asTable(root, "meta");
