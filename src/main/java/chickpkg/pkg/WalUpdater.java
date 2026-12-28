@@ -3,6 +3,7 @@ package chickpkg.pkg;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.MiniJson;
+import chickpkg.util.DebugLog;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,12 @@ public final class WalUpdater {
     public interface FaultInjector {
         void beforeStageTransition(Stage nextStage) throws IOException;
         FaultInjector NONE = next -> {};
+    }
+
+    @FunctionalInterface
+    public interface StagingVerifier {
+        void verify(Path payloadDir) throws IOException;
+        StagingVerifier NONE = dir -> {};
     }
 
     public record ApplyResult(
@@ -114,6 +121,7 @@ public final class WalUpdater {
                 state.save(dataDir);
             }
             ChickPkgConfig.deleteWithBackoff(jf);
+            DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=COMMITTED action=cleanup_completed");
             return true;
         }
 
@@ -165,6 +173,10 @@ public final class WalUpdater {
 
         deleteTree(stagingDir);
         ChickPkgConfig.deleteWithBackoff(jf);
+        DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
+                + " backups=" + restores.size()
+                + " createdRemoved=" + (createdRels == null ? 0 : createdRels.size())
+                + " action=rolled_back");
         return true;
     }
 
@@ -187,6 +199,14 @@ public final class WalUpdater {
             String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
             ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress) throws IOException {
+        return apply(state, record, targetCid, manifest, plan, seeding, includeBga, cancel, progress, StagingVerifier.NONE);
+    }
+
+    public ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
+            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         recoverIfNeeded();
         checkCancelled(cancel);
 
@@ -202,8 +222,6 @@ public final class WalUpdater {
             throw new IOException("Planned download exceeds limit (" + limits.maxPackageDownloadBytes()
                     + " bytes): " + plan.estimatedDownloadBytes());
         }
-
-        Files.createDirectories(packageDir);
 
 
         // Snapshot previous PackageRecord for exact state rollback on crash
@@ -225,6 +243,7 @@ public final class WalUpdater {
         Files.createDirectories(payloadDir);
         Files.createDirectories(rollbackDir);
         long cumulative = 0;
+        int totalDownloads = plan.downloads().size();
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
             checkCancelled(cancel);
             ChickPkgManifest.FileEntry f = act.targetFile();
@@ -237,6 +256,8 @@ public final class WalUpdater {
                 long statSize = kubo.statFileSize(cidPath);
                 if (statSize >= 0) expectedSize = statSize;
             }
+            final long baseBytes = cumulative;
+            KuboClient.ProgressCallback fileProgress = progress == null ? null : bytes -> progress.onBytes(baseBytes + bytes);
             KuboClient.CatResult res = kubo.catToFile(
                     cidPath,
                     stagedPath,
@@ -244,12 +265,33 @@ public final class WalUpdater {
                     expectedSize,
                     f.sha256(),
                     cancel,
-                    progress
+                    fileProgress
             );
             downloadedResults.put(f.path(), res);
             cumulative += res.bytes();
             downloaded++;
+            if (progress != null) progress.onFile(downloaded, totalDownloads, cumulative);
         }
+
+        if (verifier != null) {
+            boolean customVerifier = verifier != StagingVerifier.NONE;
+            try {
+                verifier.verify(payloadDir);
+                if (customVerifier) {
+                    DebugLog.log("staging.verify", "pkg=" + record.id + " outcome=pass");
+                }
+            } catch (IOException | RuntimeException e) {
+                deleteTree(stagingDir);
+                ChickPkgConfig.deleteWithBackoff(journalFile());
+                if (customVerifier) {
+                    DebugLog.log("staging.verify", "pkg=" + record.id + " outcome=fail cleaned=true err="
+                            + e.getClass().getSimpleName());
+                }
+                throw e;
+            }
+        }
+
+        Files.createDirectories(packageDir);
 
         // Pre-compute plannedCreatedRels BEFORE any move
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
@@ -402,6 +444,10 @@ public final class WalUpdater {
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
         ChickPkgConfig.deleteWithBackoff(journalFile());
+        int pinCount = seeding == ChickPkgConfig.Seeding.none ? 0
+                : (desired.isEmpty() ? 1 : desired.size());
+        DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
+                + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);
 
         return new ApplyResult(List.copyOf(addedCharts), downloaded, deleted, origBackups, List.copyOf(warnings));
     }
@@ -409,18 +455,49 @@ public final class WalUpdater {
     static boolean safeMfsLink(KuboClient kubo, String targetPath, String expectedPrevCid, String newCid)
             throws IOException {
         var current = kubo.filesStat(targetPath);
-        if (current.isPresent() && !current.get().equals(newCid) && !current.get().equals(expectedPrevCid))
+        String actual = current.orElse("");
+        if (current.isPresent() && !actual.equals(newCid) && !actual.equals(expectedPrevCid)) {
+            DebugLog.log("mfs.link", "path=" + targetPath + " expectedCid=" + expectedPrevCid
+                    + " targetCid=" + newCid + " actualCid=" + actual + " outcome=drift_blocked");
             return false;
-        kubo.mfsLinkPath(targetPath, newCid);
-        return true;
+        }
+        try {
+            kubo.mfsLinkPathChecked(targetPath, newCid, current);
+            DebugLog.log("mfs.link", "path=" + targetPath + " expectedCid=" + expectedPrevCid
+                    + " targetCid=" + newCid + " actualCid=" + actual + " outcome=linked");
+            return true;
+        } catch (IOException e) {
+            DebugLog.log("mfs.link", "path=" + targetPath + " expectedCid=" + expectedPrevCid
+                    + " targetCid=" + newCid + " actualCid=" + actual + " outcome=err err="
+                    + e.getClass().getSimpleName() + ":" + e.getMessage());
+            throw e;
+        }
     }
 
     static boolean safeMfsRemove(KuboClient kubo, String mfsPath, String expectedCid) throws IOException {
         var current = kubo.filesStat(mfsPath);
-        if (current.isEmpty()) return true;
-        if (!current.get().equals(expectedCid)) return false;
-        kubo.filesRm(mfsPath);
-        return true;
+        String actual = current.orElse("");
+        if (current.isEmpty()) {
+            DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
+                    + " actualCid= outcome=removed");
+            return true;
+        }
+        if (!actual.equals(expectedCid)) {
+            DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
+                    + " actualCid=" + actual + " outcome=drift_blocked");
+            return false;
+        }
+        try {
+            kubo.filesRm(mfsPath);
+            DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
+                    + " actualCid=" + actual + " outcome=removed");
+            return true;
+        } catch (IOException e) {
+            DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
+                    + " actualCid=" + actual + " outcome=err err="
+                    + e.getClass().getSimpleName() + ":" + e.getMessage());
+            throw e;
+        }
     }
 
     static ChickPkgConfig.State.PeerPinRecord packagePins(ChickPkgConfig.State state, String peerId,
@@ -436,39 +513,53 @@ public final class WalUpdater {
         return pins;
     }
 
-    static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId, String id,
-            ChickPkgConfig.State.PeerPinRecord pins, String root, Set<String> direct,
+    static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
+            String root, Set<String> direct, KuboClient.CancellationToken cancel) throws IOException {
+        replacePins(kubo, state, peerId, owner, pins, root, direct, false, cancel);
+    }
+
+    static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
+            String root, Set<String> direct, boolean rootAlreadyPinned,
             KuboClient.CancellationToken cancel) throws IOException {
         String old = pins.pinnedCid;
         Set<String> obsolete = new LinkedHashSet<>(pins.directPins);
         if (!old.isBlank()) obsolete.add(old);
         boolean downgrade = !direct.isEmpty() && root.equals(old) && pins.directPins.isEmpty();
-        // A publication and a subscription can share both their ID and CID.
-        var peer = state.kuboPeers.get(peerId);
-        var publication = peer == null ? null : peer.published.get(id);
-        String publishedRoot = publication == null || publication == pins ? "" : publication.pinnedCid;
-        boolean shared = !root.isBlank() && (root.equals(publishedRoot) || state.isCidPinnedByOther(peerId, id, root));
-        if (downgrade && !shared) kubo.pinRemove(old, true);
-        if (!root.isBlank()) kubo.pinAdd(root, direct.isEmpty());
+        boolean sharedRoot = !root.isBlank() && state.isCidPinnedByOther(peerId, owner, root);
+        if (downgrade && !sharedRoot) {
+            KuboClient.PinKind actualOld = kubo.pinType(old);
+            if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN) {
+                kubo.pinRemove(old, true);
+            }
+        }
+        if (!root.isBlank() && !rootAlreadyPinned) kubo.pinAdd(root, direct.isEmpty(), cancel);
         for (String path : direct) {
             checkCancelled(cancel);
-            if (!path.equals(root)) kubo.pinAdd(path, true);
+            if (!path.equals(root)) kubo.pinAdd(path, true, cancel);
         }
         obsolete.remove(root);
         obsolete.removeAll(direct);
         for (String path : obsolete) {
             checkCancelled(cancel);
-            if (!path.equals(publishedRoot) && !state.isCidPinnedByOther(peerId, id, path))
-                kubo.pinRemove(path, !path.equals(old) || pins.directPins.isEmpty());
+            if (!state.isCidPinnedByOther(peerId, owner, path)) {
+                KuboClient.PinKind actual = kubo.pinType(path);
+                if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(path, true);
+                else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(path, false);
+                else if (actual == KuboClient.PinKind.UNKNOWN) {
+                    kubo.pinRemove(path, !path.equals(old) || pins.directPins.isEmpty());
+                }
+            }
         }
         pins.pinnedCid = root;
         pins.directPins = new ArrayList<>(direct);
     }
 
-    static boolean removeLink(KuboClient kubo, ChickPkgConfig.State state, String peerId, String id,
-            ChickPkgConfig.State.PeerPinRecord pins) throws IOException {
+    static boolean removeLink(KuboClient kubo, ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins) throws IOException {
         if (pins.mfsPath.isBlank()) return true;
-        if (!state.isMfsPathUsedByOther(peerId, id, pins.mfsPath)
+        if (!state.isMfsPathUsedByOther(peerId, owner, pins.mfsPath)
                 && !safeMfsRemove(kubo, pins.mfsPath, pins.mfsCid)) return false;
         pins.mfsPath = "";
         pins.mfsCid = "";
@@ -479,21 +570,30 @@ public final class WalUpdater {
             ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
             KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
         String peerId = kubo.tryPeerId().orElse("");
+        var owner = new ChickPkgConfig.State.OwnerKey(
+                "ON_DEMAND".equals(record.origin)
+                        ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
+                        : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
+                record.id);
         var pins = packagePins(state, peerId, record);
-        replacePins(kubo, state, peerId, record.id, pins, root, direct, cancel);
+        replacePins(kubo, state, peerId, owner, pins, root, direct, cancel);
         record.pinnedCid = root;
         record.directPins = new ArrayList<>(direct);
-        if (!peerId.isBlank()) state.lastActivePeerId = peerId;
+        if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         try {
             if (!root.isBlank() && direct.isEmpty()) {
                 String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
                 String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
-                if (!state.isMfsPathUsedByOther(peerId, record.id, path)
+                if (!state.isMfsPathUsedByOther(peerId, owner, path)
                         && safeMfsLink(kubo, path, previous, root)) {
                     pins.mfsPath = path;
                     pins.mfsCid = root;
-                } else warnings.add("DRIFT_MFS: refused to replace " + path);
-            } else if (!removeLink(kubo, state, peerId, record.id, pins)) {
+                } else {
+                    pins.mfsPath = path;
+                    pins.mfsCid = "";
+                    warnings.add("DRIFT_MFS: refused to replace " + path);
+                }
+            } else if (!removeLink(kubo, state, peerId, owner, pins)) {
                 warnings.add("DRIFT_MFS: refused to remove " + pins.mfsPath);
             }
         } catch (IOException e) {

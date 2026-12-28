@@ -5,6 +5,7 @@ import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.pkg.ChickPkgConfig.State.PeerPinRecord;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
+import chickpkg.util.DebugLog;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -241,6 +242,15 @@ public final class PackageService {
     public record UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved,
             boolean mfsDriftBlocked, String warning) {}
 
+    public record RemoveResult(String id, Path deletedDir, boolean filesDeleted, boolean pinsRemoved,
+            boolean mfsRemoved, boolean mfsDriftBlocked, boolean kuboOfflineSkipped, String warning) {}
+
+    public static final class KuboOfflineOnRemoveException extends IOException {
+        public KuboOfflineOnRemoveException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    public record KeyExportApproval(String endpoint, String peerId, boolean allowUnknownPeer) {}
+
     public UnpinResult unpinSubscription(String id) throws IOException {
         return unpinTarget(id, UnpinScope.BOTH);
     }
@@ -250,7 +260,8 @@ public final class PackageService {
         boolean includeSub = scope != UnpinScope.PUBLISHED_ONLY;
         boolean includePub = scope != UnpinScope.SUBSCRIPTION_ONLY;
         try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
-            var state = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = includeSub ? state.packages.get(id) : null;
             boolean hasPub = includePub && state.published.containsKey(id);
             if (rec == null && !hasPub)
@@ -258,36 +269,276 @@ public final class PackageService {
             try (var kubo = openKubo(config())) {
                 String peerId = kubo.tryPeerId().orElse("");
                 var peer = state.peerState(peerId);
-                var targets = new ArrayList<PeerPinRecord>();
+                record UnpinTargetEntry(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins) {}
+                var targets = new ArrayList<UnpinTargetEntry>();
                 if (rec != null) {
+                    var owner = new ChickPkgConfig.State.OwnerKey(
+                            "ON_DEMAND".equals(rec.origin)
+                                    ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
+                                    : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
+                            id);
                     var pins = WalUpdater.packagePins(state, peerId, rec);
-                    targets.add(pins);
+                    targets.add(new UnpinTargetEntry(owner, pins));
                     if (!pins.pinnedCid.isBlank() || !pins.directPins.isEmpty()) {
                         rec.pinnedCid = "";
                         rec.directPins.clear();
                     }
                 }
-                if (peer != null && hasPub && peer.published.containsKey(id))
-                    targets.add(peer.published.get(id));
+                if (peer != null && hasPub && peer.published.containsKey(id)) {
+                    targets.add(new UnpinTargetEntry(
+                            new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, id),
+                            peer.published.get(id)));
+                }
                 boolean removed = false, unlinked = false, blocked = false;
                 String warning = "";
-                for (var pins : targets) {
+                for (var entry : targets) {
+                    var pins = entry.pins();
                     removed |= !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
-                    WalUpdater.replacePins(kubo, state, peerId, id, pins, "", Set.of(), null);
+                    WalUpdater.replacePins(kubo, state, peerId, entry.owner(), pins, "", Set.of(), null);
                     if (!pins.mfsPath.isBlank()) {
                         try {
-                            if (WalUpdater.removeLink(kubo, state, peerId, id, pins)) unlinked = true;
+                            if (WalUpdater.removeLink(kubo, state, peerId, entry.owner(), pins)) unlinked = true;
                             else blocked = true;
                         } catch (IOException e) {
                             warning = "MFS removal failed: " + e.getMessage();
                         }
                     }
                 }
-                if (!peerId.isBlank()) state.lastActivePeerId = peerId;
-                else if (!state.kuboPeers.isEmpty()) warning = "Peer unavailable, scoped records retained";
+                if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+                else if (peerId.isBlank() && !state.kuboPeers.isEmpty()) warning = "Peer unavailable, scoped records retained";
                 state.save(dataDir);
                 if (blocked) warning = "DRIFT_MFS: foreign entry retained. " + warning;
                 return new UnpinResult(id, removed, unlinked, blocked, warning.trim());
+            }
+        }
+    }
+
+    public RemoveResult removeSubscription(String id, boolean allowOffline) throws IOException {
+        if (id == null || id.isBlank()) throw new IOException("Subscription ID is required");
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var cfg = ChickPkgConfig.load(dataDir);
+            var sub = cfg.subscriptions.stream().filter(s -> id.equals(s.id())).findFirst().orElse(null);
+            var rec = state.packages.get(id);
+            if (sub == null && rec == null) {
+                return new RemoveResult(id, null, false, false, false, false, false, "Unknown subscription");
+            }
+
+            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
+            boolean installed = rec != null && (!rec.lastCid.isBlank() || !rec.files.isEmpty());
+            Path pkgDir = null;
+            String safeName = null;
+            if (installed && rec.name != null && !rec.name.isBlank()) {
+                safeName = PathSafety.validatePackageName(rec.name);
+                pkgDir = PathSafety.validateContainedChildDir(ipfsRoot, safeName);
+            }
+
+            boolean pinsRemoved = false, mfsRemoved = false, mfsBlocked = false, offlineSkipped = false;
+            List<String> warnings = new ArrayList<>();
+
+            // Check whether this subscription actually has any pin/MFS state to release on Kubo.
+            boolean hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
+                    || state.kuboPeers.values().stream().anyMatch(p -> {
+                        var pr = p.packages.get(id);
+                        return pr != null && !pr.isEmpty();
+                    }));
+
+            if (hasKuboState) {
+                try (var kubo = openKubo(cfg)) {
+                    String peerId = kubo.tryPeerId().orElse("");
+                    var owner = new ChickPkgConfig.State.OwnerKey(
+                            "ON_DEMAND".equals(rec.origin)
+                                    ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
+                                    : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
+                            id);
+                    var pins = WalUpdater.packagePins(state, peerId, rec);
+                    pinsRemoved = !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
+                    WalUpdater.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null);
+                    if (!pins.mfsPath.isBlank()) {
+                        if (WalUpdater.removeLink(kubo, state, peerId, owner, pins)) mfsRemoved = true;
+                        else {
+                            mfsBlocked = true;
+                            warnings.add("DRIFT_MFS: foreign entry retained");
+                        }
+                    }
+                    var peer = peerId.isBlank() ? null : state.kuboPeers.get(peerId);
+                    if (peer != null && pins.isEmpty()) peer.packages.remove(id);
+                } catch (IOException e) {
+                    if (!isConnectivityFailure(e)) {
+                        throw e;
+                    }
+                    if (!allowOffline) {
+                        throw new KuboOfflineOnRemoveException(
+                                "Kubo unreachable; pins/MFS could not be released: " + e.getMessage(), e);
+                    }
+                    offlineSkipped = true;
+                    warnings.add("Kubo offline: pins/MFS on node were not released");
+                }
+            }
+
+            boolean filesDeleted = false;
+            if (pkgDir != null) {
+                Path normPkgDir = pkgDir.toAbsolutePath().normalize();
+                boolean overlapsPublishedSource = state.published.values().stream()
+                        .filter(p -> p.localDir != null && !p.localDir.isBlank())
+                        .anyMatch(p -> {
+                            Path pubDir = Path.of(p.localDir).toAbsolutePath().normalize();
+                            return pubDir.equals(normPkgDir)
+                                    || pubDir.startsWith(normPkgDir)
+                                    || normPkgDir.startsWith(pubDir);
+                        });
+                if (overlapsPublishedSource) {
+                    warnings.add("Skipped deleting folder overlapping published source directory");
+                } else if (Files.exists(pkgDir, LinkOption.NOFOLLOW_LINKS)) {
+                    PathSafety.rejectSymlinkOrReparsePoint(pkgDir);
+                    WalUpdater.deleteTree(pkgDir);
+                    filesDeleted = true;
+                }
+                if (safeName != null && !overlapsPublishedSource) {
+                    Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safeName);
+                    if (Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
+                        WalUpdater.deleteTree(stagingDir);
+                    }
+                }
+            }
+
+            state.packages.remove(id);
+            if (!mfsBlocked) {
+                for (var peer : state.kuboPeers.values()) {
+                    var pr = peer.packages.get(id);
+                    if (pr != null && pr.isEmpty()) peer.packages.remove(id);
+                }
+            }
+            cfg.subscriptions.removeIf(s -> id.equals(s.id()));
+            state.save(dataDir);
+            cfg.saveLocked(dataDir);
+            return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
+                    offlineSkipped, String.join("; ", warnings));
+        }
+    }
+
+    private static boolean isConnectivityFailure(IOException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
+                    || t instanceof java.net.http.HttpTimeoutException || t instanceof javax.net.ssl.SSLException) {
+                return true;
+            }
+            String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
+            if (msg.contains("connect") || msg.contains("refused") || msg.contains("timed out")
+                    || msg.contains("unreachable") || msg.contains("stalled")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void unpinRawCid(String cid) throws IOException {
+        if (!KuboClient.isValidCid(cid)) throw new IOException("Invalid CID: " + cid);
+        try (var lock = acquireDataLockWaiting(dataDir, 2000L)) {
+            ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var cfg = config();
+            try (var kubo = openKubo(cfg)) {
+                String peerId = kubo.tryPeerId().orElse("");
+                if (state.isCidPinnedByAny(peerId, cid)) {
+                    throw new PolicyRefusedException("CID is owned by a managed package or publication; unpin by ID instead");
+                }
+                KuboClient.PinKind kind = kubo.pinType(cid);
+                if (kind == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
+                else if (kind == KuboClient.PinKind.DIRECT || kind == KuboClient.PinKind.UNKNOWN) kubo.pinRemove(cid, false);
+            }
+        }
+    }
+
+    private static java.io.Closeable acquireDataLockWaiting(Path dataDir, long maxWaitMs) throws IOException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+        while (true) {
+            try {
+                return ChickPkgConfig.acquireDataLock(dataDir);
+            } catch (IOException e) {
+                if (System.nanoTime() >= deadline || e.getMessage() == null
+                        || !e.getMessage().contains("already in progress")) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for data lock", ie);
+                }
+            }
+        }
+    }
+
+    public String acknowledgePeer(String expectedPeerId) throws IOException {
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            try (var kubo = openKubo(config())) {
+                String peerId = kubo.tryPeerId().orElse("");
+                if (peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
+                if (expectedPeerId != null && !expectedPeerId.isBlank() && !expectedPeerId.equals(peerId)) {
+                    throw new IOException("Kubo PeerID mismatch: expected " + expectedPeerId + ", got " + peerId);
+                }
+                state.lastActivePeerId = peerId;
+                state.save(dataDir);
+                return peerId;
+            }
+        }
+    }
+
+    public static String verifyKeyExportTarget(KuboClient kubo, ChickPkgConfig cfg, ChickPkgConfig.State state,
+            KeyExportApproval approval) throws IOException {
+        String currentPeer = kubo.tryPeerId().orElse("");
+        if (approval != null) {
+            if (approval.endpoint() != null && !approval.endpoint().isBlank()
+                    && !approval.endpoint().equals(cfg.kuboEndpoint)) {
+                throw new IOException("Kubo RPC endpoint changed after confirmation");
+            }
+            if (!approval.peerId().isBlank()) {
+                if (!approval.peerId().equals(currentPeer)) {
+                    throw new IOException("Kubo PeerID changed after confirmation: expected "
+                            + approval.peerId() + ", got " + (currentPeer.isBlank() ? "<unknown>" : currentPeer));
+                }
+                return currentPeer;
+            }
+            if (!approval.allowUnknownPeer() || !currentPeer.isBlank()) {
+                throw new IOException("Kubo PeerID state changed after confirmation; please re-confirm");
+            }
+            return "";
+        }
+        boolean remote = !KuboClient.isLoopbackUri(kubo.endpoint());
+        boolean peerUnknown = currentPeer.isBlank();
+        boolean peerChanged = !state.lastActivePeerId.isBlank() && !peerUnknown
+                && !state.lastActivePeerId.equals(currentPeer);
+        if (remote || peerChanged || peerUnknown) {
+            throw new IOException("Key export requires explicit peer confirmation (--confirm-peer "
+                    + (peerUnknown ? "<unknown>" : currentPeer) + ")");
+        }
+        return currentPeer;
+    }
+
+    public boolean importKeyToKubo(ChickPkgKeyStore.KeyRecord key, KeyExportApproval approval) throws IOException {
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var cfg = config();
+            try (var kubo = openKubo(cfg)) {
+                String existing = kubo.keyList().get(key.name());
+                if (key.ipnsId().equals(existing)) return true;
+                if (existing != null) {
+                    throw new IOException("Kubo already has a different key named '" + key.name() + "'");
+                }
+                String confirmedPeer = verifyKeyExportTarget(kubo, cfg, state, approval);
+                String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
+                if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
+                if (!confirmedPeer.isBlank()) {
+                    state.lastActivePeerId = confirmedPeer;
+                    state.save(dataDir);
+                }
+                return false;
             }
         }
     }
@@ -373,6 +624,7 @@ public final class PackageService {
         final List<String> details = new ArrayList<>();
         String actual = "";
         boolean incomplete;
+        int pinsChecked;
 
         void checkKey(Map<String, String> keys, String name, String expected) {
             if (keys == null || name.isBlank()) return;
@@ -390,18 +642,26 @@ public final class PackageService {
             if (changed) drifts.add(DriftKind.PEER_CHANGED);
             var targets = new LinkedHashSet<>(pins.directPins);
             if (!pins.pinnedCid.isBlank()) targets.add(pins.pinnedCid);
+            List<String> recursiveTargets = new ArrayList<>();
+            List<String> anyTargets = new ArrayList<>();
             for (String path : targets) {
-                token.throwIfCancelled();
                 boolean recursive = pins.directPins.isEmpty() || !path.equals(pins.pinnedCid);
-                try {
-                    if (!kubo.isPinned(path, recursive)) {
-                        drifts.add(DriftKind.DRIFT_PIN);
-                        details.add("Missing pin: " + path);
-                    }
-                } catch (IOException e) {
-                    incomplete = true;
-                    details.add("Pin check failed: " + e.getMessage());
+                if (recursive) recursiveTargets.add(path);
+                else anyTargets.add(path);
+            }
+            pinsChecked += targets.size();
+            try {
+                for (String missing : kubo.findMissingPins(recursiveTargets, true, token)) {
+                    drifts.add(DriftKind.DRIFT_PIN);
+                    details.add("Missing pin: " + missing);
                 }
+                for (String missing : kubo.findMissingPins(anyTargets, false, token)) {
+                    drifts.add(DriftKind.DRIFT_PIN);
+                    details.add("Missing pin: " + missing);
+                }
+            } catch (IOException e) {
+                incomplete = true;
+                details.add("Pin check failed: " + e.getMessage());
             }
             if (!pins.mfsPath.isBlank()) {
                 try {
@@ -446,16 +706,23 @@ public final class PackageService {
 
     public ReconcileReport reconcile(String targetIdOrNull, boolean verifyHashes,
             KuboClient.CancellationToken cancel) throws IOException {
+        return reconcile(null, targetIdOrNull, verifyHashes, cancel);
+    }
+
+    public ReconcileReport reconcile(ChickPkgConfig overrideCfg, String targetIdOrNull, boolean verifyHashes,
+            KuboClient.CancellationToken cancel) throws IOException {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
         token.throwIfCancelled();
         try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
-            var cfg = config();
+            var cfg = overrideCfg == null ? config() : overrideCfg;
             var state = ChickPkgConfig.State.load(dataDir);
             Path root = cfg.resolveIpfsRoot(gameBaseDir);
             String previous = state.lastActivePeerId;
             var packages = new ArrayList<PackageReconcileEntry>();
             var published = new ArrayList<PublishedReconcileEntry>();
             var keys = new Audit();
+            int totalPinsChecked = 0;
             try (var kubo = openKubo(cfg)) {
                 var health = kubo.healthCheck();
                 var node = switch (health.get("nodeState").toString()) {
@@ -497,6 +764,7 @@ public final class PackageService {
                     if (peerId.isBlank() && state.kuboPeers.isEmpty())
                         pins = WalUpdater.packagePins(state, "", rec);
                     if (reachable) audit.checkNode(kubo, pins, changed, token);
+                    totalPinsChecked += audit.pinsChecked;
                     if (audit.incomplete) node = NodeReconcileState.DEGRADED;
                     String seeding = !pins.directPins.isEmpty() ? "PINNED_INSTALLED"
                             : pins.pinnedCid.isBlank() ? "UNPINNED" : "PINNED_FULL";
@@ -516,30 +784,73 @@ public final class PackageService {
                         audit.checkNode(kubo, pins, changed, token);
                         audit.checkKey(remote, pub.keyName, pub.ipnsId);
                     }
+                    totalPinsChecked += audit.pinsChecked;
                     if (audit.incomplete) node = NodeReconcileState.DEGRADED;
                     published.add(new PublishedReconcileEntry(pub.id, pub.name, pub.version, pub.localDir,
                             present ? "OK" : "MISSING", !present, pub.cid, pins.pinnedCid, pins.mfsPath,
                             audit.actual, pub.keyName, pub.ipnsId, audit.drifts, audit.details));
                 }
                 token.throwIfCancelled();
-                // Keep lifecycle overrides from the journal out of the persisted snapshot.
-                var snapshot = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)
-                        ? ChickPkgConfig.State.loadSnapshot(dataDir) : state;
-                if (!peerId.isBlank()) snapshot.lastActivePeerId = peerId;
-                snapshot.lastReconciledEpochMs = System.currentTimeMillis();
-                snapshot.save(dataDir);
+                long checkedAt = System.currentTimeMillis();
+                if (overrideCfg == null) {
+                    // Keep lifecycle overrides from the journal out of the persisted snapshot.
+                    var snapshot = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)
+                            ? ChickPkgConfig.State.loadSnapshot(dataDir) : state;
+                    if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
+                    snapshot.lastReconciledEpochMs = checkedAt;
+                    snapshot.save(dataDir);
+                }
+                if (DebugLog.isEnabled()) {
+                    var allDrifts = EnumSet.noneOf(DriftKind.class);
+                    allDrifts.addAll(keys.drifts);
+                    packages.forEach(p -> allDrifts.addAll(p.drifts()));
+                    published.forEach(p -> allDrifts.addAll(p.drifts()));
+                    String driftText = allDrifts.isEmpty() ? "none"
+                            : String.join(",", allDrifts.stream().map(Enum::name).toList());
+                    DebugLog.logElapsed("reconcile", t0, "endpoint=" + kubo.endpoint() + " node=" + node
+                            + " peerId=" + peerId + " previousPeerId=" + previous + " peerChanged=" + changed
+                            + " pkgs=" + packages.size() + " pubs=" + published.size()
+                            + " pins=" + totalPinsChecked + " drifts=" + driftText);
+                }
                 return new ReconcileReport(node, health.get("version").toString(), kubo.endpoint().toString(),
-                        peerId, previous, changed, snapshot.lastReconciledEpochMs, !state.legacyUnattributed.isEmpty(),
+                        peerId, previous, changed, checkedAt, !state.legacyUnattributed.isEmpty(),
                         packages, published, keys.drifts, keys.details);
             }
         }
     }
 
+    private record ChartSource(String ipfsHint, String appendIpfsHint, List<String> parentMd5) {
+        boolean isEmpty() {
+            return (ipfsHint == null || ipfsHint.isBlank()) && (appendIpfsHint == null || appendIpfsHint.isBlank());
+        }
+    }
+
+    /** Thin source-resolution seam for on-demand song.download (future subscribed-manifest lazy lookup hooks here). */
+    private ChartSource resolveChartSource(
+            ChickPkgConfig cfg,
+            ChickPkgConfig.State state,
+            String sha256,
+            String md5,
+            String ipfsHint,
+            String appendIpfsHint,
+            List<String> parentMd5
+    ) {
+        return new ChartSource(ipfsHint, appendIpfsHint, parentMd5 == null ? List.of() : parentMd5);
+    }
+
     /**
      * Handles an on-demand protocol v1 download request safely:
+     * - Fast-fails with NotFoundException (0 Kubo RPCs) when no local match or IPFS source exists
+     * - Verifies requested chart hash in staging BEFORE committing folder, state, pin, or MFS (zero trace on mismatch)
      * - On-demand CID downloads own their own cid-<prefix> folder (prevents remote manifest hijacking existing folders)
-     * - appendIpfs stages all files, verifies requested chart hash first, and never overwrites existing files without backup
+     * - appendIpfs stages all files, verifies requested chart hash first, indexes committed charts, and backs up collisions
      */
+    private static String shortHash(String hash) {
+        if (hash == null || hash.isBlank()) return "-";
+        String s = hash.trim();
+        return s.length() <= 12 ? s : s.substring(0, 12);
+    }
+
     public DownloadOutcome downloadByRequest(
             String sha256,
             String md5,
@@ -549,6 +860,7 @@ public final class PackageService {
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
             ChickPkgConfig cfg = config();
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
@@ -559,12 +871,23 @@ public final class PackageService {
             ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
             Path existing = findExistingChart(state, ipfsRoot, sha256, md5);
             if (existing != null) {
+                DebugLog.logElapsed("download.route", t0, "branch=local_hit sha256=" + shortHash(sha256)
+                        + " md5=" + shortHash(md5));
                 return new DownloadOutcome(List.of(existing), List.of(existing));
             }
 
-            if ((ipfsHint == null || ipfsHint.isBlank()) && (appendIpfsHint == null || appendIpfsHint.isBlank())) {
+            ChartSource source = resolveChartSource(cfg, state, sha256, md5, ipfsHint, appendIpfsHint, parentMd5);
+            if (source.isEmpty()) {
+                DebugLog.logElapsed("download.route", t0, "branch=fast_not_found sha256=" + shortHash(sha256)
+                        + " md5=" + shortHash(md5));
                 throw new NotFoundException("No IPFS hint or subscribed package match for requested chart");
             }
+            boolean hasIpfsSrc = source.ipfsHint() != null && !source.ipfsHint().isBlank();
+            boolean hasAppendSrc = source.appendIpfsHint() != null && !source.appendIpfsHint().isBlank();
+            String branch = (hasIpfsSrc && hasAppendSrc) ? "hints_ipfs+append"
+                    : hasIpfsSrc ? "hints_ipfs" : "hints_append";
+            DebugLog.log("download.route", "branch=" + branch + " sha256=" + shortHash(sha256)
+                    + " md5=" + shortHash(md5));
 
             try (KuboClient kubo = openKubo(cfg)) {
                 WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
@@ -572,33 +895,62 @@ public final class PackageService {
 
                 Path baseDir = null;
                 List<Path> allCharts = new ArrayList<>();
+                String resolvedIpfs = source.ipfsHint();
+                String resolvedAppend = source.appendIpfsHint();
+                boolean hasAppend = resolvedAppend != null && !resolvedAppend.isBlank();
 
-                if (ipfsHint != null && !ipfsHint.isBlank()) {
-                    KuboClient.ParsedAddress parsed = KuboClient.parseAddress(ipfsHint);
+                if (resolvedIpfs != null && !resolvedIpfs.isBlank()) {
+                    KuboClient.ParsedAddress parsed = KuboClient.parseAddress(resolvedIpfs);
                     String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
                     // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
                     String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
                     ChickPkgManifest manifest = fetchOrSynthesizeManifest(kubo, cid, pkgId, pkgId, cancel);
                     ChickPkgConfig.State.PackageRecord rec = state.packages.getOrDefault(pkgId, new ChickPkgConfig.State.PackageRecord());
+                    if (!state.packages.containsKey(pkgId) || rec.origin == null || rec.origin.isBlank()) {
+                        rec.origin = "ON_DEMAND";
+                    }
                     rec.id = pkgId;
                     rec.name = pkgId;
-                    rec.address = ipfsHint;
+                    rec.address = resolvedIpfs;
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
+                    final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
-                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding, cfg.includeBga, cancel, progress);
+                    WalUpdater.StagingVerifier verifier = hasAppend ? WalUpdater.StagingVerifier.NONE : payloadDir -> {
+                        Set<String> replaced = new HashSet<>();
+                        for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                        for (var a : plan.deletions()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                        List<Path> candidates = new ArrayList<>();
+                        collectChartsUnder(payloadDir, candidates);
+                        if (Files.isDirectory(targetBaseDir, LinkOption.NOFOLLOW_LINKS)) {
+                            List<Path> existingCharts = new ArrayList<>();
+                            collectChartsUnder(targetBaseDir, existingCharts);
+                            Path normBase = targetBaseDir.toAbsolutePath().normalize();
+                            for (Path ep : existingCharts) {
+                                String rel = normBase.relativize(ep.toAbsolutePath().normalize()).toString().replace('\\', '/');
+                                if (!replaced.contains(rel.toLowerCase(Locale.ROOT))) candidates.add(ep);
+                            }
+                        }
+                        for (Path p : candidates) {
+                            if (matchesChartHash(p, sha256, md5)) return;
+                        }
+                        throw new NotFoundException("Downloaded IPFS content did not contain requested chart hash");
+                    };
+                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
+                            cfg.includeBga, cancel, progress, verifier);
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }
 
-                if (appendIpfsHint != null && !appendIpfsHint.isBlank()) {
+                if (hasAppend) {
                     if (baseDir == null) {
-                        baseDir = findBaseFolderByParentMd5(state, ipfsRoot, parentMd5);
+                        baseDir = findBaseFolderByParentMd5(state, ipfsRoot, source.parentMd5());
                     }
                     if (baseDir == null) {
                         throw new PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
                     List<Path> diffCharts = stageAndCommitAppendIpfs(
-                            kubo, ipfsRoot, baseDir, appendIpfsHint, sha256, md5, cfg.preserveOrig, cancel, progress);
+                            kubo, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
+                    indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
                     allCharts.addAll(diffCharts);
                 }
 
@@ -619,6 +971,36 @@ public final class PackageService {
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
         }
+    }
+
+    private void indexAppendedCharts(ChickPkgConfig.State state, Path ipfsRoot, Path baseDir, List<Path> diffCharts)
+            throws IOException {
+        if (diffCharts == null || diffCharts.isEmpty()) return;
+        Path normBase = baseDir.toAbsolutePath().normalize();
+        ChickPkgConfig.State.PackageRecord owner = null;
+        Path ownerDir = null;
+        for (var rec : state.packages.values()) {
+            if (rec.name == null || rec.name.isBlank()) continue;
+            try {
+                Path candidate = PathSafety.validateContainedChildDir(ipfsRoot, rec.name).toAbsolutePath().normalize();
+                if (normBase.equals(candidate) || normBase.startsWith(candidate)) {
+                    owner = rec;
+                    ownerDir = candidate;
+                    break;
+                }
+            } catch (IOException ignored) {}
+        }
+        if (owner == null || ownerDir == null) return;
+        boolean updated = false;
+        for (Path chart : diffCharts) {
+            Path normChart = chart.toAbsolutePath().normalize();
+            if (!normChart.startsWith(ownerDir) || !Files.isRegularFile(normChart, LinkOption.NOFOLLOW_LINKS)) continue;
+            String rel = ownerDir.relativize(normChart).toString().replace('\\', '/');
+            owner.chartHashIndex.put("sha256:" + ThreeWayDiff.sha256OfFile(normChart), rel);
+            owner.chartHashIndex.put("md5:" + md5OfFile(normChart), rel);
+            updated = true;
+        }
+        if (updated) state.save(dataDir);
     }
 
     /**
@@ -684,8 +1066,10 @@ public final class PackageService {
                 }
             }
             if (!hasMatch) {
+                DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=fail cleaned=true");
                 throw new NotFoundException("appendIpfs payload did not contain requested chart hash");
             }
+            DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
             return commitAppend(baseDir, stagedRelToFile, preserveOrig);
         } finally {
