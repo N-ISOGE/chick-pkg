@@ -2,14 +2,49 @@
 
 Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https://github.com/exch-bms2/beatoraja) 0.9.0+.
 
-- **Pure Java 17** with zero external runtime Maven dependencies and zero host Java class contracts.
-- Implements beatoraja External Song Downloader Protocol v1 (`song.download`, `library.notify`) via `--stdio` NDJSON.
-- Launches a standalone JavaFX 17 settings & publishing window via standard `tool.json` `"gui"` (`chickpkg.Main --gui`) — works out of the box on stock beatoraja 0.9.0 with zero host modifications.
-- Supports per-Kubo-PeerID state tracking (`state.json` v2), seeding-scoped MFS ownership with CID guards, 3-plane orthogonal reconciliation, Ed25519 offline signing, and 4-stage atomic WAL updates.
+`chick-pkg` follows beatoraja's process-isolated external tool architecture — **pure Java 17**, **zero external runtime dependencies**, and **zero host Java class contracts** (`verifyJarExcludesHostApi`). It runs out of the box on stock beatoraja 0.9.0 with no host modifications.
+
+## Highlights
+
+| Area | Design |
+| --- | --- |
+| **Host Integration** | Standard `tool.json` `"rpc"` (`--stdio` NDJSON v1) + `"gui"` (`--gui` standalone JavaFX 17 window) |
+| **Sync & Safety** | 3-way OSTree diff, 4-stage atomic WAL (`tx.journal` v3), pre-commit zero-trace hash verification, NTFS backoff |
+| **Kubo & Seeding** | Per-PeerID `state.json` v2, `OwnerKey` pin/MFS isolation, batched `pin/ls`, CID-guarded `/chick-pkg/{sub,pub,ondemand}/<id>` MFS |
+| **Publishing** | Offline Ed25519 signing, single-stream 256 KiB multipart upload with live progress & cancel, CID preservation + `Retry IPNS only` |
+| **Portability & Ops** | Portable `tools/chick-pkg/data/` storage, auto-save settings, opt-in redacted `debug.log` (zero I/O when off) |
+
+## Quick Start
+
+1. **Install:** Extract `chick-pkg-0.1.0.zip` into your beatoraja root directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present.
+2. **Start Kubo:** Run IPFS Desktop or Kubo v0.42+ / v0.43+ (local loopback RPC is auto-discovered via `$IPFS_PATH/api` → `~/.ipfs/api` → `http://127.0.0.1:5001`).
+3. **Connect in beatoraja:** Open **External Tools** → select `chick-pkg` as the **Song Downloader**, ensure `ipfs/` (or a parent directory covering it) is in your BMS roots, and click **Open settings** to launch the standalone `--gui` window.
+
+## Entrypoints
+
+- `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
+- `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`song.download`, `library.notify`).
+- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`).
+
+## Data Layout
+
+Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `tools/chick-pkg/data/` (portable bundle mode) → `~/.chick-pkg/` (CLI fallback).
+
+```text
+<beatoraja>/
+  ipfs/<package-name>/        # Installed BMS packages
+  tools/chick-pkg/
+    tool.json                 # "gui" + "rpc" declarations
+    lib/chick-pkg.jar         # Pure Java 17 + host JavaFX 17 (0 host classes)
+    docs/                     # Bundled documentation
+    data/                     # Portable config.toml, state.json, tx.journal, keys/, debug.log (opt-in)
+```
+
+> Back up `tools/chick-pkg/data/keys/` before deleting `tools/chick-pkg/`.
 
 ## Documentation
 
-All user and developer documentation lives under [`docs/`](docs/README.md):
+Full user and developer documentation lives under [`docs/`](docs/README.md):
 
 - [Overview & Setup (EN / JA / KO)](docs/README.md)
 - [Architecture & UML Reference](docs/architecture-uml.md)
@@ -18,13 +53,13 @@ All user and developer documentation lives under [`docs/`](docs/README.md):
 - [Publishing & Signing Guide](docs/publishing.md)
 - [Legacy Difficulty-Table IPFS Rules](docs/legacy-table-ipfs.md)
 
-## Build & Test (JDK 17 with JavaFX)
+## Build & Test
 
-Requires a JDK 17 distribution that bundles JavaFX 17 (such as Liberica JDK 17 Full `jdk+fx`):
+Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `jdk+fx`):
 
 ```bash
 ./gradlew --no-daemon check distZip
 ```
 
-- Runs all 24 test groups (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), and JAR packaging checks (`verifyJarExcludesHostApi`).
-- Produces the installable distribution archive at `build/distributions/chick-pkg-0.1.0.zip`.
+- Runs all **28 test groups** (`chickPkgTest`), bundle documentation checks (`verifyBundleDocs`), and host-API exclusion checks (`verifyJarExcludesHostApi`).
+- Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.
