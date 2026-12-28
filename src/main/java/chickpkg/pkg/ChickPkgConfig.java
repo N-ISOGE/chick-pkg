@@ -153,7 +153,7 @@ public final class ChickPkgConfig {
         cfg.authTokenEnv = field(k, "auth_token_env", "").trim();
         if (!cfg.authTokenEnv.isEmpty()) {
             if (!cfg.authTokenEnv.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")) {
-                throw new IOException("Invalid auth_token_env variable name: " + cfg.authTokenEnv);
+                throw new IOException("Invalid auth_token_env: expected an environment variable name ([A-Za-z_][A-Za-z0-9_]*), not a raw token value");
             }
             cfg.kuboBearerToken = nonNull(System.getenv(cfg.authTokenEnv));
         }
@@ -447,6 +447,7 @@ public final class ChickPkgConfig {
             public String id;
             public String origin = "SUBSCRIPTION";
             public String name;
+            public String installRoot = "";
             public String address;
             public String lastCid;
             public String trustedIpnsId = "";
@@ -472,6 +473,7 @@ public final class ChickPkgConfig {
                 m.put("id", id);
                 m.put("origin", origin);
                 m.put("name", name);
+                if (installRoot != null && !installRoot.isBlank()) m.put("installRoot", installRoot);
                 m.put("address", address == null ? "" : address);
                 m.put("lifecycle", lifecycle.name());
                 m.put("trustedIpnsId", trustedIpnsId);
@@ -496,6 +498,7 @@ public final class ChickPkgConfig {
                 r.id = nonBlank(MiniJson.asString(pm, "id"), key);
                 r.origin = nonBlank(MiniJson.asString(pm, "origin"), r.id.startsWith("cid-") ? "ON_DEMAND" : "SUBSCRIPTION");
                 r.name = nonBlank(MiniJson.asString(pm, "name"), r.id);
+                r.installRoot = nonNull(MiniJson.asString(pm, "installRoot"));
                 r.address = nonNull(MiniJson.asString(pm, "address"));
                 r.lastCid = nonNull(MiniJson.asString(pm, "lastCid"));
                 r.trustedIpnsId = nonNull(MiniJson.asString(pm, "trustedIpnsId"));
@@ -617,17 +620,20 @@ public final class ChickPkgConfig {
         public static final class PeerPinRecord {
             public String pinnedCid = "";
             public List<String> directPins = new ArrayList<>();
+            public Map<String, String> resolvedPins = new LinkedHashMap<>();
             public String mfsPath = "";
             public String mfsCid = "";
 
             public boolean isEmpty() {
-                return pinnedCid.isBlank() && directPins.isEmpty() && mfsPath.isBlank() && mfsCid.isBlank();
+                return pinnedCid.isBlank() && directPins.isEmpty() && resolvedPins.isEmpty()
+                        && mfsPath.isBlank() && mfsCid.isBlank();
             }
 
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("pinnedCid", pinnedCid);
                 m.put("directPins", List.copyOf(directPins));
+                if (!resolvedPins.isEmpty()) m.put("resolvedPins", new LinkedHashMap<>(resolvedPins));
                 m.put("mfsPath", mfsPath);
                 m.put("mfsCid", mfsCid);
                 return m;
@@ -637,6 +643,12 @@ public final class ChickPkgConfig {
                 var r = new PeerPinRecord();
                 r.pinnedCid = nonNull(MiniJson.asString(m, "pinnedCid"));
                 r.directPins = readPins(m);
+                Map<String, Object> rp = MiniJson.asObject(m, "resolvedPins");
+                if (rp != null) {
+                    for (var e : rp.entrySet()) {
+                        if (e.getValue() instanceof String s && !s.isBlank()) r.resolvedPins.put(e.getKey(), s);
+                    }
+                }
                 r.mfsPath = nonNull(MiniJson.asString(m, "mfsPath"));
                 r.mfsCid = nonNull(MiniJson.asString(m, "mfsCid"));
                 return r;
@@ -697,6 +709,7 @@ public final class ChickPkgConfig {
 
         public int loadedSchemaVersion = STATE_SCHEMA_VERSION;
         public String lastActivePeerId = "";
+        public String keyExportPendingPeerId = "";
         public long lastReconciledEpochMs = 0L;
         public final Map<String, PublishedRecord> published = new LinkedHashMap<>();
         public final Map<String, PeerKuboState> kuboPeers = new LinkedHashMap<>();
@@ -726,7 +739,8 @@ public final class ChickPkgConfig {
         public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
-            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid) || r.directPins.contains(cid));
+            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
+                    || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
         }
 
         public boolean isCidPinnedByAny(String peerId, String cid) {
@@ -760,11 +774,13 @@ public final class ChickPkgConfig {
             for (var peer : kuboPeers.values()) {
                 for (var e : peer.packages.entrySet()) {
                     if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
+                            || e.getValue().resolvedPins.containsValue(cid)) return true;
                 }
                 for (var e : peer.published.entrySet()) {
                     if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
+                            || e.getValue().resolvedPins.containsValue(cid)) return true;
                 }
             }
             return false;
@@ -790,7 +806,7 @@ public final class ChickPkgConfig {
                         }
                     }
                     String stageStr = MiniJson.asString(tx, "stage");
-                    if (stageStr == null || !Set.of("STAGING", "BACKUP_OLD", "MOVED_NEW", "COMMITTED").contains(stageStr)) {
+                    if (stageStr == null || !Set.of("STAGING", "BACKUP_OLD", "MOVED_NEW", "COMMITTED", "ROLLED_BACK").contains(stageStr)) {
                         throw new IOException("Corrupt tx.journal stage: " + stageStr);
                     }
                     String id = MiniJson.asString(tx, "packageId");
@@ -801,7 +817,7 @@ public final class ChickPkgConfig {
                             pending.name = MiniJson.asString(tx, "packageName");
                             return pending;
                         });
-                        rec.lifecycle = "COMMITTED".equals(stageStr)
+                        rec.lifecycle = ("COMMITTED".equals(stageStr) || "ROLLED_BACK".equals(stageStr))
                                 ? PackageLifecycle.CLEANUP_PENDING : PackageLifecycle.RECOVERY_PENDING;
                     }
                 } catch (NoSuchFileException ignored) {
@@ -845,13 +861,14 @@ public final class ChickPkgConfig {
             st.loadedSchemaVersion = parsedVersion;
             if (st.loadedSchemaVersion == 2) {
                 st.lastActivePeerId = nonNull(MiniJson.asString(root, "lastActivePeerId"));
+                st.keyExportPendingPeerId = nonNull(MiniJson.asString(root, "keyExportPendingPeerId"));
                 st.lastReconciledEpochMs = number(root, "lastReconciledEpochMs");
                 decode(root, "published", st.published, PublishedRecord::fromMap);
                 decodeKuboPeers(root, st.kuboPeers);
                 decode(root, "legacyUnattributed", st.legacyUnattributed, (key, m) -> LegacyPinRecord.fromMap(m));
             }
             for (var e : root.entrySet()) {
-                if (!Set.of("schemaVersion", "lastActivePeerId", "lastReconciledEpochMs",
+                if (!Set.of("schemaVersion", "lastActivePeerId", "keyExportPendingPeerId", "lastReconciledEpochMs",
                         "packages", "published", "kuboPeers", "legacyUnattributed").contains(e.getKey())) {
                     st.extraFields.put(e.getKey(), e.getValue());
                 }
@@ -904,6 +921,7 @@ public final class ChickPkgConfig {
             }
             root.put("schemaVersion", STATE_SCHEMA_VERSION);
             root.put("lastActivePeerId", lastActivePeerId);
+            if (!keyExportPendingPeerId.isBlank()) root.put("keyExportPendingPeerId", keyExportPendingPeerId);
             root.put("lastReconciledEpochMs", lastReconciledEpochMs);
             root.put("packages", encode(packages, PackageRecord::toMap));
             root.put("published", encode(published, PublishedRecord::toMap));

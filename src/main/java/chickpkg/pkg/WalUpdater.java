@@ -8,8 +8,8 @@ import chickpkg.util.DebugLog;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
-import java.util.stream.Stream;
 
 /**
  * 4-stage WAL updater (STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED) with:
@@ -21,7 +21,7 @@ import java.util.stream.Stream;
  * - Actual legacy SHA-256 & byte-size persistence and BGA exclusion tracking
  */
 public final class WalUpdater {
-    public enum Stage { STAGING, BACKUP_OLD, MOVED_NEW, COMMITTED }
+    public enum Stage { STAGING, BACKUP_OLD, MOVED_NEW, COMMITTED, ROLLED_BACK }
 
     @FunctionalInterface
     public interface FaultInjector {
@@ -124,8 +124,14 @@ public final class WalUpdater {
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=COMMITTED action=cleanup_completed");
             return true;
         }
+        if (stage == Stage.ROLLED_BACK) {
+            deleteTree(stagingDir);
+            ChickPkgConfig.deleteWithBackoff(jf);
+            DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=ROLLED_BACK action=rollback_cleanup_completed");
+            return true;
+        }
 
-        // Validate all rollback sources before removing any installed files.
+        // Validate ALL rollback sources and createdTargets BEFORE mutating any installed files.
         Map<Path, Path> restores = new LinkedHashMap<>();
         List<Object> backupRels = MiniJson.asList(j, "backups");
         if (backupRels != null) {
@@ -139,13 +145,16 @@ public final class WalUpdater {
                 restores.put(target, backup);
             }
         }
+        List<Path> createdTargets = new ArrayList<>();
         List<Object> createdRels = MiniJson.asList(j, "createdTargets");
         if (createdRels != null) {
             for (Object item : createdRels) {
                 if (!(item instanceof String rel)) throw new IOException("Invalid createdTargets entry in tx.journal");
-                Path target = PathSafety.resolveContained(packageDir, rel);
-                ChickPkgConfig.deleteWithBackoff(target);
+                createdTargets.add(PathSafety.resolveContained(packageDir, rel));
             }
+        }
+        for (Path target : createdTargets) {
+            ChickPkgConfig.deleteWithBackoff(target);
         }
         for (var restore : restores.entrySet()) {
             Path target = restore.getKey();
@@ -171,11 +180,14 @@ public final class WalUpdater {
             st.save(dataDir);
         }
 
+        // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
+        writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
+                Objects.toString(MiniJson.asString(j, "targetCid"), ""), List.of(), List.of(), null);
         deleteTree(stagingDir);
         ChickPkgConfig.deleteWithBackoff(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
                 + " backups=" + restores.size()
-                + " createdRemoved=" + (createdRels == null ? 0 : createdRels.size())
+                + " createdRemoved=" + createdTargets.size()
                 + " action=rolled_back");
         return true;
     }
@@ -293,8 +305,10 @@ public final class WalUpdater {
 
         Files.createDirectories(packageDir);
 
-        // Pre-compute plannedCreatedRels BEFORE any move
+        // Pre-compute plannedCreatedRels and reserve all planned download paths against .orig collisions
+        Set<String> reservedPaths = new HashSet<>();
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
+            reservedPaths.add(act.path().toLowerCase(Locale.ROOT));
             Path targetPath = PathSafety.resolveContained(packageDir, act.path());
             if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                 plannedCreatedRels.add(act.path());
@@ -327,7 +341,7 @@ public final class WalUpdater {
                     backupRels.add(act.path());
 
                     if (act.kind() == ThreeWayDiff.ActionKind.BACKUP_ORIG_AND_UPDATE) {
-                        Path orig = nextOrigPath(target);
+                        Path orig = nextOrigPath(packageDir, target, reservedPaths);
                         ChickPkgConfig.copyWithBackoff(target, orig);
                         origBackups++;
                     }
@@ -432,6 +446,7 @@ public final class WalUpdater {
         if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
             warnings.add("full_pack pins all content including excluded BGA.");
         reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
+        record.installRoot = ipfsRoot.toString();
         state.packages.put(record.id, record);
         state.save(dataDir);
 
@@ -488,10 +503,10 @@ public final class WalUpdater {
             return false;
         }
         try {
-            kubo.filesRm(mfsPath);
+            boolean removed = kubo.filesRmIfMatches(mfsPath, expectedCid);
             DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
-                    + " actualCid=" + actual + " outcome=removed");
-            return true;
+                    + " actualCid=" + actual + " outcome=" + (removed ? "removed" : "drift_blocked"));
+            return removed;
         } catch (IOException e) {
             DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
                     + " actualCid=" + actual + " outcome=err err="
@@ -526,6 +541,8 @@ public final class WalUpdater {
         String old = pins.pinnedCid;
         Set<String> obsolete = new LinkedHashSet<>(pins.directPins);
         if (!old.isBlank()) obsolete.add(old);
+        Map<String, String> prevResolved = new LinkedHashMap<>(pins.resolvedPins);
+        Map<String, String> nextResolved = new LinkedHashMap<>();
         boolean downgrade = !direct.isEmpty() && root.equals(old) && pins.directPins.isEmpty();
         boolean sharedRoot = !root.isBlank() && state.isCidPinnedByOther(peerId, owner, root);
         if (downgrade && !sharedRoot) {
@@ -534,16 +551,31 @@ public final class WalUpdater {
                 kubo.pinRemove(old, true);
             }
         }
-        if (!root.isBlank() && !rootAlreadyPinned) kubo.pinAdd(root, direct.isEmpty(), cancel);
+        if (!root.isBlank() && !rootAlreadyPinned) {
+            List<String> added = kubo.pinAddResolved(root, direct.isEmpty(), cancel);
+            if (!added.isEmpty()) nextResolved.put(root, added.get(0));
+            else if (KuboClient.isValidCid(root)) nextResolved.put(root, root);
+        } else if (!root.isBlank() && KuboClient.isValidCid(root)) {
+            nextResolved.put(root, root);
+        }
         for (String path : direct) {
             checkCancelled(cancel);
-            if (!path.equals(root)) kubo.pinAdd(path, true, cancel);
+            if (!path.equals(root)) {
+                List<String> added = kubo.pinAddResolved(path, true, cancel);
+                if (!added.isEmpty()) nextResolved.put(path, added.get(0));
+                else if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+            }
         }
+        Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());
         obsolete.remove(root);
         obsolete.removeAll(direct);
         for (String path : obsolete) {
             checkCancelled(cancel);
-            if (!state.isCidPinnedByOther(peerId, owner, path)) {
+            String resolved = prevResolved.get(path);
+            boolean protectedByNewOrOther = state.isCidPinnedByOther(peerId, owner, path)
+                    || (resolved != null && (activeResolvedCids.contains(resolved)
+                            || state.isCidPinnedByOther(peerId, owner, resolved)));
+            if (!protectedByNewOrOther) {
                 KuboClient.PinKind actual = kubo.pinType(path);
                 if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(path, true);
                 else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(path, false);
@@ -554,6 +586,7 @@ public final class WalUpdater {
         }
         pins.pinnedCid = root;
         pins.directPins = new ArrayList<>(direct);
+        pins.resolvedPins = nextResolved;
     }
 
     static boolean removeLink(KuboClient kubo, ChickPkgConfig.State state, String peerId,
@@ -629,24 +662,71 @@ public final class WalUpdater {
         if (cancel != null) cancel.throwIfCancelled();
     }
 
-    static Path nextOrigPath(Path target) throws IOException {
+    public static Path nextOrigPath(Path target) throws IOException {
+        return nextOrigPath(null, target, Set.of());
+    }
+
+    public static Path nextOrigPath(Path packageDir, Path target, Set<String> reservedRelLower) throws IOException {
+        Path normPkg = packageDir == null ? null : packageDir.toAbsolutePath().normalize();
         Path direct = target.resolveSibling(target.getFileName() + ".orig");
-        if (!Files.exists(direct, LinkOption.NOFOLLOW_LINKS)) return direct;
+        if (isFreeOrigSlot(normPkg, direct, reservedRelLower)) {
+            reserveSlot(normPkg, direct, reservedRelLower);
+            return direct;
+        }
         for (int i = 1; i <= 999; i++) {
             Path candidate = target.resolveSibling(target.getFileName() + ".orig." + i);
-            if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) return candidate;
+            if (isFreeOrigSlot(normPkg, candidate, reservedRelLower)) {
+                reserveSlot(normPkg, candidate, reservedRelLower);
+                return candidate;
+            }
         }
         throw new IOException("No available backup path for " + target);
     }
 
+    private static boolean isFreeOrigSlot(Path normPkg, Path candidate, Set<String> reservedRelLower) {
+        if (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (normPkg != null && reservedRelLower != null && !reservedRelLower.isEmpty()) {
+            Path normCand = candidate.toAbsolutePath().normalize();
+            if (normCand.startsWith(normPkg)) {
+                String rel = normPkg.relativize(normCand).toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+                if (reservedRelLower.contains(rel)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static void reserveSlot(Path normPkg, Path chosen, Set<String> reservedRelLower) {
+        if (normPkg == null || reservedRelLower == null) return;
+        Path normChosen = chosen.toAbsolutePath().normalize();
+        if (normChosen.startsWith(normPkg)) {
+            String rel = normPkg.relativize(normChosen).toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+            try { reservedRelLower.add(rel); } catch (UnsupportedOperationException ignored) {}
+        }
+    }
+
+    /** Recursively deletes a directory tree without following symlinks or nested Windows NTFS junctions. */
     public static void deleteTree(Path dir) throws IOException {
         if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
         PathSafety.rejectSymlinkOrReparsePoint(dir);
-        try (Stream<Path> walk = Files.walk(dir)) {
-            List<Path> paths = walk.sorted(Comparator.reverseOrder()).toList();
-            for (Path p : paths) {
-                ChickPkgConfig.deleteWithBackoff(p);
+        Files.walkFileTree(dir, EnumSet.noneOf(FileVisitOption.class), Integer.MAX_VALUE, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) throws IOException {
+                PathSafety.rejectSymlinkOrReparsePoint(d);
+                return FileVisitResult.CONTINUE;
             }
-        }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                ChickPkgConfig.deleteWithBackoff(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path d, IOException exc) throws IOException {
+                if (exc != null) throw exc;
+                ChickPkgConfig.deleteWithBackoff(d);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 }
