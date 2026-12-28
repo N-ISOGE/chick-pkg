@@ -9,22 +9,20 @@ import chickpkg.json.MiniJson;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
-import chickpkg.ipfs.PathSafety;
 import chickpkg.rpc.StdioDaemon;
+import chickpkg.util.DebugLog;
 
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
  * Entrypoint for chick-pkg:
  * - --stdio : protocol v1 persistent JSON-RPC 2.0 daemon
- * - --cli : one-shot commands
+ * - --gui   : standalone JavaFX 17 settings & publishing window
+ * - --cli   : one-shot JSON commands
  */
 public final class Main {
 
@@ -36,6 +34,7 @@ public final class Main {
         Path dataDir = ChickPkgConfig.defaultDataDir();
         Path gameBaseDir = inferGameBaseDir();
         boolean stdio = false;
+        boolean gui = false;
         String cliCommand = null;
         String targetId = null;
         Path scanDir = null;
@@ -45,8 +44,9 @@ public final class Main {
             String option = args[i];
             switch (option) {
                 case "--stdio" -> stdio = true;
+                case "--gui" -> gui = true;
                 case "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
-                case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime" -> {
+                case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(MiniJson.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
@@ -69,17 +69,29 @@ public final class Main {
         }
 
         try {
+            String runMode = stdio ? "stdio" : gui ? "gui" : "cli";
+            boolean debugEnabled = false;
+            try {
+                debugEnabled = ChickPkgConfig.load(dataDir).debugLog;
+            } catch (IOException ignored) {}
+            DebugLog.configure(dataDir, runMode, debugEnabled);
+            DebugLog.log("startup", "mode=" + runMode + " dataDir=" + dataDir + " gameRoot=" + gameBaseDir
+                    + " locale=" + Locale.getDefault() + (cliCommand == null ? "" : " cmd=" + cliCommand));
             if (stdio) {
                 new StdioDaemon(dataDir, gameBaseDir, System.in, rawOut, System.err).run();
+                return;
+            }
+            if (gui) {
+                chickpkg.ui.ChickPkgGui.launch(dataDir, gameBaseDir);
                 return;
             }
             if (cliCommand != null) {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --cli <version-check|status|sync|reconcile|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
-            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h]");
+            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.exit(2);
         } catch (Exception e) {
             Map<String, Object> err = new LinkedHashMap<>();
@@ -93,41 +105,12 @@ public final class Main {
 
     /** Reads chick-pkg.toml, or synthesizes defaults from the folder name when it is absent. */
     public static Map<String, Object> readMetadata(Path dir) throws IOException {
-        if (!Files.isDirectory(dir)) throw new IOException("Select an existing package folder");
-        Path file = PathSafety.resolveContained(dir, ChickPkgToml.FILE_NAME);
-        if (!Files.notExists(file)) {
-            var meta = ChickPkgToml.parse(Files.readString(file));
-            return Map.of("ok", true, "exists", true, "id", meta.id, "name", meta.name,
-                    "version", meta.version, "authors", meta.authors, "event", meta.event,
-                    "preserve_stagefile", meta.preserveStagefile);
-        }
-
-        String base = Objects.toString(dir.toAbsolutePath().normalize().getFileName(), "pack");
-        String slug = base.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-").replaceAll("^-|-$", "");
-        String id = slug.isEmpty() ? "pack-" + Integer.toHexString(base.hashCode())
-                : slug.substring(0, Math.min(64, slug.length())).replaceFirst("-$", "");
-        String name;
-        try {
-            name = PathSafety.validatePackageName(base);
-        } catch (IOException invalid) {
-            name = id;
-        }
-        return Map.of("ok", true, "exists", false, "id", id, "name", name,
-                "version", LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE) + "-r1",
-                "authors", List.of(), "event", "", "preserve_stagefile", true);
+        return PackagePublisher.readMetadata(dir);
     }
 
     /** Imports a keystore key into Kubo; returns true when Kubo already holds the same key. */
     public static boolean importKeyToKubo(PackageService svc, ChickPkgKeyStore.KeyRecord key) throws IOException {
-        try (var kubo = svc.openKubo()) {
-            String existing = kubo.keyList().get(key.name());
-            if (key.ipnsId().equals(existing)) return true;
-            if (existing != null)
-                throw new IOException("Kubo already has a different key named '" + key.name() + "'");
-            String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
-            if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
-            return false;
-        }
+        return svc.importKeyToKubo(key, null);
     }
 
     private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
@@ -158,7 +141,10 @@ public final class Main {
             }
             case "key-import-kubo" -> {
                 var key = ChickPkgKeyStore.loadKey(dataDir, options.get("--name"));
-                boolean alreadyPresent = importKeyToKubo(svc, key);
+                String confirmPeer = options.get("--confirm-peer");
+                PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
+                        ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
+                boolean alreadyPresent = svc.importKeyToKubo(key, approval);
                 resp.put("ok", true);
                 resp.put("already_present", alreadyPresent);
                 resp.putAll(key.toPublicMap());
@@ -186,9 +172,12 @@ public final class Main {
             case "publish" -> {
                 if (scanDir == null || options.getOrDefault("--key", "").isBlank())
                     throw new IOException("--dir and --key are required for publish");
+                String confirmPeer = options.get("--confirm-peer");
+                PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
+                        ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
                 var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir, options.get("--key"),
                         !options.containsKey("--no-mfs"), options.containsKey("--ipns"), options.get("--lifetime"),
-                        new KuboClient.CancellationToken(), System.err::println);
+                        approval, new KuboClient.CancellationToken(), System.err::println);
                 resp.put("ok", true);
                 resp.putAll(result.toMap());
             }
@@ -276,11 +265,25 @@ public final class Main {
                 resp.putAll(svc.reconcile(targetId, options.containsKey("--verify-hashes"),
                         new KuboClient.CancellationToken()).toMap());
             }
+            case "peer-ack" -> {
+                String acked = svc.acknowledgePeer(options.get("--confirm-peer"));
+                resp.put("ok", true);
+                resp.put("peerId", acked);
+            }
             case "unpin" -> {
                 if (targetId == null || targetId.isBlank()) {
                     throw new IOException("--id is required for unpin");
                 }
-                var result = svc.unpinSubscription(targetId);
+                String rawScope = options.get("--scope");
+                PackageService.UnpinScope scope = rawScope == null || rawScope.isBlank()
+                        ? PackageService.UnpinScope.BOTH
+                        : switch (rawScope.trim().toLowerCase(Locale.ROOT)) {
+                            case "both" -> PackageService.UnpinScope.BOTH;
+                            case "subscription_only", "subscription" -> PackageService.UnpinScope.SUBSCRIPTION_ONLY;
+                            case "published_only", "published" -> PackageService.UnpinScope.PUBLISHED_ONLY;
+                            default -> throw new IOException("Invalid --scope: " + rawScope);
+                        };
+                var result = svc.unpinTarget(targetId, scope);
                 resp.put("pinsRemoved", result.pinsRemoved());
                 resp.put("mfsRemoved", result.mfsRemoved());
                 resp.put("mfsDriftBlocked", result.mfsDriftBlocked());
@@ -301,9 +304,7 @@ public final class Main {
      */
     private static Path inferGameBaseDir() {
         Path cwd = Path.of("").toAbsolutePath().normalize();
-        if (cwd.getFileName() != null && "chick-pkg".equals(cwd.getFileName().toString())
-                && cwd.getParent() != null && "tools".equals(cwd.getParent().getFileName().toString())
-                && cwd.getParent().getParent() != null) {
+        if (ChickPkgConfig.isToolBundleDir(cwd)) {
             return cwd.getParent().getParent();
         }
         return cwd;

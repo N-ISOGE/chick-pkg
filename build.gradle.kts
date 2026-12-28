@@ -16,13 +16,7 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
-// Host launcher SPI: compiled against, never packaged (the host class loader supplies it).
-val hostApi = sourceSets.create("hostApi")
-
-dependencies {
-    compileOnly(hostApi.output)
-    testImplementation(hostApi.output)
-}
+// Standalone plugin: zero host class contracts and zero external runtime dependencies.
 
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
@@ -73,16 +67,16 @@ val chickPkgTest = tasks.register<JavaExec>("chickPkgTest") {
 
 val verifyJarExcludesHostApi = tasks.register("verifyJarExcludesHostApi") {
     group = "verification"
-    description = "Verify chick-pkg.jar ships the panel provider but no host SPI classes."
+    description = "Verify chick-pkg.jar ships the standalone GUI and no host beatoraja classes."
     val jarFile = tasks.named<Jar>("jar").flatMap { it.archiveFile }
     inputs.file(jarFile)
     doLast {
         val names = ZipFile(jarFile.get().asFile).use { zip ->
             zip.entries().asSequence().map { it.name }.toList()
         }
-        check("chickpkg/ui/ChickPkgPanelProvider.class" in names) { "chick-pkg.jar lacks the panel provider" }
+        check("chickpkg/ui/ChickPkgGui.class" in names) { "chick-pkg.jar lacks ChickPkgGui" }
         val leaked = names.filter { it.startsWith("bms/player/beatoraja/") }
-        check(leaked.isEmpty()) { "chick-pkg.jar must not contain host SPI classes: $leaked" }
+        check(leaked.isEmpty()) { "chick-pkg.jar must not contain host classes: $leaked" }
     }
 }
 

@@ -1,8 +1,5 @@
 package chickpkg.ui;
 
-import bms.player.beatoraja.tool.ToolPanelContext;
-import bms.player.beatoraja.tool.ToolPanelProvider;
-import chickpkg.Main;
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
@@ -12,17 +9,21 @@ import chickpkg.pkg.ChickPkgConfig.Seeding;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
+import chickpkg.util.DebugLog;
 import javafx.application.Platform;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
+import javafx.scene.Parent;
+import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.*;
 import javafx.stage.DirectoryChooser;
+import javafx.stage.Stage;
 import javafx.stage.Window;
 import javafx.util.StringConverter;
 
@@ -39,13 +40,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
- * Embedded launcher panel. Opening it reads only local config, state and keystore files;
- * Kubo is contacted only from explicit actions, on one serialized background worker.
+ * Standalone JavaFX 17 settings and publishing window launched via {@code --gui}.
+ * Opening the window reads only local config, state and keystore files;
+ * Kubo is contacted only from explicit user actions on one serialized background worker.
  */
-public final class ChickPkgPanelProvider implements ToolPanelProvider {
+public final class ChickPkgGui {
     private static final double LABEL_WIDTH = 102;
 
-    private ToolPanelContext context;
     private Locale locale = Locale.ENGLISH;
     private Path dataDir;
     private Path gameRoot;
@@ -55,7 +56,8 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
     private boolean styleFallback;
     private boolean populating;
     private boolean initialLoaded;
-    private boolean dirty;
+    private boolean connectionDirty;
+    private String lastSubmittedSaveFolder;
     private long editGeneration;
     private long checkGeneration;
     private boolean peerChangedUnconfirmed;
@@ -63,20 +65,28 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
     private Button syncBtn, unpinBtn, removeBtn;
+    private Label statusLabel;
 
     private Local local;
     private PackageService.ReconcileReport report;
     private PackagePublisher.PublishResult lastPublish;
+    private PackagePublisher.PublishResult pendingIpnsPublish;
+    private PublishRequest lastPublishReq;
     private final Set<String> expanded = new HashSet<>();
 
     private VBox root;
     private Label badge;
     private TextField rpcField, tokenField, saveField;
     private Label summaryLabel, legacyHint, policyHint;
+    private VBox publishBanner;
+    private Label publishBannerLabel;
+    private ProgressBar publishProgress;
+    private HBox publishActionsRow;
+    private Button publishCancelBtn, publishRetryIpnsBtn, publishCopyCidBtn, publishAddSubBtn, publishRetryBtn, publishDismissBtn;
     private TreeView<PackageTreeRow> tree;
     private TextField addName, addSource;
     private ComboBox<Seeding> seedingBox;
-    private CheckBox bgaBox, preserveBox, gatewayBox;
+    private CheckBox bgaBox, preserveBox, debugBox;
     private TextField folderField, idField, nameField, versionField, authorsField, eventField, cidField;
     private CheckBox stagefileBox, keepBox, ipnsBox;
     private ComboBox<String> keyBox;
@@ -85,51 +95,117 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
     private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
             Path ipfsRoot, Set<String> installedDirs) {}
 
+    private record PublishRequest(String folder, String keyName, boolean keep, boolean ipns) {}
+
+    private record PublishOutcome(PackagePublisher.PublishResult result, Local local, Throwable ipnsError) {}
+
     private interface Job<T> { T run(KuboClient.CancellationToken token) throws Exception; }
 
-    public ChickPkgPanelProvider() {}
+    public ChickPkgGui() {}
 
-    @Override
-    public Node createPanel(ToolPanelContext ctx) {
-        context = ctx;
-        locale = ctx.locale() == null ? Locale.ENGLISH : ctx.locale();
-        // Same data directory as the stdio daemon, so the panel and the RPC process share one state.
-        dataDir = ChickPkgConfig.defaultDataDir();
-        gameRoot = ctx.gameRoot() == null ? Path.of("").toAbsolutePath() : ctx.gameRoot().toAbsolutePath().normalize();
+    /** Starts the JavaFX runtime and shows the standalone settings window. */
+    public static void launch(Path dataDir, Path gameRoot) {
+        Locale loc = Locale.getDefault() == null ? Locale.ENGLISH : Locale.getDefault();
+        Path resolvedData = dataDir == null ? ChickPkgConfig.defaultDataDir() : dataDir.toAbsolutePath().normalize();
+        Path resolvedGame = gameRoot == null ? Path.of("").toAbsolutePath().normalize()
+                : gameRoot.toAbsolutePath().normalize();
+        Platform.startup(() -> {
+            Platform.setImplicitExit(true);
+            ChickPkgGui gui = new ChickPkgGui();
+            Parent view = gui.createWindowRoot(resolvedData, resolvedGame, loc);
+            Stage stage = new Stage();
+            stage.setTitle(PanelText.t(loc, "win.title"));
+            stage.setMinWidth(660);
+            stage.setMinHeight(520);
+            stage.setScene(new Scene(view, 780, 720));
+            stage.setOnCloseRequest(event -> {
+                if (!gui.confirmClose(stage)) {
+                    event.consume();
+                }
+            });
+            stage.setOnHidden(event -> gui.dispose());
+            stage.show();
+        });
+    }
+
+    /** Builds the 4-card scrollable pane plus bottom status/Save/Close bar. */
+    public Parent createWindowRoot(Path dataDir, Path gameRoot, Locale locale) {
+        this.locale = locale == null ? Locale.ENGLISH : locale;
+        this.dataDir = dataDir == null ? ChickPkgConfig.defaultDataDir() : dataDir.toAbsolutePath().normalize();
+        this.gameRoot = gameRoot == null ? Path.of("").toAbsolutePath().normalize()
+                : gameRoot.toAbsolutePath().normalize();
         worker = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "chick-pkg-panel");
+            Thread t = new Thread(r, "chick-pkg-gui");
             t.setDaemon(true);
             return t;
         });
         root = new VBox(12);
-        root.setPadding(new Insets(6));
+        root.setPadding(new Insets(10));
+        root.getChildren().addAll(connectionCard(), subscriptionsCard(), policyCard(), publishCard());
+        VBox.setVgrow(root.getChildren().get(1), Priority.ALWAYS);
+
+        ScrollPane scroll = new ScrollPane(root);
+        scroll.setFitToWidth(true);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        scroll.setStyle("-fx-background-color: transparent; -fx-border-color: transparent;");
+
+        debugBox = new CheckBox(t("chk.debug"));
+        debugBox.setTooltip(new Tooltip(t("tip.debug", this.dataDir.resolve("debug.log"))));
+        debugBox.selectedProperty().addListener((o, a, b) -> autoSaveDebugLog());
+        configInputs.add(debugBox);
+        statusLabel = new Label();
+        style(statusLabel, "cp-hint");
+        Button closeBtn = new Button(t("btn.close"));
+        closeBtn.setOnAction(e -> {
+            Window w = window();
+            if (w instanceof Stage s && confirmClose(s)) {
+                s.close();
+            }
+        });
+        HBox footer = new HBox(10, debugBox, statusLabel, spacer(), closeBtn);
+        footer.setAlignment(Pos.CENTER_LEFT);
+        footer.setPadding(new Insets(8, 12, 10, 12));
+        VBox bottom = new VBox(new Separator(), footer);
+
+        BorderPane frame = new BorderPane(scroll);
+        frame.setBottom(bottom);
         try {
-            root.getStylesheets().add(PanelText.stylesheetDataUrl());
+            frame.getStylesheets().add(PanelText.stylesheetDataUrl());
         } catch (RuntimeException e) {
             styleFallback = true;
         }
-        root.getChildren().addAll(connectionCard(), subscriptionsCard(), policyCard(), publishCard());
-        VBox.setVgrow(root.getChildren().get(1), Priority.ALWAYS);
+
         configInputs.forEach(c -> c.setDisable(true));
         updateSelectionButtons();
         reloadLocal(true);
-        return root;
+        return frame;
     }
 
-    @Override
-    public void commit() {
-        if (disposed || root == null || !initialLoaded || !dirty) return;
+    private boolean confirmClose(Window owner) {
+        if (!connectionDirty || !initialLoaded) return true;
+        ButtonType close = new ButtonType(t("btn.close"), ButtonBar.ButtonData.YES);
+        ButtonType cancel = ButtonType.CANCEL;
+        var alert = new Alert(Alert.AlertType.CONFIRMATION, t("dlg.unsavedConn"), close, cancel);
+        alert.initOwner(owner);
+        alert.setHeaderText(null);
+        return alert.showAndWait().orElse(cancel) == close;
+    }
+
+    public boolean commit() {
+        if (disposed || root == null || !initialLoaded) return true;
         try {
             ChickPkgConfig.update(dataDir, fieldEdit());
-            dirty = false;
+            connectionDirty = false;
             status(t("st.saved"));
+            return true;
         } catch (IOException | RuntimeException e) {
             status(t("st.error", PanelText.message(e)));
+            return false;
         }
     }
 
-    @Override
     public void dispose() {
+        DebugLog.log("gui.dispose", "connectionDirty=" + connectionDirty);
         disposed = true;
         var token = running;
         if (token != null) token.cancel();
@@ -152,11 +228,18 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         rpcField = new TextField();
         tokenField = new TextField();
         saveField = new TextField();
-        rpcField.textProperty().addListener((o, a, b) -> edited(true));
-        tokenField.textProperty().addListener((o, a, b) -> edited(false));
-        saveField.textProperty().addListener((o, a, b) -> edited(false));
+        rpcField.textProperty().addListener((o, a, b) -> connectionEdited());
+        tokenField.textProperty().addListener((o, a, b) -> connectionEdited());
+        saveField.setOnAction(e -> autoSaveSaveFolder());
+        saveField.focusedProperty().addListener((o, was, isNow) -> {
+            if (was && !isNow) autoSaveSaveFolder();
+        });
         Button browse = new Button(t("btn.browse"));
-        browse.setOnAction(e -> chooseDirectory(saveField, local == null ? gameRoot : local.ipfsRoot()));
+        browse.setOnAction(e -> {
+            String before = saveField.getText();
+            chooseDirectory(saveField, local == null ? gameRoot : local.ipfsRoot());
+            if (!Objects.equals(before, saveField.getText())) autoSaveSaveFolder();
+        });
         configInputs.addAll(List.of(rpcField, tokenField, saveField, browse));
         HBox saveRow = new HBox(6, saveField, browse);
         HBox.setHgrow(saveField, Priority.ALWAYS);
@@ -174,7 +257,9 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         style(summaryLabel, "cp-hint");
         syncBtn = action(t("btn.sync"), this::syncNow);
         unpinBtn = action(t("btn.unpin"), this::unpinSelected);
+        unpinBtn.setTooltip(new Tooltip(t("tip.unpin")));
         removeBtn = action(t("btn.remove"), this::removeSelected);
+        removeBtn.setTooltip(new Tooltip(t("tip.remove")));
         HBox toolbar = new HBox(6, syncBtn, unpinBtn, new Separator(Orientation.VERTICAL), removeBtn);
         toolbar.setAlignment(Pos.CENTER_LEFT);
 
@@ -183,6 +268,29 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         style(legacyHint, "cp-hint");
         legacyHint.setVisible(false);
         legacyHint.setManaged(false);
+
+        publishBannerLabel = new Label();
+        publishBannerLabel.setWrapText(true);
+        publishProgress = new ProgressBar(0);
+        publishProgress.setMaxWidth(Double.MAX_VALUE);
+        publishCancelBtn = new Button(t("btn.cancel"));
+        publishCancelBtn.setOnAction(e -> cancelRunningPublish());
+        publishRetryIpnsBtn = action(t("btn.retryIpns"), this::retryIpnsOnly);
+        publishCopyCidBtn = new Button(t("btn.copy"));
+        publishCopyCidBtn.setOnAction(e -> copyCidToClipboard(cidField == null ? "" : cidField.getText()));
+        publishAddSubBtn = action(t("btn.addSub"), this::addPublishedSubscription);
+        publishRetryBtn = action(t("btn.retry"), this::retryLastPublish);
+        publishDismissBtn = new Button(t("btn.dismiss"));
+        publishDismissBtn.setOnAction(e -> hidePublishBanner());
+        publishActionsRow = new HBox(6);
+        publishActionsRow.setAlignment(Pos.CENTER_LEFT);
+        HBox bannerTop = new HBox(8, publishBannerLabel, spacer(), publishCancelBtn);
+        bannerTop.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(publishBannerLabel, Priority.ALWAYS);
+        publishBanner = new VBox(6, bannerTop, publishProgress, publishActionsRow);
+        publishBanner.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 8;");
+        publishBanner.setVisible(false);
+        publishBanner.setManaged(false);
 
         tree = new TreeView<>();
         tree.setShowRoot(false);
@@ -200,7 +308,7 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         HBox addBar = new HBox(6, addName, addSource, add);
         addBar.setAlignment(Pos.CENTER_LEFT);
 
-        VBox card = card(header(t("title.subs"), summaryLabel), toolbar, legacyHint, tree, addBar);
+        VBox card = card(header(t("title.subs"), summaryLabel), toolbar, legacyHint, publishBanner, tree, addBar);
         return card;
     }
 
@@ -216,18 +324,16 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
             @Override public String toString(Seeding s) { return s == null ? "" : PanelText.seedingLabel(locale, s); }
             @Override public Seeding fromString(String s) { return null; }
         });
-        seedingBox.valueProperty().addListener((o, a, b) -> edited(true));
+        seedingBox.valueProperty().addListener((o, oldVal, newVal) -> autoSavePolicy(oldVal, newVal, true));
         bgaBox = new CheckBox(t("chk.bga"));
         preserveBox = new CheckBox(t("chk.preserve"));
-        gatewayBox = new CheckBox(t("chk.gateway"));
-        bgaBox.selectedProperty().addListener((o, a, b) -> edited(true));
-        preserveBox.selectedProperty().addListener((o, a, b) -> edited(false));
-        gatewayBox.selectedProperty().addListener((o, a, b) -> edited(false));
-        configInputs.addAll(List.of(seedingBox, bgaBox, preserveBox, gatewayBox));
+        bgaBox.selectedProperty().addListener((o, a, b) -> autoSavePolicy(null, null, true));
+        preserveBox.selectedProperty().addListener((o, a, b) -> autoSavePolicy(null, null, false));
+        configInputs.addAll(List.of(seedingBox, bgaBox, preserveBox));
         updatePolicyHint();
         GridPane grid = grid();
         addRow(grid, 0, t("lbl.seeding"), seedingBox);
-        HBox checks = new HBox(16, bgaBox, preserveBox, gatewayBox);
+        HBox checks = new HBox(16, bgaBox, preserveBox);
         checks.setAlignment(Pos.CENTER_LEFT);
         grid.add(checks, 1, 1);
         return card(header(t("title.policy"), policyHint), grid);
@@ -250,8 +356,8 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         idField = new TextField();
         nameField = new TextField();
         versionField = new TextField();
-        versionField.setPrefWidth(130);
-        versionField.setMaxWidth(130);
+        versionField.setPrefWidth(155);
+        versionField.setMaxWidth(155);
         authorsField = new TextField();
         eventField = new TextField();
         stagefileBox = new CheckBox(t("chk.stagefile"));
@@ -280,18 +386,18 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         Button publish = action(t("btn.publish"), this::publish);
         HBox publishRow = new HBox(12, keepBox, ipnsBox, spacer(), publish);
         publishRow.setAlignment(Pos.CENTER_LEFT);
+        Label keyBackupHint = new Label(t("hint.keyBackup", dataDir.resolve("keys")));
+        style(keyBackupHint, "cp-hint");
+        keyBackupHint.setWrapText(true);
         GridPane step2 = grid();
         addRow(step2, 0, t("lbl.key"), keyRow);
-        step2.add(publishRow, 1, 1);
+        step2.add(keyBackupHint, 1, 1);
+        step2.add(publishRow, 1, 2);
 
         cidField = new TextField();
         cidField.setEditable(false);
         Button copy = new Button(t("btn.copy"));
-        copy.setOnAction(e -> {
-            var content = new ClipboardContent();
-            content.putString(cidField.getText());
-            Clipboard.getSystemClipboard().setContent(content);
-        });
+        copy.setOnAction(e -> copyCidToClipboard(cidField.getText()));
         Button addSub = action(t("btn.addSub"), this::addPublishedSubscription);
         HBox cidRow = new HBox(6, cidField, copy, addSub);
         HBox.setHgrow(cidField, Priority.ALWAYS);
@@ -336,7 +442,7 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
 
     private void applyLocal(Local loaded, boolean fields) {
         local = loaded;
-        if (fields && (!initialLoaded || !dirty)) {
+        if (fields && (!initialLoaded || !connectionDirty)) {
             populating = true;
             try {
                 var cfg = loaded.cfg();
@@ -344,10 +450,12 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
                 rpcField.setPromptText(cfg.kuboEndpoint);
                 tokenField.setText(cfg.authTokenEnv);
                 saveField.setText(cfg.ipfsRoot);
+                lastSubmittedSaveFolder = cfg.ipfsRoot;
                 seedingBox.setValue(cfg.seeding);
                 bgaBox.setSelected(cfg.includeBga);
                 preserveBox.setSelected(cfg.preserveOrig);
-                gatewayBox.setSelected(cfg.gatewayFallback);
+                debugBox.setSelected(cfg.debugLog);
+                DebugLog.configure(dataDir, "gui", cfg.debugLog);
                 updatePolicyHint();
             } finally {
                 populating = false;
@@ -364,29 +472,99 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         rebuildTree();
     }
 
-    private void edited(boolean invalidatesCheck) {
+    private void connectionEdited() {
         if (populating || !initialLoaded) return;
-        dirty = true;
+        connectionDirty = true;
         editGeneration++;
+        checkGeneration++;
+        if (report != null) {
+            report = null;
+            rebuildTree();
+        }
+        updateBadge();
+    }
+
+    private void autoSaveDebugLog() {
+        if (populating || !initialLoaded) return;
+        boolean on = debugBox.isSelected();
+        Path logPath = dataDir.resolve("debug.log");
+        submit(null, token -> {
+            if (!on) DebugLog.log("gui.debug_toggle", "enabled=false");
+            DebugLog.configure(dataDir, "gui", on);
+            if (on) DebugLog.log("gui.debug_toggle", "enabled=true file=" + logPath);
+            ChickPkgConfig.update(dataDir, cfg -> cfg.debugLog = on);
+            return readLocal();
+        }, loaded -> {
+            local = loaded;
+            status(on ? t("st.debugOn", logPath) : t("st.debugOff"));
+        });
+    }
+
+    private void autoSavePolicy(Seeding previousSeeding, Seeding nextSeeding, boolean invalidatesCheck) {
+        if (populating || !initialLoaded) return;
         updatePolicyHint();
         if (invalidatesCheck) {
             checkGeneration++;
             if (report != null) {
                 report = null;
-                rebuildTree();
+                updateBadge();
             }
         }
-        updateBadge();
+        Seeding seeding = seedingBox.getValue() == null ? Seeding.none : seedingBox.getValue();
+        boolean bga = bgaBox.isSelected();
+        boolean preserve = preserveBox.isSelected();
+        boolean showSyncHint = nextSeeding != null && nextSeeding != Seeding.none && previousSeeding != nextSeeding;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(null, token -> {
+            ChickPkgConfig.update(dataDir, cfg -> {
+                cfg.seeding = seeding;
+                cfg.includeBga = bga;
+                cfg.preserveOrig = preserve;
+            });
+            DebugLog.logElapsed("gui.policy_saved", t0, "seeding=" + seeding + " bga=" + bga + " preserve=" + preserve);
+            return readLocal();
+        }, loaded -> {
+            local = loaded;
+            rebuildTree();
+            status(showSyncHint && !loaded.cfg().subscriptions.isEmpty() ? t("st.seedingSyncHint") : t("st.saved"));
+        });
+    }
+
+    private void autoSaveSaveFolder() {
+        if (populating || !initialLoaded) return;
+        String raw = saveField.getText().trim();
+        String target = raw.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : raw;
+        if (target.equals(lastSubmittedSaveFolder)) return;
+        lastSubmittedSaveFolder = target;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(null, token -> {
+            ChickPkgConfig.update(dataDir, cfg -> cfg.ipfsRoot = target);
+            DebugLog.logElapsed("gui.save_folder", t0, "ipfsRoot=" + target);
+            return readLocal();
+        }, loaded -> {
+            local = loaded;
+            rebuildTree();
+            status(t("st.saved"));
+        });
     }
 
     private record PendingSave(ChickPkgConfig.Edit edit, long generation) {}
+
+    private ChickPkgConfig.Edit connectionEdit() {
+        String rpc = rpcField.getText().trim();
+        String token = tokenField.getText().trim();
+        return cfg -> {
+            cfg.kuboEndpoint = rpc;
+            cfg.authTokenEnv = token;
+        };
+    }
 
     private ChickPkgConfig.Edit fieldEdit() {
         String rpc = rpcField.getText().trim();
         String token = tokenField.getText().trim();
         String save = saveField.getText().trim();
         Seeding seeding = seedingBox.getValue() == null ? Seeding.none : seedingBox.getValue();
-        boolean bga = bgaBox.isSelected(), preserve = preserveBox.isSelected(), gateway = gatewayBox.isSelected();
+        boolean bga = bgaBox.isSelected(), preserve = preserveBox.isSelected();
         return cfg -> {
             cfg.kuboEndpoint = rpc;
             cfg.authTokenEnv = token;
@@ -394,20 +572,19 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
             cfg.seeding = seeding;
             cfg.includeBga = bga;
             cfg.preserveOrig = preserve;
-            cfg.gatewayFallback = gateway;
         };
     }
 
-    /** Captures unsaved field edits without clearing dirty until persistence succeeds. */
+    /** Captures unsaved connection edits (Kubo RPC / Token env) without clearing connectionDirty until verified. */
     private PendingSave pendingEdit() {
-        return initialLoaded && dirty ? new PendingSave(fieldEdit(), editGeneration) : null;
+        return initialLoaded && connectionDirty ? new PendingSave(connectionEdit(), editGeneration) : null;
     }
 
     private void savePending(PendingSave save) throws IOException {
         if (save == null) return;
         ChickPkgConfig.update(dataDir, save.edit());
         fx(() -> {
-            if (editGeneration == save.generation()) dirty = false;
+            if (editGeneration == save.generation()) connectionDirty = false;
         });
     }
 
@@ -443,7 +620,7 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
             List<String> drifts = entry == null ? List.of() : entry.drifts().stream().map(Enum::name).toList();
             String lifecycle = ChickPkgConfig.lifecycleOf(sub, rec).name();
             var item = new TreeItem<>(new PackageTreeRow(PanelText.subscriptionSummary(locale, sub.name(), lifecycle,
-                    entry != null, drifts, cfg.seeding.name()), sub.id(), null));
+                    entry != null, drifts, PanelText.seedingLabel(locale, cfg.seeding)), sub.id(), null));
             Consumer<String> row = text -> item.getChildren().add(new TreeItem<>(new PackageTreeRow(text, sub.id(), null)));
             row.accept(t("row.source") + ": " + sub.source());
             row.accept(t("row.root") + ": " + orNone(rec == null ? "" : rec.lastCid));
@@ -553,24 +730,64 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         return new Checked(rep, readLocal());
     }
 
-    private void applyChecked(Checked result, long expectedCheckGen) {
+    private void applyChecked(Checked result, long expectedCheckGen, boolean trackPeerChange) {
         if (expectedCheckGen == checkGeneration) {
             report = result.report();
-            if (report != null && report.peerChanged()) peerChangedUnconfirmed = true;
+            if (trackPeerChange && report != null && report.peerChanged()) peerChangedUnconfirmed = true;
         }
         applyLocal(result.local(), false);
+    }
+
+    private void applyChecked(Checked result, long expectedCheckGen) {
+        applyChecked(result, expectedCheckGen, true);
     }
 
     private void checkKubo() {
         var edit = pendingEdit();
         long gen = checkGeneration;
+        boolean alreadyPeerChanged = (report != null && report.peerChanged());
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
-            savePending(edit);
-            var rep = new PackageService(dataDir, gameRoot).reconcile(null, false, token);
-            return new Checked(rep, readLocal());
-        }, result -> {
-            applyChecked(result, gen);
-            status(t("st.checked") + " · " + badge.getText());
+            ChickPkgConfig transientCfg = null;
+            if (edit != null) {
+                var copy = ChickPkgConfig.load(dataDir);
+                edit.edit().apply(copy);
+                transientCfg = ChickPkgConfig.fromMap(copy.toMap(null));
+            }
+            var svc = new PackageService(dataDir, gameRoot);
+            var rep = svc.reconcile(transientCfg, null, false, token);
+            boolean applied = false;
+            if (edit != null && rep.nodeState() != PackageService.NodeReconcileState.KUBO_OFFLINE) {
+                savePending(edit);
+                applied = true;
+                // Record the explicitly applied node as the active peer so subsequent checks do not stick on PEER_CHANGED,
+                // while keeping peerChangedUnconfirmed armed for private key export confirmation.
+                if (rep.peerChanged() && !rep.peerId().isBlank()) {
+                    svc.acknowledgePeer(rep.peerId());
+                }
+            } else if (edit == null && alreadyPeerChanged && rep.peerChanged()
+                    && rep.nodeState() != PackageService.NodeReconcileState.KUBO_OFFLINE
+                    && !rep.peerId().isBlank()) {
+                svc.acknowledgePeer(rep.peerId());
+                rep = svc.reconcile(null, false, token);
+            }
+            if (DebugLog.isEnabled()) {
+                var drifts = EnumSet.noneOf(PackageService.DriftKind.class);
+                drifts.addAll(rep.keyDrifts());
+                rep.packages().forEach(p -> drifts.addAll(p.drifts()));
+                rep.published().forEach(p -> drifts.addAll(p.drifts()));
+                String driftText = drifts.isEmpty() ? "none"
+                        : drifts.stream().map(Enum::name).collect(java.util.stream.Collectors.joining(","));
+                DebugLog.logElapsed("gui.check_kubo", t0, "endpoint=" + rep.endpoint()
+                        + " node=" + rep.nodeState() + " peerId=" + rep.peerId()
+                        + " previousPeerId=" + rep.previousPeerId() + " peerChanged=" + rep.peerChanged()
+                        + " applied=" + applied + " drifts=" + driftText);
+            }
+            return Map.entry(new Checked(rep, readLocal()), applied);
+        }, done -> {
+            boolean applied = done.getValue();
+            applyChecked(done.getKey(), gen, edit == null || applied);
+            status((applied ? t("st.connApplied") : t("st.checked")) + " · " + badge.getText());
         });
     }
 
@@ -578,33 +795,76 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         var row = selected();
         if (row != null && row.publishedId() != null && row.subscriptionId() == null) return;
         String target = row == null ? null : row.subscriptionId();
-        var edit = pendingEdit();
         long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        var lastUiMs = new java.util.concurrent.atomic.AtomicLong(0L);
+        var doneFiles = new java.util.concurrent.atomic.AtomicInteger(0);
+        var totalFiles = new java.util.concurrent.atomic.AtomicInteger(0);
+        KuboClient.ProgressCallback progress = new KuboClient.ProgressCallback() {
+            @Override
+            public void onBytes(long bytesWritten) {
+                long now = System.currentTimeMillis();
+                long prev = lastUiMs.get();
+                if (now - prev >= 180L && lastUiMs.compareAndSet(prev, now)) {
+                    int total = totalFiles.get();
+                    if (total > 0) status(t("st.syncingFiles", doneFiles.get(), total, formatBytes(bytesWritten)));
+                    else status(t("st.syncingBytes", formatBytes(bytesWritten)));
+                }
+            }
+
+            @Override
+            public void onFile(int completed, int total, long totalBytes) {
+                doneFiles.set(completed);
+                totalFiles.set(total);
+                long now = System.currentTimeMillis();
+                long prev = lastUiMs.get();
+                if (completed == total || (now - prev >= 180L && lastUiMs.compareAndSet(prev, now))) {
+                    lastUiMs.set(now);
+                    status(t("st.syncingFiles", completed, total, formatBytes(totalBytes)));
+                }
+            }
+        };
         submit(t("st.syncing"), token -> {
-            savePending(edit);
-            var results = new PackageService(dataDir, gameRoot).syncSubscriptions(target, token, null);
+            var results = new PackageService(dataDir, gameRoot).syncSubscriptions(target, token, progress);
+            DebugLog.logElapsed("gui.sync", t0, "target=" + Objects.toString(target, "*") + " count=" + results.size());
             for (var s : results) s.warnings().forEach(w -> status(s.name() + ": " + w));
             status(t("st.synced", results.size()));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
 
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
     private void unpinSelected() {
         var row = selected();
         if (row == null || (row.subscriptionId() == null && row.publishedId() == null)) return;
-        String id = row.subscriptionId() != null ? row.subscriptionId() : row.publishedId();
-        var scope = row.subscriptionId() != null
+        boolean isSub = row.subscriptionId() != null;
+        String id = isSub ? row.subscriptionId() : row.publishedId();
+        String name = isSub && local != null
+                ? local.cfg().subscriptions.stream().filter(s -> s.id().equals(id))
+                        .map(ChickPkgConfig.Subscription::name).findFirst().orElse(id)
+                : id;
+        if (!confirm(t(isSub ? "dlg.unpinSub" : "dlg.unpinPub", name))) return;
+        var scope = isSub
                 ? PackageService.UnpinScope.SUBSCRIPTION_ONLY
                 : PackageService.UnpinScope.PUBLISHED_ONLY;
-        var edit = pendingEdit();
         long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
-            savePending(edit);
             var result = new PackageService(dataDir, gameRoot).unpinTarget(id, scope);
+            DebugLog.logElapsed("gui.unpin", t0, "id=" + id + " scope=" + scope
+                    + " pinsRemoved=" + result.pinsRemoved() + " mfsRemoved=" + result.mfsRemoved()
+                    + " driftBlocked=" + result.mfsDriftBlocked());
             status(t("st.unpinned", id) + (result.warning().isBlank() ? "" : " · " + result.warning()));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
+
+    private record RemoveOutcome(PackageService.RemoveResult result, Local local) {}
 
     private void removeSelected() {
         var row = selected();
@@ -612,13 +872,43 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         String id = row.subscriptionId();
         String name = local.cfg().subscriptions.stream().filter(s -> s.id().equals(id))
                 .map(ChickPkgConfig.Subscription::name).findFirst().orElse(id);
-        if (!confirm(t("dlg.remove", name))) return;
-        submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> cfg.subscriptions.removeIf(s -> s.id().equals(id)));
-            return readLocal();
-        }, loaded -> {
-            applyLocal(loaded, false);
-            status(t("st.saved"));
+        var rec = local.state().packages.get(id);
+        boolean installed = rec != null && (!rec.lastCid.isBlank() || !rec.files.isEmpty());
+        String previewPath = t("none");
+        if (installed && rec.name != null && !rec.name.isBlank()) {
+            try {
+                previewPath = PathSafety.validateContainedChildDir(local.ipfsRoot(),
+                        PathSafety.validatePackageName(rec.name)).toString();
+            } catch (IOException | RuntimeException ignored) {
+                previewPath = t("none");
+            }
+        }
+        if (!confirm(t("dlg.remove", name, previewPath))) return;
+        runRemove(id, name, previewPath, false);
+    }
+
+    private void runRemove(String id, String name, String previewPath, boolean allowOffline) {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.checking"), token -> {
+            try {
+                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline);
+                DebugLog.logElapsed("gui.remove", t0, "id=" + id + " filesDeleted=" + res.filesDeleted()
+                        + " pinsRemoved=" + res.pinsRemoved() + " offlineSkipped=" + res.kuboOfflineSkipped());
+                return new RemoveOutcome(res, readLocal());
+            } catch (PackageService.KuboOfflineOnRemoveException offline) {
+                DebugLog.logElapsed("gui.remove.offline", t0, "id=" + id);
+                return new RemoveOutcome(null, readLocal());
+            }
+        }, done -> {
+            var res = done.result();
+            if (res == null) {
+                if (confirm(t("dlg.removeOffline", previewPath, name))) {
+                    runRemove(id, name, previewPath, true);
+                }
+                return;
+            }
+            applyLocal(done.local(), false);
+            status(t("st.removed", name) + (res.warning().isBlank() ? "" : " · " + res.warning()));
         });
     }
 
@@ -651,7 +941,7 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         if (folder.isEmpty()) return;
         submit(null, token -> {
             Path dir = Path.of(folder);
-            var meta = Main.readMetadata(dir);
+            var meta = PackagePublisher.readMetadata(dir);
             String files = "";
             if (Boolean.TRUE.equals(meta.get("exists"))) {
                 var scan = BgaClassifier.scanLocalPackage(dir);
@@ -704,8 +994,7 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         boolean needsConfirm() { return remote || peerChanged || peerUnknown; }
     }
 
-    private Probe probeForKeyExport(PendingSave edit, boolean unconfirmedPeerChange) throws IOException {
-        savePending(edit);
+    private Probe probeForKeyExport(boolean unconfirmedPeerChange) throws IOException {
         var svc = new PackageService(dataDir, gameRoot);
         String peer;
         try (var kubo = svc.openKubo()) {
@@ -729,30 +1018,16 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         return confirm(msg.toString());
     }
 
-    private void verifyProbedEndpoint(Probe probe) throws IOException {
-        var cfg = ChickPkgConfig.load(dataDir);
-        if (!Objects.equals(cfg.kuboEndpoint, probe.endpoint()))
-            throw new IOException(t("err.endpointChanged"));
-        if (!probe.peerId().isBlank()) {
-            try (var kubo = new PackageService(dataDir, gameRoot).openKubo()) {
-                String current = kubo.tryPeerId().orElse("");
-                if (!probe.peerId().equals(current))
-                    throw new IOException(t("err.endpointChanged"));
-            }
-        }
-    }
-
     private void importKey() {
         String keyName = keyBox.getValue();
         if (keyName == null) return;
-        var edit = pendingEdit();
         boolean unconfirmed = peerChangedUnconfirmed;
-        submit(t("st.checking"), token -> probeForKeyExport(edit, unconfirmed), probe -> {
+        submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
             submit(null, token -> {
-                verifyProbedEndpoint(probe);
                 var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
-                Main.importKeyToKubo(new PackageService(dataDir, gameRoot), key);
+                new PackageService(dataDir, gameRoot).importKeyToKubo(key, approval);
                 return key.ipnsId();
             }, ipnsId -> {
                 peerChangedUnconfirmed = false;
@@ -766,33 +1041,207 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
         String keyName = keyBox.getValue();
         boolean keep = keepBox.isSelected(), ipns = ipnsBox.isSelected();
         if (folder.isEmpty() || keyName == null) return;
-        var edit = pendingEdit();
         if (!ipns) {
-            runPublish(folder, keyName, keep, false, edit, null);
+            runPublish(folder, keyName, keep, false, null);
             return;
         }
         boolean unconfirmed = peerChangedUnconfirmed;
-        submit(t("st.checking"), token -> probeForKeyExport(edit, unconfirmed), probe -> {
+        submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
-            runPublish(folder, keyName, keep, true, null, probe);
+            runPublish(folder, keyName, keep, true, probe);
         });
     }
 
-    private void runPublish(String folder, String keyName, boolean keep, boolean ipns,
-            PendingSave edit, Probe verifiedProbe) {
+    private void runPublish(String folder, String keyName, boolean keep, boolean ipns, Probe verifiedProbe) {
+        lastPublishReq = new PublishRequest(folder, keyName, keep, ipns);
+        pendingIpnsPublish = null;
+        String displayName = !nameField.getText().isBlank() ? nameField.getText().trim()
+                : Objects.toString(Path.of(folder).getFileName(), folder);
+        showPublishProgress(t("pub.signing", displayName), -1.0);
+        var lastUiMs = new java.util.concurrent.atomic.AtomicLong(0L);
+        PackagePublisher.PublishProgress progress = (stage, done, total, bytes, totalBytes, detail) -> {
+            long now = System.currentTimeMillis();
+            boolean force = stage != PackagePublisher.PublishStage.UPLOADING || (total > 0 && done >= total);
+            long prev = lastUiMs.get();
+            if (!force && (now - prev < 180L || !lastUiMs.compareAndSet(prev, now))) return;
+            if (force) lastUiMs.set(now);
+            String label;
+            double pct;
+            switch (stage) {
+                case SIGNING -> { label = t("pub.signing", displayName); pct = -1.0; }
+                case UPLOADING -> {
+                    label = t("pub.uploading", displayName, done, total, formatBytes(bytes), formatBytes(totalBytes));
+                    double frac = totalBytes > 0 ? (double) bytes / totalBytes
+                            : (total > 0 ? (double) done / total : 0.0);
+                    pct = Math.max(0.05, Math.min(0.80, 0.05 + 0.75 * frac));
+                }
+                case MFS_LINKING -> { label = t("pub.mfs", displayName); pct = 0.85; }
+                case IPNS_PUBLISHING -> { label = t("pub.ipns", displayName); pct = -1.0; }
+                default -> { label = t("st.publishing"); pct = -1.0; }
+            }
+            fx(() -> showPublishProgress(label, pct));
+            status(label);
+        };
         submit(t("st.publishing"), token -> {
-            savePending(edit);
-            if (verifiedProbe != null) verifyProbedEndpoint(verifiedProbe);
-            var result = PackagePublisher.publish(dataDir, gameRoot, Path.of(folder), keyName, keep, ipns, null,
-                    token, this::status);
-            return Map.entry(result, readLocal());
+            long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+            PackageService.KeyExportApproval approval = verifiedProbe == null ? null
+                    : new PackageService.KeyExportApproval(
+                            verifiedProbe.endpoint(), verifiedProbe.peerId(), verifiedProbe.peerUnknown());
+            try {
+                var result = PackagePublisher.publish(dataDir, gameRoot, Path.of(folder), keyName, keep, ipns, null,
+                        approval, token, null, progress);
+                DebugLog.logElapsed("gui.publish", t0, "id=" + result.id() + " cid=" + result.cid()
+                        + " ipns=" + result.ipnsPublished() + " mfs=" + result.mfsPath()
+                        + " warnings=" + result.warnings().size());
+                return new PublishOutcome(result, readLocal(), null);
+            } catch (PackagePublisher.PartialPublishException partial) {
+                DebugLog.logElapsed("gui.publish.partial", t0, "id=" + partial.partialResult().id()
+                        + " cid=" + partial.partialResult().cid() + " err=" + PanelText.message(partial.getCause()));
+                return new PublishOutcome(partial.partialResult(), readLocal(),
+                        partial.getCause() == null ? partial : partial.getCause());
+            }
         }, done -> {
+            var res = done.result();
+            lastPublish = res;
+            cidField.setText(res.cid());
+            applyLocal(done.local(), false);
+            if (done.ipnsError() != null) {
+                pendingIpnsPublish = res;
+                String msg = t("pub.partialIpns", shortCid(res.cid()), PanelText.message(done.ipnsError()));
+                showPublishOutcome(msg, true, true, false);
+                status(msg);
+                return;
+            }
             if (ipns) peerChangedUnconfirmed = false;
-            lastPublish = done.getKey();
-            cidField.setText(lastPublish.cid());
-            applyLocal(done.getValue(), false);
-            status(t("st.published", lastPublish.cid()));
+            pendingIpnsPublish = null;
+            if (!res.warnings().isEmpty()) {
+                String msg = t("pub.warnMfs", res.name(), shortCid(res.cid()), String.join("; ", res.warnings()));
+                showPublishOutcome(msg, false, true, false);
+                status(msg);
+            } else {
+                String msg = res.ipnsPublished()
+                        ? t("pub.okIpns", res.name(), shortCid(res.cid()))
+                        : t("pub.ok", res.name(), shortCid(res.cid()));
+                showPublishOutcome(msg, false, true, false);
+                status(t("st.published", res.cid()));
+            }
+        }, err -> {
+            boolean cancelled = err instanceof KuboClient.CancelledException;
+            String msg = cancelled ? t("pub.cancelled") : t("pub.failed", PanelText.message(err));
+            showPublishOutcome(msg, false, false, true);
+            status(msg);
         });
+    }
+
+    private void retryIpnsOnly() {
+        var pub = pendingIpnsPublish != null ? pendingIpnsPublish : lastPublish;
+        if (pub == null || pub.cid().isBlank() || pub.keyName().isBlank()) return;
+        boolean unconfirmed = peerChangedUnconfirmed;
+        submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
+            if (!confirmKeyExport(probe)) return;
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
+            showPublishProgress(t("pub.ipns", pub.name()), -1.0);
+            submit(t("pub.ipns", pub.name()), token -> {
+                long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+                String ipnsId = PackagePublisher.publishIpnsOnly(dataDir, gameRoot, pub.id(), pub.cid(),
+                        pub.keyName(), null, approval, token, null);
+                DebugLog.logElapsed("gui.publish.ipns_retry", t0, "id=" + pub.id() + " cid=" + pub.cid() + " ipns=" + ipnsId);
+                return Map.entry(ipnsId, readLocal());
+            }, done -> {
+                peerChangedUnconfirmed = false;
+                String ipnsId = done.getKey();
+                lastPublish = new PackagePublisher.PublishResult(pub.id(), pub.name(), pub.version(), pub.cid(),
+                        ipnsId, true, pub.fileCount(), pub.totalBytes(), pub.keyName(), pub.mfsPath(), pub.warnings());
+                pendingIpnsPublish = null;
+                applyLocal(done.getValue(), false);
+                String msg = t("pub.ipnsRetried", ipnsId);
+                showPublishOutcome(msg, false, true, false);
+                status(msg);
+            }, err -> {
+                String msg = t("pub.partialIpns", shortCid(pub.cid()), PanelText.message(err));
+                showPublishOutcome(msg, true, true, false);
+                status(msg);
+            });
+        });
+    }
+
+    private void retryLastPublish() {
+        var req = lastPublishReq;
+        if (req == null) {
+            publish();
+            return;
+        }
+        if (!req.ipns()) {
+            runPublish(req.folder(), req.keyName(), req.keep(), false, null);
+            return;
+        }
+        boolean unconfirmed = peerChangedUnconfirmed;
+        submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
+            if (!confirmKeyExport(probe)) return;
+            runPublish(req.folder(), req.keyName(), req.keep(), true, probe);
+        });
+    }
+
+    private void cancelRunningPublish() {
+        var token = running;
+        if (token != null) {
+            token.cancel();
+            publishCancelBtn.setDisable(true);
+            publishBannerLabel.setText(t("pub.cancelling"));
+            status(t("pub.cancelling"));
+        }
+    }
+
+    private void showPublishProgress(String label, double progress) {
+        if (publishBanner == null) return;
+        publishBannerLabel.setText(label);
+        publishProgress.setProgress(progress);
+        publishProgress.setVisible(true);
+        publishProgress.setManaged(true);
+        publishCancelBtn.setVisible(true);
+        publishCancelBtn.setManaged(true);
+        publishCancelBtn.setDisable(false);
+        publishActionsRow.getChildren().clear();
+        publishActionsRow.setVisible(false);
+        publishActionsRow.setManaged(false);
+        publishBanner.setVisible(true);
+        publishBanner.setManaged(true);
+    }
+
+    private void showPublishOutcome(String label, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
+        if (publishBanner == null) return;
+        publishBannerLabel.setText(label);
+        publishProgress.setVisible(false);
+        publishProgress.setManaged(false);
+        publishCancelBtn.setVisible(false);
+        publishCancelBtn.setManaged(false);
+        publishActionsRow.getChildren().clear();
+        if (canRetryIpns) publishActionsRow.getChildren().add(publishRetryIpnsBtn);
+        if (hasCid) publishActionsRow.getChildren().addAll(publishCopyCidBtn, publishAddSubBtn);
+        if (canRetry) publishActionsRow.getChildren().add(publishRetryBtn);
+        publishActionsRow.getChildren().addAll(spacer(), publishDismissBtn);
+        publishActionsRow.setVisible(true);
+        publishActionsRow.setManaged(true);
+        publishBanner.setVisible(true);
+        publishBanner.setManaged(true);
+    }
+
+    private void hidePublishBanner() {
+        if (publishBanner == null) return;
+        publishBanner.setVisible(false);
+        publishBanner.setManaged(false);
+    }
+
+    private void copyCidToClipboard(String cid) {
+        if (cid == null || cid.isBlank()) return;
+        var content = new ClipboardContent();
+        content.putString(cid);
+        Clipboard.getSystemClipboard().setContent(content);
+    }
+
+    private static String shortCid(String cid) {
+        if (cid == null || cid.length() <= 18) return Objects.toString(cid, "");
+        return cid.substring(0, 10) + "…" + cid.substring(cid.length() - 6);
     }
 
     private void addPublishedSubscription() {
@@ -818,6 +1267,10 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
 
     /** Runs a job on the serialized worker. */
     private <T> void submit(String start, Job<T> job, Consumer<T> done) {
+        submit(start, job, done, null);
+    }
+
+    private <T> void submit(String start, Job<T> job, Consumer<T> done, Consumer<Throwable> onError) {
         if (disposed) return;
         if (start != null) status(start);
         setBusy(+1);
@@ -838,7 +1291,9 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
                     T result = job.run(token);
                     fx(() -> done.accept(result));
                 } catch (Throwable e) {
-                    status(t("st.error", PanelText.message(e)));
+                    DebugLog.logError("gui.job_error", e);
+                    if (onError != null) fx(() -> onError.accept(e));
+                    else status(t("st.error", PanelText.message(e)));
                 } finally {
                     running = null;
                     fx(() -> setBusy(-1));
@@ -850,23 +1305,23 @@ public final class ChickPkgPanelProvider implements ToolPanelProvider {
     }
 
     private void setBusy(int delta) {
-        boolean was = busy > 0;
         busy = Math.max(0, busy + delta);
         boolean now = busy > 0;
         actions.forEach(c -> c.setDisable(now));
         updateSelectionButtons();
-        if (was != now && !disposed) context.setBusy(now);
     }
 
     private void fx(Runnable r) {
         if (disposed) return;
-        Platform.runLater(() -> {
-            if (!disposed) r.run();
-        });
+        try {
+            Platform.runLater(() -> {
+                if (!disposed) r.run();
+            });
+        } catch (IllegalStateException ignored) {}
     }
 
     private void status(String message) {
-        if (!disposed && context != null) context.reportStatus(message);
+        if (!disposed && statusLabel != null) fx(() -> statusLabel.setText(message));
     }
 
     // ---- layout helpers ----

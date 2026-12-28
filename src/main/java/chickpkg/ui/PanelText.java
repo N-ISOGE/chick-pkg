@@ -10,7 +10,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** JavaFX-free labels and formatting for the embedded panel. */
+/** JavaFX-free labels and formatting for the standalone GUI. */
 public final class PanelText {
     private PanelText() {}
 
@@ -35,6 +35,20 @@ public final class PanelText {
     }
 
     static {
+        put("win.title", "chick-pkg Settings", "chick-pkg 設定", "chick-pkg 설정");
+        put("btn.save", "Save", "保存", "저장");
+        put("btn.close", "Close", "閉じる", "닫기");
+        put("btn.dontSave", "Don't Save", "保存しない", "저장 안 함");
+        put("dlg.unsaved", "Save changes before closing?", "閉じる前に変更を保存しますか?", "닫기 전에 변경 사항을 저장할까요?");
+        put("dlg.unsavedConn", "Kubo RPC / Token settings have not been verified & applied via 'Check Kubo'. Close without applying?",
+                "Kubo RPC・トークン設定はまだ「Kubo を確認」で検証・適用されていません。適用せずに閉じますか?",
+                "Kubo RPC / 토큰 설정이 아직 'Kubo 확인'으로 검증·적용되지 않았습니다. 적용하지 않고 닫을까요?");
+        put("tip.unpin", "Keep subscription and local song files; only stop seeding (unpin & remove MFS) on this node.",
+                "購読とローカル曲ファイルは残し、このノードのシード(ピン・MFS)のみ停止します。",
+                "구독과 로컬 곡 파일은 유지하고 이 노드의 시딩(핀·MFS)만 중지합니다.");
+        put("tip.remove", "Delete local package folder, release subscription pins/MFS on this node, and remove from subscriptions.",
+                "ローカルフォルダーを削除し、このノードの購読ピン・MFS を解除して購読一覧から削除します。",
+                "로컬 패키지 폴더를 삭제하고 이 노드의 구독 핀·MFS를 해제한 뒤 구독 목록에서 제거합니다.");
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
@@ -71,6 +85,12 @@ public final class PanelText {
         put("chk.bga", "Include BGA", "BGA を含める", "BGA 포함");
         put("chk.preserve", "Preserve user edits (.orig)", "ユーザー編集を保持 (.orig)", "사용자 수정 보존 (.orig)");
         put("chk.gateway", "Allow HTTP gateway fallback", "HTTP ゲートウェイへのフォールバックを許可", "HTTP 게이트웨이 대체 허용");
+        put("chk.debug", "Debug log", "デバッグログ", "디버그 로그");
+        put("tip.debug", "Write diagnostic events to %s (excludes private keys and tokens).",
+                "診断ログを %s に記録します(秘密鍵・トークンは除外)。",
+                "진단 로그를 %s에 기록합니다(개인 키·토큰 제외).");
+        put("st.debugOn", "Debug log enabled: %s", "デバッグログを有効化: %s", "디버그 로그 켜짐: %s");
+        put("st.debugOff", "Debug log disabled", "デバッグログを無効化しました", "디버그 로그 꺼짐");
         put("title.publish", "Publish package", "パッケージを公開", "패키지 게시");
         put("step.source", "1. Source & metadata", "1. ソースとメタデータ", "1. 원본 및 메타데이터");
         put("step.sign", "2. Signing & Kubo publish", "2. 署名と Kubo 公開", "2. 서명 및 Kubo 게시");
@@ -84,6 +104,9 @@ public final class PanelText {
         put("chk.stagefile", "Keep stagefile", "STAGEFILE を保持", "STAGEFILE 유지");
         put("btn.saveToml", "Save chick-pkg.toml", "chick-pkg.toml を保存", "chick-pkg.toml 저장");
         put("lbl.key", "Signing key", "署名鍵", "서명 키");
+        put("hint.keyBackup", "Keys are stored in %s; back them up before deleting tools/chick-pkg/.",
+                "鍵は %s に保存されます。tools/chick-pkg/ 削除前にバックアップしてください。",
+                "키는 %s에 저장됩니다. tools/chick-pkg/ 삭제 전에 백업하세요.");
         put("btn.newKey", "New key...", "新しい鍵...", "새 키...");
         put("btn.importKey", "Import to Kubo", "Kubo に取り込む", "Kubo로 가져오기");
         put("chk.keep", "Keep seeding / Expose in MFS", "シード継続 / MFS に公開", "시딩 유지 / MFS에 노출");
@@ -107,18 +130,54 @@ public final class PanelText {
         put("err.endpointChanged", "Kubo endpoint or PeerID changed before key export; retry to confirm.",
                 "鍵を送信する前に Kubo の接続先または PeerID が変わりました。再度確認してください。",
                 "키를 보내기 전에 Kubo 연결 대상 또는 PeerID가 바뀌었습니다. 다시 확인해 주세요.");
-        put("dlg.remove", "Remove subscription '%s'? Installed files and recorded pins are kept; use Unpin first to release pins.",
-                "購読 '%s' を削除しますか? インストール済みファイルとピン記録は残ります。ピンを外すには先にピン解除を使ってください。",
-                "구독 '%s'을(를) 제거할까요? 설치된 파일과 핀 기록은 남습니다. 핀을 풀려면 먼저 핀 해제를 사용하세요.");
+        put("dlg.unpinSub", "Stop seeding '%s' on this Kubo node (unpin & remove MFS)?\n\nLocal song files and the subscription will be kept.",
+                "この Kubo ノードで '%s' のシード(ピン・MFS)を停止しますか?\n\nローカルの曲ファイルと購読は維持されます。",
+                "이 Kubo 노드에서 '%s'의 시딩(핀·MFS)만 중지할까요?\n\n로컬 곡 파일과 구독은 그대로 유지됩니다.");
+        put("dlg.unpinPub", "Unpin & remove MFS for published copy '%s' on this Kubo node?\n\nThe source folder and any subscription will be kept.",
+                "この Kubo ノードで公開済み '%s' のピン・MFS を解除しますか?\n\n元フォルダーおよび購読は維持されます。",
+                "이 Kubo 노드에서 게시본 '%s'의 핀·MFS만 해제할까요?\n\n원본 폴더와 구독은 그대로 유지됩니다.");
+        put("dlg.remove", "Remove subscription '%s'?\n\nLocal folder to delete:\n%s\n\nThis will also release its subscription pin/MFS on this Kubo node (any published copy is preserved).",
+                "購読 '%s' を削除しますか?\n\n削除されるローカルフォルダー:\n%s\n\nこの Kubo ノードの購読ピン・MFS も解除されます(公開済みコピーは保護されます)。",
+                "구독 '%s'을(를) 제거할까요?\n\n삭제될 로컬 폴더:\n%s\n\n이 Kubo 노드의 구독 핀·MFS도 함께 해제됩니다(게시본은 보호됩니다).");
+        put("dlg.removeOffline", "Kubo is unreachable, so pins/MFS on the node could not be released.\n\nDelete local folder (%s) and remove subscription '%s' anyway?",
+                "Kubo に接続できないためノード上のピン・MFS を解除できませんでした。\n\nローカルフォルダー(%s)と購読 '%s' のみ削除を続行しますか?",
+                "Kubo에 연결할 수 없어 노드의 핀·MFS를 해제하지 못했습니다.\n\n로컬 폴더(%s)와 구독 '%s'만 제거를 계속할까요?");
         put("st.checking", "Checking Kubo...", "Kubo を確認中...", "Kubo 확인 중...");
         put("st.checked", "Kubo check complete", "Kubo の確認が完了しました", "Kubo 확인 완료");
+        put("st.connApplied", "Kubo verified & connection saved", "Kubo を確認し接続設定を保存しました", "Kubo 확인 및 연결 설정 저장됨");
         put("st.syncing", "Syncing...", "同期中...", "동기화 중...");
+        put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
+        put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
         put("st.synced", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
         put("st.unpinned", "Unpinned %s", "%s のピンを解除しました", "%s 핀 해제됨");
+        put("st.removed", "Removed %s", "%s を削除しました", "%s 제거됨");
         put("st.saved", "Saved", "保存しました", "저장됨");
+        put("st.seedingSyncHint", "Saved · Click 'Sync now' to apply pin/MFS changes to existing subscriptions",
+                "保存しました · 既存の購読にピン・MFS を適用するには「今すぐ同期」を押してください",
+                "저장됨 · 기존 구독에 핀·MFS를 적용하려면 '지금 동기화'를 누르세요");
         put("st.scanned", "Scanned %s", "%s をスキャンしました", "%s 스캔 완료");
         put("st.publishing", "Publishing...", "公開中...", "게시 중...");
         put("st.published", "Published %s", "%s を公開しました", "%s 게시됨");
+        put("btn.cancel", "Cancel", "キャンセル", "취소");
+        put("btn.retry", "Retry", "再試行", "재시도");
+        put("btn.retryIpns", "Retry IPNS only", "IPNS のみ再試行", "IPNS만 재시도");
+        put("btn.dismiss", "Dismiss", "閉じる", "닫기");
+        put("pub.signing", "Publishing %s · Signing...", "%s を公開中 · 署名中...", "%s 게시 중 · 서명 중...");
+        put("pub.uploading", "Publishing %s · Uploading %d/%d (%s / %s)", "%s を公開中 · アップロード中 %d/%d (%s / %s)",
+                "%s 게시 중 · 업로드 중 %d/%d (%s / %s)");
+        put("pub.mfs", "Publishing %s · Linking MFS...", "%s を公開中 · MFS リンク中...", "%s 게시 중 · MFS 연결 중...");
+        put("pub.ipns", "Publishing %s · Publishing IPNS...", "%s を公開中 · IPNS 公開中...", "%s 게시 중 · IPNS 발행 중...");
+        put("pub.cancelling", "Cancelling publish...", "公開をキャンセル中...", "게시 취소 중...");
+        put("pub.ok", "Published %s · CID %s", "%s の公開完了 · CID %s", "%s 게시 완료 · CID %s");
+        put("pub.okIpns", "Published %s · CID %s · IPNS active", "%s の公開完了 · CID %s · IPNS 公開済み",
+                "%s 게시 완료 · CID %s · IPNS 발행됨");
+        put("pub.warnMfs", "Published %s · CID %s (MFS note: %s)", "%s の公開完了 · CID %s (MFS 注意: %s)",
+                "%s 게시 완료 · CID %s (MFS 주의: %s)");
+        put("pub.partialIpns", "CID uploaded (%s), IPNS failed: %s", "CID アップロード完了 (%s)、IPNS 失敗: %s",
+                "CID 업로드 완료 (%s), IPNS 실패: %s");
+        put("pub.cancelled", "Publish cancelled", "公開がキャンセルされました", "게시 취소됨");
+        put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
+        put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 발행 완료: %s");
         put("st.keyImported", "Key imported to Kubo: %s", "Kubo に鍵を取り込みました: %s", "Kubo로 키를 가져왔습니다: %s");
         put("st.error", "Error: %s", "エラー: %s", "오류: %s");
         put("err.source", "Enter a DNSLink, IPNS name, or CID", "DNSLink・IPNS 名・CID を入力してください",
