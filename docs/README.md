@@ -2,104 +2,85 @@
 
 ## English
 
-Open **External Tools → chick-pkg → Publish** in the launcher to edit metadata and publish a package. Scripts can use `--cli meta-get`, `--cli meta-save` and `--cli publish`. See the [Publishing Guide](publishing.md).
+`chick-pkg` is a standalone external song-downloader and publisher plugin (`tools/chick-pkg/`) for beatoraja 0.9.0+. It follows beatoraja's process-isolated external tool model (zero host Java class contracts, zero host modifications): `--stdio` handles JSON-RPC downloads and `"gui"` launches the standalone JavaFX 17 settings and publishing window.
 
-`chick-pkg` is an external song downloader plugin (`tools/chick-pkg/`) for beatoraja that fetches, incrementally updates, and pins BMS song packages through a standard local IPFS Kubo HTTP RPC node (`/api/v0/*`).
+### Installation & Setup
 
-### Install & Setup
-1. Extract the release ZIP into your beatoraja directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist.
-2. Start a local IPFS node (IPFS Desktop or Kubo v0.42+ / v0.43+).
-3. Open the beatoraja launcher → **External Tools** → select `chick-pkg` as the Song Downloader and enable **Add `ipfs/` to BMS roots** under Other/Resources if needed.
-4. Configure the embedded chick-pkg section:
-   - **Kubo connection:** RPC URL and the *name* of an environment variable holding the RPC token (for example `CHICK_PKG_KUBO_TOKEN`). The token itself is never written to disk.
-     - Blank RPC URL = auto-detect the local loopback node (`$IPFS_PATH/api`, `~/.ipfs/api`, then `http://127.0.0.1:5001`).
-     - An explicit URL may point to a LAN or remote Kubo RPC node. If a token env is set for a non-loopback node, the URL must use `https`. URLs with embedded credentials (`user:pass@`) are rejected.
-     - Seeding stays `none` by default, so a remote node pins nothing unless you opt in.
-   - **Subscriptions / CIDs:** add a CID, DNSLink, or IPNS name per package. Packages are CID-first: a self-describing CID is always enough, and IPNS is optional.
-   - **Sync / Unpin:** one-shot actions for the selected subscription.
-   - **Policy:** include BGA, keep user edits as `.orig`, allow HTTP gateway fallback (independent of the Kubo RPC URL), and seeding (`none` by default).
+1. Extract `chick-pkg-0.1.0.zip` into your beatoraja root directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist.
+2. Start an IPFS Kubo node (IPFS Desktop or Kubo v0.42+ / v0.43+).
+3. Open the beatoraja launcher → **External Tools** → select `chick-pkg` as the **Song Downloader**, and ensure `ipfs/` is included in your BMS roots.
+4. Click **Open settings** to launch the `chick-pkg` settings and publishing window (`chickpkg.Main --gui`), or run `--cli` commands from a terminal.
 
-### Embedded Panel
-`tool.json` declares a `"panel"` block (`api: [1]`, `class: chickpkg.ui.ChickPkgPanelProvider`, `classpath: ["lib/chick-pkg.jar"]`). The launcher loads the panel only after you select the tool and shows it inline; there are no separate windows. The panel implements the host's `ToolPanelProvider` interface, which the launcher supplies at runtime, so `chick-pkg.jar` never contains `bms/player/beatoraja/tool/*` classes.
-- Four cards built from standard JavaFX controls: **Connection & Storage**, **Subscriptions / CIDs** (tree with lifecycle, pins, MFS, local files, PeerID and every drift flag), **Policy**, and a collapsed **Publish package** section.
-- Opening the panel reads only `config.toml`, `state.json` and the keystore. The Kubo badge starts as `UNCHECKED`; **Check Kubo** runs one reconcile pass (version, PeerID, pins, MFS and local files).
-- Kubo, disk and publish work runs on one background worker. **Save** in the launcher writes the edited settings without contacting Kubo. Before a private signing key goes to a non-loopback node or a different PeerID, the panel asks for confirmation.
+### Standalone Settings & Publishing Window (`--gui`)
 
-### Settings and Data
-- Settings live in `~/.chick-pkg/config.toml` (overridable via `CHICK_PKG_HOME`). The launcher never parses TOML; it exchanges JSON with the plugin (`--cli config-get` / `--cli config-set`). See [protocol.md](protocol.md).
-- Package state and the update journal are stored next to it in `~/.chick-pkg/`.
-- Song packages are placed under `ipfs/<package-name>/` inside the beatoraja root.
+`tool.json` declares `"gui"` (`${java} -cp lib/* chickpkg.Main --gui`) for Windows, macOS, and Linux, running in its own process with zero Java class coupling to beatoraja:
 
-### Seeding (disk usage)
-| Value | Meaning |
-| --- | --- |
-| `none` (default) | Files are placed under `ipfs/` and not kept as extra IPFS blocks, so a package does not use twice the disk space. |
-| `installed_only` | Keeps (pins) only the files you have installed, so others can fetch them from you. |
-| `full_pack` | Keeps the whole package, including files excluded by policy (for example BGA). Uses the most disk space. |
+1. **Connection & Storage:** Kubo RPC URL (blank = auto-detect local loopback via `$IPFS_PATH/api` → `~/.ipfs/api` → `http://127.0.0.1:5001`), bearer token **environment variable name** (never the raw secret), save folder, **Check Kubo**, and status badge. Opening the window reads only local files (`UNCHECKED`, zero Kubo RPC).
+2. **Subscriptions / CIDs:** `TreeView` showing each package's lifecycle, seeding state, Root/Pinned/MFS/Subpackage CIDs, local file status, PeerID, and all concurrent drift flags (`DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`), paired with `Sync now`, `Unpin`, `Remove`, and a docked `Name` / `Address` / `+ Add` bar.
+3. **Policy:** Seeding selector with a live 1-line MFS/disk impact hint, plus toggles for **Include BGA** and **Preserve user edits (`.orig`)**.
+4. **Publish package (collapsed by default):** 3-step authoring flow — metadata (`chick-pkg.toml`), signing key + **Keep seeding / Expose in MFS** + optional IPNS publish, and CID/IPNS output with one-click subscription add. Sending a private signing key to a non-loopback node, unverified node, or changed PeerID requires explicit confirmation and pre-send re-verification.
+5. **Footer bar:** Live status line and **Close**. Policy (`Seeding`, `Include BGA`, `Preserve user edits`) and **Save folder** auto-save immediately to `config.toml`; **Kubo RPC** and **Token env** persist when **Check Kubo** succeeds (invalid/offline URLs never overwrite the saved config). **Unpin** stops seeding on this node while keeping local files and the subscription; **Remove** deletes the contained local folder under `ipfs/`, releases subscription pins/MFS (`SUBSCRIPTION_ONLY`), and removes the subscription.
 
-### BGA Toggle
-By default only video files (`.mp4`, `.wmv`, `.mpg`, `.avi`, ...) count as BGA; static images, `#STAGEFILE`, `#BANNER`, and `#BACKBMP` are always kept. Turning **Include BGA** off removes only `MANAGED` (unmodified) BGA files and marks them `EXCLUDED_BY_POLICY`; `MODIFIED_BY_USER` files are kept. Turning it back on re-downloads only `EXCLUDED_BY_POLICY` files; `USER_DELETED` files stay deleted.
+### Data Directory, Seeding & MFS
 
-### State Model
-State is tracked in four layers (details in [protocol.md](protocol.md#state-model)):
-- **Package:** `UNINSTALLED`, `SYNCING`, `APPLYING`, `INSTALLED`, `UPDATE_AVAILABLE`, `CLEANUP_PENDING`, `RECOVERY_PENDING`, `DISABLED`.
-- **File:** `MANAGED`, `MODIFIED_BY_USER`, `EXCLUDED_BY_POLICY`, `USER_DELETED`, `UNTRACKED`. Files ignored at packaging time are never indexed.
-- **Authoring:** `DRAFT`, `INDEXED`, `PUBLISHED`, `DIRTY`.
-- **Runtime:** jobs (`ACCEPTED` → `RUNNING` → `SUCCEEDED` / `FAILED` / `CANCELLED`), Kubo node (`ONLINE` / `OFFLINE` / `DEGRADED`), seeding (`UNPINNED` / `PINNED_INSTALLED` / `PINNED_FULL`).
+- Plugin data (`config.toml`, `state.json` v2, `tx.journal` v3, `keys/`) resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `tools/chick-pkg/data/` (when launched inside `tools/chick-pkg/`, keeping plugin installs portable and preserving `data/` across ZIP upgrades) → `~/.chick-pkg/` (standalone CLI fallback). Back up `data/keys/` before deleting `tools/chick-pkg/`.
+- Installed song packages live under `<gameRoot>/ipfs/<package-name>/`.
 
-### Signatures
-Packages are signed with Ed25519 (`chick-pkg.sig.json`). The key algorithm and key encoding are recorded explicitly (`key_algo = "ed25519"`, `key_format = "pem-pkcs8-cleartext"`) in both the keystore and the signature file, so new algorithms can be added later without breaking existing packages. On sync the signature is verified before any local file changes:
-- trust on first use, then key continuity (and IPNS name continuity for IPNS subscriptions);
-- the signed package `id` must stay the same for a subscription;
-- the signed timestamp (`signed_at_epoch_ms`) must not go backwards, so an older signed release cannot be replayed as an update.
+| Seeding policy | Kubo pins | Kubo MFS (`/chick-pkg/...`) | Disk impact |
+| --- | --- | --- | --- |
+| `none` (default) | None | Not created | Minimal (files stored under `ipfs/` only) |
+| `installed_only` | Installed files (`recursive=true`) + dir nodes (`recursive=false`) | Not created (prevents GC-protecting excluded video BGA) | Installed files only |
+| `full_pack` | Full package root (`recursive=true`) | `/chick-pkg/sub/<id>` (or `/chick-pkg/ondemand/<id>`) | Entire package including excluded BGA |
 
-A tampered, mismatched, or rolled-back package is rejected. See [publishing.md](publishing.md).
+Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root and links `/chick-pkg/pub/<id>`. Before overwriting or removing any `/chick-pkg/...` MFS entry, `chick-pkg` checks `/api/v0/files/stat` against recorded `mfsCid` and aborts MFS modification with `DRIFT_MFS` on mismatch.
 
-### Removal
-Deselect `chick-pkg` in External Tools and delete `tools/chick-pkg/` (and optionally `~/.chick-pkg/`).
+### BGA Toggle & Signatures
 
-### Known Limitations
-- Song Downloader Protocol v1 has no removal notification (`library/removed`). When a package update removes charts, run **Song DB Update** in the launcher on the affected `ipfs/<package-name>/` folder.
-- `chick-pkg` is a lightweight IPFS protocol adapter and does not manage play logs, `.bmt` table caches, or global audio deduplication.
-- `[[subpackages]]`: Stage 1 supports local declarations, covering them in the parent signature, and verifying the parent/child signature chain. Automatic recursive remote download and sync of subpackages is planned for Stage 2; until then, subscribe to each child package separately.
+- **Video-only BGA:** Only video files (`.mp4`, `.wmv`, `.mpg`, `.webm`, `.avi`, etc.) are classified as BGA by default; static images and `#STAGEFILE` / `#BANNER` / `#BACKBMP` are always kept. Turning **Include BGA** off deletes only unmodified `MANAGED` videos (`EXCLUDED_BY_POLICY`) and preserves `MODIFIED_BY_USER` files; turning it back on restores only `EXCLUDED_BY_POLICY` files (`USER_DELETED` stays deleted).
+- **Ed25519 signatures:** Packages are CID-first (`chick-pkg.sig.json` records `key_algo`, `key_format`, `signed_at_epoch_ms`, package `id`, and subpackages). Tampered, mismatched, downgraded, or rolled-back releases are rejected before local files are modified. See [Publishing Guide](publishing.md).
 
-### Documentation
-- [Architecture & UML diagrams (component, class, sequence, state, WAL)](architecture-uml.md)
-- [Package format (`chick-pkg.toml`)](package-format.md)
-- [Publishing guide (signing keys, `unixfs-v1-2025`, DNSLink/IPNS)](publishing.md)
-- [Legacy difficulty-table IPFS rules](legacy-table-ipfs.md)
-- [Host protocol v1, `config.toml`, control RPC, and state model](protocol.md)
+### Known Limitations & Removal
+
+- Protocol v1 has no `library/removed` notification; run **Song DB Update** in the launcher after an update removes charts.
+- `[[subpackages]]`: Stage 1 covers local declarations, parent signing, and chain verification (`verifySubpackageChain`). Automatic recursive remote download is planned for Stage 2.
+- To uninstall, deselect `chick-pkg` in **External Tools** and remove `tools/chick-pkg/` (and optionally `~/.chick-pkg/`).
+
+### Documentation Index
+
+- [Architecture & UML Reference](architecture-uml.md)
+- [Host Protocol v1, Settings, State & CLI](protocol.md)
+- [Package Format (`chick-pkg.toml`)](package-format.md)
+- [Publishing & Signing Guide](publishing.md)
+- [Legacy Difficulty-Table IPFS Rules](legacy-table-ipfs.md)
 
 ---
 
 ## 日本語
 
-ランチャーの **External Tools → chick-pkg → Publish** でメタデータを編集して公開できます。`--cli meta-get`、`--cli meta-save`、`--cli publish` の使い方は[公開ガイド](publishing.md)を参照してください。
+`chick-pkg` は、標準 IPFS Kubo HTTP RPC（`/api/v0/*`）を使って BMS 楽曲パッケージの取得・差分更新・署名検証・公開・ピン管理を行う beatoraja 0.9.0+ 向け独立プラグイン（`tools/chick-pkg/`）です。beatoraja 本体の外部ツール設計（Java クラス非契約・別プロセス分離）に完全準拠しており、本体改造なしで純正 beatoraja 0.9.0 上でそのまま動作します。
 
-`chick-pkg` は、ローカルの標準 IPFS Kubo HTTP RPC ノード（`/api/v0/*`）を通じて BMS 楽曲パッケージを取得・差分更新・ピン管理する beatoraja 外部ダウンローダープラグイン（`tools/chick-pkg/`）です。
+### 導入と起動
+1. 配布 ZIP（`chick-pkg-0.1.0.zip`）を beatoraja フォルダに展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します。
+2. Kubo ノード（IPFS Desktop または Kubo v0.42+ / v0.43+）を起動します。
+3. ランチャーの **External Tools** で Song Downloader に `chick-pkg` を選択し、**Open settings** ボタンから独立設定・公開ウィンドウ（`--gui`）を開きます（スクリプトからは `--cli` も利用可能）。
 
-### 導入手順
-1. 配布 ZIP を beatoraja フォルダへ展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します。
-2. ローカル IPFS ノード（IPFS Desktop または Kubo v0.42+ / v0.43+）を起動します。
-3. ランチャーの「外部ツール」で楽曲ダウンローダーに `chick-pkg` を選択し、内蔵 UI の設定（Kubo 接続・購読/CID 一覧・今すぐ更新/ピン解除・ポリシー）を設定します。
-4. Kubo のトークンは値ではなく**環境変数名**（例: `CHICK_PKG_KUBO_TOKEN`）を入力します。トークン自体は保存されません。
-5. 設定は `~/.chick-pkg/config.toml`、楽曲は `ipfs/<パッケージ名>/` に配置されます。シーディングの既定値は `none`（追加容量なし）です。削除された譜面の DB 項目を消すにはランチャーで楽曲 DB 更新を実行してください。
-6. 購読先は CID が基本で、IPNS は任意です。パッケージは Ed25519 署名（`key_algo`・`key_format` を明記）で検証され、改ざん・別パッケージ・古い署名版への巻き戻しは適用前に拒否されます。`[[subpackages]]` の自動再帰ダウンロードは Stage 2 で予定しています。
-7. 設定画面は `tool.json` の `"panel"` でランチャーに埋め込まれます（別ウィンドウなし）。開いた時点では Kubo に接続せず、バッジは `UNCHECKED` です。「Kubo を確認」で版・PeerID・ピン・MFS・ローカルファイルをまとめて照合します。
+### 主な仕様
+- **起動時無通信と 3 平面 Reconcile:** 設定ウィンドウを開いただけでは Kubo に接続せず `UNCHECKED` で開始します。**Kubo を確認**または `--cli reconcile` で版・PeerID・ピン・MFS・ローカルファイルを照合し、同時発生したすべてのドリフト（`DRIFT_PIN` / `DRIFT_MFS` / `DRIFT_KEY` / `KEY_MISMATCH` / `PEER_CHANGED`）を表示します。
+- **シーディングと MFS:** 既定は `none`（ピンなし・MFS なし）。`installed_only` は導入済みファイルのみピンし MFS を作成しません（除外 BGA の誤保持防止）。`full_pack` および公開時の MFS 露出選択時のみ ID 単位の `/chick-pkg/{sub,pub,ondemand}/<id>` を作成し、上書き・削除前に `/api/v0/files/stat` で CID を照合します。
+- **署名・設定:** 設定と状態は優先順位（`--data-dir` → `CHICK_PKG_HOME` → `tools/chick-pkg/data/` → `~/.chick-pkg/`）で解決され、`config.toml`、`state.json` v2、`tx.journal` v3、`keys/` を保存します（`tools/chick-pkg/` 削除前に `data/keys/` のバックアップを推奨）。Kubo トークンは値ではなく**環境変数名**で指定します。Ed25519 署名による改ざん・巻き戻し拒否、CID 優先（IPNS 任意）に対応しています。詳細は[アーキテクチャ](architecture-uml.md)・[プロトコル](protocol.md)・[公開ガイド](publishing.md)を参照してください。
 
 ---
 
 ## 한국어
 
-런처의 **External Tools → chick-pkg → Publish** 패널에서 메타데이터를 편집하고 패키지를 게시할 수 있습니다. `--cli meta-get`, `--cli meta-save`, `--cli publish` 사용법은 [게시 가이드](publishing.md)를 참고하세요.
+`chick-pkg`는 표준 IPFS Kubo HTTP RPC(`/api/v0/*`)를 통해 BMS 악보 패키지를 취득·증분 갱신·서명 검증·게시·핀 관리하는 beatoraja 0.9.0+ 독립 플러그인(`tools/chick-pkg/`)입니다. beatoraja의 프로세스 격리 외부 도구 원칙(Java 클래스 비계약 · 별도 프로세스 `"gui"`)을 그대로 따르므로 호스트 본체 수정 없이 순정 beatoraja 0.9.0에서 바로 동작합니다.
 
-`chick-pkg`는 로컬 표준 IPFS Kubo HTTP RPC 노드(`/api/v0/*`)를 통해 BMS 악보 패키지를 취득·증분 갱신·핀 관리하는 beatoraja 외부 곡 다운로더 플러그인(`tools/chick-pkg/`)입니다.
+### 설치 및 실행
+1. 배포 ZIP(`chick-pkg-0.1.0.zip`)을 beatoraja 루트에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`를 배치합니다.
+2. Kubo 노드(IPFS Desktop 또는 Kubo v0.42+ / v0.43+)를 실행합니다.
+3. 런처 **External Tools**에서 곡 다운로더로 `chick-pkg`를 선택하고 **Open settings** 버튼으로 독립 설정·게시 창(`--gui`)을 엽니다(터미널/스크립트에서는 `--cli`도 지원).
 
-### 설치 및 사용
-1. 배포 ZIP을 beatoraja 폴더에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`가 위치하도록 합니다.
-2. 로컬 IPFS 노드(IPFS Desktop 또는 Kubo v0.42+ / v0.43+)를 실행합니다.
-3. 런처의 **외부 도구** 탭에서 곡 다운로더로 `chick-pkg`를 선택하고, 내장 UI(Kubo 연결·구독/CID 목록·지금 갱신/핀 해제·정책 토글)을 설정합니다.
-4. Kubo 토큰은 값이 아니라 **환경 변수 이름**(예: `CHICK_PKG_KUBO_TOKEN`)을 입력합니다. 토큰 자체는 저장하지 않습니다.
-5. 설정은 `~/.chick-pkg/config.toml`에, 곡은 `ipfs/<패키지 이름>/`에 배치됩니다. 시딩 기본값은 `none`(추가 용량 없음)이며 `installed_only`·`full_pack`을 고를 수 있습니다. 패키지 갱신으로 차트가 삭제되면 런처에서 곡 DB 갱신을 실행해 옛 항목을 정리하세요.
-6. 구독 주소는 CID가 기본이고 IPNS는 선택입니다. 패키지는 Ed25519 서명(`key_algo`·`key_format` 명시)으로 검증하며, 변조·다른 패키지·이전 서명판으로의 되돌리기는 적용 전에 거부합니다. `[[subpackages]]`의 자동 재귀 다운로드는 Stage 2에서 지원할 예정입니다.
-7. 설정 화면은 `tool.json`의 `"panel"`로 런처에 내장됩니다(별도 창 없음). 열 때는 Kubo에 연결하지 않으며 배지는 `UNCHECKED`로 시작합니다. **Kubo 확인**을 누르면 버전·PeerID·핀·MFS·로컬 파일을 한 번에 대조합니다.
+### 핵심 동작
+- **초기 로드 무통신 & 3평면 Reconcile:** 설정 창을 열 때는 로컬 파일만 읽고 Kubo RPC를 호출하지 않습니다(`UNCHECKED` 배지). **Kubo 확인** 또는 `--cli reconcile`로 버전·PeerID·핀·MFS·로컬 파일을 대조하며 동시 발생한 모든 드리프트(`DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`)를 병기합니다.
+- **시딩 및 MFS 정책:** 기본값은 `none`(핀·MFS 없음). `installed_only`는 설치된 파일만 핀하고 MFS를 만들지 않아 제외된 영상 BGA가 GC 보호되는 문제를 막습니다. `full_pack` 및 게시 시 MFS 노출 체크 시에만 ID 스코프 `/chick-pkg/{sub,pub,ondemand}/<id>`를 사용하며, 덮어쓰기·삭제 전 `/api/v0/files/stat` CID 대조로 불일치 시 차단(`DRIFT_MFS`)합니다.
+- **서명·상태 저장:** 설정과 상태는 우선순위(`--data-dir` → `CHICK_PKG_HOME` → `tools/chick-pkg/data/` → `~/.chick-pkg/`)로 결정되며 `config.toml`, PeerID 분리 `state.json` v2, `tx.journal` v3, `keys/`를 보관합니다(`tools/chick-pkg/` 삭제 전 `data/keys/` 백업 권장). Kubo 토큰은 값이 아니라 **환경 변수 이름**으로 지정하며, 원격·PeerID 변경 노드로 개인 키를 보낼 때 명시적 확인과 재검증을 거칩니다. 자세한 내용은 [아키텍처](architecture-uml.md)·[프로토콜](protocol.md)·[게시 가이드](publishing.md)를 참고하세요.
