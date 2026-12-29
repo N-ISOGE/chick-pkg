@@ -4,6 +4,7 @@ import chickpkg.ipfs.PathSafety;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.toml.MiniToml;
 import chickpkg.json.MiniJson;
+import chickpkg.util.DebugLog;
 
 import java.io.IOException;
 import java.net.URI;
@@ -43,6 +44,7 @@ public final class ChickPkgConfig {
     public enum Seeding { none, installed_only, full_pack }
     public Seeding seeding = Seeding.none;
     public boolean gatewayFallback;
+    public boolean debugLog;
     public String authTokenEnv = "";
     private final String discovered = KuboClient.discoverLoopbackEndpoints(
             System.getenv("IPFS_PATH"), System.getProperty("user.home")).get(0).toString();
@@ -55,12 +57,30 @@ public final class ChickPkgConfig {
     public boolean localNodeOnly = true;
     public String trustlessGateway = "";
     public List<Subscription> subscriptions = new ArrayList<>();
+    private final Map<String, Object> extraTables = new LinkedHashMap<>();
+    private final Map<String, Object> extraKubo = new LinkedHashMap<>();
+    private final Map<String, Object> extraPolicy = new LinkedHashMap<>();
+
+    public static boolean isToolBundleDir(Path dir) {
+        if (dir == null) return false;
+        Path norm = dir.toAbsolutePath().normalize();
+        return norm.getFileName() != null && "chick-pkg".equals(norm.getFileName().toString())
+                && norm.getParent() != null && "tools".equals(norm.getParent().getFileName().toString())
+                && norm.getParent().getParent() != null;
+    }
 
     public static Path defaultDataDir() {
+        return defaultDataDir(Path.of("").toAbsolutePath().normalize());
+    }
+
+    public static Path defaultDataDir(Path cwd) {
         String env = System.getenv("CHICK_PKG_HOME");
         if (env != null && !env.isBlank()) return Path.of(env).toAbsolutePath().normalize();
         String prop = System.getProperty("chickpkg.home");
         if (prop != null && !prop.isBlank()) return Path.of(prop).toAbsolutePath().normalize();
+        if (isToolBundleDir(cwd)) {
+            return cwd.toAbsolutePath().normalize().resolve("data");
+        }
         return Path.of(System.getProperty("user.home"), ".chick-pkg").toAbsolutePath().normalize();
     }
 
@@ -138,6 +158,7 @@ public final class ChickPkgConfig {
             cfg.kuboBearerToken = nonNull(System.getenv(cfg.authTokenEnv));
         }
         cfg.gatewayFallback = field(p, "gateway_fallback", false);
+        cfg.debugLog = field(p, "debug_log", false);
         cfg.includeBga = field(p, "include_bga", true);
         cfg.preserveOrig = field(p, "preserve_orig", true);
         cfg.ipfsRoot = nonBlank(field(p, "ipfs_root", ""), DEFAULT_IPFS_ROOT);
@@ -157,15 +178,41 @@ public final class ChickPkgConfig {
                 throw new IOException("Missing or duplicate subscription: " + id);
             cfg.subscriptions.add(new Subscription(id, name, source, field(sub, "enabled", true)));
         }
+        for (var e : root.entrySet()) {
+            if (!Set.of("kubo", "policy", "subscriptions").contains(e.getKey())) {
+                cfg.extraTables.put(e.getKey(), e.getValue());
+            }
+        }
+        for (var e : k.entrySet()) {
+            if (e.getKey() instanceof String key && !Set.of("rpc_url", "auth_token_env").contains(key)) {
+                cfg.extraKubo.put(key, e.getValue());
+            }
+        }
+        for (var e : p.entrySet()) {
+            if (e.getKey() instanceof String key && !Set.of("gateway_fallback", "debug_log", "seeding", "include_bga",
+                    "preserve_orig", "ipfs_root").contains(key)) {
+                cfg.extraPolicy.put(key, e.getValue());
+            }
+        }
         return cfg;
     }
 
     public Map<String, Object> toMap(State state) {
         Map<String, Object> root = new LinkedHashMap<>();
-        root.put("kubo", Map.of("rpc_url", automatic && discovered.equals(kuboEndpoint) ? "" : kuboEndpoint,
-                "auth_token_env", authTokenEnv));
-        root.put("policy", Map.of("gateway_fallback", gatewayFallback, "seeding", seeding.name(),
-                "include_bga", includeBga, "preserve_orig", preserveOrig, "ipfs_root", ipfsRoot));
+        Map<String, Object> kuboMap = new LinkedHashMap<>();
+        kuboMap.put("rpc_url", automatic && discovered.equals(kuboEndpoint) ? "" : kuboEndpoint);
+        kuboMap.put("auth_token_env", authTokenEnv);
+        extraKubo.forEach(kuboMap::putIfAbsent);
+        root.put("kubo", kuboMap);
+        Map<String, Object> policyMap = new LinkedHashMap<>();
+        policyMap.put("gateway_fallback", gatewayFallback);
+        policyMap.put("debug_log", debugLog);
+        policyMap.put("seeding", seeding.name());
+        policyMap.put("include_bga", includeBga);
+        policyMap.put("preserve_orig", preserveOrig);
+        policyMap.put("ipfs_root", ipfsRoot);
+        extraPolicy.forEach(policyMap::putIfAbsent);
+        root.put("policy", policyMap);
         List<Map<String, Object>> subs = new ArrayList<>();
         for (Subscription sub : subscriptions) {
             var item = sub.toMap();
@@ -179,6 +226,7 @@ public final class ChickPkgConfig {
             subs.add(item);
         }
         root.put("subscriptions", subs);
+        extraTables.forEach(root::putIfAbsent);
         return root;
     }
 
@@ -227,6 +275,20 @@ public final class ChickPkgConfig {
             saveLocked(dataDir);
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    @FunctionalInterface
+    public interface Edit { void apply(ChickPkgConfig cfg) throws IOException; }
+
+    /** Loads, edits, validates and saves the configuration under the data lock. */
+    public static ChickPkgConfig update(Path dataDir, Edit edit) throws IOException {
+        try (var lock = acquireDataLock(dataDir)) {
+            var cfg = load(dataDir);
+            edit.apply(cfg);
+            fromMap(cfg.toMap(null));
+            cfg.saveLocked(dataDir);
+            return cfg;
         }
     }
 
@@ -311,6 +373,7 @@ public final class ChickPkgConfig {
             lock = ch.tryLock();
         } catch (java.nio.channels.OverlappingFileLockException ex) {
             ch.close();
+            DebugLog.log("lock.contention", "kind=in_jvm file=" + lockFile.getFileName());
             throw new IOException("Another chick-pkg operation is already in progress in this JVM", ex);
         } catch (IOException | RuntimeException ex) {
             ch.close();
@@ -318,6 +381,7 @@ public final class ChickPkgConfig {
         }
         if (lock == null) {
             ch.close();
+            DebugLog.log("lock.contention", "kind=cross_proc file=" + lockFile.getFileName());
             throw new IOException("Another chick-pkg operation is already in progress (" + lockFile + ")");
         }
         return () -> {
@@ -495,12 +559,18 @@ public final class ChickPkgConfig {
         }
 
         private static <T> void decode(Map<String, Object> root, String field, Map<String, T> target,
-                java.util.function.BiFunction<String, Map<String, Object>, T> reader) {
+                java.util.function.BiFunction<String, Map<String, Object>, T> reader) throws IOException {
+            if (!root.containsKey(field) || root.get(field) == null) return;
             var records = MiniJson.asObject(root, field);
-            if (records == null) return;
+            if (records == null) throw new IOException("Corrupt state.json: expected object for " + field);
             for (String key : records.keySet()) {
                 var record = MiniJson.asObject(records, key);
-                if (record != null) target.put(key, reader.apply(key, record));
+                if (record == null) throw new IOException("Corrupt state.json: expected object at " + field + "." + key);
+                try {
+                    target.put(key, reader.apply(key, record));
+                } catch (IllegalArgumentException e) {
+                    throw new IOException("Corrupt state.json entry " + field + "." + key + ": " + e.getMessage(), e);
+                }
             }
         }
 
@@ -584,7 +654,7 @@ public final class ChickPkgConfig {
                 return m;
             }
 
-            public static PeerKuboState fromMap(Map<String, Object> m) {
+            public static PeerKuboState fromMap(Map<String, Object> m) throws IOException {
                 var peer = new PeerKuboState();
                 decode(m, "packages", peer.packages, (key, item) -> PeerPinRecord.fromMap(item));
                 decode(m, "published", peer.published, (key, item) -> PeerPinRecord.fromMap(item));
@@ -615,47 +685,87 @@ public final class ChickPkgConfig {
             }
         }
 
+        public enum OwnerKind { SUBSCRIPTION, ON_DEMAND, PUBLISHED }
+
+        public record OwnerKey(OwnerKind kind, String id) {
+            public OwnerKey {
+                Objects.requireNonNull(kind, "kind");
+                id = id == null ? "" : id;
+            }
+            public boolean isPublished() { return kind == OwnerKind.PUBLISHED; }
+        }
+
         public int loadedSchemaVersion = STATE_SCHEMA_VERSION;
         public String lastActivePeerId = "";
         public long lastReconciledEpochMs = 0L;
         public final Map<String, PublishedRecord> published = new LinkedHashMap<>();
         public final Map<String, PeerKuboState> kuboPeers = new LinkedHashMap<>();
         public final Map<String, LegacyPinRecord> legacyUnattributed = new LinkedHashMap<>();
+        private final Map<String, Object> extraFields = new LinkedHashMap<>();
 
         public PeerKuboState peerState(String peerId) {
             if (peerId == null || peerId.isBlank()) return null;
             return kuboPeers.computeIfAbsent(peerId, key -> new PeerKuboState());
         }
 
-        private boolean anyOther(String peerId, String excludeId, java.util.function.Predicate<PeerPinRecord> matches) {
+        private boolean anyOther(String peerId, OwnerKey exclude, java.util.function.Predicate<PeerPinRecord> matches) {
             if (peerId == null || peerId.isBlank()) return false;
             var peer = kuboPeers.get(peerId);
             if (peer == null) return false;
-            for (var records : List.of(peer.packages, peer.published)) {
-                for (var e : records.entrySet()) {
-                    if (!e.getKey().equals(excludeId) && matches.test(e.getValue())) return true;
-                }
+            for (var e : peer.packages.entrySet()) {
+                boolean same = exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same && matches.test(e.getValue())) return true;
+            }
+            for (var e : peer.published.entrySet()) {
+                boolean same = exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same && matches.test(e.getValue())) return true;
             }
             return false;
         }
 
-        public boolean isCidPinnedByOther(String peerId, String excludeId, String cid) {
-            if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(excludeId, cid);
-            return cid != null && !cid.isBlank() && anyOther(peerId, excludeId,
-                    r -> cid.equals(r.pinnedCid) || r.directPins.contains(cid));
+        public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
+            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid) || r.directPins.contains(cid));
         }
 
-        public boolean isMfsPathUsedByOther(String peerId, String excludeId, String mfsPath) {
-            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, excludeId, r -> mfsPath.equals(r.mfsPath));
+        public boolean isCidPinnedByAny(String peerId, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            if (isCidPinnedByOther(peerId, (OwnerKey) null, cid)) return true;
+            for (var legacy : legacyUnattributed.values()) {
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
+            }
+            for (var pub : published.values()) {
+                if (cid.equals(pub.cid)) return true;
+            }
+            return false;
+        }
+
+        public boolean isMfsPathUsedByOther(String peerId, OwnerKey exclude, String mfsPath) {
+            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
         }
 
         public final Map<String, PackageRecord> packages = new LinkedHashMap<>();
 
-        public boolean isCidPinnedByOther(String excludePkgId, String cid) {
+        public boolean isCidPinnedByOther(OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
             for (var e : packages.entrySet()) {
-                if (e.getKey().equals(excludePkgId)) continue;
+                if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
                 if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+            }
+            for (var e : published.entrySet()) {
+                if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                if (cid.equals(e.getValue().cid)) return true;
+            }
+            for (var peer : kuboPeers.values()) {
+                for (var e : peer.packages.entrySet()) {
+                    if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+                }
+                for (var e : peer.published.entrySet()) {
+                    if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+                }
             }
             return false;
         }
@@ -666,7 +776,23 @@ public final class ChickPkgConfig {
             Path journal = dataDir.resolve("tx.journal");
             if (Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) {
                 try {
-                    var tx = MiniJson.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
+                    Map<String, Object> tx;
+                    try {
+                        tx = MiniJson.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
+                    } catch (IllegalArgumentException e) {
+                        throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
+                    }
+                    if (tx.containsKey("schemaVersion")) {
+                        Object rawJv = tx.get("schemaVersion");
+                        if (!(rawJv instanceof Number jn) || jn instanceof Double || jn instanceof Float
+                                || (jn.longValue() != 2L && jn.longValue() != 3L)) {
+                            throw new IOException("Unsupported tx.journal schemaVersion: " + rawJv);
+                        }
+                    }
+                    String stageStr = MiniJson.asString(tx, "stage");
+                    if (stageStr == null || !Set.of("STAGING", "BACKUP_OLD", "MOVED_NEW", "COMMITTED").contains(stageStr)) {
+                        throw new IOException("Corrupt tx.journal stage: " + stageStr);
+                    }
                     String id = MiniJson.asString(tx, "packageId");
                     if (id != null && !id.isBlank()) {
                         var rec = state.packages.computeIfAbsent(id, key -> {
@@ -675,7 +801,7 @@ public final class ChickPkgConfig {
                             pending.name = MiniJson.asString(tx, "packageName");
                             return pending;
                         });
-                        rec.lifecycle = "COMMITTED".equals(tx.get("stage"))
+                        rec.lifecycle = "COMMITTED".equals(stageStr)
                                 ? PackageLifecycle.CLEANUP_PENDING : PackageLifecycle.RECOVERY_PENDING;
                     }
                 } catch (NoSuchFileException ignored) {
@@ -689,26 +815,62 @@ public final class ChickPkgConfig {
             Path file = dataDir.resolve("state.json");
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;
-            Map<String, Object> root = MiniJson.parseObject(Files.readString(file, StandardCharsets.UTF_8));
-            Long sv = MiniJson.asLong(root, "schemaVersion");
-            if (sv != null && (sv < 1L || sv > STATE_SCHEMA_VERSION)) {
-                throw new IOException("Unsupported state.json schemaVersion: " + sv);
+            Map<String, Object> root;
+            try {
+                root = MiniJson.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Corrupt state.json: " + e.getMessage(), e);
             }
-            st.loadedSchemaVersion = sv == null ? 1 : sv.intValue();
+            int parsedVersion;
+            if (root.containsKey("schemaVersion")) {
+                Object rawSv = root.get("schemaVersion");
+                if (!(rawSv instanceof Number num) || num instanceof Double || num instanceof Float) {
+                    throw new IOException("Invalid state.json schemaVersion: " + rawSv);
+                }
+                long sv = num.longValue();
+                if (sv < 1L || sv > STATE_SCHEMA_VERSION) {
+                    throw new IOException("Unsupported state.json schemaVersion: " + sv);
+                }
+                parsedVersion = (int) sv;
+            } else {
+                if (root.containsKey("kuboPeers") || root.containsKey("published") || root.containsKey("legacyUnattributed")) {
+                    throw new IOException("Corrupt state.json: missing schemaVersion with v2 fields");
+                }
+                parsedVersion = 1;
+            }
+            if (parsedVersion == 1 && (root.containsKey("kuboPeers") || root.containsKey("published")
+                    || root.containsKey("legacyUnattributed"))) {
+                throw new IOException("Invalid state.json: schemaVersion 1 cannot contain v2 fields");
+            }
+            st.loadedSchemaVersion = parsedVersion;
             if (st.loadedSchemaVersion == 2) {
                 st.lastActivePeerId = nonNull(MiniJson.asString(root, "lastActivePeerId"));
                 st.lastReconciledEpochMs = number(root, "lastReconciledEpochMs");
                 decode(root, "published", st.published, PublishedRecord::fromMap);
-                decode(root, "kuboPeers", st.kuboPeers, (key, m) -> PeerKuboState.fromMap(m));
+                decodeKuboPeers(root, st.kuboPeers);
                 decode(root, "legacyUnattributed", st.legacyUnattributed, (key, m) -> LegacyPinRecord.fromMap(m));
             }
+            for (var e : root.entrySet()) {
+                if (!Set.of("schemaVersion", "lastActivePeerId", "lastReconciledEpochMs",
+                        "packages", "published", "kuboPeers", "legacyUnattributed").contains(e.getKey())) {
+                    st.extraFields.put(e.getKey(), e.getValue());
+                }
+            }
+            if (!root.containsKey("packages") || root.get("packages") == null) return st;
             Map<String, Object> pkgs = MiniJson.asObject(root, "packages");
-            if (pkgs == null) return st;
+            if (pkgs == null) throw new IOException("Corrupt state.json: expected object for packages");
             for (var e : pkgs.entrySet()) {
-                if (!(e.getValue() instanceof Map<?, ?> m)) continue;
+                if (!(e.getValue() instanceof Map<?, ?> m)) {
+                    throw new IOException("Corrupt state.json: expected object at packages." + e.getKey());
+                }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> pm = (Map<String, Object>) m;
-                PackageRecord r = PackageRecord.fromMap(e.getKey(), pm);
+                PackageRecord r;
+                try {
+                    r = PackageRecord.fromMap(e.getKey(), pm);
+                } catch (IllegalArgumentException ex) {
+                    throw new IOException("Corrupt state.json entry packages." + e.getKey() + ": " + ex.getMessage(), ex);
+                }
                 st.packages.put(r.id, r);
                 if (st.loadedSchemaVersion == 1 && (!r.pinnedCid.isBlank() || !r.directPins.isEmpty())) {
                     st.legacyUnattributed.put(r.id, new LegacyPinRecord(r.pinnedCid, r.directPins));
@@ -717,13 +879,28 @@ public final class ChickPkgConfig {
             return st;
         }
 
+        private static void decodeKuboPeers(Map<String, Object> root, Map<String, PeerKuboState> target)
+                throws IOException {
+            if (!root.containsKey("kuboPeers") || root.get("kuboPeers") == null) return;
+            var records = MiniJson.asObject(root, "kuboPeers");
+            if (records == null) throw new IOException("Corrupt state.json: expected object for kuboPeers");
+            for (String key : records.keySet()) {
+                var record = MiniJson.asObject(records, key);
+                if (record == null) throw new IOException("Corrupt state.json: expected object at kuboPeers." + key);
+                target.put(key, PeerKuboState.fromMap(record));
+            }
+        }
+
         public void save(Path dataDir) throws IOException {
             Map<String, Object> root = new LinkedHashMap<>();
             Path file = dataDir.resolve("state.json");
             Path backup = dataDir.resolve("state.json.v1.bak");
-            if (loadedSchemaVersion == 1 && Files.notExists(backup, LinkOption.NOFOLLOW_LINKS)
+            boolean migratingV1 = loadedSchemaVersion == 1;
+            boolean backupCreated = false;
+            if (migratingV1 && Files.notExists(backup, LinkOption.NOFOLLOW_LINKS)
                     && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 Files.copy(file, backup);
+                backupCreated = true;
             }
             root.put("schemaVersion", STATE_SCHEMA_VERSION);
             root.put("lastActivePeerId", lastActivePeerId);
@@ -732,7 +909,13 @@ public final class ChickPkgConfig {
             root.put("published", encode(published, PublishedRecord::toMap));
             root.put("kuboPeers", encode(kuboPeers, PeerKuboState::toMap));
             root.put("legacyUnattributed", encode(legacyUnattributed, LegacyPinRecord::toMap));
+            extraFields.forEach(root::putIfAbsent);
             writeAtomicDurable(file, MiniJson.stringifyPretty(root));
+            if (migratingV1) {
+                DebugLog.log("state.migrate", "from=1 to=" + STATE_SCHEMA_VERSION
+                        + " legacyUnattributed=" + legacyUnattributed.size()
+                        + " backupCreated=" + backupCreated);
+            }
             loadedSchemaVersion = STATE_SCHEMA_VERSION;
         }
     }

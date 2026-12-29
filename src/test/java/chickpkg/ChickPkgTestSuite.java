@@ -8,6 +8,8 @@ import chickpkg.json.MiniJson;
 import chickpkg.toml.MiniToml;
 import chickpkg.pkg.*;
 import chickpkg.rpc.StdioDaemon;
+import chickpkg.ui.PanelText;
+import chickpkg.util.DebugLog;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -57,6 +59,11 @@ public final class ChickPkgTestSuite {
         run("JSON subscription sync, offline cache and unpin", ChickPkgTestSuite::testPackageServiceSync);
         run("Kubo primitives, peer state migration and rollback", ChickPkgTestSuite::testStateAndKubo);
         run("Peer pins, MFS ownership and reconciliation", ChickPkgTestSuite::testReconcile);
+        run("Standalone GUI contract, labels and zero-host-class packaging", ChickPkgTestSuite::testStandaloneGuiContract);
+        run("P0/P1 regressions (trailer MFS, OwnerKey unpin, strict schema, peer ack, RPC guard)", ChickPkgTestSuite::testP0P1Regressions);
+        run("E1 & DIP minimal boundary (zero-trace verify, fallback codes, bmsRoots parent, unknown keys)", ChickPkgTestSuite::testE1AndDipContract);
+        run("Round 4 batch pin/ls, sync progress, and DebugLog diagnostics", ChickPkgTestSuite::testRound4BatchAndDebugLog);
+        run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -116,6 +123,13 @@ public final class ChickPkgTestSuite {
         expectThrows(IOException.class, "invalid value", () -> MiniToml.parse("a=unquoted"));
         var meta = ChickPkgToml.parse(META);
         check(meta.name.equals("Sample #1") && meta.authors.size() == 2 && meta.preserveStagefile, "metadata");
+        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-12-28-r1")).version.equals("2026-12-28-r1"),
+                "hyphenated date version format");
+        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-1-5-r1")).version.equals("2026-1-5-r1"),
+                "variable-digit date version format without zero padding");
+        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-1-5")).version.equals("2026-1-5"),
+                "variable-digit date version without tag");
+        check(meta.version.equals("20000101-r1"), "legacy YYYYMMDD-<tag> remains accepted");
         for (String bad : List.of(META.replace("sample", "BAD"), META.replace("schema = 1", "schema = 2"),
                 META.replace("20000101-r1", "v1")))
             expectThrows(IOException.class, "invalid metadata", () -> ChickPkgToml.parse(bad));
@@ -393,7 +407,7 @@ public final class ChickPkgTestSuite {
             var defaults = MiniJson.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
             check(Files.notExists(toml) && defaults.equals(Map.of("ok", true, "exists", false,
                     "id", "my-pack", "name", "My Pack", "authors", List.of(), "event", "",
-                    "version", today.format(DateTimeFormatter.BASIC_ISO_DATE) + "-r1",
+                    "version", today.format(DateTimeFormatter.ofPattern("y-M-d")) + "-r1",
                     "preserve_stagefile", true)), "metadata suggestions without writing");
             var fields = new LinkedHashMap<String, Object>(Map.of("id", "test-pack", "name", "Test",
                     "version", revision, "authors", authors, "event", event, "preserve_stagefile", false));
@@ -466,7 +480,7 @@ public final class ChickPkgTestSuite {
             var messages = new ArrayList<String>();
             var result = PackagePublisher.publish(data, data, pack, "author", true, null,
                     new KuboClient.CancellationToken(), messages::add);
-            check(calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/rm", "files/cp", "key/list", "key/import", "name/publish")),
+            check(calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
                     "publish sequence: " + calls);
             var publication = ChickPkgConfig.State.load(data);
             var pins = publication.kuboPeers.get("publisher").published.get(meta.id);
@@ -486,7 +500,7 @@ public final class ChickPkgTestSuite {
                     && "author".equals(output.get("keyName")) && MiniJson.asLong(output, "fileCount") == result.fileCount()
                     && MiniJson.asLong(output, "totalBytes") > 0
                     && Boolean.FALSE.equals(output.get("ipnsPublished"))
-                    && calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/rm", "files/cp")),
+                    && calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/cp")),
                     "CID-only CLI publish");
             calls.clear();
             try (var client = new PackageService(data, data).openKubo()) {
@@ -541,6 +555,7 @@ public final class ChickPkgTestSuite {
                     case "/api/v0/key/rm" -> sendText(ex, present.getAndSet(false) ? 200 : 500, "key does not exist");
                     case "/api/v0/key/list" -> sendText(ex, 200, MiniJson.stringify(
                             Map.of("Keys", present.get() ? List.of(info) : List.of())));
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"recovery-peer\"}");
                     case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"test\"}");
                     default -> sendText(ex, 401, "unauthorized");
                 }
@@ -695,7 +710,8 @@ public final class ChickPkgTestSuite {
                     if (arg == null || arg.isBlank()) calls.add("unfiltered");
                     boolean found = arg != null && pins.containsKey(arg)
                             && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
-                    sendText(ex, 200, MiniJson.stringify(Map.of("Keys", found ? Map.of(arg, Map.of()) : Map.of())));
+                    String pinType = "true".equals(pins.get(arg)) ? "recursive" : "direct";
+                    sendText(ex, 200, MiniJson.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
                 }
                 case "files/stat" -> {
                     if (mfs.containsKey(arg)) sendText(ex, 200, MiniJson.stringify(Map.of("Hash", mfs.get(arg))));
@@ -1265,12 +1281,14 @@ public final class ChickPkgTestSuite {
         replies.add(new Reply(stat, 404, "missing"));
         replies.add(new Reply(stat, 500, "does not exist"));
         replies.add(new Reply(stat, 200, "{\"Hash\":\"invalid\"}"));
+        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
         replies.add(new Reply(rm, 200, "{}"));
-        replies.add(new Reply(rm, 404, "missing"));
-        replies.add(new Reply(rm, 500, "not found"));
+        replies.add(new Reply(stat, 404, "missing"));
+        replies.add(new Reply(stat, 500, "not found"));
+        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
         replies.add(new Reply(rm, 500, "permission denied"));
+        replies.add(new Reply(stat, 500, "does not exist"));
         replies.add(new Reply("files/mkdir?arg=/chick-pkg/pub&parents=true", 200, "{}"));
-        replies.add(new Reply(rm, 500, "does not exist"));
         replies.add(new Reply("files/cp?arg=" + source + "&arg=" + path, 200, "{}"));
         replies.add(new Reply("pin/ls?arg=" + source + "&type=all", 200,
                 MiniJson.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
@@ -1337,7 +1355,9 @@ public final class ChickPkgTestSuite {
                 "read-only migration");
         check(state.packages.get("sub").origin.equals("SUBSCRIPTION")
                 && state.packages.get("cid-item").origin.equals("ON_DEMAND"), "legacy origins");
-        check(state.isCidPinnedByOther("", "sub", "direct"), "flat fallback");
+        var subOwner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "sub");
+        var pubOwner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, "pub");
+        check(state.isCidPinnedByOther("", subOwner, "direct"), "flat fallback");
         state.packages.get("cid-item").directPins.clear();
         check(state.kuboPeers.isEmpty() && state.legacyUnattributed.size() == 2
                 && state.legacyUnattributed.get("sub").pinnedCid.equals("old")
@@ -1356,14 +1376,14 @@ public final class ChickPkgTestSuite {
         published.mfsPath = "/published";
         state.peerState("A").packages.put("sub", installed);
         state.peerState("B").published.put("pub", published);
-        check(state.isCidPinnedByOther("A", "pub", ROOT_CID) && state.isMfsPathUsedByOther("A", "pub", "/installed")
-                && !state.isCidPinnedByOther("B", "pub", ROOT_CID) && !state.isMfsPathUsedByOther("B", "pub", "/installed"),
+        check(state.isCidPinnedByOther("A", pubOwner, ROOT_CID) && state.isMfsPathUsedByOther("A", pubOwner, "/installed")
+                && !state.isCidPinnedByOther("B", pubOwner, ROOT_CID) && !state.isMfsPathUsedByOther("B", pubOwner, "/installed"),
                 "isolated package pins");
-        check(state.isCidPinnedByOther("B", "sub", "leaf") && state.isMfsPathUsedByOther("B", "sub", "/published")
-                && !state.isCidPinnedByOther("A", "sub", "leaf") && !state.isMfsPathUsedByOther("A", "sub", "/published"),
+        check(state.isCidPinnedByOther("B", subOwner, "leaf") && state.isMfsPathUsedByOther("B", subOwner, "/published")
+                && !state.isCidPinnedByOther("A", subOwner, "leaf") && !state.isMfsPathUsedByOther("A", subOwner, "/published"),
                 "isolated publication pins");
-        check(!state.isCidPinnedByOther("A", "sub", ROOT_CID) && !state.isMfsPathUsedByOther("B", "pub", "/published")
-                && !state.isCidPinnedByOther("A", "pub", "old"), "exclude self and legacy ownership");
+        check(!state.isCidPinnedByOther("A", subOwner, ROOT_CID) && !state.isMfsPathUsedByOther("B", pubOwner, "/published")
+                && !state.isCidPinnedByOther("A", pubOwner, "old"), "exclude self and legacy ownership");
         var pub = new ChickPkgConfig.State.PublishedRecord();
         pub.id = "pub";
         pub.cid = ROOT_CID;
@@ -1801,5 +1821,1080 @@ public final class ChickPkgTestSuite {
     private static String first(Map<String, List<String>> q, String key) {
         List<String> list = q.get(key);
         return list == null || list.isEmpty() ? null : list.get(0);
+    }
+
+    private static void testStandaloneGuiContract() throws Exception {
+        var manifest = MiniJson.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
+        check(!manifest.containsKey("panel"), "tool.json must not declare a host-coupled panel");
+        var gui = MiniJson.asObject(manifest, "gui");
+        check(gui != null, "tool.json declares standalone gui commands");
+        List<String> expectedGui = List.of("${java}", "-cp", "lib/*", "chickpkg.Main", "--gui");
+        for (String os : List.of("windows", "macos", "linux")) {
+            check(expectedGui.equals(MiniJson.asList(gui, os)), "gui command for " + os + ": " + gui.get(os));
+        }
+
+        Class<?> type = Class.forName("chickpkg.ui.ChickPkgGui", false, ChickPkgTestSuite.class.getClassLoader());
+        var ui = (chickpkg.ui.ChickPkgGui) type.getConstructor().newInstance();
+        ui.commit();
+        ui.dispose();
+
+        Locale en = Locale.ENGLISH, ja = Locale.JAPANESE, ko = Locale.KOREAN;
+        check(PanelText.seedingHint(en, ChickPkgConfig.Seeding.none, true).contains("0 extra"), "none hint");
+        check(PanelText.seedingHint(en, ChickPkgConfig.Seeding.installed_only, false).contains("BGA excluded"),
+                "installed_only hint reflects BGA");
+        check(!PanelText.seedingHint(en, ChickPkgConfig.Seeding.installed_only, true).contains("BGA"), "BGA included hint");
+        check(PanelText.seedingHint(ko, ChickPkgConfig.Seeding.full_pack, true).contains("/chick-pkg/sub/<id>"), "full_pack hint");
+        check(PanelText.t(Locale.GERMAN, "btn.check").equals("Check Kubo"), "English fallback");
+        check(PanelText.t(ja, "badge.unchecked").equals("未確認"), "Japanese labels");
+        check(PanelText.t(ko, "badge.unchecked").equals("미확인"), "Korean labels");
+
+        check(PanelText.subscriptionSummary(en, "200208 behappy1", "INSTALLED", false, List.of(), "full_pack")
+                .equals("200208 behappy1 [UNCHECKED · full_pack]"), "unchecked summary");
+        check(PanelText.subscriptionSummary(en, "a", "INSTALLED", true, List.of(), "full_pack")
+                .equals("a [SYNCED · full_pack]"), "synced summary");
+        check(PanelText.subscriptionSummary(en, "a", "INSTALLED", true,
+                        List.of("DRIFT_MFS", "DRIFT_PIN", "PEER_CHANGED"), "full_pack")
+                .equals("a [DRIFT_MFS, DRIFT_PIN, PEER_CHANGED · full_pack]"), "all drift flags listed");
+        check(PanelText.summaryLine(en, 3, 1, 0).equals("3 subscriptions · 1 seeding"), "summary line");
+        check(PanelText.summaryLine(en, 3, 1, 2).endsWith(" · 2 published"), "published count");
+        check(PanelText.badge(en, null, "", "", false).equals("UNCHECKED"), "initial badge");
+        check(PanelText.badge(en, "KUBO_OFFLINE", "", "", false).equals("KUBO_OFFLINE"), "offline badge");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED"), "peer badge");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("Kubo v0.43.0 · Peer 12D3…efgh"),
+                "online badge");
+
+        check(!PanelText.isRemoteRpc(""), "blank RPC is local discovery");
+        check(!PanelText.isRemoteRpc("http://127.0.0.1:5001"), "loopback RPC");
+        check(!PanelText.isRemoteRpc("http://[::1]:5001"), "IPv6 loopback RPC");
+        check(PanelText.isRemoteRpc("https://kubo.example.org"), "remote RPC");
+        check(PanelText.keyImportNeedsConfirm("https://kubo.example.org", "", ""), "remote key import confirms");
+        check(PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", "peerB"), "changed peer confirms");
+        check(PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", ""), "unknown peer confirms");
+        check(!PanelText.keyImportNeedsConfirm("http://127.0.0.1:5001", "peerA", "peerA"), "same local peer");
+        check(!PanelText.keyImportNeedsConfirm("", "", "peerA"), "first local peer");
+
+        // Verify scoped unpin does not cross-unpin colliding subscription/published IDs
+        Path scopeTmp = Files.createTempDirectory("chick-pkg-unpin-scope-");
+        try {
+            Path dataDir = scopeTmp.resolve("data");
+            Path gameRoot = scopeTmp.resolve("game");
+            Files.createDirectories(dataDir);
+            Files.createDirectories(gameRoot);
+            String subCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String pubCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            var removedPins = Collections.synchronizedList(new ArrayList<String>());
+            var removedMfs = Collections.synchronizedList(new ArrayList<String>());
+            var mfsMap = new ConcurrentHashMap<String, String>(Map.of(
+                    "/chick-pkg/sub/shared-pack", subCid,
+                    "/chick-pkg/pub/shared-pack", pubCid
+            ));
+            HttpServer mock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            mock.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                Map<String, List<String>> q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"12D3KooWScopePeer\"}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, arg == null ? "{\"Keys\":{}}"
+                            : MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", "recursive")))));
+                    case "/api/v0/pin/rm" -> {
+                        if (arg != null) removedPins.add(arg);
+                        sendText(ex, 200, "{\"Pins\":[]}");
+                    }
+                    case "/api/v0/files/stat" -> {
+                        String hash = arg == null ? null : mfsMap.get(arg);
+                        if (hash == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, "{\"Hash\":\"" + hash + "\",\"Type\":\"directory\"}");
+                    }
+                    case "/api/v0/files/rm" -> {
+                        if (arg != null) {
+                            removedMfs.add(arg);
+                            mfsMap.remove(arg);
+                        }
+                        sendText(ex, 200, "");
+                    }
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            mock.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + mock.getAddress().getPort();
+                cfg.save(dataDir);
+                var st = new ChickPkgConfig.State();
+                st.lastActivePeerId = "12D3KooWScopePeer";
+                var pkgRec = new ChickPkgConfig.State.PackageRecord();
+                pkgRec.id = "shared-pack";
+                pkgRec.name = "Shared Pack";
+                pkgRec.lastCid = subCid;
+                pkgRec.pinnedCid = subCid;
+                st.packages.put("shared-pack", pkgRec);
+                var pubRec = new ChickPkgConfig.State.PublishedRecord();
+                pubRec.id = "shared-pack";
+                pubRec.name = "Shared Pack";
+                pubRec.cid = pubCid;
+                st.published.put("shared-pack", pubRec);
+                var peer = st.peerState("12D3KooWScopePeer");
+                var subPin = new ChickPkgConfig.State.PeerPinRecord();
+                subPin.pinnedCid = subCid;
+                subPin.mfsPath = "/chick-pkg/sub/shared-pack";
+                subPin.mfsCid = subCid;
+                peer.packages.put("shared-pack", subPin);
+                var pubPin = new ChickPkgConfig.State.PeerPinRecord();
+                pubPin.pinnedCid = pubCid;
+                pubPin.mfsPath = "/chick-pkg/pub/shared-pack";
+                pubPin.mfsCid = pubCid;
+                peer.published.put("shared-pack", pubPin);
+                st.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameRoot);
+                var r1 = svc.unpinTarget("shared-pack", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(r1.pinsRemoved() && r1.mfsRemoved(), "sub-only unpin succeeded");
+                check(removedPins.equals(List.of(subCid)), "only sub pin removed: " + removedPins);
+                check(removedMfs.equals(List.of("/chick-pkg/sub/shared-pack")), "only sub mfs removed: " + removedMfs);
+                var stAfterSub = ChickPkgConfig.State.load(dataDir);
+                check(pubCid.equals(stAfterSub.peerState("12D3KooWScopePeer").published.get("shared-pack").pinnedCid),
+                        "published pin untouched after sub-only unpin");
+
+                var r2 = svc.unpinTarget("shared-pack", PackageService.UnpinScope.PUBLISHED_ONLY);
+                check(r2.pinsRemoved() && r2.mfsRemoved(), "pub-only unpin succeeded");
+                check(removedPins.equals(List.of(subCid, pubCid)), "pub pin removed second: " + removedPins);
+                check(removedMfs.equals(List.of("/chick-pkg/sub/shared-pack", "/chick-pkg/pub/shared-pack")),
+                        "pub mfs removed second: " + removedMfs);
+            } finally {
+                mock.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(scopeTmp);
+        }
+
+        check(PanelText.subscriptionId("Be Happy!", "x", List.of("be-happy")).equals("be-happy-2"), "unique ID");
+        check(PanelText.subscriptionId("", "songs.example.org", List.of()).equals("songs-example-org"), "ID from source");
+
+        String url = PanelText.stylesheetDataUrl();
+        check(url.startsWith("data:text/css;base64,"), "stylesheet is a data URL");
+        String css = new String(Base64.getDecoder().decode(url.substring(url.indexOf(',') + 1)), StandardCharsets.UTF_8);
+        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-hint"))
+            check(css.contains(cls), "stylesheet defines " + cls);
+
+        Path jar = Path.of("build", "libs", "chick-pkg.jar");
+        check(Files.isRegularFile(jar), "jar built before tests");
+        try (var zip = new java.util.zip.ZipFile(jar.toFile())) {
+            var names = zip.stream().map(java.util.zip.ZipEntry::getName).toList();
+            check(names.contains("chickpkg/ui/ChickPkgGui.class"), "jar contains ChickPkgGui");
+            check(names.stream().noneMatch(n -> n.startsWith("bms/player/beatoraja/")), "jar excludes host classes");
+        }
+    }
+
+    private static void testP0P1Regressions() throws Exception {
+        // 1. P0-1: Raw RFC 7230 X-Stream-Error chunked trailer on missing files/rm
+        AtomicInteger rmCalls = new AtomicInteger();
+        AtomicBoolean statPresent = new AtomicBoolean(false);
+        AtomicBoolean raceDisappear = new AtomicBoolean(false);
+        var mfsStore = new ConcurrentHashMap<String, String>();
+        try (var rawServer = new java.net.ServerSocket(0, 16, java.net.InetAddress.getLoopbackAddress())) {
+            int port = rawServer.getLocalPort();
+            Thread acceptLoop = new Thread(() -> {
+                while (!rawServer.isClosed()) {
+                    try (var sock = rawServer.accept()) {
+                        var in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII));
+                        String reqLine = in.readLine();
+                        if (reqLine == null) continue;
+                        String line;
+                        while ((line = in.readLine()) != null && !line.isEmpty()) {}
+                        String uri = reqLine.split(" ")[1];
+                        int qIdx = uri.indexOf('?');
+                        String path = qIdx >= 0 ? uri.substring(0, qIdx) : uri;
+                        var q = parseQuery(qIdx >= 0 ? uri.substring(qIdx + 1) : "");
+                        String arg = first(q, "arg");
+                        OutputStream out = sock.getOutputStream();
+                        if ("/api/v0/files/stat".equals(path)) {
+                            String hash = arg == null ? null : mfsStore.get(arg);
+                            if (hash == null && statPresent.get()) {
+                                hash = ROOT_CID;
+                                if (raceDisappear.get()) statPresent.set(false);
+                            }
+                            if (hash != null) {
+                                byte[] b = MiniJson.stringify(Map.of("Hash", hash)).getBytes(StandardCharsets.UTF_8);
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + b.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                out.write(b);
+                            } else {
+                                byte[] b = "file does not exist".getBytes(StandardCharsets.UTF_8);
+                                out.write(("HTTP/1.1 500 Internal Server Error\r\nContent-Length: " + b.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                out.write(b);
+                            }
+                        } else if ("/api/v0/files/rm".equals(path)) {
+                            rmCalls.incrementAndGet();
+                            if (arg != null && mfsStore.remove(arg) != null) {
+                                out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                            } else {
+                                // Exact Kubo v0.43.1 chunked X-Stream-Error trailer response
+                                out.write(("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Stream-Error\r\nConnection: close\r\n\r\n"
+                                        + "0\r\nX-Stream-Error: can't remove some files\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                            }
+                        } else if ("/api/v0/files/mkdir".equals(path)) {
+                            out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        } else if ("/api/v0/files/cp".equals(path)) {
+                            mfsStore.put(q.get("arg").get(1), arg.substring("/ipfs/".length()));
+                            out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        }
+                        out.flush();
+                    } catch (IOException ignored) {}
+                }
+            }, "trailer-mock");
+            acceptLoop.setDaemon(true);
+            acceptLoop.start();
+            try (var kubo = new KuboClient(URI.create("http://127.0.0.1:" + port), "")) {
+                String target = "/chick-pkg/pub/fresh-pack";
+                check(target.equals(kubo.mfsLinkPath(target, ROOT_CID)), "fresh MFS link succeeds");
+                check(rmCalls.get() == 0, "fresh MFS link skips files/rm: calls=" + rmCalls.get());
+                check(target.equals(kubo.mfsLinkPath(target, ROOT_CID)), "same-CID MFS link is no-op");
+                check(rmCalls.get() == 0, "same-CID MFS link skips files/rm");
+                kubo.filesRm("/chick-pkg/pub/missing-entry");
+                check(rmCalls.get() == 0, "filesRm on missing path checks filesStat first");
+                // Race: stat says present, disappears before rm -> trailer error re-verified absent
+                statPresent.set(true);
+                raceDisappear.set(true);
+                kubo.filesRm("/chick-pkg/pub/race-entry");
+                check(rmCalls.get() == 1, "raced filesRm confirmed absent after trailer");
+                // Still present after trailer error -> MUST fail closed!
+                statPresent.set(true);
+                raceDisappear.set(false);
+                expectIOException("trailer", () -> kubo.filesRm("/chick-pkg/pub/stuck-entry"));
+                statPresent.set(false);
+            }
+        }
+
+        // 2. P0-4 & P1-3a: Strict schemaVersion & corrupt tx.journal fail-closed
+        Path dir = Files.createTempDirectory("chickpkg-p0p1-");
+        try {
+            Path dataDir = Files.createDirectories(dir.resolve("data"));
+            Path gameDir = Files.createDirectories(dir.resolve("game"));
+            Path stateFile = dataDir.resolve("state.json");
+            for (String bad : List.of(
+                    "{\"schemaVersion\":\"2\",\"kuboPeers\":{\"p\":{}}}",
+                    "{\"schemaVersion\":2.5}",
+                    "{\"schemaVersion\":-1}",
+                    "{\"schemaVersion\":null}",
+                    "{\"schemaVersion\":1,\"kuboPeers\":{}}",
+                    "{\"kuboPeers\":{}}")) {
+                Files.writeString(stateFile, bad);
+                expectThrows(IOException.class, "reject bad schema: " + bad, () -> ChickPkgConfig.State.load(dataDir));
+                check(bad.equals(Files.readString(stateFile)), "original state.json bytes preserved");
+            }
+            Files.delete(stateFile);
+            Path journal = dataDir.resolve("tx.journal");
+            Files.writeString(journal, "{corrupt");
+            expectIOException("Corrupt tx.journal", () -> ChickPkgConfig.State.load(dataDir));
+            Files.delete(journal);
+
+            // 3. P0-3, P1-1, P1-2, P1-3b, P0-6, P1-4a, P1-4c, P1-5 against stateful mock Kubo
+            String sameCid = ROOT_CID;
+            String foreignCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            String onDemandCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7llz";
+            String chartText = "#TITLE Test\n";
+            String onDemandChart = "#TITLE OnDemandUnique\n";
+            var peerRef = new java.util.concurrent.atomic.AtomicReference<>("PeerA");
+            var pinMap = new ConcurrentHashMap<String, String>(); // target -> "recursive" | "direct"
+            var mfsMap = new ConcurrentHashMap<String, String>();
+            var keyImports = new AtomicInteger();
+            var rmLog = Collections.synchronizedList(new ArrayList<String>());
+            var http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                switch (op) {
+                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", peerRef.get())));
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "diag/healthy" -> sendText(ex, 200, "ok");
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "key/import" -> {
+                        ex.getRequestBody().readAllBytes();
+                        keyImports.incrementAndGet();
+                        sendText(ex, 200, "{\"Name\":\"k\",\"Id\":\"k51dummy\"}");
+                    }
+                    case "pin/ls" -> {
+                        String t = arg == null ? null : pinMap.get(arg);
+                        if (t == null) sendText(ex, 500, "not pinned");
+                        else sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
+                    }
+                    case "pin/add" -> {
+                        pinMap.put(arg, "true".equals(first(q, "recursive")) ? "recursive" : "direct");
+                        sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                    }
+                    case "pin/rm" -> {
+                        String existing = pinMap.get(arg);
+                        String reqType = "true".equals(first(q, "recursive")) ? "recursive" : "direct";
+                        if ("recursive".equals(existing) && "direct".equals(reqType)) {
+                            sendText(ex, 500, arg + " is pinned recursively");
+                        } else {
+                            pinMap.remove(arg);
+                            rmLog.add(reqType + ":" + arg);
+                            sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                        }
+                    }
+                    case "files/stat" -> {
+                        String h = arg == null ? null : mfsMap.get(arg);
+                        if (h == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                    }
+                    case "files/mkdir" -> sendText(ex, 200, "");
+                    case "files/rm" -> { mfsMap.remove(arg); sendText(ex, 200, ""); }
+                    case "files/cp" -> { mfsMap.put(q.get("arg").get(1), arg.substring("/ipfs/".length())); sendText(ex, 200, ""); }
+                    case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links",
+                            List.of(Map.of("Name", "a.bms", "Hash", foreignCid, "Type", 2)))))));
+                    case "cat" -> sendText(ex, 200, arg != null && arg.startsWith(onDemandCid) ? onDemandChart : chartText);
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + http.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("same-id", "SamePack", sameCid, true));
+                cfg.save(dataDir);
+
+                // P0-3: Same ID & SAME CID in BOTH packages & published -> PUBLISHED_ONLY must keep subscription pin!
+                var st = new ChickPkgConfig.State();
+                st.lastActivePeerId = "PeerA";
+                var pkgRec = new ChickPkgConfig.State.PackageRecord();
+                pkgRec.id = "same-id";
+                pkgRec.name = "SamePack";
+                pkgRec.lastCid = sameCid;
+                pkgRec.pinnedCid = sameCid;
+                st.packages.put("same-id", pkgRec);
+                var pubRec = new ChickPkgConfig.State.PublishedRecord();
+                pubRec.id = "same-id";
+                pubRec.name = "SamePack";
+                pubRec.cid = sameCid;
+                st.published.put("same-id", pubRec);
+                var pA = st.peerState("PeerA");
+                var subP = new ChickPkgConfig.State.PeerPinRecord();
+                subP.pinnedCid = sameCid;
+                subP.mfsPath = "/chick-pkg/sub/same-id";
+                subP.mfsCid = sameCid;
+                pA.packages.put("same-id", subP);
+                var pubP = new ChickPkgConfig.State.PeerPinRecord();
+                pubP.pinnedCid = sameCid;
+                pubP.mfsPath = "/chick-pkg/pub/same-id";
+                pubP.mfsCid = sameCid;
+                pA.published.put("same-id", pubP);
+                st.save(dataDir);
+                pinMap.put(sameCid, "recursive");
+                mfsMap.put("/chick-pkg/sub/same-id", sameCid);
+                mfsMap.put("/chick-pkg/pub/same-id", sameCid);
+
+                var svc = new PackageService(dataDir, gameDir);
+                var pubOnly = svc.unpinTarget("same-id", PackageService.UnpinScope.PUBLISHED_ONLY);
+                check(pubOnly.pinsRemoved() && pubOnly.mfsRemoved(), "PUBLISHED_ONLY succeeded");
+                check("recursive".equals(pinMap.get(sameCid)), "P0-3: subscription pin kept on Kubo!");
+                check(sameCid.equals(mfsMap.get("/chick-pkg/sub/same-id")) && !mfsMap.containsKey("/chick-pkg/pub/same-id"),
+                        "P0-3: only pub MFS removed");
+
+                // P0-6: Raw CID unpin refused while subscription owns sameCid
+                expectThrows(PackageService.PolicyRefusedException.class, "raw CID unpin refused for owned CID",
+                        () -> svc.unpinRawCid(sameCid));
+                check("recursive".equals(pinMap.get(sameCid)), "P0-6: owned CID still pinned");
+
+                // Now SUBSCRIPTION_ONLY removes the last owner -> physical pin removed
+                svc.unpinTarget("same-id", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(!pinMap.containsKey(sameCid), "P0-3: last owner removal unpins CID");
+
+                // P1-1: installed_only record whose root CID is actually pinned RECURSIVE on Kubo
+                st = ChickPkgConfig.State.load(dataDir);
+                var instP = st.peerState("PeerA").packages.get("same-id");
+                instP.pinnedCid = sameCid;
+                instP.directPins = new ArrayList<>(List.of(sameCid, sameCid + "/a.bms"));
+                st.save(dataDir);
+                pinMap.put(sameCid, "recursive");
+                pinMap.put(sameCid + "/a.bms", "recursive");
+                rmLog.clear();
+                svc.unpinTarget("same-id", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(!pinMap.containsKey(sameCid) && rmLog.contains("recursive:" + sameCid),
+                        "P1-1: recursive pin cleanly removed without HTTP 500: " + rmLog);
+
+                // P1-2: PeerID change persists across repeated reconciles until explicit peer-ack
+                peerRef.set("PeerB");
+                check(svc.reconcile(null, false, null).peerChanged(), "P1-2: 1st reconcile sees peerChanged");
+                check(svc.reconcile(null, false, null).peerChanged(), "P1-2: 2nd reconcile STILL sees peerChanged");
+                // P1-4a: Key import on changed peer refused without approval, 0 key/import calls
+                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.publisher);
+                expectIOException("explicit peer confirmation", () -> svc.importKeyToKubo(key, null));
+                check(keyImports.get() == 0, "P1-4a: 0 key/import on unconfirmed changed peer");
+                // Stale approval (probed PeerA, now PeerB) refused with 0 key/import calls
+                expectIOException("changed after confirmation", () -> svc.importKeyToKubo(key,
+                        new PackageService.KeyExportApproval(cfg.kuboEndpoint, "PeerA", false)));
+                check(keyImports.get() == 0, "P1-4a: 0 key/import on TOCTOU peer change");
+                check("PeerB".equals(svc.acknowledgePeer("PeerB")), "P1-2: peer-ack succeeds");
+                check(!svc.reconcile(null, false, null).peerChanged(), "P1-2: peerChanged cleared after ack");
+
+                // P1-3b: Blocked sync MFS overwrite keeps DRIFT_MFS visible across reconcile & protects foreign entry on unpin
+                mfsMap.put("/chick-pkg/sub/same-id", foreignCid);
+                var syncRes = svc.syncSubscriptions("same-id", null, null);
+                check(syncRes.get(0).warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")), "P1-3b: sync warns DRIFT_MFS");
+                var recAfter = svc.reconcile("same-id", false, null).packages().get(0);
+                check(recAfter.drifts().contains(PackageService.DriftKind.DRIFT_MFS), "P1-3b: reconcile still reports DRIFT_MFS");
+                var unpinBlocked = svc.unpinTarget("same-id", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(unpinBlocked.mfsDriftBlocked() && foreignCid.equals(mfsMap.get("/chick-pkg/sub/same-id")),
+                        "P1-3b: foreign MFS entry preserved on unpin");
+
+                // P1-5: On-demand download sets origin=ON_DEMAND and links /chick-pkg/ondemand/<id>
+                svc.downloadByRequest(sha256(onDemandChart), null, onDemandCid, null, List.of(), null, null);
+                String odId = "cid-" + onDemandCid.substring(0, 16);
+                var odState = ChickPkgConfig.State.load(dataDir);
+                check("ON_DEMAND".equals(odState.packages.get(odId).origin), "P1-5: origin is ON_DEMAND");
+                check(mfsMap.containsKey("/chick-pkg/ondemand/" + odId) && !mfsMap.containsKey("/chick-pkg/sub/" + odId),
+                        "P1-5: on-demand MFS uses /chick-pkg/ondemand/");
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(dir);
+        }
+    }
+
+    private static void testE1AndDipContract() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-e1-dip-");
+        try {
+            // 0. E1 Portable dataDir priority (tools/chick-pkg -> tools/chick-pkg/data; else ~/.chick-pkg)
+            if (System.getenv("CHICK_PKG_HOME") == null || System.getenv("CHICK_PKG_HOME").isBlank()) {
+                Path fakeBundle = root.resolve("game/tools/chick-pkg").toAbsolutePath().normalize();
+                check(fakeBundle.resolve("data").equals(ChickPkgConfig.defaultDataDir(fakeBundle)),
+                        "E1: tools/chick-pkg defaults to portable tools/chick-pkg/data");
+                Path standaloneDir = root.resolve("dev/chick-pkg").toAbsolutePath().normalize();
+                check(Path.of(System.getProperty("user.home"), ".chick-pkg").toAbsolutePath().normalize()
+                        .equals(ChickPkgConfig.defaultDataDir(standaloneDir)),
+                        "E1: non-bundle cwd falls back to ~/.chick-pkg");
+            }
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            Files.createDirectories(gameDir.resolve("ipfs"));
+
+            // 1. Unknown key/table roundtrip preservation (config.toml & state.json v2)
+            String customToml = """
+                    [kubo]
+                    rpc_url = ""
+                    auth_token_env = ""
+
+                    [policy]
+                    gateway_fallback = true
+                    seeding = "none"
+                    include_bga = true
+                    preserve_orig = true
+                    ipfs_root = "ipfs"
+
+                    [future_section]
+                    enabled = true
+                    """;
+            Files.writeString(dataDir.resolve("config.toml"), customToml);
+            var cfgLoaded = ChickPkgConfig.load(dataDir);
+            check(cfgLoaded.gatewayFallback, "gateway_fallback preserved in config");
+            cfgLoaded.save(dataDir);
+            var savedToml = MiniToml.parse(Files.readString(dataDir.resolve("config.toml")));
+            check(savedToml.containsKey("future_section"), "unknown TOML section preserved");
+
+            String customState = "{\"schemaVersion\":2,\"lastActivePeerId\":\"PeerX\",\"futureExt\":\"keep-me\",\"packages\":{}}";
+            Files.writeString(dataDir.resolve("state.json"), customState);
+            var stLoaded = ChickPkgConfig.State.load(dataDir);
+            stLoaded.save(dataDir);
+            var savedState = MiniJson.parseObject(Files.readString(dataDir.resolve("state.json")));
+            check("keep-me".equals(MiniJson.asString(savedState, "futureExt")), "unknown state.json key preserved");
+            Files.delete(dataDir.resolve("state.json"));
+
+            // 2. Fake Kubo serving a pack whose chart hash does NOT match requested sha256
+            String cidWrong = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cidDiff = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            String wrongChart = "#TITLE WrongChart\n";
+            String diffChart = "#TITLE DiffChart\n";
+            AtomicInteger kuboCalls = new AtomicInteger();
+            AtomicInteger pinCalls = new AtomicInteger();
+            AtomicInteger mfsCalls = new AtomicInteger();
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                kuboCalls.incrementAndGet();
+                String path = ex.getRequestURI().getPath();
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "/api/v0/diag/healthy" -> sendText(ex, 200, "ok");
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"TransientPeer\"}");
+                    case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "/api/v0/ls" -> {
+                        if (cidWrong.equals(arg)) {
+                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links",
+                                    List.of(Map.of("Name", "wrong.bms", "Hash", cidWrong, "Type", 2)))))));
+                        } else {
+                            sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
+                        }
+                    }
+                    case "/api/v0/cat" -> sendText(ex, 200, cidDiff.equals(arg) ? diffChart : wrongChart);
+                    case "/api/v0/pin/add" -> { pinCalls.incrementAndGet(); sendText(ex, 200, "{}"); }
+                    case "/api/v0/files/cp" -> { mfsCalls.incrementAndGet(); sendText(ex, 200, "{}"); }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            server.start();
+            try {
+                // E1-1: Transient Check Kubo probes overrideCfg without touching config.toml or state.json
+                String cfgBefore = Files.readString(dataDir.resolve("config.toml"));
+                var overrideCfg = new ChickPkgConfig();
+                overrideCfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                var probeSvc = new PackageService(dataDir, gameDir);
+                var rep = probeSvc.reconcile(overrideCfg, null, false, null);
+                check(rep.nodeState() == PackageService.NodeReconcileState.ONLINE
+                        && "TransientPeer".equals(rep.peerId()), "E1-1: transient reconcile hits override endpoint");
+                check(Files.readString(dataDir.resolve("config.toml")).equals(cfgBefore),
+                        "E1-1: config.toml untouched by transient check");
+                check(Files.notExists(dataDir.resolve("state.json")),
+                        "E1-1: state.json not created/mutated by transient check");
+
+                // Configure real endpoint with full_pack seeding for DIP tests
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.save(dataDir);
+
+                // DIP-2a: Fast-fail with 0 Kubo RPCs when no hints and no local match
+                kuboCalls.set(0);
+                expectThrows(PackageService.NotFoundException.class, "fast-fail no hints",
+                        () -> new PackageService(dataDir, gameDir).downloadByRequest(
+                                "0".repeat(64), null, null, null, List.of(), null, null));
+                check(kuboCalls.get() == 0, "DIP-2a: 0 Kubo RPC calls on fast-fail");
+
+                // DIP-2b: Verify-Before-Commit zero-trace when hints.ipfs CID does NOT contain requested chart hash
+                pinCalls.set(0);
+                mfsCalls.set(0);
+                expectThrows(PackageService.NotFoundException.class, "hash mismatch rejected in staging",
+                        () -> new PackageService(dataDir, gameDir).downloadByRequest(
+                                "f".repeat(64), null, cidWrong, null, List.of(), null, null));
+                String wrongPkgId = "cid-" + cidWrong.substring(0, 16);
+                check(Files.notExists(gameDir.resolve("ipfs/" + wrongPkgId)), "DIP-2b: zero orphan folder");
+                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + wrongPkgId)), "DIP-2b: staging cleaned");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "DIP-2b: journal cleaned");
+                check(ChickPkgConfig.State.load(dataDir).packages.isEmpty(), "DIP-2b: zero state.json record");
+                check(pinCalls.get() == 0 && mfsCalls.get() == 0, "DIP-2b: zero pin/MFS mutations");
+
+                // DIP-2c: appendIpfs commits & indexes chartHashIndex so 2nd request hits local cache with 0 Kubo calls
+                var svc = new PackageService(dataDir, gameDir);
+                svc.downloadByRequest(sha256(wrongChart), null, cidWrong, null, List.of(), null, null);
+                svc.downloadByRequest(sha256(diffChart), null, null, cidDiff, List.of(md5(wrongChart)), null, null);
+                kuboCalls.set(0);
+                var cached = svc.downloadByRequest(sha256(diffChart), null, null, cidDiff, List.of(md5(wrongChart)), null, null);
+                check(kuboCalls.get() == 0 && !cached.matchedCharts().isEmpty(),
+                        "DIP-2c: repeated appendIpfs hits local chartHashIndex with 0 Kubo calls");
+
+                // E1-3 + DIP-1: StdioDaemon parent bmsRoots coverage + error code / fallbackUrl chain signals
+                String fallback = "https://example.org/chart.zip";
+                StringBuilder rpcIn = new StringBuilder();
+                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize",
+                        "params", Map.of("protocolVersion", 1, "bmsRoots", List.of(gameDir.toString()))))).append("\n");
+                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 2, "method", "download",
+                        "params", Map.of("sha256", "1".repeat(64), "hints", Map.of("url", fallback))))).append("\n");
+                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 3, "method", "download",
+                        "params", Map.of("sha256", "2".repeat(64),
+                                "hints", Map.of("appendIpfs", cidDiff, "parentMd5", List.of("0".repeat(32)), "url", fallback))))).append("\n");
+                rpcIn.append("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}\n");
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                new StdioDaemon(dataDir, gameDir, new ByteArrayInputStream(rpcIn.toString().getBytes(StandardCharsets.UTF_8)),
+                        outBuf, new PrintStream(errBuf, true, StandardCharsets.UTF_8)).run();
+                Map<Long, Map<String, Object>> resById = new HashMap<>();
+                for (String line : outBuf.toString(StandardCharsets.UTF_8).split("\n")) {
+                    if (line.isBlank()) continue;
+                    var msg = MiniJson.parseObject(line);
+                    Long mid = MiniJson.asLong(msg, "id");
+                    if (mid != null) resById.put(mid, msg);
+                }
+                check(Boolean.TRUE.equals(MiniJson.asObject(resById.get(1L), "result").get("ipfsRootCovered")),
+                        "E1-3: parent bmsRoots covers ipfs_root");
+                check(!errBuf.toString(StandardCharsets.UTF_8).contains("bmsRoots"),
+                        "E1-3: no bmsRoots warning when parent covers ipfs_root");
+                var err2 = MiniJson.asObject(resById.get(2L), "error");
+                check(MiniJson.asLong(err2, "code") == -32001L
+                        && fallback.equals(MiniJson.asString(MiniJson.asObject(err2, "data"), "fallbackUrl")),
+                        "DIP-1: -32001 carries fallbackUrl");
+                var err3 = MiniJson.asObject(resById.get(3L), "error");
+                check(MiniJson.asLong(err3, "code") == -32002L
+                        && fallback.equals(MiniJson.asString(MiniJson.asObject(err3, "data"), "fallbackUrl")),
+                        "DIP-1: -32002 carries fallbackUrl");
+
+                // DIP-1 (-32003 offline carries fallbackUrl)
+                server.stop(0);
+                String offlineReq = MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 10, "method", "download",
+                        "params", Map.of("sha256", "3".repeat(64), "hints", Map.of("ipfs", cidWrong, "url", fallback))))
+                        + "\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"shutdown\"}\n";
+                ByteArrayOutputStream offOut = new ByteArrayOutputStream();
+                new StdioDaemon(dataDir, gameDir, new ByteArrayInputStream(offlineReq.getBytes(StandardCharsets.UTF_8)),
+                        offOut, System.err).run();
+                Map<String, Object> offErr = null;
+                for (String line : offOut.toString(StandardCharsets.UTF_8).split("\n")) {
+                    if (line.isBlank()) continue;
+                    var msg = MiniJson.parseObject(line);
+                    if (Long.valueOf(10L).equals(MiniJson.asLong(msg, "id"))) offErr = MiniJson.asObject(msg, "error");
+                }
+                check(offErr != null && MiniJson.asLong(offErr, "code") == -32003L
+                        && fallback.equals(MiniJson.asString(MiniJson.asObject(offErr, "data"), "fallbackUrl")),
+                        "DIP-1: -32003 offline carries fallbackUrl: " + offErr);
+
+                // Round 3: Opt-in DebugLog (zero I/O when off, secret redaction, 2 MiB rotation, config roundtrip)
+                Path dbgDir = Files.createDirectories(root.resolve("dbg-data"));
+                Path dbgFile = dbgDir.resolve("debug.log");
+                Path dbgRotated = dbgDir.resolve("debug.log.1");
+                try {
+                    var dbgCfg = new ChickPkgConfig();
+                    check(!dbgCfg.debugLog, "debug_log defaults to false");
+                    DebugLog.configure(dbgDir, "gui", false);
+                    DebugLog.log("should.not.write", "hello");
+                    check(Files.notExists(dbgFile), "debug_log=false creates zero files");
+
+                    dbgCfg.debugLog = true;
+                    dbgCfg.save(dbgDir);
+                    check(ChickPkgConfig.load(dbgDir).debugLog, "debug_log=true persists in config.toml");
+
+                    DebugLog.configure(dbgDir, "stdio", true);
+                    DebugLog.log("secret.test", "Authorization: Bearer supersecret-123 Bearer tok-456 -----BEGIN PRIVATE KEY-----MIIEvgIBADAN");
+                    String logged = Files.readString(dbgFile, StandardCharsets.UTF_8);
+                    String expectedPrefix = "[stdio:" + ProcessHandle.current().pid() + "] secret.test";
+                    check(logged.contains(expectedPrefix), "log format contains mode:pid and event: " + logged);
+                    check(!logged.contains("supersecret-123") && !logged.contains("tok-456")
+                            && !logged.contains("MIIEvgIBADAN") && !logged.contains("BEGIN PRIVATE KEY"),
+                            "secrets and PEM keys redacted from debug.log: " + logged);
+
+                    // 2 MiB single-file rotation
+                    Files.write(dbgFile, new byte[(int) DebugLog.MAX_BYTES + 16]);
+                    DebugLog.log("after.rotate", "ok=true");
+                    check(Files.isRegularFile(dbgRotated) && Files.size(dbgRotated) >= DebugLog.MAX_BYTES,
+                            "debug.log rotated to debug.log.1 at 2 MiB");
+                    check(Files.readString(dbgFile, StandardCharsets.UTF_8).contains("after.rotate ok=true"),
+                            "fresh debug.log receives post-rotation event");
+                } finally {
+                    DebugLog.configure(null, "cli", false);
+                }
+
+                // Round 2 UX: Localized tree summary (no raw enum) + removeSubscription safety & offline handling
+                check(PanelText.subscriptionSummary(Locale.KOREAN, "happy 1", "INSTALLED", false, List.of(),
+                        PanelText.seedingLabel(Locale.KOREAN, ChickPkgConfig.Seeding.none))
+                        .equals("happy 1 [미확인 · 없음]"), "UX: localized Korean seeding label in tree");
+
+                // Prepare a fresh subscription + co-existing same-ID publication sharing cidWrong
+                Path remData = Files.createDirectories(root.resolve("rem-data"));
+                Path remGame = Files.createDirectories(root.resolve("rem-game"));
+                Path remIpfs = Files.createDirectories(remGame.resolve("ipfs"));
+                Path subDir = Files.createDirectories(remIpfs.resolve("PackSub"));
+                Files.writeString(subDir.resolve("chart.bms"), wrongChart);
+                Path pubSrcDir = Files.createDirectories(remGame.resolve("authoring/PackSub"));
+                Files.writeString(pubSrcDir.resolve("chart.bms"), wrongChart);
+
+                var remPins = new ConcurrentHashMap<String, String>(Map.of(cidWrong, "recursive"));
+                var remMfs = new ConcurrentHashMap<String, String>(Map.of(
+                        "/chick-pkg/sub/pack-sub", cidWrong,
+                        "/chick-pkg/pub/pack-sub", cidWrong));
+                var remServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+                remServer.createContext("/api/v0/", ex -> {
+                    var q = parseQuery(ex.getRequestURI().getRawQuery());
+                    String arg = first(q, "arg");
+                    String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                    switch (op) {
+                        case "id" -> sendText(ex, 200, "{\"ID\":\"RemPeer\"}");
+                        case "pin/ls" -> {
+                            String t = arg == null ? null : remPins.get(arg);
+                            if (t == null) sendText(ex, 500, "not pinned");
+                            else sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
+                        }
+                        case "pin/rm" -> { remPins.remove(arg); sendText(ex, 200, "{}"); }
+                        case "files/stat" -> {
+                            String h = arg == null ? null : remMfs.get(arg);
+                            if (h == null) sendText(ex, 500, "file does not exist");
+                            else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                        }
+                        case "files/rm" -> { remMfs.remove(arg); sendText(ex, 200, ""); }
+                        default -> sendText(ex, 404, "");
+                    }
+                });
+                remServer.start();
+                try {
+                    var rCfg = new ChickPkgConfig();
+                    rCfg.kuboEndpoint = "http://127.0.0.1:" + remServer.getAddress().getPort();
+                    rCfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                    rCfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-sub", "PackSub", cidWrong, true));
+                    rCfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-off", "PackOff", cidDiff, true));
+                    rCfg.save(remData);
+
+                    var rSt = new ChickPkgConfig.State();
+                    rSt.lastActivePeerId = "RemPeer";
+                    var sr = new ChickPkgConfig.State.PackageRecord();
+                    sr.id = "pack-sub"; sr.name = "PackSub"; sr.lastCid = cidWrong; sr.pinnedCid = cidWrong;
+                    rSt.packages.put("pack-sub", sr);
+                    var or = new ChickPkgConfig.State.PackageRecord();
+                    or.id = "pack-off"; or.name = "PackOff"; or.lastCid = cidDiff; or.pinnedCid = cidDiff;
+                    rSt.packages.put("pack-off", or);
+                    var pr = new ChickPkgConfig.State.PublishedRecord();
+                    pr.id = "pack-sub"; pr.name = "PackSub"; pr.cid = cidWrong; pr.localDir = pubSrcDir.toString();
+                    rSt.published.put("pack-sub", pr);
+                    var pRec = rSt.peerState("RemPeer");
+                    var sp = new ChickPkgConfig.State.PeerPinRecord();
+                    sp.pinnedCid = cidWrong; sp.mfsPath = "/chick-pkg/sub/pack-sub"; sp.mfsCid = cidWrong;
+                    pRec.packages.put("pack-sub", sp);
+                    var opPin = new ChickPkgConfig.State.PeerPinRecord();
+                    opPin.pinnedCid = cidDiff;
+                    pRec.packages.put("pack-off", opPin);
+                    var pp = new ChickPkgConfig.State.PeerPinRecord();
+                    pp.pinnedCid = cidWrong; pp.mfsPath = "/chick-pkg/pub/pack-sub"; pp.mfsCid = cidWrong;
+                    pRec.published.put("pack-sub", pp);
+                    rSt.save(remData);
+
+                    var remSvc = new PackageService(remData, remGame);
+                    var remRes = remSvc.removeSubscription("pack-sub", false);
+                    check(remRes.filesDeleted() && remRes.pinsRemoved() && remRes.mfsRemoved(), "removeSubscription full cleanup");
+                    check(Files.notExists(subDir), "local subscription folder deleted");
+                    check(Files.exists(pubSrcDir.resolve("chart.bms")), "published localDir untouched");
+                    check("recursive".equals(remPins.get(cidWrong)), "shared published pin protected on remove");
+                    check(!remMfs.containsKey("/chick-pkg/sub/pack-sub") && cidWrong.equals(remMfs.get("/chick-pkg/pub/pack-sub")),
+                            "only sub MFS removed, pub MFS protected");
+                    check(ChickPkgConfig.load(remData).subscriptions.stream().noneMatch(s -> s.id().equals("pack-sub")),
+                            "removed from config.toml");
+                    check(!ChickPkgConfig.State.load(remData).packages.containsKey("pack-sub"),
+                            "removed from state.json packages");
+
+                    // Offline remove: fails without allowOffline, succeeds with allowOffline=true
+                    Path offDir = Files.createDirectories(remIpfs.resolve("PackOff"));
+                    Files.writeString(offDir.resolve("c.bms"), diffChart);
+                    remServer.stop(0);
+                    expectThrows(PackageService.KuboOfflineOnRemoveException.class, "offline remove prompts",
+                            () -> remSvc.removeSubscription("pack-off", false));
+                    check(Files.exists(offDir) && ChickPkgConfig.load(remData).subscriptions.size() == 1,
+                            "offline refusal keeps folder and subscription intact");
+                    var offRes = remSvc.removeSubscription("pack-off", true);
+                    check(offRes.filesDeleted() && offRes.kuboOfflineSkipped() && Files.notExists(offDir)
+                            && ChickPkgConfig.load(remData).subscriptions.isEmpty(),
+                            "offline allowOffline=true deletes local folder & subscription");
+                } finally {
+                    remServer.stop(0);
+                }
+            } finally {
+                server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testRound4BatchAndDebugLog() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-r4-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            Path dbgFile = dataDir.resolve("debug.log");
+            String cidPack = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lr4";
+            String cidForeign = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lf4";
+            String chart1 = "#TITLE R4Chart1\n";
+            String chart2 = "#TITLE R4Chart2\n";
+            String sha1 = sha256(chart1);
+            String sha2 = sha256(chart2);
+
+            var pinned = ConcurrentHashMap.<String>newKeySet();
+            var mfs = new ConcurrentHashMap<String, String>();
+            var pinLsCalls = new AtomicInteger();
+            var unfilteredCalls = new AtomicInteger();
+            var singleCalls = new AtomicInteger();
+
+            var http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                List<String> args = q.getOrDefault("arg", List.of());
+                String arg = args.isEmpty() ? null : args.get(0);
+                switch (op) {
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "diag/healthy" -> sendText(ex, 200, "ok");
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"PeerR4\"}");
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "pin/ls" -> {
+                        pinLsCalls.incrementAndGet();
+                        if (args.isEmpty()) {
+                            unfilteredCalls.incrementAndGet();
+                            sendText(ex, 500, "unfiltered forbidden");
+                            return;
+                        }
+                        if (args.size() == 1) singleCalls.incrementAndGet();
+                        Map<String, Object> keys = new LinkedHashMap<>();
+                        for (String a : args) {
+                            if (!pinned.contains(a)) {
+                                sendText(ex, 500, "{\"Message\":\"path '" + a + "' is not pinned\"}");
+                                return;
+                            }
+                            keys.put(a, Map.of("Type", "recursive"));
+                        }
+                        sendText(ex, 200, MiniJson.stringify(Map.of("Keys", keys)));
+                    }
+                    case "pin/add" -> {
+                        if (arg != null) pinned.add(arg);
+                        sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                    }
+                    case "pin/rm" -> {
+                        if (arg != null) pinned.remove(arg);
+                        sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                    }
+                    case "files/stat" -> {
+                        String h = arg == null ? null : mfs.get(arg);
+                        if (h == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                    }
+                    case "files/mkdir" -> sendText(ex, 200, "");
+                    case "files/rm" -> { if (arg != null) mfs.remove(arg); sendText(ex, 200, ""); }
+                    case "files/cp" -> { mfs.put(args.get(1), args.get(0).substring("/ipfs/".length())); sendText(ex, 200, ""); }
+                    case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                            Map.of("Name", "a.bms", "Hash", cidForeign, "Type", 2, "Size", chart1.length()),
+                            Map.of("Name", "b.bms", "Hash", cidForeign, "Type", 2, "Size", chart2.length())))))));
+                    case "cat" -> {
+                        if (arg != null && arg.endsWith("/a.bms")) sendText(ex, 200, chart1);
+                        else if (arg != null && arg.endsWith("/b.bms")) sendText(ex, 200, chart2);
+                        else sendText(ex, 404, "not found");
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                int port = http.getAddress().getPort();
+                String endpoint = "http://127.0.0.1:" + port;
+                DebugLog.configure(dataDir, "gui", true);
+
+                // 1. Batch findMissingPins: 100 pinned targets -> 2 batch calls, 0 unfiltered, 0 single-arg
+                List<String> targets = new ArrayList<>();
+                for (int i = 0; i < 100; i++) {
+                    String t = cidPack + "/song_" + i + ".bms";
+                    targets.add(t);
+                    pinned.add(t);
+                }
+                try (var kubo = new KuboClient(URI.create(endpoint), "", true,
+                        Duration.ofSeconds(5), Duration.ofSeconds(5))) {
+                    kubo.version();
+                    var missing0 = kubo.findMissingPins(targets, true, null);
+                    check(missing0.isEmpty(), "R4: all 100 pinned -> 0 missing");
+                    check(pinLsCalls.get() == 2 && unfilteredCalls.get() == 0 && singleCalls.get() == 0,
+                            "R4: expected 2 batch pin/ls calls (got total=" + pinLsCalls.get()
+                                    + " unfiltered=" + unfilteredCalls.get() + " single=" + singleCalls.get() + ")");
+
+                    // Remove 1 target from chunk 2 -> chunk 1 stays batched (1 call), chunk 2 falls back
+                    String dropTarget = targets.get(80);
+                    pinned.remove(dropTarget);
+                    pinLsCalls.set(0);
+                    var missing1 = kubo.findMissingPins(targets, true, null);
+                    check(missing1.equals(Set.of(dropTarget)), "R4: exact missing target reported: " + missing1);
+                    check(unfilteredCalls.get() == 0 && pinLsCalls.get() == 2 + 36,
+                            "R4: fallback only on failed chunk (calls=" + pinLsCalls.get() + ")");
+                }
+
+                // Verify noise reduction + host:port on control call & 500 error
+                String log1 = Files.readString(dbgFile, StandardCharsets.UTF_8);
+                check(log1.contains("[gui:" + ProcessHandle.current().pid() + "]"), "R4: PID in log prefix");
+                check(log1.contains("kubo.http host=127.0.0.1:" + port + " path=/api/v0/version status=200"),
+                        "R4: host:port logged on control call");
+                check(!log1.contains("path=/api/v0/pin/ls status=200"),
+                        "R4: fast 200 pin/ls suppressed for noise reduction");
+                check(log1.contains("host=127.0.0.1:" + port + " path=/api/v0/pin/ls status=500"),
+                        "R4: 500 pin/ls error still logged with host:port");
+
+                // 2. Sync with ProgressCallback.onFile + MFS link/drift + Reconcile summary + Download routing + Lock + Migration
+                // Seed v1 state.json to verify v1->v2 migration log
+                Files.writeString(dataDir.resolve("state.json"),
+                        "{\"schemaVersion\":1,\"packages\":{\"old\":{\"name\":\"Old\",\"pinnedCid\":\"" + cidForeign + "\"}}}");
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = endpoint;
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-r4", "PackR4", cidPack, true));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+                var fileProgressCalls = new ArrayList<String>();
+                KuboClient.ProgressCallback progress = new KuboClient.ProgressCallback() {
+                    @Override public void onBytes(long b) {}
+                    @Override public void onFile(int c, int t, long tb) { fileProgressCalls.add(c + "/" + t + ":" + tb); }
+                };
+                svc.syncSubscriptions("pack-r4", null, progress);
+                check(fileProgressCalls.equals(List.of("1/2:" + chart1.length(), "2/2:" + (chart1.length() + chart2.length()))),
+                        "R4: ProgressCallback.onFile tracks cumulative files & bytes: " + fileProgressCalls);
+
+                // Trigger MFS drift_blocked on unpin + reconcile summary
+                mfs.put("/chick-pkg/sub/pack-r4", cidForeign);
+                svc.reconcile(null, false, null);
+                svc.unpinTarget("pack-r4", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+
+                // Trigger download routes: fast_not_found, local_hit, staging.verify fail
+                expectThrows(PackageService.NotFoundException.class, "fast_not_found",
+                        () -> svc.downloadByRequest("f".repeat(64), null, null, null, List.of(), null, null));
+                svc.downloadByRequest(sha1, null, null, null, List.of(), null, null);
+                expectThrows(PackageService.NotFoundException.class, "staging fail",
+                        () -> svc.downloadByRequest("e".repeat(64), null, cidPack, null, List.of(), null, null));
+
+                // Trigger lock contention log
+                try (var outer = ChickPkgConfig.acquireDataLock(dataDir)) {
+                    expectIOException("already in progress", () -> ChickPkgConfig.acquireDataLock(dataDir));
+                }
+
+                String logAll = Files.readString(dbgFile, StandardCharsets.UTF_8);
+                check(!logAll.contains("path=/api/v0/cat status=200") && !logAll.contains("path=/api/v0/pin/add status=200"),
+                        "R4: fast 200 cat/pin/add suppressed");
+                check(logAll.contains("sync.apply pkg=pack-r4 files=2 bytes=" + (chart1.length() + chart2.length()) + " pins=1"),
+                        "R4: sync.apply summary logged");
+                check(logAll.contains("reconcile endpoint=" + endpoint + " node=ONLINE peerId=PeerR4"),
+                        "R4: reconcile summary logged");
+                check(logAll.contains("mfs.link path=/chick-pkg/sub/pack-r4") && logAll.contains("outcome=linked"),
+                        "R4: mfs.link logged");
+                check(logAll.contains("mfs.rm path=/chick-pkg/sub/pack-r4") && logAll.contains("outcome=drift_blocked"),
+                        "R4: mfs.rm drift_blocked logged");
+                check(logAll.contains("download.route branch=fast_not_found")
+                        && logAll.contains("download.route branch=local_hit")
+                        && logAll.contains("download.route branch=hints_ipfs"),
+                        "R4: download.route branches logged");
+                check(logAll.contains("staging.verify pkg=cid-") && logAll.contains("outcome=fail cleaned=true"),
+                        "R4: staging.verify fail logged");
+                check(logAll.contains("state.migrate from=1 to=2"), "R4: state.migrate logged");
+                check(logAll.contains("lock.contention kind=in_jvm"), "R4: lock.contention logged");
+            } finally {
+                DebugLog.configure(null, "cli", false);
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testRound5PublishRecovery() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-r5-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path packDir = Files.createDirectories(root.resolve("PackR5"));
+            Files.writeString(packDir.resolve("song.bms"), "#TITLE R5PublishTest\n");
+            PackagePublisher.writeMetadataToml(packDir, "pack-r5", "Pack R5", "2026-12-28-r1",
+                    List.of("Author"), "Event", true);
+            var key = ChickPkgKeyStore.generateKey(dataDir, "r5key", ChickPkgToml.KeyScope.publisher);
+
+            String uploadedCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lr5";
+            String foreignCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lf5";
+            var failIpns = new AtomicBoolean(true);
+            var addCalls = new AtomicInteger();
+            var mfs = new ConcurrentHashMap<String, String>();
+            var http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                List<String> args = q.getOrDefault("arg", List.of());
+                String arg = args.isEmpty() ? null : args.get(0);
+                switch (op) {
+                    case "add" -> {
+                        ex.getRequestBody().readAllBytes();
+                        addCalls.incrementAndGet();
+                        sendText(ex, 200, "{\"Name\":\"song.bms\",\"Hash\":\"" + foreignCid + "\"}\n"
+                                + "{\"Name\":\"\",\"Hash\":\"" + uploadedCid + "\"}\n");
+                    }
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"PeerR5\"}");
+                    case "files/stat" -> {
+                        String h = arg == null ? null : mfs.get(arg);
+                        if (h == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                    }
+                    case "files/mkdir" -> sendText(ex, 200, "");
+                    case "files/cp" -> { mfs.put(args.get(1), args.get(0).substring("/ipfs/".length())); sendText(ex, 200, ""); }
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "key/import" -> {
+                        ex.getRequestBody().readAllBytes();
+                        sendText(ex, 200, MiniJson.stringify(Map.of("Name", key.name(), "Id", key.ipnsId())));
+                    }
+                    case "name/publish" -> {
+                        if (failIpns.get()) sendText(ex, 500, "routing timeout");
+                        else sendText(ex, 200, MiniJson.stringify(Map.of("Name", key.ipnsId())));
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + http.getAddress().getPort();
+                cfg.save(dataDir);
+
+                // 1. Upload succeeds + MFS links + IPNS fails -> PartialPublishException preserves CID & state.json
+                var seenStages = Collections.synchronizedList(new ArrayList<PackagePublisher.PublishStage>());
+                var maxBytesSent = new java.util.concurrent.atomic.AtomicLong(0L);
+                PackagePublisher.PublishProgress progress = (st, done, total, bytes, totalBytes, detail) -> {
+                    if (seenStages.isEmpty() || seenStages.get(seenStages.size() - 1) != st) seenStages.add(st);
+                    if (st == PackagePublisher.PublishStage.UPLOADING) {
+                        maxBytesSent.accumulateAndGet(bytes, Math::max);
+                    }
+                };
+                var partial = expectThrows(PackagePublisher.PartialPublishException.class, "IPNS failure preserves CID",
+                        () -> PackagePublisher.publish(dataDir, root, packDir, "r5key", true, true, null,
+                                null, new KuboClient.CancellationToken(), null, progress));
+                check(seenStages.equals(List.of(
+                        PackagePublisher.PublishStage.SIGNING,
+                        PackagePublisher.PublishStage.UPLOADING,
+                        PackagePublisher.PublishStage.MFS_LINKING,
+                        PackagePublisher.PublishStage.IPNS_PUBLISHING)),
+                        "R5: ordered publish stages: " + seenStages);
+                check(maxBytesSent.get() > 0L, "R5: streaming upload bytes reported");
+                check(uploadedCid.equals(partial.partialResult().cid())
+                        && !partial.partialResult().ipnsPublished()
+                        && "/chick-pkg/pub/pack-r5".equals(partial.partialResult().mfsPath()),
+                        "R5: partialResult preserves CID & MFS");
+                var savedAfterPartial = ChickPkgConfig.State.load(dataDir);
+                check(uploadedCid.equals(savedAfterPartial.published.get("pack-r5").cid)
+                        && !savedAfterPartial.published.get("pack-r5").ipnsPublished,
+                        "R5: state.json preserves uploaded CID with ipnsPublished=false");
+
+                // 2. publishIpnsOnly retries IPNS with 0 re-uploads and marks ipnsPublished=true
+                failIpns.set(false);
+                addCalls.set(0);
+                String publishedIpns = PackagePublisher.publishIpnsOnly(dataDir, root, "pack-r5", uploadedCid,
+                        "r5key", null, null, new KuboClient.CancellationToken(), null);
+                check(addCalls.get() == 0 && key.ipnsId().equals(publishedIpns),
+                        "R5: publishIpnsOnly zero re-upload & returns IPNS ID");
+                check(ChickPkgConfig.State.load(dataDir).published.get("pack-r5").ipnsPublished,
+                        "R5: state.json updated to ipnsPublished=true");
+
+                // 3. MFS drift warning surfaces on PublishResult.warnings() without losing CID
+                mfs.put("/chick-pkg/pub/pack-r5", foreignCid);
+                var driftRes = PackagePublisher.publish(dataDir, root, packDir, "r5key", true, false, null,
+                        null, new KuboClient.CancellationToken(), null, null);
+                check(uploadedCid.equals(driftRes.cid())
+                        && driftRes.warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
+                        "R5: MFS drift warning returned with CID preserved: " + driftRes.warnings());
+
+                // 4. Multi-file single-stream multipart upload (120 small files) verifies byte-exact streaming & progress
+                Path manyDir = Files.createDirectories(root.resolve("ManyFiles"));
+                List<String> rels = new ArrayList<>();
+                long expectedBytes = 0L;
+                for (int i = 0; i < 120; i++) {
+                    String name = String.format(Locale.ROOT, "wav/s_%03d.wav", i);
+                    Path f = manyDir.resolve(name);
+                    Files.createDirectories(f.getParent());
+                    byte[] content = ("WAVE-DATA-" + i).getBytes(StandardCharsets.UTF_8);
+                    Files.write(f, content);
+                    rels.add(name);
+                    expectedBytes += content.length;
+                }
+                var streamedFiles = new AtomicInteger();
+                var streamedBytes = new java.util.concurrent.atomic.AtomicLong();
+                try (var kubo = new KuboClient(URI.create(cfg.kuboEndpoint), "", true,
+                        Duration.ofSeconds(10), Duration.ofSeconds(10))) {
+                    String cidMany = kubo.addDirectory(manyDir, rels, false, new KuboClient.CancellationToken(), null,
+                            (idx, tot, bytes, path) -> {
+                                streamedFiles.set(Math.max(streamedFiles.get(), idx));
+                                streamedBytes.set(Math.max(streamedBytes.get(), bytes));
+                            });
+                    check(uploadedCid.equals(cidMany) && streamedFiles.get() == 120 && streamedBytes.get() == expectedBytes,
+                            "R5: 120-file single-stream multipart progress=" + streamedFiles.get()
+                                    + " bytes=" + streamedBytes.get() + "/" + expectedBytes);
+                }
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
     }
 }

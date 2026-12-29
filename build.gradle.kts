@@ -1,5 +1,6 @@
 import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.bundling.Zip
+import java.util.zip.ZipFile
 
 plugins {
     java
@@ -10,11 +11,15 @@ version = "0.1.0"
 
 java {
     toolchain.languageVersion.set(JavaLanguageVersion.of(17))
+    // No --release: ct.sym hides the JDK-bundled javafx.* modules.
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
 }
+
+// Standalone plugin: zero host class contracts and zero external runtime dependencies.
 
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
-    options.release.set(17)
 }
 
 tasks.withType<AbstractArchiveTask>().configureEach {
@@ -55,9 +60,24 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
 val chickPkgTest = tasks.register<JavaExec>("chickPkgTest") {
     group = "verification"
     description = "Run chick-pkg self-contained unit and protocol v1 test suite."
-    dependsOn("compileTestJava", verifyBundleDocs)
+    dependsOn("compileTestJava", "jar", verifyBundleDocs)
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("chickpkg.ChickPkgTestSuite")
+}
+
+val verifyJarExcludesHostApi = tasks.register("verifyJarExcludesHostApi") {
+    group = "verification"
+    description = "Verify chick-pkg.jar ships the standalone GUI and no host beatoraja classes."
+    val jarFile = tasks.named<Jar>("jar").flatMap { it.archiveFile }
+    inputs.file(jarFile)
+    doLast {
+        val names = ZipFile(jarFile.get().asFile).use { zip ->
+            zip.entries().asSequence().map { it.name }.toList()
+        }
+        check("chickpkg/ui/ChickPkgGui.class" in names) { "chick-pkg.jar lacks ChickPkgGui" }
+        val leaked = names.filter { it.startsWith("bms/player/beatoraja/") }
+        check(leaked.isEmpty()) { "chick-pkg.jar must not contain host classes: $leaked" }
+    }
 }
 
 tasks.named<Test>("test") {
@@ -65,7 +85,7 @@ tasks.named<Test>("test") {
 }
 
 tasks.named("check") {
-    dependsOn(chickPkgTest, verifyBundleDocs)
+    dependsOn(chickPkgTest, verifyBundleDocs, verifyJarExcludesHostApi)
 }
 
 val distZip = tasks.register<Zip>("distZip") {

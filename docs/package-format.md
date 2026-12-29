@@ -1,39 +1,34 @@
 # Package Format (`chick-pkg.toml`)
 
-A `chick-pkg` package is a **folder**. Two boundaries define it:
+A `chick-pkg` package is a **folder** defined by two boundaries:
 - **Upper boundary:** the folder containing `./chick-pkg.toml` is the package root.
-- **Leaf boundary:** chart files (`.bms`, `.bme`, `.bml`, `.pms`, `.bmson`) at any nesting depth mark chart nodes.
+- **Leaf boundary:** chart files (`.bms`, `.bme`, `.bml`, `.pms`, `.bmson`) at any nesting depth define chart nodes.
 
-Authors write about 7 lines of metadata once; chart discovery, BGA classification, and the hash index are generated automatically.
+Authors write ~7 lines of metadata once; chart discovery, video-only BGA classification, ignore filtering, and hash indexing are performed automatically.
 
-## Author Metadata (`./chick-pkg.toml`)
+---
+
+## 1. Author Metadata (`./chick-pkg.toml`)
 
 ```toml
 schema = 1
-id = "sample-pack"            # lowercase letters, digits, and hyphens
-name = "Sample Pack"
-version = "20250301-r1"       # YYYYMMDD-<tag>
+id = "sample-pack"            # lowercase letters, digits, hyphens [a-z0-9-]
+name = "Sample Pack"          # display and folder name under ipfs/<name>/
+version = "2026-12-28-r1"     # <year>-<month>-<day>-<tag> (no forced 0-padding, e.g. 2026-1-5-r1; label only; legacy YYYYMMDD-<tag> accepted)
 authors = ["Author / Team"]
 event = "Sample Event"
-preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP images
+preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP as normal files
 ```
 
-- `schema`: must be `1`.
-- `id`: package identifier, `[a-z0-9-]`.
-- `name`: display and folder name (placed under `ipfs/<name>/`); defaults to `id`.
-- `version`: `YYYYMMDD-<tag>`, tag optional (for example `20250301-r1`, `20250301-hotfix`). It is a label only; whether files change is decided by content hashes.
-- `authors`, `event`: optional descriptive fields.
-- `preserve_stagefile`: defaults to `true`. Images referenced by `#STAGEFILE`, `#BANNER`, and `#BACKBMP` are normal files, never BGA.
-
-### Optional Sections (only for exceptions)
+### Optional Sections (Exceptions Only)
 
 ```toml
-absorb_nested = false             # true = absorb nested chick-pkg.toml folders into this package
-key_scope = "publisher"           # publisher | package; omit to inherit the signing key's scope
+absorb_nested = false             # true = absorb subfolders that have their own chick-pkg.toml
+key_scope = "publisher"           # publisher | package; omit to inherit signing key scope
 
 [bga]
-include = ["bonus/movie/*.png"]   # force files to be treated as BGA
-exclude = ["song01/title.mp4"]    # force files to be treated as normal files
+include = ["bonus/movie/*.png"]   # force extra files to be treated as BGA
+exclude = ["song01/title.mp4"]    # force files to remain normal files
 
 [ignore]
 patterns = ["work/**", "*.psd"]   # extra exclusions at packaging/index time
@@ -42,23 +37,23 @@ patterns = ["work/**", "*.psd"]   # extra exclusions at packaging/index time
 paths = ["song01/custom.bms"]     # never overwrite a locally modified copy
 
 [sabun]
-org_md5 = ["fedcba9876543210fedcba9876543210"]   # base charts this package adds diffs for
+org_md5 = ["fedcba9876543210fedcba9876543210"]   # base charts referenced by a diff pack
 
 [[subpackages]]
 id = "extra-pack"
 path = "extra"                    # defaults to id
-cid = "bafy..."                   # fixed snapshot
+cid = "bafy..."                   # fixed snapshot (covered by parent signature)
 
 [[subpackages]]
 id = "live-pack"
 ipns = "k51..."                   # dynamic tracking (or public_key = "...")
 ```
 
-Globs are relative to the package root and use `/` separators. Each subpackage needs a unique `id` and `path`, and sets either `cid` or `ipns` / `public_key`, never both.
+Globs are relative to the package root with `/` separators. Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both).
 
-`key_scope` is optional. When omitted, signing inherits the scope recorded with the signing key in the keystore. When set, it must match that key's scope; a mismatch is rejected at signing time (see [Publishing Guide](publishing.md#2-signing-keys)).
+---
 
-## Folder Layout Rules
+## 2. Folder Boundaries, Original Names & Ignore Rules
 
 ```text
 my-pack/
@@ -67,71 +62,55 @@ my-pack/
     artist-a - song/       <- chart node (contains a chart)
       song_7key.bms
       bga.mp4
-      another/             <- nested chart node, kept even if not standalone playable
+      nested-extra/        <- nested chart node (retained even if not standalone playable)
         extra.bme
   docs/readme.txt          <- non-chart folder: normal file
 ```
 
 | Situation | Rule |
 | --- | --- |
-| Package root | The folder containing `chick-pkg.toml`. |
-| Chart nodes | Any folder containing a chart file, at any depth. Nested chart folders are retained as chart nodes even when they are not playable on their own. |
-| Same file name in several songs (e.g. `bga.mp4`) | `#BMPxx`, `#VIDEOFILE`, and `#STAGEFILE` references resolve only relative to the referencing chart's folder. |
-| Folders without charts (`docs/`, `bonus/`) | Normal files; use `[bga].include` if needed. |
+| Package root | Folder containing `chick-pkg.toml`. |
+| Chart nodes | Any folder containing a chart file at any nesting depth (nested leaf folders are retained). |
+| Same filename across songs (`bga.mp4`) | `#BMPxx`, `#VIDEOFILE`, `#STAGEFILE` resolve strictly relative to the referencing chart's folder. |
 | Author-bundled extras (`.bms_`, `.xxx`, `readme.txt`) | Preserved as regular files. |
+| Nested `chick-pkg.toml` | Excluded as an independent package by default; set `absorb_nested = true` to absorb. |
+| Diff packs (`[sabun]`) | Treated as normal packages without a special overlay merge engine; `org_md5` is descriptive metadata. |
 
-### Nested packages and `[[subpackages]]`
-- A subfolder with its own `chick-pkg.toml` is a **separate package** by default and is excluded from the parent. Set `absorb_nested = true` to absorb it into the parent instead.
-- `[[subpackages]]` composes other packages into this one:
-  - `cid`: a fixed snapshot. The parent signature covers this exact child CID.
-  - `ipns` / `public_key`: dynamic tracking. The parent trusts the child's key, and the child's own signature is verified in a chain (see [Publishing Guide](publishing.md)).
-  - Every declaration (id, path, mode, `cid` / `ipns` / `public_key`) is listed in the parent's `chick-pkg.sig.json` and covered by the parent signature.
-- **Stage 1 (current):** local `[[subpackages]]` declarations, parent signing over them, and parent/child signature chain verification. **Stage 2 (planned):** automatic recursive remote download and sync of declared subpackages. Until then, clients subscribe to each child package separately.
-
-### Original file names
-File names are kept exactly as authored. Only the following are rejected:
-- `..` path components
+### Path Safety & Original Filenames
+Filenames are preserved exactly as authored (including valid special characters and mojibake filenames referenced by charts; BMS headers parse UTF-8 with CP932 fallback). Only unsafe paths are rejected:
+- `..` traversal or absolute paths, symlinks
 - Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`)
-- Forbidden characters `< > : " / \ | ? *` and control characters
-- Trailing dot or space
-- Case-insensitive (NTFS) name collisions
+- Forbidden characters (`< > : " / \ | ? *`, control chars) or trailing dot/space
+- Case-insensitive (NTFS) path collisions
 
-Other NTFS-legal special characters and mojibake file names are kept intact and never renamed.
+### 2-Tier Ignore
+Default built-in ignores always skip OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns`. Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
 
-### Default ignore
-At packaging and index time these are always skipped: `.beatoraja-*` (for example `.beatoraja-archives/`), `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Add more with `[ignore].patterns`. Ignored files never enter the index (they are not tracked on the client either).
+---
 
-## BGA Classification (3 layers)
+## 3. BGA Classification (3 Layers)
 
-| Layer | Who | What |
+| Layer | Owner | Rule |
 | --- | --- | --- |
-| Level 0 (automatic) | Plugin / packer | Only **video** files are BGA: `.mp4`, `.m4v`, `.wmv`, `.webm`, `.mpg`, `.mpeg`, `.m1v`, `.m2v`, `.avi`. Same-stem videos in one song folder (e.g. `BGA.mp4` + `BGA.mpg`) are grouped as one BGA. Static `#BMPxx` images (`.bmp`, `.png`, `.jpg`, ...) and `#STAGEFILE` / `#BANNER` / `#BACKBMP` images (in every `#RANDOM` branch) stay as normal files. |
-| Level 1 (exceptions) | Package author | `[bga].include` / `[bga].exclude` globs. |
-| Level 2 (index) | Generated | Per-file role (`bga`, `chart`, `audio`, `other`) and SHA-256. Do not edit. |
+| Level 0 (automatic) | Plugin / packer | Only **video** extensions count as BGA (`.mp4`, `.m4v`, `.wmv`, `.webm`, `.mpg`, `.mpeg`, `.m1v`, `.m2v`, `.avi`). Same-stem multi-format videos in one song folder (e.g. `BGA.mp4` + `BGA.mpg`) are grouped together. Static `#BMPxx` images and `#STAGEFILE` / `#BANNER` / `#BACKBMP` (including inside `#RANDOM` branches) remain normal files. |
+| Level 1 (exceptions) | Author | `[bga].include` / `[bga].exclude` globs. |
+| Level 2 (index) | Machine-generated | Per-file role (`bga`, `chart`, `audio`, `other`) and SHA-256 (do not hand-edit). |
 
-On the client, an excluded BGA file is tracked as `EXCLUDED_BY_POLICY` (see [Protocol](protocol.md#state-model)).
+---
 
-## How Clients Read a Published Package
+## 4. Client Resolution Order, `chick-pkg.json` & Safety Limits
 
-A package is addressed CID-first: the root CID is self-describing (its `chick-pkg.toml`, `chick-pkg.sig.json`, and index travel inside it), so a CID alone is enough to fetch and verify it. DNSLink and IPNS only point to the latest CID and are optional.
-
-The client looks at the package root CID in this order:
-1. **`chick-pkg.toml`** — scanned with the rules above. This is the normal case.
-2. **`chick-pkg.json`** — an explicit file index (below), used when there is no `chick-pkg.toml`.
-3. **Plain tree** — files are listed and fetched as-is (see [Legacy Table Rules](legacy-table-ipfs.md)).
-
-`chick-pkg --cli scan-local --dir <package-root>` prints the classified file list (path, role, size, SHA-256, preserve) before publishing.
-
-## Explicit File Index (`chick-pkg.json`)
-
-`chick-pkg.json` (`schemaVersion: 1`) is a machine-generated index of every file's size, SHA-256, and role. Do not edit it by hand.
+Clients inspect a package root CID in order:
+1. **`chick-pkg.toml`** (standard case)
+2. **`chick-pkg.json`** (machine-generated explicit index, `schemaVersion: 1`)
+3. **Plain tree** (legacy difficulty-table fallback; see [Legacy Table IPFS Rules](legacy-table-ipfs.md))
 
 ```json
 {
   "schemaVersion": 1,
   "id": "sample-pack",
   "name": "Sample Pack",
-  "version": "20250301-r1",
+  "version": "2026-12-28-r1",
   "charts": [
     {
       "path": "song01/another.bms",
@@ -141,27 +120,18 @@ The client looks at the package root CID in this order:
     }
   ],
   "files": [
-    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123…", "category": "chart", "preserve": false },
-    { "path": "song01/bga.mp4", "fileSize": 12451840, "sha256": "aaaa…", "category": "bga", "preserve": false }
+    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123...", "category": "chart", "preserve": false },
+    { "path": "song01/bga.mp4", "fileSize": 12451840, "sha256": "aaaa...", "category": "bga", "preserve": false }
   ]
 }
 ```
 
-- `charts[]`: `md5` / `sha256` in lowercase hex (at least one). `org_md5` (string or array) and `org_sha256` identify base charts for diff charts.
-- `files[]`: `path` (safe relative path), `fileSize` (`>= 0`), `sha256` (64-char lowercase hex), `category` (`chart`, `audio`, `bga`, `other`), `preserve`.
+### Default Resource Limits
+- Max package download: **8 GiB**
+- Max total extraction size: **16 GiB**
+- Max single file size: **4 GiB**
+- Max file entries: **100,000**
 
-## Default Safety Limits
-- Maximum package download: **8 GiB**
-- Maximum total extraction size: **16 GiB**
-- Maximum single file size: **4 GiB**
-- Maximum file entries: **100,000**
+Updates use 3-way SHA-256 diffing (`MANAGED`, `MODIFIED_BY_USER` → `.orig` backup/preserve, `USER_DELETED`, `UNTRACKED`) and same-volume 4-stage atomic WAL (`tx.journal` v3: `STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED`).
 
-## Updates: 3-Way SHA-256 Diff and Journaled Replacement
-Updates compare the previous index, the new index, and the local file's SHA-256:
-- `MANAGED` files are updated automatically.
-- `MODIFIED_BY_USER` files are backed up to `<file>.orig` before replacement (or skipped when `preserve` is set or `.orig` backups are off).
-- `USER_DELETED` files are not restored automatically.
-- `UNTRACKED` user files are never deleted.
-- New files are staged on the **same volume** as `ipfs/`, flushed, and moved into place under a journal (`STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED`). If retries for lock or sharing violations run out, originals are restored, or the package is left in `RECOVERY_PENDING` / `CLEANUP_PENDING` and resumed on the next run.
-
-See also: [README](README.md), [Publishing Guide](publishing.md).
+See also: [Overview & Setup](README.md), [Publishing Guide](publishing.md), [Protocol & CLI](protocol.md), [Architecture & UML](architecture-uml.md).

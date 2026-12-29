@@ -4,6 +4,7 @@ import chickpkg.ipfs.KuboClient;
 import chickpkg.json.MiniJson;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
+import chickpkg.util.DebugLog;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -138,9 +139,11 @@ public final class StdioDaemon {
         if ("pack.reconcile".equals(method)) {
             var token = new KuboClient.CancellationToken();
             boolean verify = Boolean.TRUE.equals(params.get("verifyHashes"));
+            DebugLog.log("rpc.reconcile.accept", "target=" + Objects.toString(subscription, "*") + " verify=" + verify);
             acceptJob(id, token, () -> service.reconcile(subscription, verify, token).toMap());
         } else if ("pack.syncNow".equals(method)) {
             var token = new KuboClient.CancellationToken();
+            DebugLog.log("rpc.sync.accept", "target=" + Objects.toString(subscription, "*"));
             acceptJob(id, token, () -> {
                 var results = service.syncSubscriptions(subscription, token, null);
                 return Map.of("packages", results.size(), "warnings",
@@ -168,23 +171,52 @@ public final class StdioDaemon {
                 }
             });
         } else if ("unpin".equals(action) && subscription != null && !subscription.isBlank()) {
+            PackageService.UnpinScope scope = parseUnpinScope(params);
+            if (scope == null) {
+                sendError(id, ERR_INVALID_PARAMS, "Invalid unpin scope: " + params.get("scope"), null);
+                return;
+            }
             runControl(id, () -> {
-                service.unpinSubscription(subscription);
-                return Map.of("ok", true, "seedingState", "UNPINNED");
+                var res = service.unpinTarget(subscription, scope);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ok", true);
+                out.put("id", res.id());
+                out.put("seedingState", res.mfsDriftBlocked() ? "DRIFT_MFS" : "UNPINNED");
+                out.put("pinsRemoved", res.pinsRemoved());
+                out.put("mfsRemoved", res.mfsRemoved());
+                out.put("mfsDriftBlocked", res.mfsDriftBlocked());
+                out.put("warning", res.warning());
+                return out;
             });
-        } else if (("pin".equals(action) || "unpin".equals(action)) && cid != null && KuboClient.isValidCid(cid)) {
-            Callable<Object> op = () -> {
+        } else if ("pin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
+            var token = new KuboClient.CancellationToken();
+            acceptJob(id, token, () -> {
                 try (var client = service.openKubo()) {
-                    if ("pin".equals(action)) client.pinAdd(cid);
-                    else client.pinRemove(cid);
-                    return Map.of("ok", true, "cid", cid, "seedingState", "pin".equals(action) ? "PINNED_FULL" : "UNPINNED");
+                    client.pinAdd(cid, true, token);
+                    return Map.of("ok", true, "cid", cid, "seedingState", "PINNED_FULL");
                 }
-            };
-            if ("pin".equals(action)) acceptJob(id, new KuboClient.CancellationToken(), op);
-            else runControl(id, op);
+            });
+        } else if ("unpin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
+            runControl(id, () -> {
+                service.unpinRawCid(cid);
+                return Map.of("ok", true, "cid", cid, "seedingState", "UNPINNED");
+            });
         } else {
             sendError(id, ERR_INVALID_PARAMS, "Expected list, pin or unpin with a valid target", null);
         }
+    }
+
+    private static PackageService.UnpinScope parseUnpinScope(Map<String, Object> params) {
+        if (params == null || !params.containsKey("scope") || params.get("scope") == null) {
+            return PackageService.UnpinScope.BOTH;
+        }
+        if (!(params.get("scope") instanceof String raw) || raw.isBlank()) return null;
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "both" -> PackageService.UnpinScope.BOTH;
+            case "subscription_only", "subscription" -> PackageService.UnpinScope.SUBSCRIPTION_ONLY;
+            case "published_only", "published" -> PackageService.UnpinScope.PUBLISHED_ONLY;
+            default -> null;
+        };
     }
 
     private void runControl(Object id, Callable<Object> op) {
@@ -195,12 +227,15 @@ public final class StdioDaemon {
                 if (done.compareAndSet(false, true) && !trySendResult(id, result))
                     sendError(id, ERR_PLACEMENT, "Control response too large", null);
             } catch (Exception e) {
-                if (done.compareAndSet(false, true)) sendError(id, ERR_NETWORK, e.getMessage(), null);
+                if (done.compareAndSet(false, true)) {
+                    int code = e instanceof PackageService.PolicyRefusedException ? ERR_POLICY_REFUSED : ERR_NETWORK;
+                    sendError(id, code, e.getMessage(), null);
+                }
             }
         });
         deadlines.schedule(() -> {
             if (done.compareAndSet(false, true)) {
-                task.cancel(true);
+                task.cancel(false);
                 sendError(id, ERR_NETWORK, "Control request timed out", null);
             }
         }, 9, TimeUnit.SECONDS);
@@ -212,21 +247,36 @@ public final class StdioDaemon {
         sendResult(id, Map.of("accepted", true, "jobId", jobId, "jobState", JobState.ACCEPTED.name()));
         downloadWorker.execute(() -> {
             try {
-                sendNotification("chickpkg/jobStatus", Map.of("jobId", jobId, "status", "running",
-                        "jobState", JobState.RUNNING.name()));
+                sendBoundedJobStatus(jobId, "running", JobState.RUNNING, null, null);
                 token.throwIfCancelled();
                 Object result = work.call();
-                sendNotification("chickpkg/jobStatus", Map.of("jobId", jobId, "status", "completed", "jobState", JobState.SUCCEEDED.name(), "result", result));
+                sendBoundedJobStatus(jobId, "completed", JobState.SUCCEEDED, result, null);
             } catch (Exception e) {
                 boolean cancelled = e instanceof KuboClient.CancelledException || e instanceof CancellationException || e instanceof InterruptedException
                         || Thread.currentThread().isInterrupted();
-                sendNotification("chickpkg/jobStatus", Map.of("jobId", jobId, "status", cancelled ? "cancelled" : "failed",
-                        "jobState", (cancelled ? JobState.CANCELLED : JobState.FAILED).name(),
-                        "error", truncateMessage(e.getMessage())));
+                sendBoundedJobStatus(jobId, cancelled ? "cancelled" : "failed",
+                        cancelled ? JobState.CANCELLED : JobState.FAILED, null, truncateMessage(e.getMessage()));
             } finally {
                 jobs.remove(jobId);
             }
         });
+    }
+
+    private void sendBoundedJobStatus(String jobId, String status, JobState jobState, Object result, String error) {
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("jobId", jobId);
+        params.put("status", status);
+        params.put("jobState", jobState.name());
+        if (result != null) params.put("result", result);
+        if (error != null) params.put("error", error);
+        if (trySendNotification("chickpkg/jobStatus", params)) return;
+        Map<String, Object> fallback = new LinkedHashMap<>();
+        fallback.put("jobId", jobId);
+        fallback.put("status", status);
+        fallback.put("jobState", jobState.name());
+        fallback.put("truncated", true);
+        if (error != null) fallback.put("error", error);
+        trySendNotification("chickpkg/jobStatus", fallback);
     }
 
     private void handleInitialize(Object id, Map<String, Object> params) {
@@ -238,24 +288,27 @@ public final class StdioDaemon {
         Map<String, Object> caps = MiniJson.asObject(params, "capabilities");
         libraryAddedSupported = Boolean.TRUE.equals(MiniJson.asBoolean(caps, "libraryAdded"));
 
+        Path resolvedIpfsRoot = null;
+        boolean ipfsRootCovered = false;
         try {
             ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            resolvedIpfsRoot = ipfsRoot;
             List<Object> roots = MiniJson.asList(params, "bmsRoots");
-            boolean found = false;
             if (roots != null) {
                 for (Object r : roots) {
                     if (r instanceof String s && !s.isBlank()) {
                         try {
-                            if (Path.of(s).toAbsolutePath().normalize().equals(ipfsRoot)) {
-                                found = true;
+                            Path rootPath = Path.of(s).toAbsolutePath().normalize();
+                            if (ipfsRoot.equals(rootPath) || ipfsRoot.startsWith(rootPath)) {
+                                ipfsRootCovered = true;
                                 break;
                             }
                         } catch (Exception ignored) {}
                     }
                 }
             }
-            if (!found) {
+            if (!ipfsRootCovered) {
                 logOut.println("WARNING: bmsRoots does not include chick-pkg placement root: " + ipfsRoot);
             }
         } catch (IOException e) {
@@ -264,6 +317,12 @@ public final class StdioDaemon {
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("maxConcurrent", 1);
+        if (resolvedIpfsRoot != null) {
+            result.put("ipfsRoot", resolvedIpfsRoot.toString());
+            result.put("ipfsRootCovered", ipfsRootCovered);
+        }
+        DebugLog.log("rpc.initialize", "bmsRoots=" + (MiniJson.asList(params, "bmsRoots") == null ? 0 : MiniJson.asList(params, "bmsRoots").size())
+                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
         sendResult(id, result);
 
         // Flush any charts synced via launcher CLI since last session
@@ -302,6 +361,13 @@ public final class StdioDaemon {
         AtomicLong lastProgressMs = new AtomicLong(0);
 
         downloadWorker.execute(() -> {
+            long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+            DebugLog.log("rpc.download.start", "id=" + id
+                    + " hasSha256=" + (sha256 != null && !sha256.isBlank())
+                    + " hasMd5=" + (md5 != null && !md5.isBlank())
+                    + " hasIpfs=" + (ipfsHint != null && !ipfsHint.isBlank())
+                    + " hasAppend=" + (appendIpfsHint != null && !appendIpfsHint.isBlank())
+                    + " hasFallback=" + (fallbackUrl != null && !fallbackUrl.isBlank()));
             try {
                 KuboClient.ProgressCallback progress = bytes -> {
                     long now = System.currentTimeMillis();
@@ -316,17 +382,29 @@ public final class StdioDaemon {
                 };
                 PackageService.DownloadOutcome outcome = service.downloadByRequest(
                         sha256, md5, ipfsHint, appendIpfsHint, parentMd5, token, progress);
+                DebugLog.logElapsed("rpc.download.ok", t0, "id=" + id
+                        + " matched=" + outcome.matchedCharts().size() + " total=" + outcome.allCharts().size());
                 sendBoundedDownloadResult(id, outcome, fallbackUrl);
             } catch (KuboClient.CancelledException e) {
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_CANCELLED);
                 sendError(id, ERR_CANCELLED, "Download cancelled", null);
             } catch (PackageService.NotFoundException e) {
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_NOT_FOUND + " msg=" + e.getMessage());
                 sendError(id, ERR_NOT_FOUND, e.getMessage(), fallbackUrl);
             } catch (PackageService.PolicyRefusedException e) {
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_POLICY_REFUSED + " msg=" + e.getMessage());
                 sendError(id, ERR_POLICY_REFUSED, e.getMessage(), fallbackUrl);
             } catch (IOException e) {
-                int code = isNetworkLike(e) ? ERR_NETWORK : ERR_PLACEMENT;
-                sendError(id, code, e.getMessage(), fallbackUrl);
+                boolean net = isNetworkLike(e);
+                int code = net ? ERR_NETWORK : ERR_PLACEMENT;
+                String msg = e.getMessage();
+                if ((msg == null || msg.isBlank()) && net) {
+                    msg = "Kubo unreachable (" + e.getClass().getSimpleName() + ")";
+                }
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + code + " msg=" + msg);
+                sendError(id, code, msg, fallbackUrl);
             } catch (RuntimeException e) {
+                DebugLog.logError("rpc.download.err id=" + id, t0, e);
                 sendError(id, ERR_PLACEMENT, "Internal error: " + e.getMessage(), fallbackUrl);
             } finally {
                 activeDownloads.remove(id);
@@ -351,21 +429,26 @@ public final class StdioDaemon {
     private void handleCancel(Map<String, Object> params) {
         Object targetId = params == null ? null : params.get("id");
         if (targetId == null) return;
+        DebugLog.log("rpc.cancel", "id=" + targetId);
         KuboClient.CancellationToken token = activeDownloads.get(targetId);
         if (token == null && targetId instanceof String jobId) token = jobs.get(jobId);
         if (token != null) token.cancel();
     }
 
     private void handleShutdown(Object id) {
+        DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
         shuttingDown.set(true);
         cancelAllActive();
         downloadWorker.shutdown();
         try {
-            if (!downloadWorker.awaitTermination(3500, TimeUnit.MILLISECONDS)) {
+            if (!downloadWorker.awaitTermination(2000, TimeUnit.MILLISECONDS)) {
+                cancelAllJobs();
                 downloadWorker.shutdownNow();
+                downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            cancelAllJobs();
             downloadWorker.shutdownNow();
         }
         if (id != null) {
@@ -375,6 +458,12 @@ public final class StdioDaemon {
 
     private void cancelAllActive() {
         for (KuboClient.CancellationToken t : activeDownloads.values()) {
+            t.cancel();
+        }
+    }
+
+    private void cancelAllJobs() {
+        for (KuboClient.CancellationToken t : jobs.values()) {
             t.cancel();
         }
     }
@@ -455,12 +544,16 @@ public final class StdioDaemon {
         writeRawLine(MiniJson.stringify(msg));
     }
 
-    private void sendNotification(String method, Map<String, Object> params) {
+    private boolean trySendNotification(String method, Map<String, Object> params) {
         Map<String, Object> msg = new LinkedHashMap<>();
         msg.put("jsonrpc", "2.0");
         msg.put("method", method);
         msg.put("params", params);
-        writeRawLine(MiniJson.stringify(msg));
+        return writeRawLine(MiniJson.stringify(msg));
+    }
+
+    private void sendNotification(String method, Map<String, Object> params) {
+        trySendNotification(method, params);
     }
 
     private synchronized boolean writeRawLine(String jsonLine) {
@@ -480,9 +573,19 @@ public final class StdioDaemon {
     }
 
     private static boolean isNetworkLike(IOException e) {
-        String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
-        return msg.contains("kubo") || msg.contains("connect") || msg.contains("timed out")
-                || msg.contains("http ") || msg.contains("stalled");
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
+                    || t instanceof java.net.http.HttpTimeoutException || t instanceof java.net.ProtocolException
+                    || t instanceof javax.net.ssl.SSLException) {
+                return true;
+            }
+            String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
+            if (msg.contains("kubo") || msg.contains("connect") || msg.contains("timed out")
+                    || msg.contains("http ") || msg.contains("stalled") || msg.contains("refused")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String truncateMessage(String s) {

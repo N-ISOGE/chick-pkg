@@ -1,128 +1,89 @@
-# Publishing Guide
+# Publishing & Signing Guide
 
-## Publish from the launcher
+## 1. Publish from the Standalone Settings Window (`--gui`)
 
-Open **External Tools → chick-pkg → Publish**. Select the package folder, review the metadata and save any changes. Saving rewrites TOML formatting and removes comments. Check the Kubo connection and select a signing key before publishing.
+1. Open **External Tools → chick-pkg → Open settings** (or run `chickpkg.Main --gui`) and expand the **Publish package** section (collapsed by default).
+2. **Step 1 — Source & Metadata:** Choose the package folder, review or edit `id`, `name`, `version`, `authors`, `event`, and `preserve_stagefile`, and click **Save metadata** (writes `chick-pkg.toml` atomically; note that saving normalizes TOML formatting and removes comments).
+3. **Step 2 — Signing & Distribution:**
+   - Select or generate an Ed25519 signing key (`~/.chick-pkg/keys/`).
+   - Toggle **Keep seeding / Expose in MFS** (enabled = pins uploaded root on Kubo and links `/chick-pkg/pub/<id>` with CID guard; disabled = uploads without keeping pin/MFS).
+   - Optionally check **Also publish to IPNS** (prompts for explicit confirmation and pre-send re-verification whenever the Kubo endpoint is non-loopback, unverified, or has a changed PeerID).
+4. **Step 3 — Published Output:** Copy the resulting root CID / IPNS ID or click **Add to subscriptions** to register the published package immediately in the `TreeView`.
 
-## Publish from the command line
+---
 
-Run these commands from the installed tool folder. Replace `<dir>` with the package folder.
+## 2. Publish from the Command Line (`--cli`)
+
+Run from `tools/chick-pkg/` (replace `<dir>` with the package folder):
 
 ```sh
+# 1. Inspect or synthesize metadata as JSON (keep JSON outside the package folder)
 java -cp "lib/*" chickpkg.Main --cli meta-get --dir "<dir>"
 java -cp "lib/*" chickpkg.Main --cli meta-save --dir "<dir>" < metadata.json
+
+# 2. Dry-run classification (required sanity check before publishing)
+java -cp "lib/*" chickpkg.Main --cli scan-local --dir "<dir>"
+
+# 3. Sign and upload to Kubo (pins + links /chick-pkg/pub/<id> by default)
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher
+
+# Optional: upload without seeding/MFS, or also publish to IPNS
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --no-mfs
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --lifetime 8760h
 ```
 
-`meta-get` returns the package metadata as JSON. If the folder has no `chick-pkg.toml`, it returns `exists: false` and suggests an ID, display name and initial version without writing a file.
+- `publish` streams classified files plus `chick-pkg.sig.json` to Kubo `/api/v0/add` with `cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, and `wrap-with-directory=true`.
+- Keep the package folder unchanged during upload; stdout returns a single JSON result containing `cid`, `ipnsId`, `ipnsPublished`, and `mfsPath`, while progress logs go to stderr.
+- When `Keep seeding / Expose in MFS` is active (default on CLI unless `--no-mfs`), `chick-pkg` links `/chick-pkg/pub/<id>` after checking `/api/v0/files/stat` against the previous recorded `mfsCid` for that PeerID. If another CID occupies that path, overwrite is refused and `DRIFT_MFS` is logged.
 
-Edit the returned JSON and pass it to `meta-save` on standard input. Include the strings `id`, `name`, `version` and `event`, an array of strings for `authors` and a boolean for `preserve_stagefile`. Keep the JSON file outside the package. The response includes the saved TOML path.
+---
 
-Use an existing signing key to sign and upload the package.
+## 3. Signing Keys & Security Boundaries
 
-```sh
-java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-key
-```
+Ed25519 signing keys are generated and stored in the plugin keystore (`~/.chick-pkg/keys/`, outside package folders) so your publishing identity survives deleting or reinstalling Kubo.
 
-The publisher streams the classified files and signature to Kubo and pins the wrapped directory. Read the root `cid` from stdout JSON. Progress goes to stderr. Keep the folder unchanged during upload.
-
-IPNS is opt-in. Check **Publish to IPNS** or append `--ipns` (optionally `--lifetime 8760h`, the default). If needed, the publisher imports the private signing key into Kubo before publishing. Use a trusted loopback node or authenticated HTTPS with a Bearer token. Each key has one IPNS name, so use separate keys for independently updated names.
-
-## 1. Prepare the Package Folder
-
-1. Put your songs under one folder. Grouping folders are fine; chart folders are found from chart files at any depth.
-2. Save `chick-pkg.toml` at the package root. Replace `YYYYMMDD` with the release date in this [Package Format](package-format.md) example.
-
-   ```toml
-   schema = 1
-   id = "my-pack"
-   name = "My Pack"
-   version = "YYYYMMDD-r1"
-   authors = ["Author / Team"]
-   event = "Sample Event"
-   preserve_stagefile = true
-   ```
-
-3. Check classification with `chickpkg.Main --cli scan-local --dir "<dir>"`. Only video files are BGA by default; add `[bga].include` / `[bga].exclude` or `[ignore].patterns` only for exceptions. A subfolder with its own `chick-pkg.toml` is a separate package unless `absorb_nested = true`.
-4. A separate `chick-pkg.json` file index is optional (see [Package Format](package-format.md)).
-
-`version` is `YYYYMMDD-<tag>` (for example `-r1`, `-hotfix`). It is only a label: clients decide what to download from content hashes, so re-publishing unchanged files costs users nothing.
-
-## 2. Signing Keys
-
-Ed25519 signing keys are issued in advance and kept in the plugin's own keystore at `<dataDir>/keys/`. The keystore is separate from package folders and from `chick-pkg.toml`, and it survives deleting or reinstalling Kubo.
-
-**Crypto agility:** every keystore entry and every `chick-pkg.sig.json` records the algorithm and key encoding explicitly. The first baseline is `key_algo = "ed25519"` and `key_format = "pem-pkcs8-cleartext"`. Both fields are part of the signed payload, and an unsupported algorithm or format is rejected instead of being guessed.
-
-Each key has a `key_scope`:
-- `"publisher"` (default for `key-gen`): one key signs all packages of a publisher.
-- `"package"`: one key per package.
-
-`key_scope` in `chick-pkg.toml` is optional. When omitted, `sign` inherits the scope of the signing key. When set explicitly, it must match the key's scope; a mismatch is rejected.
+- **Crypto agility:** Both keystore records and `chick-pkg.sig.json` explicitly record `key_algo = "ed25519"` and `key_format = "pem-pkcs8-cleartext"` inside the signed payload. Unsupported values are rejected rather than guessed.
+- **Key scope (`key_scope`):** `"publisher"` (default — one key signs multiple packs) or `"package"` (one key per package). Omitting `key_scope` in `chick-pkg.toml` inherits the key's scope; an explicit mismatch is rejected at signing time.
+- **Private key transfer protection:** `--cli key-import-kubo` (and IPNS publish auto-import) sends PKCS#8 PEM to `/api/v0/key/import?format=pem-pkcs8-cleartext`. It is **idempotent** when Kubo already holds the same `k51...` key, fails on name collision with a different key, and is **strictly refused over plain remote HTTP** (only loopback or `https://` + `auth_token_env` is allowed).
 
 | Command | Purpose |
 | --- | --- |
-| `--cli key-gen --name <name> [--scope publisher\|package]` | Creates a new Ed25519 key in the keystore. |
-| `--cli key-list` | Lists keys as `{"ok":true,"keys":[...]}`, each with `key_algo`, `key_format`, `key_scope`, public key, and IPNS ID (`k51...`). |
-| `--cli key-import-kubo --name <name>` | Imports the key into Kubo as PKCS#8 PEM (`/api/v0/key/import`, `format=pem-pkcs8-cleartext`), so Kubo publishes under the exact same `k51...` IPNS ID. Only allowed to a loopback Kubo, or to a remote Kubo over HTTPS with an auth token (`auth_token_env`); plain remote HTTP is refused to protect the private key. |
-| `--cli scan-local --dir <path>` | Prints the classified file list. |
-| `--cli sign --dir <path> --key <name>` | Signs the package and writes `chick-pkg.sig.json` at the package root. |
-| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json`, optionally against a trusted key or IPNS ID. |
+| `--cli key-gen --name <name> [--scope publisher\|package]` | Generates a new Ed25519 key in `~/.chick-pkg/keys/`. |
+| `--cli key-list` | Lists keys (`key_algo`, `key_format`, `key_scope`, public key, `k51...` IPNS ID). |
+| `--cli key-import-kubo --name <name>` | Imports the key into Kubo under the exact same `k51...` ID (loopback or HTTPS+Bearer only). |
+| `--cli sign --dir <path> --key <name>` | Signs the package offline and writes `chick-pkg.sig.json`. |
+| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json` locally. |
 
-Typical flow:
+Back up `~/.chick-pkg/keys/` securely: keys are stored as cleartext PKCS#8 PEM (`pem-pkcs8-cleartext`), and losing a key breaks update continuity for subscribers.
 
-```bash
-chickpkg.Main --cli key-gen --name my-publisher
-chickpkg.Main --cli key-import-kubo --name my-publisher
-chickpkg.Main --cli scan-local --dir "<dir>"
-chickpkg.Main --cli sign --dir "<dir>" --key my-publisher
-chickpkg.Main --cli verify-sig --dir "<dir>"
-```
+### Rollback, Downgrade & Subpackage Chain Protection
+- `chick-pkg.sig.json` covers `signed_at_epoch_ms`, package `id`, file digest, and all `[[subpackages]]` declarations.
+- Clients reject unsigned downgrades of previously signed packages, package `id` swaps, and releases whose `signed_at_epoch_ms` moves backwards. Always sign on a machine with an accurate clock.
+- **Subpackages:** Fixed `cid` children are pinned by the parent signature; dynamic `ipns` / `public_key` children are verified via `verifySubpackageChain`. Stage 1 verifies declared subpackages locally; automatic recursive remote sync is planned for Stage 2.
 
-Every command prints one JSON object: `{"ok":true,...}` on success, `{"ok":false,"error":"..."}` with a non-zero exit code on failure.
+---
 
-Back up `<dataDir>/keys/`. Losing a key means subscribers cannot verify further updates from it. Private keys are stored as cleartext PKCS#8 PEM (`pem-pkcs8-cleartext`), so protect the keystore directory like any other secret.
+## 4. Manual IPFS Upload Profile (`unixfs-v1-2025`)
 
-### Signed timestamp and rollback protection
-`sign` records `signed_at_epoch_ms` in `chick-pkg.sig.json`, covered by the signature. Clients reject an update whose signed timestamp is older than the installed one, so a previously published (older) signed release cannot be replayed as an update. Clients also remember the authenticated package `id` per subscription and reject a signed package with a different `id`. Always sign on a machine with a correct clock.
-
-### Subpackages and chained signatures
-- **Fixed snapshot (`cid`):** the parent signature covers the exact child CID. Any child change requires re-signing the parent.
-- **Dynamic (`ipns` / `public_key`):** the parent signature trusts the child's key. Each child update is verified with the child's own signature, chained to the parent.
-- **Stage 1 (current):** local subpackage declarations, parent signing over them, and chain verification (`verifySubpackageChain`). **Stage 2 (planned):** automatic recursive remote download and sync of `[[subpackages]]`. Until then, publish each child as its own package and ask subscribers to add it separately.
-
-## 3. Add to IPFS with a Deterministic Profile (`unixfs-v1-2025`)
-
-When publishing through the launcher's External Tools panel or `--cli publish`, `chick-pkg` streams files directly to Kubo's `/api/v0/add` with `cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, `wrap-with-directory=true`, and `pin=true`, then links the resulting root CID under Kubo MFS at `/chick-pkg/<package name>` (best-effort, zero extra disk blocks) so the published pack is immediately visible in IPFS Desktop's **Files** tab.
-
-Use the IPIP-0499 `unixfs-v1-2025` profile (CIDv1, 1 MiB fixed chunks, raw leaves, balanced width 1024, HAMT sharding > 256 KiB) when running `ipfs` directly so unchanged assets keep identical CIDs across revisions:
+If you run `ipfs add` manually instead of `--cli publish`, use the IPIP-0499 `unixfs-v1-2025` profile (CIDv1, 1 MiB fixed chunks, raw leaves, balanced width 1024, HAMT > 256 KiB) so unchanged files keep identical CIDs across revisions:
 
 ```bash
 ipfs add -r --profile=unixfs-v1-2025 "<dir>"
 ```
 
-Avoid variable chunkers (`rabin`, `buzhash`); they break deterministic CID matching across tools.
+Avoid variable chunkers (`rabin`, `buzhash`), which break deterministic CID reuse. Note that Singularity `balanced-packed` layouts for packs > 1 GiB can produce different CIDs from standard `unixfs-v1-2025`.
 
-> **Large packs (> 1 GiB):** Singularity `balanced-packed` layouts can produce CIDs that differ from standard `ipfs add --profile=unixfs-v1-2025`.
+---
 
-## 4. Subscription Addressing
+## 5. Addressing & Updates (CID-First)
 
-Addressing is **CID-first**. The package root CID is self-describing: `chick-pkg.toml`, the index, and `chick-pkg.sig.json` are inside it, so a CID alone is enough to fetch and verify a package. DNSLink and IPNS are optional pointers to the latest CID.
+1. **CID (primary, self-describing):** A root CID contains `chick-pkg.toml`, `chick-pkg.sig.json`, and all pack files — always sufficient on its own.
+2. **DNSLink (recommended for curated packs):** Publish `_dnslink.<domain>` TXT (`dnslink=/ipfs/<cid>`) with a 60-second TTL, ideally delegated via `CNAME` to a CI-managed zone.
+3. **IPNS (`k51...`, optional):** Kubo's default IPNS record lifetime is 48 hours. Publish with a long lifetime (for example `--lifetime 8760h` or `6480h`), republish periodically, and/or use Delegated Routing V1. Clients retain the last known good CID on resolution failure.
 
-1. **CID (always works):** share the root CID directly. Best for fixed releases and as a fallback when name resolution fails.
-2. **DNSLink (recommended for curated packs):**
-   - Publish a `_dnslink.<domain>` TXT record (`dnslink=/ipfs/<cid>`) with a **60-second TTL**.
-   - Delegate `_dnslink.<domain>` via `CNAME` to an automated CI zone to keep credentials away from your apex zone.
-3. **IPNS (`k51...`, optional):**
-   - Publish with the key imported by `key-import-kubo`; clients use IPNS continuity to accept only updates from the same key.
-   - Kubo's default IPNS record lifetime is 48 hours. If the publisher stays offline longer, the record expires and resolution fails. Publish with a long lifetime (for example `ipfs name publish --key=<name> --lifetime=8760h /ipfs/<cid>`), republish regularly, and/or use Delegated Routing V1 (`/routing/v1/ipns/{name}`). Clients keep the last known good CID on resolution failures.
+### Updating an Existing Release
+1. Edit song files and bump `version` (`<year>-<month>-<day>-<tag>`, e.g. `2026-1-5-r1` or `2026-12-28-r1`).
+2. Re-run `--cli scan-local`, then publish via the launcher panel or `--cli publish` (or `--cli sign` + `ipfs add -r --profile=unixfs-v1-2025`).
+3. Share the new CID or update DNSLink/IPNS. Clients reuse unchanged files via 3-way SHA-256 diff and never touch `MODIFIED_BY_USER` or `UNTRACKED` files.
 
-## 5. Updating a Package
-1. Change files and bump `version`. Regenerate `chick-pkg.json` if you ship one.
-2. Re-sign: `chickpkg.Main --cli sign --dir "<dir>" --key <name>`.
-3. Run `ipfs add -r --profile=unixfs-v1-2025 "<dir>"` to get the new root CID.
-4. Share the new CID, update the `_dnslink.` TXT record, or republish IPNS. Unchanged files reuse existing blocks and are skipped by the client's 3-way SHA-256 diff. Because of rollback protection, always publish the newest signature; re-pointing a name to an older signed CID is rejected by clients that already installed a newer one.
-
-## Seeding and Availability
-Clients default to `seeding = "none"`. Keep at least one node of your own (or a pinning service) providing the current root CID. Users who choose `installed_only` or `full_pack` also help provide the content.
-
-See also: [Package Format](package-format.md), [Protocol](protocol.md), [README](README.md).
+See also: [Overview & Setup](README.md), [Package Format](package-format.md), [Protocol & CLI](protocol.md), [Architecture & UML](architecture-uml.md).

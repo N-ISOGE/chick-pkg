@@ -1,165 +1,155 @@
-# Host Protocol v1, Settings, and Control RPC
+# Host Protocol v1, Standalone GUI, State Model, and CLI
 
-`chick-pkg` implements beatoraja External Song Downloader Protocol v1 (`tools/chick-pkg/tool.json`, `lifecycle: "persistent"`, `capabilities: {"song.download": [1], "library.notify": [1]}`).
+`chick-pkg` follows beatoraja 0.9.0's strictly process-isolated external tool architecture (zero host Java class contracts, zero host modifications):
+1. **External Song Downloader Protocol v1 (`--stdio`):** persistent NDJSON JSON-RPC 2.0 daemon (`capabilities: {"song.download": [1], "library.notify": [1]}`).
+2. **Standalone Settings & Publish Window (`tool.json` `"gui"`):** separate JavaFX 17 process (`chickpkg.Main --gui`) spawned by the launcher's **Open settings** button.
+3. **One-Shot Scripting CLI (`--cli`):** headless single-line JSON commands for automation.
 
-The launcher and the plugin split responsibilities in a mixed model:
-- **Static settings** live in `config.toml`, owned and parsed only by the plugin.
-- **One-shot actions** (health check, sync now, pin control) are explicit commands: `--cli` subcommands from the launcher UI, or control requests over `--stdio`.
+---
 
-## Protocol v1 Rules (`--stdio`)
-- **Transport:** UTF-8 (no BOM) NDJSON over stdin/stdout (max 1 MiB per line). `stdout` is strictly reserved for JSON-RPC 2.0 messages; all logs go to `stderr`.
+## 1. Host Protocol v1 (`--stdio`)
+
+- **Transport:** UTF-8 (no BOM) NDJSON over stdin/stdout (max 1 MiB per line). `stdout` carries strictly JSON-RPC 2.0 frames; all diagnostic logs go to `stderr`.
 - **`initialize`:**
-  - Checks `protocolVersion == 1`. An error response from `initialize` causes the host to disable the downloader without restarting.
-  - Checks `params.capabilities.libraryAdded == true` before ever emitting `library/added` notifications.
-  - Logs a warning to `stderr` if `params.bmsRoots` does not include the configured `ipfs/` placement directory.
-  - Responds within 10 seconds with `{"maxConcurrent": 1}`.
-- **Control Request Timeout:** Non-`download` requests must respond within **10 seconds**.
+  - Validates `protocolVersion == 1` (an error disables the downloader without restart loops).
+  - Checks `params.capabilities.libraryAdded == true` before emitting `library/added`.
+  - Checks `params.bmsRoots` coverage (exact match or parent directory containing the configured `ipfs/` directory), logs a warning to `stderr` if uncovered, and returns `{"maxConcurrent": 1, "ipfsRoot": "...", "ipfsRootCovered": true|false}`.
+- **Control Request Budget:** Non-`download` requests answer within **10 seconds**; long work is accepted immediately and reported asynchronously.
 - **`download`:**
-  - Uses `sha256`/`md5` and optional `hints` (`ipfs`, `appendIpfs`, `parentMd5`, `url`).
-  - Emits optional `download/progress` notifications throttled to at least 100 ms intervals.
-  - Error codes: `-32001` (not found), `-32002` (policy/limit refused), `-32003` (Kubo/network error), `-32004` (placement/validation error), `-32800` (cancelled).
+  - Uses `sha256` / `md5` and optional `hints` (`ipfs`, `appendIpfs`, `parentMd5`, `url`).
+  - Fast-fails with `-32001` (0 Kubo RPCs) when no local chart or IPFS source matches, and verifies the requested chart hash in staging before committing any folder, state, pin, or MFS entry.
+  - Emits `download/progress` notifications throttled to at least 100 ms.
+  - Error codes act as chain-control signals: `-32001` (not found), `-32002` (policy/limit refused), `-32003` (Kubo/network error), and `-32004` (placement/validation error) include `error.data.fallbackUrl` when `hints.url` is present so the host or orchestrator can continue fallback chains; `-32800` (cancelled) omits `fallbackUrl` to stop the chain immediately.
 - **`$/cancelRequest`:** Aborts active Kubo HTTP streams, cleans staging, and responds with `-32800`.
-- **`library/added`:** Sent only when `capabilities.libraryAdded == true`, split into chunks of at most 10,000 paths and at most 1 MiB UTF-8 JSON bytes per line.
-- **`shutdown` & `stdin` EOF:** On `shutdown`, cancels active work, returns `{}`, and exits within **5 seconds**. Exits immediately on `stdin` EOF.
+- **`library/added`:** Emitted only when negotiated, split into chunks of at most 10,000 paths and at most 1 MiB UTF-8 JSON bytes per line.
+- **`shutdown` & `stdin` EOF:** Cancels active work, returns `{}`, and exits within **5 seconds** (or immediately on `stdin` EOF).
 
-## Control RPC (`--stdio` extension)
-All control requests answer within the 10-second limit. Long work is accepted immediately and finishes asynchronously.
+### Control RPC Extensions (`--stdio`)
 
-| Method | Params | Response |
+| Method | Params | Behavior |
 | --- | --- | --- |
 | `ipfs.healthCheck` | none | Synchronous. Calls Kubo `POST /api/v0/version` and `POST /api/v0/diag/healthy`. |
-| `pack.syncNow` | optional `id` (subscription) | Asynchronous: `{"accepted": true, "jobId": "..."}`, then `chickpkg/jobStatus` notifications carrying the job state (see [State Model](#state-model)). |
-| `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id` (subscription) or `cid` | `list` and `unpin` are synchronous. `pin` (may fetch a large tree) is accepted asynchronously like `pack.syncNow`. |
+| `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous: returns `{"accepted": true, "jobId": "..."}`, then emits `chickpkg/jobStatus` notifications. |
+| `pack.reconcile` | optional `id`/`subscriptionId`, optional `verifyHashes` (`boolean`) | Runs 3-plane reconciliation (local files, Kubo node/PeerID, targeted pins, MFS `files/stat`, keystore keys) and returns a `ReconcileReport`. |
+| `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id` or `cid` | `list` and `unpin` are synchronous; `pin` runs asynchronously like `pack.syncNow`. |
 
-## Settings File (`config.toml`)
-Stored in `~/.chick-pkg/config.toml` (or under `CHICK_PKG_HOME`). Written atomically; the plugin reads the latest file on each operation.
+### Consumer-Ready Multi-Plugin Contract (DIP Minimal Boundary)
+
+External tools or orchestrators that depend on `chick-pkg` (e.g., search/download chains) rely on four minimal boundaries:
+- **Discovery & transport:** Discover via `tools/*/tool.json` (`capabilities["song.download"]` + `rpc.command`) and invoke over `--stdio` JSON-RPC 2.0 (never direct Java class imports, never an extra HTTP/IPC daemon, and never hardcoded plugin names).
+- **Pure lookup seam:** `PackageService.resolveChartSource(sha256, md5, hints)` remains a side-effect-free resolution seam so future read-only lookup wrappers (`chart.resolve` / `--cli lookup`) can be added without modifying download semantics.
+- **Additive machine-readable output:** `stdout` stays strict NDJSON/JSON and existing keys and error codes (`-32001`, `-32002`, `-32003`, `-32004`, `-32800`) evolve additive-only (never breaking existing key names or types).
+- **File ownership & process lock:** Absolute paths returned in `result.files` remain owned by `chick-pkg` under `ipfs/` — callers may read and index them in the song database, but must never move or delete them. Cross-process mutations are guarded by `chick-pkg.lock` (`FileChannel.tryLock()`).
+
+---
+
+## 2. Standalone Launcher GUI (`tool.json` `"gui"`)
+
+`tool.json` uses the standard beatoraja 0.9.0 `"gui"` manifest block so **Open settings** works identically on stock beatoraja 0.9.0 and forks alike:
+
+```json
+"gui": {
+  "windows": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"],
+  "macos": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"],
+  "linux": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"]
+}
+```
+
+- **Process isolation:** `ExternalToolManager.launchGui()` starts `chickpkg.Main --gui` in `tools/chick-pkg/` using the launcher's Java runtime (`${java}`). `Main.inferGameBaseDir()` resolves `<gameRoot>` (`../../`) automatically, and both `--gui` and `--stdio` share `tools/chick-pkg/data/` by default (`--data-dir` > `CHICK_PKG_HOME` > `tools/chick-pkg/data/` > `~/.chick-pkg/`) under `chick-pkg.lock`. Back up `data/keys/` before deleting `tools/chick-pkg/`.
+- **Zero host coupling:** `chick-pkg.jar` contains zero `bms/player/beatoraja/` classes (`verifyJarExcludesHostApi`), and the host JVM never loads plugin JARs into its class loader.
+- **Zero RPC on open:** Opening the window reads only local `config.toml`, `state.json`, and `keys/` (`UNCHECKED` badge). Policy and save-folder edits auto-save immediately to `config.toml`; **Kubo RPC** and **Token env** are saved when **Check Kubo** succeeds so invalid or unreachable URLs never overwrite the working configuration.
+
+---
+
+## 3. Configuration (`config.toml`) & Kubo RPC Policy
+
+Stored atomically in `tools/chick-pkg/data/config.toml` when launched from `tools/chick-pkg/` (priority: `--data-dir` → `CHICK_PKG_HOME` → `tools/chick-pkg/data/` → `~/.chick-pkg/`):
 
 ```toml
 [kubo]
-rpc_url = ""                          # blank = auto-detect the local loopback node; or an explicit LAN/remote Kubo RPC URL
-auth_token_env = "CHICK_PKG_KUBO_TOKEN"  # name of an environment variable; the token is never stored
+rpc_url = ""                             # blank = auto-detect local loopback; or explicit LAN/remote RPC URL
+auth_token_env = "CHICK_PKG_KUBO_TOKEN"  # env var NAME only; secret value is never saved
 
 [policy]
-gateway_fallback = false              # HTTP gateway fallback only; does not restrict the Kubo RPC endpoint
-seeding = "none"                      # none | installed_only | full_pack
+gateway_fallback = false                 # reserved (currently unused; HTTP fallback delegates to host via error.data.fallbackUrl)
+debug_log = false                        # opt-in diagnostic log (<dataDir>/debug.log, 2 MiB rotation, secrets redacted)
+seeding = "none"                         # none | installed_only | full_pack
 include_bga = true
-preserve_orig = true                  # back up user-edited files as <file>.orig before replacing
+preserve_orig = true                     # back up user-edited files as <file>.orig
 ipfs_root = "ipfs"
 
 [[subscriptions]]
 id = "sample-pack"
 name = "Sample Pack"
-source = "_dnslink.pack.example.org"  # DNSLink, IPNS name, or CID
+source = "_dnslink.pack.example.org"     # CID, DNSLink, or IPNS name
 enabled = true
 ```
 
-- A bearer token is sent only when `auth_token_env` names a set environment variable, and never over plain HTTP to a non-loopback host.
+### Kubo RPC Endpoint & Security Rules
+- **Blank `rpc_url`:** auto-discovers loopback Kubo from `$IPFS_PATH/api`, then `~/.ipfs/api`, then `http://127.0.0.1:5001` (accepting multiaddr `/ip4/127.0.0.1/tcp/<port>` or `127.0.0.1:<port>`; non-loopback `api` entries are ignored).
+- **Explicit `rpc_url`:** any `http`/`https` URL with a host. URLs with embedded credentials (`user:pass@`) are rejected.
+- **Bearer tokens & private keys:** If `auth_token_env` is set for a non-loopback endpoint, `rpc_url` must use `https://`. `key-import-kubo` (and IPNS publish key import) is allowed only to loopback or `https://` + bearer token — never plain remote HTTP — and the GUI asks for explicit confirmation + pre-send re-verification when the target is remote, unverified, or has a changed PeerID.
+- **POST-only RPC & streaming watchdog:** Every Kubo v0 endpoint is called via `POST`. `/api/v0/ls` always passes `size=false&resolve-type=true`. `/api/v0/cat` streams with an idle watchdog, byte cap, trailer inspection, and SHA-256 verification.
 
-### Kubo RPC endpoint policy
-- **Blank `rpc_url`:** auto-discovers a loopback Kubo from `$IPFS_PATH/api`, then `~/.ipfs/api`, then `http://127.0.0.1:5001`. `api` files may contain a multiaddr (`/ip4/127.0.0.1/tcp/5001`) or the `127.0.0.1:<port>` shorthand; only loopback addresses are accepted and other entries are ignored.
-- **Explicit `rpc_url`:** any `http`/`https` URL with a host, including a LAN or remote Kubo RPC node. `gateway_fallback` does not restrict this choice.
-- **HTTPS with tokens:** when `auth_token_env` is set and the endpoint is not loopback, `rpc_url` must use `https`; otherwise the settings and the health check are refused.
-- **No embedded credentials:** URLs with user info (`http://user:pass@host`) are rejected; use `auth_token_env` instead.
-- **Seeding:** defaults to `none`, so a remote node is not asked to pin anything unless `installed_only` or `full_pack` is chosen explicitly.
-- `seeding` controls what stays pinned in Kubo: `none` pins nothing extra (no doubled disk use), `installed_only` pins the installed files, `full_pack` pins the whole package root.
+---
 
-## Launcher Embedded UI Contract (`--cli`)
-`tool.json` intentionally omits `gui`. The launcher embeds 4 minimal sections in **External Tools** (Kubo connection, subscriptions/CIDs, sync/unpin, policy toggles). The launcher never parses TOML; it calls the plugin with `${java}`:
+## 4. Seeding, MFS Ownership & `state.json` v2
+
+### Seeding & ID-Scoped MFS
+- **`none` (default):** no extra Kubo pins and no MFS entries.
+- **`installed_only`:** pins installed files with `recursive=true` (preserving multi-chunk files > 1 MiB) and directory nodes with `recursive=false`. **Does not create an MFS link**, because linking the package root in MFS would GC-protect excluded video BGA files.
+- **`full_pack`:** recursively pins the package root and links `/chick-pkg/sub/<id>` (or `/chick-pkg/ondemand/<id>`).
+- **Published packs (`Keep seeding / Expose in MFS`):** recursively pins the uploaded root and links `/chick-pkg/pub/<id>`.
+- **Bidirectional CID guard:** Both MFS overwrite (`safeMfsLink`) and MFS removal (`safeMfsRemove`) call `/api/v0/files/stat` first and compare the actual CID with the `mfsCid` recorded in `state.json` v2 for that `peerId`. On mismatch (for example external user modification), MFS removal/overwrite is blocked and `DRIFT_MFS` is reported.
+
+### Hybrid SoT & `state.json` v2 (`schemaVersion: 2`)
+- **Local SoT (`packages.<id>`, `published.<id>`):** installed files, 3-way baselines, WAL lifecycle, signature/rollback trust (`authenticatedPackageId`, `signed_at_epoch_ms`), and published local metadata. Owned solely by `state.json`.
+- **Per-PeerID Kubo Tracking (`kuboPeers.<peerId>.{packages, published}`):** `{ pinnedCid, directPins, mfsPath, mfsCid }` isolated per Kubo PeerID so switching nodes never conflates pins across daemons.
+- **Safe Migration & Guardrails:**
+  - Read-only loads migrate v1 snapshots in memory without writing disk.
+  - Legacy v1 flat pins are quarantined under `legacyUnattributed` (never blindly attributed or deleted) until reconciled.
+  - First v2 write backs up the prior file to `state.json.v1.bak`.
+  - Unknown future versions (`schemaVersion > 2`) fail closed.
+  - `tx.journal` v3 restores only local package SoT on crash recovery, leaving `kuboPeers{}` intact.
+  - `PackageService.UnpinScope` (`SUBSCRIPTION_ONLY`, `PUBLISHED_ONLY`, `BOTH`) prevents unpinning a subscription from unpinning a published pack that shares the same ID (and vice versa).
+
+---
+
+## 5. State Model & 3-Plane Reconciliation
+
+### 3-Plane Orthogonal Reconcile (`--cli reconcile` / `pack.reconcile`)
+Reconcile uses targeted `pin/ls?arg=<cid>&type=recursive|direct` and `files/stat` (never full-repo `pin/ls?type=all`):
+- **Local plane:** `PackageLifecycle` (`UNINSTALLED`, `SYNCING`, `APPLYING`, `INSTALLED`, `UPDATE_AVAILABLE`, `CLEANUP_PENDING`, `RECOVERY_PENDING`, `DISABLED`) + `localDrift` (`OK` / `DRIFT`).
+- **Node plane:** `UNCHECKED`, `CHECKING`, `SYNCED` / `ONLINE`, `LOCAL_ONLY`, `PEER_CHANGED`, `KUBO_OFFLINE`. Changing `rpc_url`, `seeding`, or `include_bga` immediately resets the UI to `UNCHECKED`.
+- **Drift plane (`EnumSet<DriftKind>`, non-masking):** `DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`.
+
+### File 3-Way Tracking & Authoring / Runtime States
+- **File (client 3-way SHA-256):** `MANAGED`, `MODIFIED_BY_USER`, `EXCLUDED_BY_POLICY`, `USER_DELETED`, `UNTRACKED` (packaging-ignored files never enter the index).
+- **Authoring (publisher):** `DRAFT` → `INDEXED` → `PUBLISHED` → `DIRTY`.
+- **Runtime:** Job (`ACCEPTED` → `RUNNING` → `SUCCEEDED` / `FAILED` / `CANCELLED`), Kubo (`ONLINE` / `DEGRADED` / `OFFLINE`), Seeding (`UNPINNED` / `PINNED_INSTALLED` / `PINNED_FULL`).
+
+---
+
+## 6. CLI Reference (`--cli`)
+
+Every command accepts `--data-dir <dir>` and `--game-dir <dir>` and prints exactly one JSON object to stdout (`{"ok": true, ...}` or `{"ok": false, "error": "..."}` with non-zero exit code):
 
 | Command | Purpose |
 | --- | --- |
-| `chickpkg.Main --cli config-get` | Prints the settings as JSON (below), including `last_cid` / `pinned_cid` from package state. |
-| `chickpkg.Main --cli config-set` | Reads the same JSON from stdin, validates it, and writes `config.toml` atomically. |
-| `chickpkg.Main --cli version-check` | Verifies Kubo `POST /api/v0/version`. |
-| `chickpkg.Main --cli status` | JSON status of subscriptions and last resolved CIDs. |
-| `chickpkg.Main --cli sync [--id <id>]` | Resolves DNSLink/IPNS/CID and runs the 3-way SHA-256 diff and journaled update. |
-| `chickpkg.Main --cli unpin --id <id>` | Unpins the package CID (`pin/rm`). |
-| `chickpkg.Main --cli scan-local --dir <path>` | Scans a local package folder containing `chick-pkg.toml` and prints the classified file list. |
+| `--gui` | Launches the standalone JavaFX 17 settings & publishing window. |
+| `--cli version-check` | Checks Kubo `POST /api/v0/version`. |
+| `--cli status` | Prints subscription status and last resolved CIDs. |
+| `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
+| `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
+| `--cli unpin --id <id>` | Removes pins and CID-verified MFS entry for the target package. |
+| `--cli config-get` / `--cli config-set` | Exports or atomically writes `config.toml` as JSON (`last_cid`/`pinned_cid` are read-only). |
+| `--cli scan-local --dir <path>` | Dry-runs local package classification (`chick-pkg.toml`, leaf charts, video BGA, ignores). |
+| `--cli meta-get --dir <path>` / `--cli meta-save --dir <path>` | Reads (or suggests) and atomically writes `chick-pkg.toml` metadata via JSON. |
+| `--cli key-gen --name <name> [--scope publisher\|package]` | Generates an Ed25519 key in `~/.chick-pkg/keys/`. |
+| `--cli key-list` | Lists keystore entries (`key_algo`, `key_format`, `key_scope`, public key, `ipns_id`). |
+| `--cli key-import-kubo --name <name>` | Imports a keystore key into Kubo (idempotent; loopback or HTTPS+Bearer only). |
+| `--cli sign --dir <path> --key <name>` | Signs a local package and writes `chick-pkg.sig.json`. |
+| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json` locally. |
+| `--cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h]` | Signs, uploads to Kubo (`unixfs-v1-2025` parameters), optionally pins & links `/chick-pkg/pub/<id>`, and optionally publishes IPNS. |
 
-All commands accept `--data-dir <dir>` and `--game-dir <dir>` and print exactly one JSON object on stdout: `{"ok": true, ...}` on success, `{"ok": false, "error": "..."}` with a non-zero exit code on failure. This applies to every command, including the key commands (for example `key-list` returns `{"ok": true, "keys": [...]}`).
-
-JSON exchanged by `config-get` / `config-set`:
-
-```json
-{
-  "ok": true,
-  "kubo": { "rpc_url": "", "auth_token_env": "CHICK_PKG_KUBO_TOKEN" },
-  "policy": {
-    "gateway_fallback": false,
-    "seeding": "none",
-    "include_bga": true,
-    "preserve_orig": true,
-    "ipfs_root": "ipfs"
-  },
-  "subscriptions": [
-    {
-      "id": "sample-pack",
-      "name": "Sample Pack",
-      "source": "_dnslink.pack.example.org",
-      "enabled": true,
-      "last_cid": "",
-      "pinned_cid": ""
-    }
-  ]
-}
-```
-
-`last_cid` and `pinned_cid` are read-only state; `config-set` ignores them.
-
-Key and signing commands (`key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`) are described in the [Publishing Guide](publishing.md). `key-import-kubo` sends a private key and is refused unless the Kubo RPC endpoint is loopback, or remote over HTTPS with an auth token; plain remote HTTP is never used for it.
-
-## Addressing
-Subscriptions are CID-first. A package root CID is self-describing (it contains `chick-pkg.toml`, the index, and `chick-pkg.sig.json`), so a CID alone is enough to fetch and verify it. DNSLink and IPNS are optional pointers to the latest CID; on resolution failure the client keeps the last known good CID. Kubo's default IPNS record lifetime is 48 hours, so publishers using IPNS should publish with a long lifetime and republish regularly (see [Publishing Guide](publishing.md#4-subscription-addressing)).
-
-## Remote Signature Verification
-On sync, `chick-pkg.sig.json` at the package root is checked before any file is applied:
-- **Crypto agility:** `key_algo` (currently `ed25519`) and `key_format` (currently `pem-pkcs8-cleartext`) are part of the signed payload. Unsupported values are rejected.
-- **TOFU:** the first verified key for a subscription is remembered; later updates must be signed by the same key.
-- **IPNS continuity:** for IPNS subscriptions, the signing key must match the `k51...` name being resolved.
-- **Package identity continuity:** the first authenticated package `id` is remembered per subscription (`authenticatedPackageId` in package state); a signed package with a different `id` is rejected.
-- **Rollback protection:** `signed_at_epoch_ms` is covered by the signature and must not be older than that of the installed version, so an older signed release cannot be replayed.
-- **Subpackages:** fixed `cid` children must match the CID covered by the parent signature; dynamic `ipns` / `public_key` children are verified with their own signature chained to the parent (`verifySubpackageChain`). Stage 1 verifies declared subpackages; automatic recursive remote download and sync of `[[subpackages]]` is planned for Stage 2.
-- A missing, mismatched, rolled-back, or tampered signature is rejected **before** the journaled (WAL) apply starts, so local files are not touched.
-
-## State Model
-State is kept in four independent layers.
-
-### 1. Package lifecycle (client, per subscription)
-| State | Meaning |
-| --- | --- |
-| `UNINSTALLED` | Subscribed but nothing placed yet. |
-| `SYNCING` | Resolving the CID, verifying the signature, fetching content. |
-| `APPLYING` | Journaled replacement in progress. |
-| `INSTALLED` | Placed and up to date. |
-| `UPDATE_AVAILABLE` | A newer verified root CID is known. |
-| `CLEANUP_PENDING` | Applied; leftover staging/backup cleanup resumes next run. |
-| `RECOVERY_PENDING` | Interrupted apply; originals are restored or completed next run. |
-| `DISABLED` | Subscription turned off. |
-
-### 2. File tracking (client, 3-way SHA-256)
-| State | Meaning |
-| --- | --- |
-| `MANAGED` | In the index and matches the package hash. Updated automatically. |
-| `MODIFIED_BY_USER` | In the index but the local hash differs. Backed up to `.orig` or kept per `preserve`. |
-| `EXCLUDED_BY_POLICY` | In the index but not placed because of a policy (for example **Include BGA** off). Restored when the policy changes. |
-| `USER_DELETED` | In the index but deleted by the user. Not restored automatically. |
-| `UNTRACKED` | Present locally but not in the index. Never touched. |
-
-Files **ignored** at packaging time (default ignore list or `[ignore].patterns`) never enter the index, so they have no client file state. `EXCLUDED_BY_POLICY` is a client-side choice about indexed files; `UNTRACKED` is a local file the package does not know about.
-
-### 3. Authoring (publisher side)
-| State | Meaning |
-| --- | --- |
-| `DRAFT` | Folder has `chick-pkg.toml` but has not been scanned. |
-| `INDEXED` | Scanned and classified (`scan-local`). |
-| `PUBLISHED` | Signed and added to IPFS; the root CID is published. |
-| `DIRTY` | Files changed after publishing; needs re-sign and re-publish. |
-
-### 4. Runtime
-| Item | States |
-| --- | --- |
-| Job (`chickpkg/jobStatus`) | `ACCEPTED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED` |
-| Kubo node | `ONLINE`, `OFFLINE`, `DEGRADED` |
-| Seeding | `UNPINNED` (`none`), `PINNED_INSTALLED` (`installed_only`), `PINNED_FULL` (`full_pack`) |
-
-See also: [README](README.md), [Package Format](package-format.md), [Legacy Table Rules](legacy-table-ipfs.md).
+See also: [Overview & Setup](README.md), [Architecture & UML](architecture-uml.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table Rules](legacy-table-ipfs.md).
