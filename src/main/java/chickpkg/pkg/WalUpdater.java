@@ -116,7 +116,7 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
             if (rec != null) {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
@@ -167,7 +167,7 @@ public final class WalUpdater {
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);

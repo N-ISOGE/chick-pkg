@@ -64,7 +64,7 @@ public final class ChickPkgGui {
     private int busy;
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
-    private Button syncBtn, unpinBtn, removeBtn;
+    private Button syncBtn, unpinBtn, removeBtn, saveBrowseBtn, recoverBtn;
     private Label statusLabel;
 
     private Local local;
@@ -75,6 +75,7 @@ public final class ChickPkgGui {
     private final Set<String> expanded = new HashSet<>();
 
     private VBox root;
+    private HBox recoveryBanner;
     private Label badge;
     private TextField rpcField, tokenField, saveField;
     private Label summaryLabel, legacyHint, policyHint;
@@ -89,7 +90,7 @@ public final class ChickPkgGui {
 
     /** Snapshot of local files; collected off the JavaFX thread. */
     private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
-            Path ipfsRoot, Set<String> installedDirs) {}
+            Path ipfsRoot, Set<String> installedDirs, boolean recoveryPending) {}
 
     private record PublishRequest(String folder, String keyName, boolean keep, boolean ipns) {}
 
@@ -137,8 +138,9 @@ public final class ChickPkgGui {
         });
         root = new VBox(12);
         root.setPadding(new Insets(10));
-        root.getChildren().addAll(connectionCard(), subscriptionsCard(), policyCard(), publishCard());
-        VBox.setVgrow(root.getChildren().get(1), Priority.ALWAYS);
+        Node subsCard = subscriptionsCard();
+        root.getChildren().addAll(recoveryBannerNode(), connectionCard(), subsCard, policyCard(), publishCard());
+        VBox.setVgrow(subsCard, Priority.ALWAYS);
 
         ScrollPane scroll = new ScrollPane(root);
         scroll.setFitToWidth(true);
@@ -211,6 +213,23 @@ public final class ChickPkgGui {
         }
     }
 
+    // ---- Recovery banner ----
+
+    private Node recoveryBannerNode() {
+        Label recoveryLabel = new Label(t("recovery.banner"));
+        recoveryLabel.setWrapText(true);
+        recoveryLabel.setMaxWidth(Double.MAX_VALUE);
+        recoverBtn = action(t("btn.recover"), this::recoverNow);
+        recoverBtn.setMinWidth(Region.USE_PREF_SIZE);
+        recoveryBanner = new HBox(10, recoveryLabel, recoverBtn);
+        recoveryBanner.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(recoveryLabel, Priority.ALWAYS);
+        recoveryBanner.setStyle("-fx-background-color: derive(-fx-base, -4%); -fx-border-color: -fx-focus-color; -fx-border-radius: 5; -fx-background-radius: 5; -fx-padding: 8;");
+        recoveryBanner.setVisible(false);
+        recoveryBanner.setManaged(false);
+        return recoveryBanner;
+    }
+
     // ---- Card 1: connection & storage ----
 
     private Node connectionCard() {
@@ -226,14 +245,14 @@ public final class ChickPkgGui {
         saveField.focusedProperty().addListener((o, was, isNow) -> {
             if (was && !isNow) autoSaveSaveFolder();
         });
-        Button browse = new Button(t("btn.browse"));
-        browse.setOnAction(e -> {
+        saveBrowseBtn = new Button(t("btn.browse"));
+        saveBrowseBtn.setOnAction(e -> {
             String before = saveField.getText();
             chooseDirectory(saveField, local == null ? gameRoot : local.ipfsRoot());
             if (!Objects.equals(before, saveField.getText())) autoSaveSaveFolder();
         });
-        configInputs.addAll(List.of(rpcField, tokenField, saveField, browse));
-        HBox saveRow = new HBox(6, saveField, browse);
+        configInputs.addAll(List.of(rpcField, tokenField, saveField, saveBrowseBtn));
+        HBox saveRow = new HBox(6, saveField, saveBrowseBtn);
         HBox.setHgrow(saveField, Priority.ALWAYS);
         GridPane grid = grid();
         addRow(grid, 0, t("lbl.rpc"), rpcField);
@@ -411,7 +430,8 @@ public final class ChickPkgGui {
                 // An unsafe name is reported as missing.
             }
         }
-        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed);
+        boolean recoveryPending = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS);
+        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed, recoveryPending);
     }
 
     private void reloadLocal(boolean fields) {
@@ -443,6 +463,13 @@ public final class ChickPkgGui {
                 configInputs.forEach(c -> c.setDisable(false));
             }
         }
+        boolean recovery = loaded.recoveryPending();
+        if (recoveryBanner != null) {
+            recoveryBanner.setVisible(recovery);
+            recoveryBanner.setManaged(recovery);
+        }
+        if (saveField != null) saveField.setDisable(!initialLoaded || recovery);
+        if (saveBrowseBtn != null) saveBrowseBtn.setDisable(!initialLoaded || recovery);
         String selectedKey = keyBox.getValue();
         keyBox.getItems().setAll(loaded.keys());
         if (selectedKey != null && loaded.keys().contains(selectedKey)) keyBox.setValue(selectedKey);
@@ -510,6 +537,15 @@ public final class ChickPkgGui {
 
     private void autoSaveSaveFolder() {
         if (populating || !initialLoaded) return;
+        if (local != null && local.recoveryPending()) {
+            populating = true;
+            try {
+                if (lastSubmittedSaveFolder != null) saveField.setText(lastSubmittedSaveFolder);
+            } finally {
+                populating = false;
+            }
+            return;
+        }
         String raw = saveField.getText().trim();
         String target = raw.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : raw;
         if (target.equals(lastSubmittedSaveFolder)) return;
@@ -711,6 +747,18 @@ public final class ChickPkgGui {
 
     private void applyChecked(Checked result, long expectedCheckGen) {
         applyChecked(result, expectedCheckGen, true);
+    }
+
+    private void recoverNow() {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.recovering"), token -> {
+            boolean recovered = new PackageService(dataDir, gameRoot).recoverIfNeeded();
+            DebugLog.logElapsed("gui.recover", t0, "recovered=" + recovered);
+            return Map.entry(recovered, readLocal());
+        }, done -> {
+            applyLocal(done.getValue(), false);
+            status(done.getKey() ? t("st.recovered") : t("st.recoveryNothing"));
+        });
     }
 
     private void checkKubo() {

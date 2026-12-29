@@ -12,8 +12,8 @@
 - **Transport:** UTF-8 (no BOM) NDJSON over stdin/stdout (1 MiB output frame cap). `stdout` carries strictly JSON-RPC 2.0 frames; diagnostic logs go to `stderr` (and optionally `<dataDir>/debug.log` when `debug_log = true`).
 - **`initialize`:**
   - Validates `protocolVersion == 1` (an error disables the downloader without restart loops).
-  - Checks `params.capabilities.libraryAdded == true` before emitting `library/added` (draining any pending charts on `initialize`).
-  - Checks `params.bmsRoots` coverage (exact match or parent directory containing the configured `ipfs/` directory), logs a warning to `stderr` if uncovered, and returns `{"maxConcurrent": 1, "ipfsRoot": "...", "ipfsRootCovered": true|false}`.
+  - Checks `params.capabilities.libraryAdded == true` before emitting `library/added` (draining any pending charts on `initialize`, unless `tx.journal` is present and recovery is pending).
+  - Checks `params.bmsRoots` coverage (exact match or parent directory containing the configured `ipfs/` directory), logs a warning to `stderr` if uncovered, and returns `{"maxConcurrent": 1, "recoveryPending": true|false, "ipfsRoot": "...", "ipfsRootCovered": true|false}`.
 - **Control Request Budget:** Synchronous control calls (`runControl`) enforce a 9-second deadline; long work (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin`) is accepted immediately (`{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`) and reported via `chickpkg/jobStatus` notifications (capped at 1 MiB with `truncated: true` if oversized).
 - **`download`:**
   - Uses `sha256` / `md5` and optional `hints` (`ipfs`, `appendIpfs`, `parentMd5`, `url`).
@@ -31,6 +31,7 @@
 | `ipfs.healthCheck` | none | Synchronous. Calls Kubo `POST /api/v0/version` and `POST /api/v0/diag/healthy`. |
 | `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous: returns `{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`, then emits `chickpkg/jobStatus`. |
 | `pack.reconcile` | optional `id`/`subscriptionId`, optional `verifyHashes` (`boolean`) | Asynchronous: runs 3-plane reconciliation and emits the `ReconcileReport` in `chickpkg/jobStatus.result`. |
+| `pack.recover` | none | Synchronous: runs locked offline WAL v3 recovery (`WalUpdater.recoverIfNeeded`) without requiring Kubo, returns `{"ok": true, "recovered": true|false, "recoveryPending": true|false}`, and drains any deferred `library/added` queue once clear. |
 | `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id`/`subscriptionId` or `cid`, optional `scope` | `list` and `unpin` are synchronous; `pin` (requires `cid`) runs asynchronously via `chickpkg/jobStatus`. |
 
 ### Consumer-Ready Multi-Plugin Contract (DIP Minimal Boundary)
@@ -57,7 +58,7 @@ External tools or orchestrators that depend on `chick-pkg` (e.g., search/downloa
 
 - **Process isolation:** `ExternalToolManager.launchGui()` starts `chickpkg.Main --gui` in `tools/chick-pkg/` using the launcher's Java runtime (`${java}`). `Main.inferGameBaseDir()` resolves `<gameRoot>` (`../../`) automatically, and both `--gui` and `--stdio` share `tools/chick-pkg/data/` by default (`--data-dir` > `CHICK_PKG_HOME` > `-Dchickpkg.home` > `tools/chick-pkg/data/` > `~/.chick-pkg/`) under `chick-pkg.lock`. Back up `data/keys/` before deleting `tools/chick-pkg/`.
 - **Zero host coupling:** `chick-pkg.jar` contains zero `bms/player/beatoraja/` classes (`verifyJarExcludesHostApi`), and the host JVM never loads plugin JARs into its class loader.
-- **Zero RPC on open:** Opening the window reads only local `config.toml`, `state.json`, and `keys/` (`UNCHECKED` badge). Policy edits auto-save immediately and **Save folder** auto-saves on Enter/focus-loss/Browse; **Kubo RPC** and **Token env** are saved when **Check Kubo** verifies a reachable node so invalid or unreachable URLs never overwrite the working configuration.
+- **Zero RPC on open:** Opening the window reads only local `config.toml`, `state.json`, and `keys/` (`UNCHECKED` badge). Policy edits auto-save immediately and **Save folder** auto-saves on Enter/focus-loss/Browse (disabled with a recovery banner and offline **Recover Now** action while `tx.journal` is present); **Kubo RPC** and **Token env** are saved when **Check Kubo** verifies a reachable node so invalid or unreachable URLs never overwrite the working configuration.
 
 ---
 
@@ -137,7 +138,8 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | Command | Purpose |
 | --- | --- |
 | `--cli version-check` | Checks Kubo `POST /api/v0/version`. |
-| `--cli status` | Prints subscription status and last resolved CIDs. |
+| `--cli status` | Prints subscription status, `recoveryPending` flag, and last resolved CIDs. |
+| `--cli recover` | Executes locked offline WAL v3 recovery without requiring Kubo (`{"ok": true, "recovered": true|false, "recoveryPending": false}`). |
 | `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |

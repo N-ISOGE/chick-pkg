@@ -112,6 +112,20 @@ public final class PackageService {
         }
     }
 
+    /** Executes offline WAL recovery under the data lock without requiring Kubo. */
+    public boolean recoverIfNeeded() throws IOException {
+        try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig cfg = config();
+            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
+            return new WalUpdater(dataDir, ipfsRoot, null, limits, WalUpdater.FaultInjector.NONE).recoverIfNeeded();
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
+        }
+    }
+
     public List<SyncSummary> syncSubscriptions(
             String targetIdOrNull,
             KuboClient.CancellationToken cancel,

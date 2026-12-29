@@ -270,6 +270,14 @@ public final class ChickPkgConfig {
     void saveLocked(Path dataDir) throws IOException {
         Map<String, Object> expected = toMap(null);
         fromMap(expected);
+        Path journal = dataDir.resolve("tx.journal");
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) {
+            ChickPkgConfig current = load(dataDir);
+            if (!nonBlank(current.ipfsRoot, DEFAULT_IPFS_ROOT).equals(nonBlank(ipfsRoot, DEFAULT_IPFS_ROOT))) {
+                throw new IOException("Cannot change policy.ipfs_root while a pending transaction journal (tx.journal) exists; run recovery first");
+            }
+        }
+        State.load(dataDir);
         Path configFile = dataDir.resolve("config.toml");
         String existing = Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readString(configFile, StandardCharsets.UTF_8) : null;
@@ -279,7 +287,7 @@ public final class ChickPkgConfig {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
         writeAtomicDurable(configFile, out);
-        updateSubscriptions(State.load(dataDir), dataDir);
+        updateSubscriptions(State.loadSnapshot(dataDir), dataDir);
     }
 
     public Path resolveIpfsRoot(Path gameBaseDir) {

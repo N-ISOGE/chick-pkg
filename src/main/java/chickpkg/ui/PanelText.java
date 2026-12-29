@@ -182,6 +182,13 @@ public final class PanelText {
         put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
         put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 발행 완료: %s");
         put("st.keyImported", "Key imported to Kubo: %s", "Kubo に鍵を取り込みました: %s", "Kubo로 키를 가져왔습니다: %s");
+        put("recovery.banner", "Pending recovery detected (tx.journal). Save folder edits are disabled until recovery completes.",
+                "未完了の更新ジャーナル (tx.journal) を検出しました。リカバリーが完了するまで保存フォルダーの変更は無効です。",
+                "완료되지 않은 업데이트 저널(tx.journal)이 감지되었습니다. 복구가 완료될 때까지 저장 폴더 변경이 비활성화됩니다.");
+        put("btn.recover", "Recover Now", "今すぐリカバリー", "지금 복구");
+        put("st.recovering", "Recovering pending transaction...", "未完了のトランザクションをリカバリー中...", "보류 중인 트랜잭션을 복구하는 중...");
+        put("st.recovered", "Recovery complete", "リカバリーが完了しました", "복구가 완료되었습니다");
+        put("st.recoveryNothing", "No pending recovery found", "リカバリー対象はありませんでした", "복구할 항목이 없습니다");
         put("st.error", "Error: %s", "エラー: %s", "오류: %s");
         put("err.source", "Enter a DNSLink, IPNS name, or CID", "DNSLink・IPNS 名・CID を入力してください",
                 "DNSLink, IPNS 이름 또는 CID를 입력하세요");

@@ -15,6 +15,8 @@ import chickpkg.util.DebugLog;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.*;
 
@@ -89,7 +91,7 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|recover|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
             System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.exit(2);
@@ -252,7 +254,14 @@ public final class Main {
                     items.add(item);
                 }
                 resp.put("ok", true);
+                resp.put("recoveryPending", Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS));
                 resp.put("subscriptions", items);
+            }
+            case "recover" -> {
+                boolean recovered = svc.recoverIfNeeded();
+                resp.put("ok", true);
+                resp.put("recovered", recovered);
+                resp.put("recoveryPending", Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS));
             }
             case "sync" -> {
                 List<PackageService.SyncSummary> summaries = svc.syncSubscriptions(

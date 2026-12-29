@@ -8,6 +8,8 @@ import chickpkg.util.DebugLog;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
@@ -110,7 +112,7 @@ public final class StdioDaemon {
 
         switch (method) {
             case "initialize" -> handleInitialize(id, params);
-            case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "ipfs.pinControl" ->
+            case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "pack.recover", "ipfs.pinControl" ->
                     handleControl(id, method, params == null ? Map.of() : params);
             case "download" -> handleDownload(id, params);
             case "$/cancelRequest" -> handleCancel(params);
@@ -148,6 +150,21 @@ public final class StdioDaemon {
                 var results = service.syncSubscriptions(subscription, token, null);
                 return Map.of("packages", results.size(), "warnings",
                         results.stream().flatMap(r -> r.warnings().stream()).limit(20).toList());
+            });
+        } else if ("pack.recover".equals(method)) {
+            DebugLog.log("rpc.recover.start", "dataDir=" + dataDir);
+            runControl(id, () -> {
+                boolean recovered = service.recoverIfNeeded();
+                boolean stillPending = isRecoveryPending();
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ok", true);
+                out.put("recovered", recovered);
+                out.put("recoveryPending", stillPending);
+                return out;
+            }, () -> {
+                if (libraryAddedSupported && !isRecoveryPending()) {
+                    drainAndEmitPendingCharts();
+                }
             });
         } else if ("ipfs.healthCheck".equals(method)) {
             runControl(id, () -> {
@@ -220,12 +237,21 @@ public final class StdioDaemon {
     }
 
     private void runControl(Object id, Callable<Object> op) {
+        runControl(id, op, null);
+    }
+
+    private void runControl(Object id, Callable<Object> op, Runnable afterSend) {
         AtomicBoolean done = new AtomicBoolean();
         Future<?> task = controls.submit(() -> {
             try {
                 Object result = op.call();
-                if (done.compareAndSet(false, true) && !trySendResult(id, result))
-                    sendError(id, ERR_PLACEMENT, "Control response too large", null);
+                if (done.compareAndSet(false, true)) {
+                    if (!trySendResult(id, result)) {
+                        sendError(id, ERR_PLACEMENT, "Control response too large", null);
+                    } else if (afterSend != null) {
+                        afterSend.run();
+                    }
+                }
             } catch (Exception e) {
                 if (done.compareAndSet(false, true)) {
                     int code = e instanceof PackageService.PolicyRefusedException ? ERR_POLICY_REFUSED : ERR_NETWORK;
@@ -315,24 +341,39 @@ public final class StdioDaemon {
             logOut.println("WARNING: failed to inspect config during initialize: " + e.getMessage());
         }
 
+        boolean recoveryPending = isRecoveryPending();
+        if (recoveryPending) {
+            logOut.println("WARNING: pending transaction journal (tx.journal) detected; deferring library/added drain until recovery completes");
+        }
+
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("maxConcurrent", 1);
+        result.put("recoveryPending", recoveryPending);
         if (resolvedIpfsRoot != null) {
             result.put("ipfsRoot", resolvedIpfsRoot.toString());
             result.put("ipfsRootCovered", ipfsRootCovered);
         }
         DebugLog.log("rpc.initialize", "bmsRoots=" + (JsonCodec.asList(params, "bmsRoots") == null ? 0 : JsonCodec.asList(params, "bmsRoots").size())
-                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
+                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered
+                + " libraryAdded=" + libraryAddedSupported + " recoveryPending=" + recoveryPending);
         sendResult(id, result);
 
-        // Flush any charts synced via launcher CLI since last session
-        if (libraryAddedSupported) {
-            try {
-                List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
-                if (!pending.isEmpty()) emitLibraryAdded(pending);
-            } catch (IOException e) {
-                logOut.println("WARNING: failed to drain pending library/added queue: " + e.getMessage());
-            }
+        // Flush any charts synced via launcher CLI since last session unless recovery is pending
+        if (libraryAddedSupported && !recoveryPending) {
+            drainAndEmitPendingCharts();
+        }
+    }
+
+    private boolean isRecoveryPending() {
+        return Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private void drainAndEmitPendingCharts() {
+        try {
+            List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
+            if (!pending.isEmpty()) emitLibraryAdded(pending);
+        } catch (IOException e) {
+            logOut.println("WARNING: failed to drain pending library/added queue: " + e.getMessage());
         }
     }
 
