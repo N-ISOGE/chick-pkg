@@ -5,7 +5,7 @@ import chickpkg.crypto.PackageSigner;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.BgaClassifier;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
@@ -48,7 +48,7 @@ public final class Main {
                 case "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
                 case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
-                        rawOut.println(MiniJson.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
+                        rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
                     }
                     String value = args[++i];
@@ -62,7 +62,7 @@ public final class Main {
                     }
                 }
                 default -> {
-                    rawOut.println(MiniJson.stringify(Map.of("ok", false, "error", "Unknown option: " + option)));
+                    rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Unknown option: " + option)));
                     System.exit(2);
                 }
             }
@@ -97,7 +97,7 @@ public final class Main {
             Map<String, Object> err = new LinkedHashMap<>();
             err.put("ok", false);
             err.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
-            rawOut.println(MiniJson.stringify(err));
+            rawOut.println(JsonCodec.stringify(err));
             rawOut.flush();
             System.exit(1);
         }
@@ -123,7 +123,7 @@ public final class Main {
                 resp.putAll(ChickPkgConfig.load(dataDir).toMap(ChickPkgConfig.State.load(dataDir)));
             }
             case "config-set" -> {
-                var json = MiniJson.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
+                var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
                 if (!json.keySet().containsAll(List.of("kubo", "policy", "subscriptions")))
                     throw new IOException("Missing configuration sections");
                 ChickPkgConfig.fromMap(json).save(dataDir);
@@ -155,16 +155,16 @@ public final class Main {
             }
             case "meta-save" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
-                var json = MiniJson.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
-                var authors = MiniJson.asList(json, "authors");
+                var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
+                var authors = JsonCodec.asList(json, "authors");
                 if (authors == null || !authors.stream().allMatch(String.class::isInstance))
                     throw new IOException("authors must be an array of strings");
-                String event = MiniJson.asString(json, "event");
-                Boolean preserve = MiniJson.asBoolean(json, "preserve_stagefile");
+                String event = JsonCodec.asString(json, "event");
+                Boolean preserve = JsonCodec.asBoolean(json, "preserve_stagefile");
                 if (event == null || preserve == null)
                     throw new IOException("Expected a string event and boolean preserve_stagefile");
-                Path path = PackagePublisher.writeMetadataToml(scanDir, MiniJson.asString(json, "id"),
-                        MiniJson.asString(json, "name"), MiniJson.asString(json, "version"),
+                Path path = PackagePublisher.writeMetadataToml(scanDir, JsonCodec.asString(json, "id"),
+                        JsonCodec.asString(json, "name"), JsonCodec.asString(json, "version"),
                         authors.stream().map(String.class::cast).toList(), event, preserve);
                 resp.put("ok", true);
                 resp.put("path", path.toString());
@@ -293,7 +293,7 @@ public final class Main {
             }
             default -> throw new IOException("Unknown --cli command: " + cmd);
         }
-        out.write((MiniJson.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
+        out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
         if (Boolean.FALSE.equals(resp.get("valid"))) System.exit(1);
     }

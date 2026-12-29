@@ -1,7 +1,7 @@
 package chickpkg.pkg;
 
 import chickpkg.ipfs.PathSafety;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -349,17 +349,17 @@ public final class BgaClassifier {
         try {
             String text = decodeUtf8OrCp932(chartFile);
             if (text.startsWith("\uFEFF")) text = text.substring(1);
-            Map<String, Object> root = MiniJson.parseObject(text);
-            Map<String, Object> info = MiniJson.asObject(root, "info");
+            Map<String, Object> root = JsonCodec.parseObject(text);
+            Map<String, Object> info = JsonCodec.asObject(root, "info");
             if (info != null) {
                 for (String key : List.of("eyecatch_image", "title_image", "banner_image", "back_image")) {
-                    String ref = normalizeLocalRef(MiniJson.asString(info, key));
+                    String ref = normalizeLocalRef(JsonCodec.asString(info, key));
                     if (ref != null) stageKeepLower.add(ref.toLowerCase(Locale.ROOT));
                 }
             }
-            Map<String, Object> bga = MiniJson.asObject(root, "bga");
+            Map<String, Object> bga = JsonCodec.asObject(root, "bga");
             if (bga != null) {
-                List<Object> headers = MiniJson.asList(bga, "bga_header");
+                List<Object> headers = JsonCodec.asList(bga, "bga_header");
                 if (headers != null) {
                     for (Object h : headers) {
                         if (h instanceof Map<?, ?> m) {

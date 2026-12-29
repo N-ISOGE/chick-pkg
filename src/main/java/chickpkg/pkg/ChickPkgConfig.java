@@ -2,8 +2,8 @@ package chickpkg.pkg;
 
 import chickpkg.ipfs.PathSafety;
 import chickpkg.ipfs.KuboClient;
-import chickpkg.toml.MiniToml;
-import chickpkg.json.MiniJson;
+import chickpkg.toml.TomlCodec;
+import chickpkg.json.JsonCodec;
 import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
@@ -54,9 +54,6 @@ public final class ChickPkgConfig {
     public boolean localNodeOnly = true;
     public String trustlessGateway = "";
     public List<Subscription> subscriptions = new ArrayList<>();
-    private final Map<String, Object> extraTables = new LinkedHashMap<>();
-    private final Map<String, Object> extraKubo = new LinkedHashMap<>();
-    private final Map<String, Object> extraPolicy = new LinkedHashMap<>();
 
     public static boolean isToolBundleDir(Path dir) {
         if (dir == null) return false;
@@ -84,31 +81,31 @@ public final class ChickPkgConfig {
     public static ChickPkgConfig load(Path dataDir) throws IOException {
         Path toml = dataDir.resolve("config.toml");
         if (Files.isRegularFile(toml, LinkOption.NOFOLLOW_LINKS)) {
-            return fromMap(MiniToml.parse(Files.readString(toml)));
+            return fromMap(TomlCodec.parse(Files.readString(toml, StandardCharsets.UTF_8)));
         }
         Path file = dataDir.resolve("config.json");
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             return new ChickPkgConfig();
         }
         String text = Files.readString(file, StandardCharsets.UTF_8);
-        Map<String, Object> obj = MiniJson.parseObject(text);
+        Map<String, Object> obj = JsonCodec.parseObject(text);
         ChickPkgConfig cfg = new ChickPkgConfig();
-        cfg.setEndpoint(MiniJson.asString(obj, "kuboEndpoint"));
-        cfg.kuboBearerToken = nonNull(MiniJson.asString(obj, "kuboBearerToken"));
-        cfg.ipfsRoot = nonBlank(MiniJson.asString(obj, "ipfsRoot"), DEFAULT_IPFS_ROOT);
-        cfg.includeBga = boolOr(MiniJson.asBoolean(obj, "includeBga"), true);
-        cfg.preserveOrig = boolOr(MiniJson.asBoolean(obj, "preserveOrig"), true);
-        cfg.localNodeOnly = boolOr(MiniJson.asBoolean(obj, "localNodeOnly"), true);
-        cfg.trustlessGateway = nonNull(MiniJson.asString(obj, "trustlessGateway"));
-        List<Object> rawSubs = MiniJson.asList(obj, "subscriptions");
+        cfg.setEndpoint(JsonCodec.asString(obj, "kuboEndpoint"));
+        cfg.kuboBearerToken = nonNull(JsonCodec.asString(obj, "kuboBearerToken"));
+        cfg.ipfsRoot = nonBlank(JsonCodec.asString(obj, "ipfsRoot"), DEFAULT_IPFS_ROOT);
+        cfg.includeBga = boolOr(JsonCodec.asBoolean(obj, "includeBga"), true);
+        cfg.preserveOrig = boolOr(JsonCodec.asBoolean(obj, "preserveOrig"), true);
+        cfg.localNodeOnly = boolOr(JsonCodec.asBoolean(obj, "localNodeOnly"), true);
+        cfg.trustlessGateway = nonNull(JsonCodec.asString(obj, "trustlessGateway"));
+        List<Object> rawSubs = JsonCodec.asList(obj, "subscriptions");
         if (rawSubs != null) {
             for (Object item : rawSubs) {
                 if (!(item instanceof Map<?, ?> m)) continue;
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) m;
-                String id = MiniJson.asString(sm, "id");
-                String name = MiniJson.asString(sm, "name");
-                String address = MiniJson.asString(sm, "address");
+                String id = JsonCodec.asString(sm, "id");
+                String name = JsonCodec.asString(sm, "name");
+                String address = JsonCodec.asString(sm, "address");
 
                 if (id != null && !id.isBlank() && address != null && !address.isBlank()) {
                     cfg.subscriptions.add(new Subscription(id.trim(), nonBlank(name, id.trim()), address.trim(), true));
@@ -175,22 +172,6 @@ public final class ChickPkgConfig {
                 throw new IOException("Missing or duplicate subscription: " + id);
             cfg.subscriptions.add(new Subscription(id, name, source, field(sub, "enabled", true)));
         }
-        for (var e : root.entrySet()) {
-            if (!Set.of("kubo", "policy", "subscriptions").contains(e.getKey())) {
-                cfg.extraTables.put(e.getKey(), e.getValue());
-            }
-        }
-        for (var e : k.entrySet()) {
-            if (e.getKey() instanceof String key && !Set.of("rpc_url", "auth_token_env").contains(key)) {
-                cfg.extraKubo.put(key, e.getValue());
-            }
-        }
-        for (var e : p.entrySet()) {
-            if (e.getKey() instanceof String key && !Set.of("gateway_fallback", "debug_log", "seeding", "include_bga",
-                    "preserve_orig", "ipfs_root").contains(key)) {
-                cfg.extraPolicy.put(key, e.getValue());
-            }
-        }
         return cfg;
     }
 
@@ -199,7 +180,6 @@ public final class ChickPkgConfig {
         Map<String, Object> kuboMap = new LinkedHashMap<>();
         kuboMap.put("rpc_url", automatic && discovered.equals(kuboEndpoint) ? "" : kuboEndpoint);
         kuboMap.put("auth_token_env", authTokenEnv);
-        extraKubo.forEach(kuboMap::putIfAbsent);
         root.put("kubo", kuboMap);
         Map<String, Object> policyMap = new LinkedHashMap<>();
         policyMap.put("gateway_fallback", gatewayFallback);
@@ -208,7 +188,6 @@ public final class ChickPkgConfig {
         policyMap.put("include_bga", includeBga);
         policyMap.put("preserve_orig", preserveOrig);
         policyMap.put("ipfs_root", ipfsRoot);
-        extraPolicy.forEach(policyMap::putIfAbsent);
         root.put("policy", policyMap);
         List<Map<String, Object>> subs = new ArrayList<>();
         for (Subscription sub : subscriptions) {
@@ -223,7 +202,6 @@ public final class ChickPkgConfig {
             subs.add(item);
         }
         root.put("subscriptions", subs);
-        extraTables.forEach(root::putIfAbsent);
         return root;
     }
 
@@ -283,7 +261,6 @@ public final class ChickPkgConfig {
         try (var lock = acquireDataLock(dataDir)) {
             var cfg = load(dataDir);
             edit.apply(cfg);
-            fromMap(cfg.toMap(null));
             cfg.saveLocked(dataDir);
             return cfg;
         }
@@ -291,7 +268,17 @@ public final class ChickPkgConfig {
 
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
-        writeAtomicDurable(dataDir.resolve("config.toml"), MiniToml.stringify(toMap(null)));
+        Map<String, Object> expected = toMap(null);
+        fromMap(expected);
+        Path configFile = dataDir.resolve("config.toml");
+        String existing = Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)
+                ? Files.readString(configFile, StandardCharsets.UTF_8) : null;
+        String out = TomlCodec.updateConfigDocument(existing, TomlCodec.asTable(expected, "kubo"),
+                TomlCodec.asTable(expected, "policy"), TomlCodec.asTableArray(expected, "subscriptions"));
+        if (!fromMap(TomlCodec.parse(out)).toMap(null).equals(expected)) {
+            throw new IOException("Generated config.toml does not match requested configuration");
+        }
+        writeAtomicDurable(configFile, out);
         updateSubscriptions(State.load(dataDir), dataDir);
     }
 
@@ -427,41 +414,41 @@ public final class ChickPkgConfig {
 
             public static PackageRecord fromMap(String key, Map<String, Object> pm) throws IOException {
                 PackageRecord r = new PackageRecord();
-                r.id = nonBlank(MiniJson.asString(pm, "id"), key);
-                r.origin = nonBlank(MiniJson.asString(pm, "origin"), r.id.startsWith("cid-") ? "ON_DEMAND" : "SUBSCRIPTION");
-                r.name = nonBlank(MiniJson.asString(pm, "name"), r.id);
-                r.installRoot = nonNull(MiniJson.asString(pm, "installRoot"));
-                r.address = nonNull(MiniJson.asString(pm, "address"));
-                r.lastCid = nonNull(MiniJson.asString(pm, "lastCid"));
-                r.trustedIpnsId = nonNull(MiniJson.asString(pm, "trustedIpnsId"));
-                Long signedAt = MiniJson.asLong(pm, "signedAtEpochMs");
+                r.id = nonBlank(JsonCodec.asString(pm, "id"), key);
+                r.origin = nonBlank(JsonCodec.asString(pm, "origin"), r.id.startsWith("cid-") ? "ON_DEMAND" : "SUBSCRIPTION");
+                r.name = nonBlank(JsonCodec.asString(pm, "name"), r.id);
+                r.installRoot = nonNull(JsonCodec.asString(pm, "installRoot"));
+                r.address = nonNull(JsonCodec.asString(pm, "address"));
+                r.lastCid = nonNull(JsonCodec.asString(pm, "lastCid"));
+                r.trustedIpnsId = nonNull(JsonCodec.asString(pm, "trustedIpnsId"));
+                Long signedAt = JsonCodec.asLong(pm, "signedAtEpochMs");
                 r.signedAtEpochMs = signedAt == null ? 0L : signedAt;
-                r.authenticatedPackageId = nonNull(MiniJson.asString(pm, "authenticatedPackageId"));
-                r.keyScope = nonNull(MiniJson.asString(pm, "keyScope"));
-                r.lifecycle = PackageLifecycle.valueOf(nonBlank(MiniJson.asString(pm, "lifecycle"),
+                r.authenticatedPackageId = nonNull(JsonCodec.asString(pm, "authenticatedPackageId"));
+                r.keyScope = nonNull(JsonCodec.asString(pm, "keyScope"));
+                r.lifecycle = PackageLifecycle.valueOf(nonBlank(JsonCodec.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));
                 r.directPins = readPins(pm);
-                r.pinnedCid = nonNull(MiniJson.asString(pm, "pinnedCid"));
+                r.pinnedCid = nonNull(JsonCodec.asString(pm, "pinnedCid"));
                 r.tracksExclusions = Boolean.TRUE.equals(pm.get("tracksExclusions"));
-                r.includeBga = boolOr(MiniJson.asBoolean(pm, "includeBga"), true);
-                Long ts = MiniJson.asLong(pm, "lastSyncEpochMs");
+                r.includeBga = boolOr(JsonCodec.asBoolean(pm, "includeBga"), true);
+                Long ts = JsonCodec.asLong(pm, "lastSyncEpochMs");
                 r.lastSyncEpochMs = ts == null ? 0L : ts;
-                Map<String, Object> fm = MiniJson.asObject(pm, "files");
+                Map<String, Object> fm = JsonCodec.asObject(pm, "files");
                 if (fm != null) {
                     for (var fe : fm.entrySet()) {
                         if (!(fe.getValue() instanceof Map<?, ?> fObj)) continue;
                         @SuppressWarnings("unchecked")
                         Map<String, Object> fMap = (Map<String, Object>) fObj;
                         String rel = PathSafety.normalizeRelativePath(fe.getKey());
-                        String sha = nonNull(MiniJson.asString(fMap, "sha256"));
-                        Long sz = MiniJson.asLong(fMap, "fileSize");
-                        ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(MiniJson.asString(fMap, "category"));
-                        boolean pres = Boolean.TRUE.equals(MiniJson.asBoolean(fMap, "preserve"));
+                        String sha = nonNull(JsonCodec.asString(fMap, "sha256"));
+                        Long sz = JsonCodec.asLong(fMap, "fileSize");
+                        ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(JsonCodec.asString(fMap, "category"));
+                        boolean pres = Boolean.TRUE.equals(JsonCodec.asBoolean(fMap, "preserve"));
                         r.files.put(rel, new ManagedFile(sha, sz == null ? -1L : sz, cat, pres,
-                                FileState.parse(MiniJson.asString(fMap, "state"))));
+                                FileState.parse(JsonCodec.asString(fMap, "state"))));
                     }
                 }
-                Map<String, Object> idx = MiniJson.asObject(pm, "chartHashIndex");
+                Map<String, Object> idx = JsonCodec.asObject(pm, "chartHashIndex");
                 if (idx != null) {
                     for (var ie : idx.entrySet()) {
                         if (ie.getValue() instanceof String s) r.chartHashIndex.put(ie.getKey(), s);
@@ -472,9 +459,11 @@ public final class ChickPkgConfig {
         }
 
         public static final int STATE_SCHEMA_VERSION = 2;
+        private static final Set<String> V2_ONLY_FIELDS = Set.of("lastActivePeerId", "keyExportPendingPeerId",
+                "lastReconciledEpochMs", "published", "kuboPeers", "legacyUnattributed");
 
         private static long number(Map<String, Object> m, String key) {
-            Long value = MiniJson.asLong(m, key);
+            Long value = JsonCodec.asLong(m, key);
             return value == null ? 0L : value;
         }
 
@@ -496,10 +485,10 @@ public final class ChickPkgConfig {
         private static <T> void decode(Map<String, Object> root, String field, Map<String, T> target,
                 java.util.function.BiFunction<String, Map<String, Object>, T> reader) throws IOException {
             if (!root.containsKey(field) || root.get(field) == null) return;
-            var records = MiniJson.asObject(root, field);
+            var records = JsonCodec.asObject(root, field);
             if (records == null) throw new IOException("Corrupt state.json: expected object for " + field);
             for (String key : records.keySet()) {
-                var record = MiniJson.asObject(records, key);
+                var record = JsonCodec.asObject(records, key);
                 if (record == null) throw new IOException("Corrupt state.json: expected object at " + field + "." + key);
                 try {
                     target.put(key, reader.apply(key, record));
@@ -536,14 +525,14 @@ public final class ChickPkgConfig {
 
             public static PublishedRecord fromMap(String key, Map<String, Object> m) {
                 var r = new PublishedRecord();
-                r.id = nonBlank(MiniJson.asString(m, "id"), key);
-                r.name = nonNull(MiniJson.asString(m, "name"));
-                r.version = nonNull(MiniJson.asString(m, "version"));
-                r.localDir = nonNull(MiniJson.asString(m, "localDir"));
-                r.cid = nonNull(MiniJson.asString(m, "cid"));
-                r.ipnsId = nonNull(MiniJson.asString(m, "ipnsId"));
+                r.id = nonBlank(JsonCodec.asString(m, "id"), key);
+                r.name = nonNull(JsonCodec.asString(m, "name"));
+                r.version = nonNull(JsonCodec.asString(m, "version"));
+                r.localDir = nonNull(JsonCodec.asString(m, "localDir"));
+                r.cid = nonNull(JsonCodec.asString(m, "cid"));
+                r.ipnsId = nonNull(JsonCodec.asString(m, "ipnsId"));
                 r.ipnsPublished = Boolean.TRUE.equals(m.get("ipnsPublished"));
-                r.keyName = nonNull(MiniJson.asString(m, "keyName"));
+                r.keyName = nonNull(JsonCodec.asString(m, "keyName"));
                 r.publishedAtEpochMs = number(m, "publishedAtEpochMs");
                 return r;
             }
@@ -573,16 +562,16 @@ public final class ChickPkgConfig {
 
             public static PeerPinRecord fromMap(Map<String, Object> m) {
                 var r = new PeerPinRecord();
-                r.pinnedCid = nonNull(MiniJson.asString(m, "pinnedCid"));
+                r.pinnedCid = nonNull(JsonCodec.asString(m, "pinnedCid"));
                 r.directPins = readPins(m);
-                Map<String, Object> rp = MiniJson.asObject(m, "resolvedPins");
+                Map<String, Object> rp = JsonCodec.asObject(m, "resolvedPins");
                 if (rp != null) {
                     for (var e : rp.entrySet()) {
                         if (e.getValue() instanceof String s && !s.isBlank()) r.resolvedPins.put(e.getKey(), s);
                     }
                 }
-                r.mfsPath = nonNull(MiniJson.asString(m, "mfsPath"));
-                r.mfsCid = nonNull(MiniJson.asString(m, "mfsCid"));
+                r.mfsPath = nonNull(JsonCodec.asString(m, "mfsPath"));
+                r.mfsCid = nonNull(JsonCodec.asString(m, "mfsCid"));
                 return r;
             }
         }
@@ -625,7 +614,7 @@ public final class ChickPkgConfig {
             }
 
             public static LegacyPinRecord fromMap(Map<String, Object> m) {
-                return new LegacyPinRecord(MiniJson.asString(m, "pinnedCid"), readPins(m));
+                return new LegacyPinRecord(JsonCodec.asString(m, "pinnedCid"), readPins(m));
             }
         }
 
@@ -724,29 +713,30 @@ public final class ChickPkgConfig {
             Path journal = dataDir.resolve("tx.journal");
             if (Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) {
                 try {
-                    Map<String, Object> tx;
+                    JsonCodec.VersionedObject parsedTx;
                     try {
-                        tx = MiniJson.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
-                    } catch (IllegalArgumentException e) {
+                        parsedTx = JsonCodec.parseObjectWithExactIntField(
+                                Files.readString(journal, StandardCharsets.UTF_8), "schemaVersion");
+                    } catch (IOException e) {
                         throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
                     }
-                    if (tx.containsKey("schemaVersion")) {
-                        Object rawJv = tx.get("schemaVersion");
-                        if (!(rawJv instanceof Number jn) || jn instanceof Double || jn instanceof Float
-                                || (jn.longValue() != 2L && jn.longValue() != 3L)) {
-                            throw new IOException("Unsupported tx.journal schemaVersion: " + rawJv);
+                    Map<String, Object> tx = parsedTx.object();
+                    if (parsedTx.fieldPresent()) {
+                        long jv = parsedTx.exactIntValue();
+                        if (jv != 2L && jv != 3L) {
+                            throw new IOException("Unsupported tx.journal schemaVersion: " + jv);
                         }
                     }
-                    String stageStr = MiniJson.asString(tx, "stage");
+                    String stageStr = JsonCodec.asString(tx, "stage");
                     if (stageStr == null || !Set.of("STAGING", "BACKUP_OLD", "MOVED_NEW", "COMMITTED", "ROLLED_BACK").contains(stageStr)) {
                         throw new IOException("Corrupt tx.journal stage: " + stageStr);
                     }
-                    String id = MiniJson.asString(tx, "packageId");
+                    String id = JsonCodec.asString(tx, "packageId");
                     if (id != null && !id.isBlank()) {
                         var rec = state.packages.computeIfAbsent(id, key -> {
                             var pending = new PackageRecord();
                             pending.id = key;
-                            pending.name = MiniJson.asString(tx, "packageName");
+                            pending.name = JsonCodec.asString(tx, "packageName");
                             return pending;
                         });
                         rec.lifecycle = ("COMMITTED".equals(stageStr) || "ROLLED_BACK".equals(stageStr))
@@ -763,50 +753,46 @@ public final class ChickPkgConfig {
             Path file = dataDir.resolve("state.json");
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;
-            Map<String, Object> root;
+            JsonCodec.VersionedObject parsed;
             try {
-                root = MiniJson.parseObject(Files.readString(file, StandardCharsets.UTF_8));
-            } catch (IllegalArgumentException e) {
+                parsed = JsonCodec.parseObjectWithExactIntField(
+                        Files.readString(file, StandardCharsets.UTF_8), "schemaVersion");
+            } catch (IOException e) {
                 throw new IOException("Corrupt state.json: " + e.getMessage(), e);
             }
+            Map<String, Object> root = parsed.object();
             int parsedVersion;
-            if (root.containsKey("schemaVersion")) {
-                Object rawSv = root.get("schemaVersion");
-                if (!(rawSv instanceof Number num) || num instanceof Double || num instanceof Float) {
-                    throw new IOException("Invalid state.json schemaVersion: " + rawSv);
-                }
-                long sv = num.longValue();
+            if (parsed.fieldPresent()) {
+                long sv = parsed.exactIntValue();
                 if (sv < 1L || sv > STATE_SCHEMA_VERSION) {
                     throw new IOException("Unsupported state.json schemaVersion: " + sv);
                 }
                 parsedVersion = (int) sv;
             } else {
-                if (root.containsKey("kuboPeers") || root.containsKey("published") || root.containsKey("legacyUnattributed")) {
-                    throw new IOException("Corrupt state.json: missing schemaVersion with v2 fields");
-                }
                 parsedVersion = 1;
             }
-            if (parsedVersion == 1 && (root.containsKey("kuboPeers") || root.containsKey("published")
-                    || root.containsKey("legacyUnattributed"))) {
-                throw new IOException("Invalid state.json: schemaVersion 1 cannot contain v2 fields");
+            if (parsedVersion == 1 && !Collections.disjoint(root.keySet(), V2_ONLY_FIELDS)) {
+                throw new IOException(parsed.fieldPresent()
+                        ? "Invalid state.json: schemaVersion 1 cannot contain v2 fields"
+                        : "Corrupt state.json: missing schemaVersion with v2 fields");
             }
             st.loadedSchemaVersion = parsedVersion;
             if (st.loadedSchemaVersion == 2) {
-                st.lastActivePeerId = nonNull(MiniJson.asString(root, "lastActivePeerId"));
-                st.keyExportPendingPeerId = nonNull(MiniJson.asString(root, "keyExportPendingPeerId"));
+                st.lastActivePeerId = nonNull(JsonCodec.asString(root, "lastActivePeerId"));
+                st.keyExportPendingPeerId = nonNull(JsonCodec.asString(root, "keyExportPendingPeerId"));
                 st.lastReconciledEpochMs = number(root, "lastReconciledEpochMs");
                 decode(root, "published", st.published, PublishedRecord::fromMap);
                 decodeKuboPeers(root, st.kuboPeers);
                 decode(root, "legacyUnattributed", st.legacyUnattributed, (key, m) -> LegacyPinRecord.fromMap(m));
             }
             for (var e : root.entrySet()) {
-                if (!Set.of("schemaVersion", "lastActivePeerId", "keyExportPendingPeerId", "lastReconciledEpochMs",
-                        "packages", "published", "kuboPeers", "legacyUnattributed").contains(e.getKey())) {
+                if (!e.getKey().equals("schemaVersion") && !e.getKey().equals("packages")
+                        && !V2_ONLY_FIELDS.contains(e.getKey())) {
                     st.extraFields.put(e.getKey(), e.getValue());
                 }
             }
             if (!root.containsKey("packages") || root.get("packages") == null) return st;
-            Map<String, Object> pkgs = MiniJson.asObject(root, "packages");
+            Map<String, Object> pkgs = JsonCodec.asObject(root, "packages");
             if (pkgs == null) throw new IOException("Corrupt state.json: expected object for packages");
             for (var e : pkgs.entrySet()) {
                 if (!(e.getValue() instanceof Map<?, ?> m)) {
@@ -831,10 +817,10 @@ public final class ChickPkgConfig {
         private static void decodeKuboPeers(Map<String, Object> root, Map<String, PeerKuboState> target)
                 throws IOException {
             if (!root.containsKey("kuboPeers") || root.get("kuboPeers") == null) return;
-            var records = MiniJson.asObject(root, "kuboPeers");
+            var records = JsonCodec.asObject(root, "kuboPeers");
             if (records == null) throw new IOException("Corrupt state.json: expected object for kuboPeers");
             for (String key : records.keySet()) {
-                var record = MiniJson.asObject(records, key);
+                var record = JsonCodec.asObject(records, key);
                 if (record == null) throw new IOException("Corrupt state.json: expected object at kuboPeers." + key);
                 target.put(key, PeerKuboState.fromMap(record));
             }
@@ -860,7 +846,7 @@ public final class ChickPkgConfig {
             root.put("kuboPeers", encode(kuboPeers, PeerKuboState::toMap));
             root.put("legacyUnattributed", encode(legacyUnattributed, LegacyPinRecord::toMap));
             extraFields.forEach(root::putIfAbsent);
-            writeAtomicDurable(file, MiniJson.stringifyPretty(root));
+            writeAtomicDurable(file, JsonCodec.stringifyPretty(root));
             if (migratingV1) {
                 DebugLog.log("state.migrate", "from=1 to=" + STATE_SCHEMA_VERSION
                         + " legacyUnattributed=" + legacyUnattributed.size()

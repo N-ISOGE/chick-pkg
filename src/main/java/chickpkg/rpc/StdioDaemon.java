@@ -1,7 +1,7 @@
 package chickpkg.rpc;
 
 import chickpkg.ipfs.KuboClient;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.util.DebugLog;
@@ -97,14 +97,14 @@ public final class StdioDaemon {
     private void handleLine(String line) {
         Map<String, Object> msg;
         try {
-            msg = MiniJson.parseObject(line);
+            msg = JsonCodec.parseObject(line);
         } catch (IllegalArgumentException e) {
             logOut.println("Invalid JSON-RPC line: " + e.getMessage());
             return;
         }
-        String method = MiniJson.asString(msg, "method");
+        String method = JsonCodec.asString(msg, "method");
         Object id = msg.get("id");
-        Map<String, Object> params = MiniJson.asObject(msg, "params");
+        Map<String, Object> params = JsonCodec.asObject(msg, "params");
 
         if (method == null) return;
 
@@ -125,11 +125,11 @@ public final class StdioDaemon {
 
     private void handleControl(Object id, String method, Map<String, Object> params) {
         if (id == null) return;
-        String target = MiniJson.asString(params, "id");
-        if (target == null) target = MiniJson.asString(params, "subscriptionId");
+        String target = JsonCodec.asString(params, "id");
+        if (target == null) target = JsonCodec.asString(params, "subscriptionId");
         final String subscription = target;
-        String action = MiniJson.asString(params, "action");
-        String cid = MiniJson.asString(params, "cid");
+        String action = JsonCodec.asString(params, "action");
+        String cid = JsonCodec.asString(params, "cid");
         if (("pack.syncNow".equals(method) || "pack.reconcile".equals(method))
                 && (params.containsKey("id") || params.containsKey("subscriptionId"))
                 && (subscription == null || subscription.isBlank())) {
@@ -157,7 +157,7 @@ public final class StdioDaemon {
             runControl(id, () -> {
                 try (var client = service.openKubo()) {
                     var pins = client.pinList();
-                    var keys = MiniJson.asObject(pins, "Keys");
+                    var keys = JsonCodec.asObject(pins, "Keys");
                     Map<String, String> states = new LinkedHashMap<>();
                     if (keys != null) keys.forEach((key, value) -> {
                         if (value instanceof Map<?, ?> info) {
@@ -280,13 +280,13 @@ public final class StdioDaemon {
     }
 
     private void handleInitialize(Object id, Map<String, Object> params) {
-        Long proto = MiniJson.asLong(params, "protocolVersion");
+        Long proto = JsonCodec.asLong(params, "protocolVersion");
         if (proto != null && proto.intValue() != 1) {
             sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
             return;
         }
-        Map<String, Object> caps = MiniJson.asObject(params, "capabilities");
-        libraryAddedSupported = Boolean.TRUE.equals(MiniJson.asBoolean(caps, "libraryAdded"));
+        Map<String, Object> caps = JsonCodec.asObject(params, "capabilities");
+        libraryAddedSupported = Boolean.TRUE.equals(JsonCodec.asBoolean(caps, "libraryAdded"));
 
         Path resolvedIpfsRoot = null;
         boolean ipfsRootCovered = false;
@@ -294,7 +294,7 @@ public final class StdioDaemon {
             ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
             resolvedIpfsRoot = ipfsRoot;
-            List<Object> roots = MiniJson.asList(params, "bmsRoots");
+            List<Object> roots = JsonCodec.asList(params, "bmsRoots");
             if (roots != null) {
                 for (Object r : roots) {
                     if (r instanceof String s && !s.isBlank()) {
@@ -321,7 +321,7 @@ public final class StdioDaemon {
             result.put("ipfsRoot", resolvedIpfsRoot.toString());
             result.put("ipfsRootCovered", ipfsRootCovered);
         }
-        DebugLog.log("rpc.initialize", "bmsRoots=" + (MiniJson.asList(params, "bmsRoots") == null ? 0 : MiniJson.asList(params, "bmsRoots").size())
+        DebugLog.log("rpc.initialize", "bmsRoots=" + (JsonCodec.asList(params, "bmsRoots") == null ? 0 : JsonCodec.asList(params, "bmsRoots").size())
                 + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
         sendResult(id, result);
 
@@ -338,18 +338,18 @@ public final class StdioDaemon {
 
     private void handleDownload(Object id, Map<String, Object> params) {
         if (id == null) return;
-        String sha256 = MiniJson.asString(params, "sha256");
-        String md5 = MiniJson.asString(params, "md5");
+        String sha256 = JsonCodec.asString(params, "sha256");
+        String md5 = JsonCodec.asString(params, "md5");
         if ((sha256 == null || sha256.isBlank()) && (md5 == null || md5.isBlank())) {
             sendError(id, ERR_INVALID_PARAMS, "sha256 or md5 is required", null);
             return;
         }
-        Map<String, Object> hints = MiniJson.asObject(params, "hints");
-        String ipfsHint = MiniJson.asString(hints, "ipfs");
-        String appendIpfsHint = MiniJson.asString(hints, "appendIpfs");
-        String fallbackUrl = MiniJson.asString(hints, "url");
+        Map<String, Object> hints = JsonCodec.asObject(params, "hints");
+        String ipfsHint = JsonCodec.asString(hints, "ipfs");
+        String appendIpfsHint = JsonCodec.asString(hints, "appendIpfs");
+        String fallbackUrl = JsonCodec.asString(hints, "url");
         List<String> parentMd5 = new ArrayList<>();
-        List<Object> rawParents = MiniJson.asList(hints, "parentMd5");
+        List<Object> rawParents = JsonCodec.asList(hints, "parentMd5");
         if (rawParents != null) {
             for (Object o : rawParents) {
                 if (o instanceof String s && !s.isBlank()) parentMd5.add(s);
@@ -520,7 +520,7 @@ public final class StdioDaemon {
         msg.put("jsonrpc", "2.0");
         msg.put("method", "library/added");
         msg.put("params", params);
-        return MiniJson.stringify(msg);
+        return JsonCodec.stringify(msg);
     }
 
     private boolean trySendResult(Object id, Object result) {
@@ -528,7 +528,7 @@ public final class StdioDaemon {
         msg.put("jsonrpc", "2.0");
         msg.put("id", id);
         msg.put("result", result);
-        return writeRawLine(MiniJson.stringify(msg));
+        return writeRawLine(JsonCodec.stringify(msg));
     }
 
     private void sendResult(Object id, Object result) {
@@ -548,8 +548,8 @@ public final class StdioDaemon {
         msg.put("jsonrpc", "2.0");
         msg.put("id", id);
         msg.put("error", err);
-        if (!writeRawLine(MiniJson.stringify(msg)) && err.remove("data") != null) {
-            writeRawLine(MiniJson.stringify(msg));
+        if (!writeRawLine(JsonCodec.stringify(msg)) && err.remove("data") != null) {
+            writeRawLine(JsonCodec.stringify(msg));
         }
     }
 
@@ -558,7 +558,7 @@ public final class StdioDaemon {
         msg.put("jsonrpc", "2.0");
         msg.put("method", method);
         msg.put("params", params);
-        return writeRawLine(MiniJson.stringify(msg));
+        return writeRawLine(JsonCodec.stringify(msg));
     }
 
     private void sendNotification(String method, Map<String, Object> params) {

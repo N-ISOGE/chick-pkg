@@ -2,7 +2,7 @@ package chickpkg.pkg;
 
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -80,22 +80,24 @@ public final class WalUpdater {
         Path jf = journalFile();
         if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) return false;
 
-        Map<String, Object> j;
+        String raw = Files.readString(jf, StandardCharsets.UTF_8);
+        JsonCodec.VersionedObject parsed;
         try {
-            j = MiniJson.parseObject(Files.readString(jf, StandardCharsets.UTF_8));
-        } catch (IllegalArgumentException e) {
+            parsed = JsonCodec.parseObjectWithExactIntField(raw, "schemaVersion");
+        } catch (IOException e) {
             throw new IOException("Corrupt tx.journal refused: " + e.getMessage(), e);
         }
 
-        Long version = MiniJson.asLong(j, "schemaVersion");
-        if (version == null || (version != 2L && version != 3L)) {
+        Long version = parsed.exactIntValue();
+        if (!parsed.fieldPresent() || (version != 2L && version != 3L)) {
             throw new IOException("Unsupported tx.journal schemaVersion: " + version);
         }
+        Map<String, Object> j = parsed.object();
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
-        String stageStr = MiniJson.asString(j, "stage");
-        String rawPkgName = MiniJson.asString(j, "packageName");
-        String pkgId = MiniJson.asString(j, "packageId");
+        String stageStr = JsonCodec.asString(j, "stage");
+        String rawPkgName = JsonCodec.asString(j, "packageName");
+        String pkgId = JsonCodec.asString(j, "packageId");
         if (stageStr == null || rawPkgName == null) {
             throw new IOException("Invalid tx.journal missing stage or packageName");
         }
@@ -133,7 +135,7 @@ public final class WalUpdater {
 
         // Validate ALL rollback sources and createdTargets BEFORE mutating any installed files.
         Map<Path, Path> restores = new LinkedHashMap<>();
-        List<Object> backupRels = MiniJson.asList(j, "backups");
+        List<Object> backupRels = JsonCodec.asList(j, "backups");
         if (backupRels != null) {
             for (Object item : backupRels) {
                 if (!(item instanceof String rel)) throw new IOException("Invalid backups entry in tx.journal");
@@ -146,7 +148,7 @@ public final class WalUpdater {
             }
         }
         List<Path> createdTargets = new ArrayList<>();
-        List<Object> createdRels = MiniJson.asList(j, "createdTargets");
+        List<Object> createdRels = JsonCodec.asList(j, "createdTargets");
         if (createdRels != null) {
             for (Object item : createdRels) {
                 if (!(item instanceof String rel)) throw new IOException("Invalid createdTargets entry in tx.journal");
@@ -166,7 +168,7 @@ public final class WalUpdater {
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
             ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
-            Map<String, Object> prevRecMap = MiniJson.asObject(j, "prevRecord");
+            Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);
             } else {
@@ -182,7 +184,7 @@ public final class WalUpdater {
 
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
         writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
-                Objects.toString(MiniJson.asString(j, "targetCid"), ""), List.of(), List.of(), null);
+                Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null);
         deleteTree(stagingDir);
         ChickPkgConfig.deleteWithBackoff(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
@@ -488,7 +490,7 @@ public final class WalUpdater {
         j.put("backups", backupRels);
         j.put("createdTargets", createdRels);
         j.put("prevRecord", prevRecordSnapshot);
-        ChickPkgConfig.writeAtomicDurable(journalFile(), MiniJson.stringifyPretty(j));
+        ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
     }
 
     private static void checkCancelled(KuboClient.CancellationToken cancel) throws KuboClient.CancelledException {

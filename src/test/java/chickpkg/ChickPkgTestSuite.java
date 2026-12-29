@@ -4,8 +4,8 @@ import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
-import chickpkg.json.MiniJson;
-import chickpkg.toml.MiniToml;
+import chickpkg.json.JsonCodec;
+import chickpkg.toml.TomlCodec;
 import chickpkg.pkg.*;
 import chickpkg.rpc.StdioDaemon;
 import chickpkg.ui.PanelText;
@@ -22,6 +22,9 @@ import java.nio.file.*;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
@@ -48,7 +51,7 @@ public final class ChickPkgTestSuite {
         run("Signed sync, failed jobs and trust continuity", ChickPkgTestSuite::testSignedSync);
         run("Remote TOML, reload, seeding, BGA states and controls", ChickPkgTestSuite::testPolicies);
         run("Control timeout and independent async acceptance", ChickPkgTestSuite::testControlDeadline);
-        run("MiniJson strict parse & serialize", ChickPkgTestSuite::testMiniJson);
+        run("JsonCodec strict parse & serialize", ChickPkgTestSuite::testJsonCodec);
         run("PathSafety traversal, reserved names, collisions, CP932", ChickPkgTestSuite::testPathSafety);
         run("KuboClient POST-only, Bearer, ls flags, watchdog, pin fallback", ChickPkgTestSuite::testKuboClient);
         run("ChickPkgManifest schema v1, org_md5 string/array, limits", ChickPkgTestSuite::testManifest);
@@ -65,6 +68,7 @@ public final class ChickPkgTestSuite {
         run("Round 4 batch pin/ls, sync progress, and DebugLog diagnostics", ChickPkgTestSuite::testRound4BatchAndDebugLog);
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
+        run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -117,11 +121,11 @@ public final class ChickPkgTestSuite {
             """;
 
     private static void testToml() throws Exception {
-        var parsed = MiniToml.parse(META + "\n[[items]]\nx = true\n[[items]]\nx = false\n");
-        check(parsed.equals(MiniToml.parse(MiniToml.stringify(parsed))), "round trip tables and arrays");
-        check(MiniToml.asTableArray(parsed, "items").size() == 2, "array of tables");
-        expectThrows(IOException.class, "duplicate", () -> MiniToml.parse("a=1\na=2"));
-        expectThrows(IOException.class, "invalid value", () -> MiniToml.parse("a=unquoted"));
+        var parsed = TomlCodec.parse(META + "\n[[items]]\nx = true\n[[items]]\nx = false\n");
+        check(parsed.equals(TomlCodec.parse(TomlCodec.stringify(parsed))), "round trip tables and arrays");
+        check(TomlCodec.asTableArray(parsed, "items").size() == 2, "array of tables");
+        expectThrows(IOException.class, "duplicate", () -> TomlCodec.parse("a=1\na=2"));
+        expectThrows(IOException.class, "invalid value", () -> TomlCodec.parse("a=unquoted"));
         var meta = ChickPkgToml.parse(META);
         check(meta.name.equals("Sample #1") && meta.authors.size() == 2 && meta.preserveStagefile, "metadata");
         check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-12-28-r1")).version.equals("2026-12-28-r1"),
@@ -291,12 +295,12 @@ public final class ChickPkgTestSuite {
             var key = ChickPkgKeyStore.generateKey(root, "child", ChickPkgToml.KeyScope.package_scope);
             check(key.ipnsId().startsWith("k51") && Arrays.equals(ChickPkgKeyStore.rawPublicKeyFromIpnsId(key.ipnsId()),
                     Base64.getDecoder().decode(key.publicKeyB64())), "Ed25519 IPNS round trip");
-            check(ChickPkgKeyStore.listKeys(root).size() == 2 && !MiniJson.stringify(key.toPublicMap())
+            check(ChickPkgKeyStore.listKeys(root).size() == 2 && !JsonCodec.stringify(key.toPublicMap())
                     .contains(key.privateKeyPkcs8B64()), "public only");
             Path pack = Files.createDirectory(root.resolve("pack"));
             Path child = Files.createDirectory(pack.resolve("child"));
             check(!key.toString().contains(key.privateKeyPkcs8B64()), "private key redacted");
-            var stored = MiniJson.parseObject(Files.readString(root.resolve("keys/child.json")));
+            var stored = JsonCodec.parseObject(Files.readString(root.resolve("keys/child.json")));
             String childMeta = META.replace("'sample'", "'child'");
             Files.writeString(child.resolve("chick-pkg.toml"), "key_scope='publisher'\n" + childMeta);
             expectIOException("key_scope mismatch", () -> PackageSigner.signLocalPackage(child, key));
@@ -312,13 +316,13 @@ public final class ChickPkgTestSuite {
             Path chart = Files.writeString(pack.resolve("song.bms"), "#TITLE original");
             var parent = PackageSigner.signLocalPackage(pack, publisher);
             var signedChild = PackageSigner.signLocalPackage(child, key);
-            var signature = MiniJson.parseObject(Files.readString(child.resolve(PackageSigner.SIG_FILE_NAME)));
+            var signature = JsonCodec.parseObject(Files.readString(child.resolve(PackageSigner.SIG_FILE_NAME)));
             for (var fields : List.of(stored, signature)) {
                 check("ed25519".equals(fields.get("key_algo"))
                         && "pem-pkcs8-cleartext".equals(fields.get("key_format")), "key metadata");
             }
             signature.put("key_algo", "unsupported");
-            var unsupported = PackageSigner.verifyEnvelope(PackageSigner.parseEnvelope(MiniJson.stringify(signature)),
+            var unsupported = PackageSigner.verifyEnvelope(PackageSigner.parseEnvelope(JsonCodec.stringify(signature)),
                     signedChild.id(), signedChild.filesDigest(), signedChild.subpackages(), key.ipnsId());
             check(!unsupported.valid() && unsupported.reason().contains("Unsupported key_algo"), "unsupported algorithm");
             check(!PackageSigner.verifySubpackageChain(parent, "child", null, signedChild, null).valid(), "missing digest");
@@ -346,7 +350,7 @@ public final class ChickPkgTestSuite {
 
     private static String cliWithInput(Path root, int expectedExit, String input, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp", Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString(),
+                "-cp", System.getProperty("java.class.path"),
                 Main.class.getName(), "--data-dir", root.toString(), "--cli"));
         command.addAll(List.of(args));
         var process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -366,25 +370,25 @@ public final class ChickPkgTestSuite {
             var generated = cli(root, 0, "key-gen", "--name", "test", "--scope", "package");
             var listed = cli(root, 0, "key-list");
             var key = ChickPkgKeyStore.loadKey(root, "test");
-            var publicKey = MiniJson.parseObject(generated);
+            var publicKey = JsonCodec.parseObject(generated);
             check(Boolean.TRUE.equals(publicKey.remove("ok")) && publicKey.equals(key.toPublicMap())
-                    && MiniJson.parseObject(listed).equals(Map.of("ok", true, "keys", List.of(publicKey))), "only public fields");
-            var typo = MiniJson.parseObject(cli(root, 2, "verify-sig", "--dir", dir.toString(), "--trust", key.ipnsId()));
+                    && JsonCodec.parseObject(listed).equals(Map.of("ok", true, "keys", List.of(publicKey))), "only public fields");
+            var typo = JsonCodec.parseObject(cli(root, 2, "verify-sig", "--dir", dir.toString(), "--trust", key.ipnsId()));
             check(Boolean.FALSE.equals(typo.get("ok")) && typo.get("error").toString().contains("--trust"), "unknown flag");
-            var missing = MiniJson.parseObject(cli(root, 2, "sign", "--dir"));
+            var missing = JsonCodec.parseObject(cli(root, 2, "sign", "--dir"));
             check(Boolean.FALSE.equals(missing.get("ok")) && missing.containsKey("error"), "missing option value");
-            var signed = MiniJson.parseObject(cli(root, 0, "sign", "--dir", dir.toString(), "--key", "test"));
+            var signed = JsonCodec.parseObject(cli(root, 0, "sign", "--dir", dir.toString(), "--key", "test"));
             check(Boolean.TRUE.equals(signed.get("ok")) && "PUBLISHED".equals(signed.get("authoring_state"))
                     && key.ipnsId().equals(signed.get("ipns_id")),
                     "sign result");
-            var scan = MiniJson.parseObject(cli(root, 0, "scan-local", "--dir", dir.toString()));
+            var scan = JsonCodec.parseObject(cli(root, 0, "scan-local", "--dir", dir.toString()));
             check(scan.keySet().containsAll(List.of("ignored_count", "song_dirs", "excluded_nested", "authoring_state")),
                     "scan fields");
             var verified = cli(root, 0, "verify-sig", "--dir", dir.toString(), "--trusted", key.ipnsId());
-            var valid = MiniJson.parseObject(verified);
+            var valid = JsonCodec.parseObject(verified);
             check(Boolean.TRUE.equals(valid.get("ok")) && Boolean.TRUE.equals(valid.get("valid")), "verify exit success");
             Files.writeString(dir.resolve("extra.xxx"), "changed");
-            var dirty = MiniJson.parseObject(cli(root, 1, "verify-sig", "--dir", dir.toString()));
+            var dirty = JsonCodec.parseObject(cli(root, 1, "verify-sig", "--dir", dir.toString()));
             check(Boolean.FALSE.equals(dirty.get("ok")) && Boolean.FALSE.equals(dirty.get("valid"))
                     && "DIRTY".equals(dirty.get("authoring_state")), "verify invalid");
         } finally {
@@ -405,22 +409,22 @@ public final class ChickPkgTestSuite {
             String revision = ChickPkgToml.parse(META).version;
             Path toml = pack.resolve(ChickPkgToml.FILE_NAME);
             var today = LocalDate.now();
-            var defaults = MiniJson.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
+            var defaults = JsonCodec.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
             check(Files.notExists(toml) && defaults.equals(Map.of("ok", true, "exists", false,
                     "id", "my-pack", "name", "My Pack", "authors", List.of(), "event", "",
                     "version", today.format(DateTimeFormatter.ofPattern("y-M-d")) + "-r1",
                     "preserve_stagefile", true)), "metadata suggestions without writing");
             var fields = new LinkedHashMap<String, Object>(Map.of("id", "test-pack", "name", "Test",
                     "version", revision, "authors", authors, "event", event, "preserve_stagefile", false));
-            var saved = MiniJson.parseObject(cliWithInput(data, 0, MiniJson.stringify(fields),
+            var saved = JsonCodec.parseObject(cliWithInput(data, 0, JsonCodec.stringify(fields),
                     "meta-save", "--dir", pack.toString()));
             check(saved.equals(Map.of("ok", true, "path", toml.toString())), "metadata save path");
-            var existing = MiniJson.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
+            var existing = JsonCodec.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
             fields.put("ok", true);
             fields.put("exists", true);
             check(existing.equals(fields), "saved metadata CLI round trip");
             fields.put("authors", List.of(42));
-            var rejected = MiniJson.parseObject(cliWithInput(data, 1, MiniJson.stringify(fields),
+            var rejected = JsonCodec.parseObject(cliWithInput(data, 1, JsonCodec.stringify(fields),
                     "meta-save", "--dir", pack.toString()));
             check(Boolean.FALSE.equals(rejected.get("ok")), "reject non-string authors");
             Files.writeString(toml, "\n[ignore]\npatterns = [\"*.tmp\"]\n", StandardOpenOption.APPEND);
@@ -455,7 +459,7 @@ public final class ChickPkgTestSuite {
                         sendText(ex, 200, "{\"Name\":\"chart.bms\",\"Hash\":\"leaf\"}\n"
                                 + "{\"Name\":\"\",\"Hash\":\"" + ROOT_CID + "\"}");
                     }
-                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", "publisher")));
+                    case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", "publisher")));
                     case "files/stat" -> sendText(ex, 500, "file does not exist");
                     case "files/mkdir" -> sendText(ex, "/chick-pkg/pub".equals(first(q, "arg"))
                             && "true".equals(first(q, "parents")) ? 200 : 400, "");
@@ -467,10 +471,10 @@ public final class ChickPkgTestSuite {
                     }
                     case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
                     case "key/import" -> sendText(ex, body.contains("BEGIN PRIVATE KEY") ? 200 : 400,
-                            MiniJson.stringify(Map.of("Id", key.ipnsId())));
+                            JsonCodec.stringify(Map.of("Id", key.ipnsId())));
                     case "name/publish" -> sendText(ex, ("/ipfs/" + ROOT_CID).equals(first(q, "arg"))
                             && "author".equals(first(q, "key")) && "8760h".equals(first(q, "lifetime")) ? 200 : 400,
-                            MiniJson.stringify(Map.of("Name", key.ipnsId())));
+                            JsonCodec.stringify(Map.of("Name", key.ipnsId())));
                     default -> sendText(ex, 404, "");
                 }
             });
@@ -493,13 +497,13 @@ public final class ChickPkgTestSuite {
                     && result.totalBytes() == Files.size(chart) + Files.size(toml)
                     + Files.size(pack.resolve(PackageSigner.SIG_FILE_NAME)), "published package");
             calls.clear();
-            var output = MiniJson.parseObject(cli(data, 0, "publish", "--dir", pack.toString(), "--key", "author"));
+            var output = JsonCodec.parseObject(cli(data, 0, "publish", "--dir", pack.toString(), "--key", "author"));
             check(Boolean.TRUE.equals(output.get("ok")) && ROOT_CID.equals(output.get("cid"))
                     && meta.id.equals(output.get("id")) && meta.name.equals(output.get("name"))
                     && meta.version.equals(output.get("version")) && key.ipnsId().equals(output.get("ipnsId"))
                     && "/chick-pkg/pub/test-pack".equals(output.get("mfsPath"))
-                    && "author".equals(output.get("keyName")) && MiniJson.asLong(output, "fileCount") == result.fileCount()
-                    && MiniJson.asLong(output, "totalBytes") > 0
+                    && "author".equals(output.get("keyName")) && JsonCodec.asLong(output, "fileCount") == result.fileCount()
+                    && JsonCodec.asLong(output, "totalBytes") > 0
                     && Boolean.FALSE.equals(output.get("ipnsPublished"))
                     && calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/cp")),
                     "CID-only CLI publish");
@@ -551,10 +555,10 @@ public final class ChickPkgTestSuite {
                             return;
                         }
                         present.set(true);
-                        sendText(ex, 200, MiniJson.stringify(info));
+                        sendText(ex, 200, JsonCodec.stringify(info));
                     }
                     case "/api/v0/key/rm" -> sendText(ex, present.getAndSet(false) ? 200 : 500, "key does not exist");
-                    case "/api/v0/key/list" -> sendText(ex, 200, MiniJson.stringify(
+                    case "/api/v0/key/list" -> sendText(ex, 200, JsonCodec.stringify(
                             Map.of("Keys", present.get() ? List.of(info) : List.of())));
                     case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"recovery-peer\"}");
                     case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"test\"}");
@@ -566,10 +570,10 @@ public final class ChickPkgTestSuite {
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
             cfg.save(root);
             var imported = cli(root, 0, "key-import-kubo", "--name", "restore");
-            check(present.get() && key.ipnsId().equals(MiniJson.parseObject(imported).get("ipns_id"))
+            check(present.get() && key.ipnsId().equals(JsonCodec.parseObject(imported).get("ipns_id"))
                     && !imported.contains(key.privateKeyPkcs8B64()), "CLI import");
             var reimported = cli(root, 0, "key-import-kubo", "--name", "restore");
-            check(Boolean.TRUE.equals(MiniJson.parseObject(reimported).get("already_present")), "CLI re-import idempotent");
+            check(Boolean.TRUE.equals(JsonCodec.parseObject(reimported).get("already_present")), "CLI re-import idempotent");
             try (var client = new PackageService(root, root).openKubo(cfg)) {
                 check("DEGRADED".equals(client.healthCheck().get("nodeState")), "unauthorized diagnostic");
                 client.keyRemove("restore");
@@ -632,21 +636,21 @@ public final class ChickPkgTestSuite {
             installed.save(root);
             check(rec.trustedIpnsId.equals(signer.ipnsId()) && rec.keyScope.equals("publisher")
                     && rec.lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED, "trusted signer persisted");
-            var status = MiniJson.parseObject(cli(root, 0, "status"));
-            var item = (Map<?, ?>) MiniJson.asList(status, "subscriptions").get(0);
+            var status = JsonCodec.parseObject(cli(root, 0, "status"));
+            var item = (Map<?, ?>) JsonCodec.asList(status, "subscriptions").get(0);
             check("INSTALLED".equals(item.get("lifecycle")) && "UNPINNED".equals(item.get("seedingState")), "CLI status");
             var changed = new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID.replace("gdyr", "gdyq"), true);
             check(ChickPkgConfig.lifecycleOf(changed, rec) == ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE, "changed CID");
             String before = Files.readString(root.resolve("state.json"));
             String sig = ROOT_CID + "/" + PackageSigner.SIG_FILE_NAME;
-            bodies.put(sig, MiniJson.stringify(PackageSigner.signLocalPackage(source, other).toMap()));
+            bodies.put(sig, JsonCodec.stringify(PackageSigner.signLocalPackage(source, other).toMap()));
             expectThrows(IOException.class, "changed signer", () -> svc.syncSubscriptions("sub", null, null));
             var original = cfg.subscriptions.set(0, new ChickPkgConfig.Subscription("sub", "Pack", other.ipnsId(), true));
             cfg.save(root);
             expectIOException("Signer key changed from previously trusted IPNS ID", () -> svc.syncSubscriptions("sub", null, null));
             cfg.subscriptions.set(0, original);
             cfg.save(root);
-            bodies.put(sig, MiniJson.stringify(envelope.toMap()));
+            bodies.put(sig, JsonCodec.stringify(envelope.toMap()));
             bodies.put(ROOT_CID + "/song.bms", "#TITLE tampered");
             expectThrows(IOException.class, "changed payload", () -> svc.syncSubscriptions("sub", null, null));
             bodies.put(ROOT_CID + "/song.bms", "#TITLE original");
@@ -688,16 +692,16 @@ public final class ChickPkgTestSuite {
             String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
             calls.add(op);
             switch (op) {
-                case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", info.get("peer"))));
-                case "version" -> sendText(ex, 200, MiniJson.stringify(Map.of("Version", "test")));
+                case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", info.get("peer"))));
+                case "version" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Version", "test")));
                 case "diag/healthy" -> sendText(ex, 200, "ok");
-                case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
                 case "cat" -> sendText(ex, 200, content.get(arg.substring(ROOT_CID.length() + 1)));
                 case "add" -> {
                     ex.getRequestBody().readAllBytes();
                     info.put("pin", first(q, "pin"));
                     if ("true".equals(info.get("pin"))) pins.put(ROOT_CID, "true");
-                    sendText(ex, 200, MiniJson.stringify(Map.of("Name", "", "Hash", ROOT_CID)));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "", "Hash", ROOT_CID)));
                 }
                 case "pin/add" -> {
                     pins.put(arg, first(q, "recursive"));
@@ -712,10 +716,10 @@ public final class ChickPkgTestSuite {
                     boolean found = arg != null && pins.containsKey(arg)
                             && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
                     String pinType = "true".equals(pins.get(arg)) ? "recursive" : "direct";
-                    sendText(ex, 200, MiniJson.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
                 }
                 case "files/stat" -> {
-                    if (mfs.containsKey(arg)) sendText(ex, 200, MiniJson.stringify(Map.of("Hash", mfs.get(arg))));
+                    if (mfs.containsKey(arg)) sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", mfs.get(arg))));
                     else sendText(ex, 500, "file does not exist");
                 }
                 case "files/mkdir" -> sendText(ex, 200, "{}");
@@ -727,7 +731,7 @@ public final class ChickPkgTestSuite {
                     mfs.put(q.get("arg").get(1), arg.substring("/ipfs/".length()));
                     sendText(ex, 200, "{}");
                 }
-                case "key/list" -> sendText(ex, 200, MiniJson.stringify(Map.of("Keys", info.containsKey("key")
+                case "key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", info.containsKey("key")
                         ? List.of(Map.of("Name", "author", "Id", info.get("key"))) : List.of())));
                 default -> sendText(ex, 404, "");
             }
@@ -789,10 +793,10 @@ public final class ChickPkgTestSuite {
             var faults = svc.reconcile("sample", false, null).published().get(0).drifts();
             check(faults.containsAll(EnumSet.of(PackageService.DriftKind.DRIFT_PIN,
                     PackageService.DriftKind.DRIFT_MFS, PackageService.DriftKind.KEY_MISMATCH)), "faults " + faults);
-            var json = MiniJson.parseObject(cli(data, 0, "reconcile", "--id", "sample", "--verify-hashes"));
+            var json = JsonCodec.parseObject(cli(data, 0, "reconcile", "--id", "sample", "--verify-hashes"));
             check(Boolean.TRUE.equals(json.get("ok")) && "ONLINE".equals(json.get("nodeState"))
-                    && MiniJson.asList(json, "published").size() == 1 && !calls.contains("unfiltered"), "CLI reconcile");
-            var unpin = MiniJson.parseObject(cli(data, 0, "unpin", "--id", "sample"));
+                    && JsonCodec.asList(json, "published").size() == 1 && !calls.contains("unfiltered"), "CLI reconcile");
+            var unpin = JsonCodec.parseObject(cli(data, 0, "unpin", "--id", "sample"));
             check(Boolean.TRUE.equals(unpin.get("mfsDriftBlocked")) && Boolean.TRUE.equals(unpin.get("pinsRemoved"))
                     && Boolean.FALSE.equals(unpin.get("mfsRemoved")) && foreign.equals(mfs.get(pub)), "CLI unpin");
             info.put("peer", "second");
@@ -809,7 +813,7 @@ public final class ChickPkgTestSuite {
                     "offline local audit");
             Path journal = data.resolve("tx.journal");
             for (String stage : List.of("STAGING", "COMMITTED")) {
-                String tx = MiniJson.stringify(Map.of("packageId", "sub", "stage", stage));
+                String tx = JsonCodec.stringify(Map.of("packageId", "sub", "stage", stage));
                 Files.writeString(journal, tx);
                 var pending = svc.reconcile("sub", false, null).packages().get(0);
                 String expected = stage.equals("STAGING") ? "RECOVERY_PENDING" : "CLEANUP_PENDING";
@@ -843,7 +847,7 @@ public final class ChickPkgTestSuite {
                     diagnostics.incrementAndGet();
                     sendText(ex, 200, "ok");
                 }
-                case "/api/v0/ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                case "/api/v0/ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
                 case "/api/v0/cat" -> sendText(ex, 200, content.get(arg.substring(cid.length() + 1)));
                 case "/api/v0/pin/add" -> {
                     pins.add(first(query, "recursive") + ":" + arg);
@@ -924,9 +928,9 @@ public final class ChickPkgTestSuite {
         Set<String> accepted = new HashSet<>();
         Set<Long> responses = new HashSet<>();
         for (String line : out.toString(StandardCharsets.UTF_8).lines().toList()) {
-            var msg = MiniJson.parseObject(line);
+            var msg = JsonCodec.parseObject(line);
             if ("chickpkg/jobStatus".equals(msg.get("method"))) {
-                var status = MiniJson.asObject(msg, "params");
+                var status = JsonCodec.asObject(msg, "params");
                 if ("RUNNING".equals(status.get("jobState"))) {
                     check(accepted.contains(status.get("jobId")), line);
                     continue;
@@ -934,16 +938,16 @@ public final class ChickPkgTestSuite {
                 check("SUCCEEDED".equals(status.get("jobState")) && accepted.remove(status.get("jobId")) && "completed".equals(status.get("status")), line);
                 continue;
             }
-            long id = MiniJson.asLong(msg, "id");
+            long id = JsonCodec.asLong(msg, "id");
             check(responses.add(id), "unique response");
-            var result = MiniJson.asObject(msg, "result");
+            var result = JsonCodec.asObject(msg, "result");
             if (id == 6) check(msg.containsKey("error"), line);
             else check(result != null, line);
             if (id == 1) check("ONLINE".equals(result.get("nodeState")) && Boolean.TRUE.equals(result.get("healthy")), line);
             if (id == 4) check(result.containsKey("Keys"), line);
             if (id == 5) check("UNPINNED".equals(result.get("seedingState")) && Boolean.TRUE.equals(result.get("ok")), line);
             if (id == 2 || id == 3) check(Boolean.TRUE.equals(result.get("accepted"))
-                    && "ACCEPTED".equals(result.get("jobState")) && accepted.add(MiniJson.asString(result, "jobId")), line);
+                    && "ACCEPTED".equals(result.get("jobState")) && accepted.add(JsonCodec.asString(result, "jobId")), line);
         }
         check(responses.size() == 7 && accepted.isEmpty(), "responses and completion notifications");
     }
@@ -976,9 +980,9 @@ public final class ChickPkgTestSuite {
             new StdioDaemon(data, data, new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)),
                     out, System.err).run();
             check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10), "timeout budget");
-            var lines = out.toString(StandardCharsets.UTF_8).lines().map(MiniJson::parseObject).toList();
+            var lines = out.toString(StandardCharsets.UTF_8).lines().map(JsonCodec::parseObject).toList();
             check(Long.valueOf(2).equals(lines.get(0).get("id"))
-                    && Boolean.TRUE.equals(MiniJson.asObject(lines.get(0), "result").get("accepted")), "immediate acceptance");
+                    && Boolean.TRUE.equals(JsonCodec.asObject(lines.get(0), "result").get("accepted")), "immediate acceptance");
             var health = lines.stream().filter(m -> Long.valueOf(1).equals(m.get("id"))).toList();
             check(health.size() == 1 && health.get(0).containsKey("error"), "one timeout response");
         } finally {
@@ -988,16 +992,16 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private static void testMiniJson() {
-        Map<String, Object> obj = MiniJson.parseObject("{\"a\":1,\"b\":\"한글\\n줄\",\"c\":[true,null,false]}");
-        check(MiniJson.asLong(obj, "a") == 1L, "int parse");
-        check("한글\n줄".equals(MiniJson.asString(obj, "b")), "unicode escape");
-        check(MiniJson.asList(obj, "c").size() == 3, "array size");
-        String wire = MiniJson.stringify(obj);
+    private static void testJsonCodec() {
+        Map<String, Object> obj = JsonCodec.parseObject("{\"a\":1,\"b\":\"한글\\n줄\",\"c\":[true,null,false]}");
+        check(JsonCodec.asLong(obj, "a") == 1L, "int parse");
+        check("한글\n줄".equals(JsonCodec.asString(obj, "b")), "unicode escape");
+        check(JsonCodec.asList(obj, "c").size() == 3, "array size");
+        String wire = JsonCodec.stringify(obj);
         check(!wire.contains("\n"), "single-line NDJSON");
-        check(MiniJson.parseObject(wire).equals(obj), "round-trip");
-        expectThrows(IllegalArgumentException.class, "trailing garbage", () -> MiniJson.parse("{\"a\":1} extra"));
-        expectThrows(IllegalArgumentException.class, "control char", () -> MiniJson.parse("\"raw\nnewline\""));
+        check(JsonCodec.parseObject(wire).equals(obj), "round-trip");
+        expectThrows(IllegalArgumentException.class, "trailing garbage", () -> JsonCodec.parse("{\"a\":1} extra"));
+        expectThrows(IllegalArgumentException.class, "control char", () -> JsonCodec.parse("\"raw\nnewline\""));
     }
 
     private static void testPathSafety() throws Exception {
@@ -1026,11 +1030,11 @@ public final class ChickPkgTestSuite {
             check(expected.equals(resolve.invoke(null, URI.create(prefix + "/"), api)), "trailing slash on endpoint");
         }
         var service = new PackageService(Path.of("."), Path.of("."));
-        var automatic = ChickPkgConfig.fromMap(MiniToml.parse("[kubo]\nrpc_url='   '"));
+        var automatic = ChickPkgConfig.fromMap(TomlCodec.parse("[kubo]\nrpc_url='   '"));
         check(automatic.localNodeOnly && KuboClient.isLoopbackUri(URI.create(automatic.kuboEndpoint)),
                 "blank RPC URL requires loopback discovery");
 
-        var lan = ChickPkgConfig.fromMap(MiniToml.parse("""
+        var lan = ChickPkgConfig.fromMap(TomlCodec.parse("""
                 [kubo]
                 rpc_url = 'http://192.168.1.50:5001'
                 [policy]
@@ -1044,7 +1048,7 @@ public final class ChickPkgTestSuite {
         expectThrows(IllegalArgumentException.class, "reject Bearer over plain HTTP remote",
                 () -> service.openKubo(lan));
 
-        var secure = ChickPkgConfig.fromMap(MiniToml.parse("""
+        var secure = ChickPkgConfig.fromMap(TomlCodec.parse("""
                 [kubo]
                 rpc_url = 'https://kubo.example.test:5001'
                 """));
@@ -1054,7 +1058,7 @@ public final class ChickPkgTestSuite {
         }
 
         for (String url : List.of("http://user:pass@192.168.1.50:5001", "http:///missing", "ftp://example.test")) {
-            var config = MiniToml.parse("[kubo]\nrpc_url='" + url + "'");
+            var config = TomlCodec.parse("[kubo]\nrpc_url='" + url + "'");
             expectThrows(IOException.class, "invalid TOML endpoint", () -> ChickPkgConfig.fromMap(config));
             URI endpoint = URI.create(url);
             expectThrows(IllegalArgumentException.class, "invalid client endpoint",
@@ -1278,21 +1282,21 @@ public final class ChickPkgTestSuite {
         String stat = "files/stat?arg=" + path;
         String rm = "files/rm?arg=" + path + "&recursive=true";
         String source = "/ipfs/" + ROOT_CID;
-        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
+        replies.add(new Reply(stat, 200, JsonCodec.stringify(Map.of("Hash", ROOT_CID))));
         replies.add(new Reply(stat, 404, "missing"));
         replies.add(new Reply(stat, 500, "does not exist"));
         replies.add(new Reply(stat, 200, "{\"Hash\":\"invalid\"}"));
-        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
+        replies.add(new Reply(stat, 200, JsonCodec.stringify(Map.of("Hash", ROOT_CID))));
         replies.add(new Reply(rm, 200, "{}"));
         replies.add(new Reply(stat, 404, "missing"));
         replies.add(new Reply(stat, 500, "not found"));
-        replies.add(new Reply(stat, 200, MiniJson.stringify(Map.of("Hash", ROOT_CID))));
+        replies.add(new Reply(stat, 200, JsonCodec.stringify(Map.of("Hash", ROOT_CID))));
         replies.add(new Reply(rm, 500, "permission denied"));
         replies.add(new Reply(stat, 500, "does not exist"));
         replies.add(new Reply("files/mkdir?arg=/chick-pkg/pub&parents=true", 200, "{}"));
         replies.add(new Reply("files/cp?arg=" + source + "&arg=" + path, 200, "{}"));
         replies.add(new Reply("pin/ls?arg=" + source + "&type=all", 200,
-                MiniJson.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
+                JsonCodec.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
         replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=recursive", 500, "not pinned"));
         replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=all", 200, "{\"Keys\":{}}"));
         replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=true", 500, "already pinned"));
@@ -1365,7 +1369,7 @@ public final class ChickPkgTestSuite {
                 && state.legacyUnattributed.get("cid-item").directPins.equals(List.of("direct")), "independent legacy pins");
         state.save(dir);
         check(state.loadedSchemaVersion == 2 && Files.readString(backup).equals(legacy)
-                && MiniJson.asLong(MiniJson.parseObject(Files.readString(file)), "schemaVersion") == 2L, "first save");
+                && JsonCodec.asLong(JsonCodec.parseObject(Files.readString(file)), "schemaVersion") == 2L, "first save");
 
         var installed = new ChickPkgConfig.State.PeerPinRecord();
         check(installed.isEmpty(), "empty peer pin");
@@ -1397,7 +1401,7 @@ public final class ChickPkgTestSuite {
         for (int version : List.of(3, 2)) {
             state.packages.get("sub").lastCid = "after";
             state.save(dir);
-            Files.writeString(updater.journalFile(), MiniJson.stringify(Map.of("schemaVersion", version,
+            Files.writeString(updater.journalFile(), JsonCodec.stringify(Map.of("schemaVersion", version,
                     "stage", "MOVED_NEW", "packageId", "sub", "packageName", "Pack",
                     "prevRecord", Map.of("lastCid", "before", "pinnedCid", "stale"))));
             check(updater.recoverIfNeeded(), "rollback");
@@ -1464,7 +1468,7 @@ public final class ChickPkgTestSuite {
             check(ChickPkgConfig.State.load(dataDir).packages.get("p1").lifecycle
                     == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING, "pending rollback");
             check(Files.exists(crashingUpdater.journalFile()), "journal persisted on crash");
-            check(MiniJson.asLong(MiniJson.parseObject(Files.readString(crashingUpdater.journalFile())),
+            check(JsonCodec.asLong(JsonCodec.parseObject(Files.readString(crashingUpdater.journalFile())),
                     "schemaVersion") == 3L, "journal version");
 
             if (File.separatorChar == '\\') {
@@ -1656,19 +1660,19 @@ public final class ChickPkgTestSuite {
             Map<Long, Map<String, Object>> responses = new HashMap<>();
             for (String l : lines) {
                 if (l.isBlank()) continue;
-                Map<String, Object> msg = MiniJson.parseObject(l); // Verifies every stdout line is valid JSON!
-                Long id = MiniJson.asLong(msg, "id");
+                Map<String, Object> msg = JsonCodec.parseObject(l); // Verifies every stdout line is valid JSON!
+                Long id = JsonCodec.asLong(msg, "id");
                 if (id != null) responses.put(id, msg);
             }
-            check(MiniJson.asLong(MiniJson.asObject(responses.get(1L), "result"), "maxConcurrent") == 1L, "initialize maxConcurrent=1");
+            check(JsonCodec.asLong(JsonCodec.asObject(responses.get(1L), "result"), "maxConcurrent") == 1L, "initialize maxConcurrent=1");
             check(errBuf.toString(StandardCharsets.UTF_8).contains("bmsRoots"), "stderr warning for missing ipfs root");
-            List<Object> dlFiles = MiniJson.asList(MiniJson.asObject(responses.get(2L), "result"), "files");
+            List<Object> dlFiles = JsonCodec.asList(JsonCodec.asObject(responses.get(2L), "result"), "files");
             check(dlFiles != null && !dlFiles.isEmpty() && dlFiles.get(0).toString().endsWith("main.bms"), "download returned main.bms");
-            List<Object> diffFiles = MiniJson.asList(MiniJson.asObject(responses.get(3L), "result"), "files");
+            List<Object> diffFiles = JsonCodec.asList(JsonCodec.asObject(responses.get(3L), "result"), "files");
             check(diffFiles != null && diffFiles.get(0).toString().endsWith(".bmson"), "single-file diff preserved .bmson extension");
-            check(MiniJson.asLong(MiniJson.asObject(responses.get(4L), "error"), "code") == -32001L, "missing hints -> -32001");
-            check(MiniJson.asLong(MiniJson.asObject(responses.get(5L), "error"), "code") == -32601L, "unknown method -> -32601");
-            check(MiniJson.asObject(responses.get(6L), "result") != null, "shutdown result {}");
+            check(JsonCodec.asLong(JsonCodec.asObject(responses.get(4L), "error"), "code") == -32001L, "missing hints -> -32001");
+            check(JsonCodec.asLong(JsonCodec.asObject(responses.get(5L), "error"), "code") == -32601L, "unknown method -> -32601");
+            check(JsonCodec.asObject(responses.get(6L), "result") != null, "shutdown result {}");
 
             // library/added UTF-8 byte-budget chunking test (Korean/Japanese 3-byte UTF-8 paths)
             List<Path> manyCharts = new ArrayList<>();
@@ -1679,8 +1683,8 @@ public final class ChickPkgTestSuite {
             check(chunks.size() > 1, "chunked by UTF-8 byte budget");
             for (String chunk : chunks) {
                 check(chunk.getBytes(StandardCharsets.UTF_8).length + 1 <= 400, "each chunk <= byte limit");
-                Map<String, Object> parsed = MiniJson.parseObject(chunk);
-                check("library/added".equals(MiniJson.asString(parsed, "method")), "valid library/added JSON");
+                Map<String, Object> parsed = JsonCodec.parseObject(chunk);
+                check("library/added".equals(JsonCodec.asString(parsed, "method")), "valid library/added JSON");
             }
         } finally {
             server.stop(0);
@@ -1788,7 +1792,7 @@ public final class ChickPkgTestSuite {
                 }
                 case "/api/v0/ls" -> {
                     List<Map<String, Object>> links = lsMap.getOrDefault(arg, List.of());
-                    sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
                 }
                 case "/api/v0/pin/ls" -> sendText(ex, 500, "not pinned");
                 case "/api/v0/pin/add", "/api/v0/pin/update", "/api/v0/pin/rm" -> sendText(ex, 200, "{\"Pins\":[]}");
@@ -1825,13 +1829,13 @@ public final class ChickPkgTestSuite {
     }
 
     private static void testStandaloneGuiContract() throws Exception {
-        var manifest = MiniJson.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
+        var manifest = JsonCodec.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
         check(!manifest.containsKey("panel"), "tool.json must not declare a host-coupled panel");
-        var gui = MiniJson.asObject(manifest, "gui");
+        var gui = JsonCodec.asObject(manifest, "gui");
         check(gui != null, "tool.json declares standalone gui commands");
         List<String> expectedGui = List.of("${java}", "-cp", "lib/*", "chickpkg.Main", "--gui");
         for (String os : List.of("windows", "macos", "linux")) {
-            check(expectedGui.equals(MiniJson.asList(gui, os)), "gui command for " + os + ": " + gui.get(os));
+            check(expectedGui.equals(JsonCodec.asList(gui, os)), "gui command for " + os + ": " + gui.get(os));
         }
 
         Class<?> type = Class.forName("chickpkg.ui.ChickPkgGui", false, ChickPkgTestSuite.class.getClassLoader());
@@ -1896,7 +1900,7 @@ public final class ChickPkgTestSuite {
                 switch (path) {
                     case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"12D3KooWScopePeer\"}");
                     case "/api/v0/pin/ls" -> sendText(ex, 200, arg == null ? "{\"Keys\":{}}"
-                            : MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", "recursive")))));
+                            : JsonCodec.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", "recursive")))));
                     case "/api/v0/pin/rm" -> {
                         if (arg != null) removedPins.add(arg);
                         sendText(ex, 200, "{\"Pins\":[]}");
@@ -2015,7 +2019,7 @@ public final class ChickPkgTestSuite {
                                 if (raceDisappear.get()) statPresent.set(false);
                             }
                             if (hash != null) {
-                                byte[] b = MiniJson.stringify(Map.of("Hash", hash)).getBytes(StandardCharsets.UTF_8);
+                                byte[] b = JsonCodec.stringify(Map.of("Hash", hash)).getBytes(StandardCharsets.UTF_8);
                                 out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + b.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                                 out.write(b);
                             } else {
@@ -2105,7 +2109,7 @@ public final class ChickPkgTestSuite {
                 String arg = first(q, "arg");
                 String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
                 switch (op) {
-                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", peerRef.get())));
+                    case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", peerRef.get())));
                     case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
                     case "diag/healthy" -> sendText(ex, 200, "ok");
                     case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
@@ -2117,7 +2121,7 @@ public final class ChickPkgTestSuite {
                     case "pin/ls" -> {
                         String t = arg == null ? null : pinMap.get(arg);
                         if (t == null) sendText(ex, 500, "not pinned");
-                        else sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
                     }
                     case "pin/add" -> {
                         pinMap.put(arg, "true".equals(first(q, "recursive")) ? "recursive" : "direct");
@@ -2137,12 +2141,12 @@ public final class ChickPkgTestSuite {
                     case "files/stat" -> {
                         String h = arg == null ? null : mfsMap.get(arg);
                         if (h == null) sendText(ex, 500, "file does not exist");
-                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
                     }
                     case "files/mkdir" -> sendText(ex, 200, "");
                     case "files/rm" -> { mfsMap.remove(arg); sendText(ex, 200, ""); }
                     case "files/cp" -> { mfsMap.put(q.get("arg").get(1), arg.substring("/ipfs/".length())); sendText(ex, 200, ""); }
-                    case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links",
+                    case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links",
                             List.of(Map.of("Name", "a.bms", "Hash", foreignCid, "Type", 2)))))));
                     case "cat" -> sendText(ex, 200, arg != null && arg.startsWith(onDemandCid) ? onDemandChart : chartText);
                     default -> sendText(ex, 404, "");
@@ -2292,15 +2296,15 @@ public final class ChickPkgTestSuite {
             var cfgLoaded = ChickPkgConfig.load(dataDir);
             check(cfgLoaded.gatewayFallback, "gateway_fallback preserved in config");
             cfgLoaded.save(dataDir);
-            var savedToml = MiniToml.parse(Files.readString(dataDir.resolve("config.toml")));
+            var savedToml = TomlCodec.parse(Files.readString(dataDir.resolve("config.toml")));
             check(savedToml.containsKey("future_section"), "unknown TOML section preserved");
 
             String customState = "{\"schemaVersion\":2,\"lastActivePeerId\":\"PeerX\",\"futureExt\":\"keep-me\",\"packages\":{}}";
             Files.writeString(dataDir.resolve("state.json"), customState);
             var stLoaded = ChickPkgConfig.State.load(dataDir);
             stLoaded.save(dataDir);
-            var savedState = MiniJson.parseObject(Files.readString(dataDir.resolve("state.json")));
-            check("keep-me".equals(MiniJson.asString(savedState, "futureExt")), "unknown state.json key preserved");
+            var savedState = JsonCodec.parseObject(Files.readString(dataDir.resolve("state.json")));
+            check("keep-me".equals(JsonCodec.asString(savedState, "futureExt")), "unknown state.json key preserved");
             Files.delete(dataDir.resolve("state.json"));
 
             // 2. Fake Kubo serving a pack whose chart hash does NOT match requested sha256
@@ -2324,7 +2328,7 @@ public final class ChickPkgTestSuite {
                     case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
                     case "/api/v0/ls" -> {
                         if (cidWrong.equals(arg)) {
-                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links",
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links",
                                     List.of(Map.of("Name", "wrong.bms", "Hash", cidWrong, "Type", 2)))))));
                         } else {
                             sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
@@ -2389,11 +2393,11 @@ public final class ChickPkgTestSuite {
                 // E1-3 + DIP-1: StdioDaemon parent bmsRoots coverage + error code / fallbackUrl chain signals
                 String fallback = "https://example.org/chart.zip";
                 StringBuilder rpcIn = new StringBuilder();
-                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize",
+                rpcIn.append(JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize",
                         "params", Map.of("protocolVersion", 1, "bmsRoots", List.of(gameDir.toString()))))).append("\n");
-                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 2, "method", "download",
+                rpcIn.append(JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 2, "method", "download",
                         "params", Map.of("sha256", "1".repeat(64), "hints", Map.of("url", fallback))))).append("\n");
-                rpcIn.append(MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 3, "method", "download",
+                rpcIn.append(JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 3, "method", "download",
                         "params", Map.of("sha256", "2".repeat(64),
                                 "hints", Map.of("appendIpfs", cidDiff, "parentMd5", List.of("0".repeat(32)), "url", fallback))))).append("\n");
                 rpcIn.append("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}\n");
@@ -2404,26 +2408,26 @@ public final class ChickPkgTestSuite {
                 Map<Long, Map<String, Object>> resById = new HashMap<>();
                 for (String line : outBuf.toString(StandardCharsets.UTF_8).split("\n")) {
                     if (line.isBlank()) continue;
-                    var msg = MiniJson.parseObject(line);
-                    Long mid = MiniJson.asLong(msg, "id");
+                    var msg = JsonCodec.parseObject(line);
+                    Long mid = JsonCodec.asLong(msg, "id");
                     if (mid != null) resById.put(mid, msg);
                 }
-                check(Boolean.TRUE.equals(MiniJson.asObject(resById.get(1L), "result").get("ipfsRootCovered")),
+                check(Boolean.TRUE.equals(JsonCodec.asObject(resById.get(1L), "result").get("ipfsRootCovered")),
                         "E1-3: parent bmsRoots covers ipfs_root");
                 check(!errBuf.toString(StandardCharsets.UTF_8).contains("bmsRoots"),
                         "E1-3: no bmsRoots warning when parent covers ipfs_root");
-                var err2 = MiniJson.asObject(resById.get(2L), "error");
-                check(MiniJson.asLong(err2, "code") == -32001L
-                        && fallback.equals(MiniJson.asString(MiniJson.asObject(err2, "data"), "fallbackUrl")),
+                var err2 = JsonCodec.asObject(resById.get(2L), "error");
+                check(JsonCodec.asLong(err2, "code") == -32001L
+                        && fallback.equals(JsonCodec.asString(JsonCodec.asObject(err2, "data"), "fallbackUrl")),
                         "DIP-1: -32001 carries fallbackUrl");
-                var err3 = MiniJson.asObject(resById.get(3L), "error");
-                check(MiniJson.asLong(err3, "code") == -32002L
-                        && fallback.equals(MiniJson.asString(MiniJson.asObject(err3, "data"), "fallbackUrl")),
+                var err3 = JsonCodec.asObject(resById.get(3L), "error");
+                check(JsonCodec.asLong(err3, "code") == -32002L
+                        && fallback.equals(JsonCodec.asString(JsonCodec.asObject(err3, "data"), "fallbackUrl")),
                         "DIP-1: -32002 carries fallbackUrl");
 
                 // DIP-1 (-32003 offline carries fallbackUrl)
                 server.stop(0);
-                String offlineReq = MiniJson.stringify(Map.of("jsonrpc", "2.0", "id", 10, "method", "download",
+                String offlineReq = JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 10, "method", "download",
                         "params", Map.of("sha256", "3".repeat(64), "hints", Map.of("ipfs", cidWrong, "url", fallback))))
                         + "\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"shutdown\"}\n";
                 ByteArrayOutputStream offOut = new ByteArrayOutputStream();
@@ -2432,11 +2436,11 @@ public final class ChickPkgTestSuite {
                 Map<String, Object> offErr = null;
                 for (String line : offOut.toString(StandardCharsets.UTF_8).split("\n")) {
                     if (line.isBlank()) continue;
-                    var msg = MiniJson.parseObject(line);
-                    if (Long.valueOf(10L).equals(MiniJson.asLong(msg, "id"))) offErr = MiniJson.asObject(msg, "error");
+                    var msg = JsonCodec.parseObject(line);
+                    if (Long.valueOf(10L).equals(JsonCodec.asLong(msg, "id"))) offErr = JsonCodec.asObject(msg, "error");
                 }
-                check(offErr != null && MiniJson.asLong(offErr, "code") == -32003L
-                        && fallback.equals(MiniJson.asString(MiniJson.asObject(offErr, "data"), "fallbackUrl")),
+                check(offErr != null && JsonCodec.asLong(offErr, "code") == -32003L
+                        && fallback.equals(JsonCodec.asString(JsonCodec.asObject(offErr, "data"), "fallbackUrl")),
                         "DIP-1: -32003 offline carries fallbackUrl: " + offErr);
 
                 // Round 3: Opt-in DebugLog (zero I/O when off, secret redaction, 2 MiB rotation, config roundtrip)
@@ -2502,13 +2506,13 @@ public final class ChickPkgTestSuite {
                         case "pin/ls" -> {
                             String t = arg == null ? null : remPins.get(arg);
                             if (t == null) sendText(ex, 500, "not pinned");
-                            else sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
+                            else sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", t)))));
                         }
                         case "pin/rm" -> { remPins.remove(arg); sendText(ex, 200, "{}"); }
                         case "files/stat" -> {
                             String h = arg == null ? null : remMfs.get(arg);
                             if (h == null) sendText(ex, 500, "file does not exist");
-                            else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                            else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
                         }
                         case "files/rm" -> { remMfs.remove(arg); sendText(ex, 200, ""); }
                         default -> sendText(ex, 404, "");
@@ -2628,7 +2632,7 @@ public final class ChickPkgTestSuite {
                             }
                             keys.put(a, Map.of("Type", "recursive"));
                         }
-                        sendText(ex, 200, MiniJson.stringify(Map.of("Keys", keys)));
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", keys)));
                     }
                     case "pin/add" -> {
                         if (arg != null) pinned.add(arg);
@@ -2641,12 +2645,12 @@ public final class ChickPkgTestSuite {
                     case "files/stat" -> {
                         String h = arg == null ? null : mfs.get(arg);
                         if (h == null) sendText(ex, 500, "file does not exist");
-                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
                     }
                     case "files/mkdir" -> sendText(ex, 200, "");
                     case "files/rm" -> { if (arg != null) mfs.remove(arg); sendText(ex, 200, ""); }
                     case "files/cp" -> { mfs.put(args.get(1), args.get(0).substring("/ipfs/".length())); sendText(ex, 200, ""); }
-                    case "ls" -> sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                    case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
                             Map.of("Name", "a.bms", "Hash", cidForeign, "Type", 2, "Size", chart1.length()),
                             Map.of("Name", "b.bms", "Hash", cidForeign, "Type", 2, "Size", chart2.length())))))));
                     case "cat" -> {
@@ -2796,18 +2800,18 @@ public final class ChickPkgTestSuite {
                     case "files/stat" -> {
                         String h = arg == null ? null : mfs.get(arg);
                         if (h == null) sendText(ex, 500, "file does not exist");
-                        else sendText(ex, 200, MiniJson.stringify(Map.of("Hash", h)));
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
                     }
                     case "files/mkdir" -> sendText(ex, 200, "");
                     case "files/cp" -> { mfs.put(args.get(1), args.get(0).substring("/ipfs/".length())); sendText(ex, 200, ""); }
                     case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
                     case "key/import" -> {
                         ex.getRequestBody().readAllBytes();
-                        sendText(ex, 200, MiniJson.stringify(Map.of("Name", key.name(), "Id", key.ipnsId())));
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Name", key.name(), "Id", key.ipnsId())));
                     }
                     case "name/publish" -> {
                         if (failIpns.get()) sendText(ex, 500, "routing timeout");
-                        else sendText(ex, 200, MiniJson.stringify(Map.of("Name", key.ipnsId())));
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Name", key.ipnsId())));
                     }
                     default -> sendText(ex, 404, "");
                 }
@@ -2915,7 +2919,7 @@ public final class ChickPkgTestSuite {
             // 2. WAL idempotent ROLLED_BACK cleanup (no missing backup failure after partial cleanup)
             Path walData = Files.createDirectories(root.resolve("wal-data"));
             Path walIpfs = Files.createDirectories(root.resolve("wal-ipfs"));
-            Files.writeString(walData.resolve("tx.journal"), MiniJson.stringify(Map.of(
+            Files.writeString(walData.resolve("tx.journal"), JsonCodec.stringify(Map.of(
                     "schemaVersion", 3,
                     "stage", "ROLLED_BACK",
                     "ipfsRoot", walIpfs.toAbsolutePath().normalize().toString(),
@@ -2959,7 +2963,7 @@ public final class ChickPkgTestSuite {
                 List<String> args = q.getOrDefault("arg", List.of());
                 String arg = args.isEmpty() ? null : args.get(0);
                 switch (op) {
-                    case "id" -> sendText(ex, 200, MiniJson.stringify(Map.of("ID", peerRef.get())));
+                    case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", peerRef.get())));
                     case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
                     case "diag/healthy" -> sendText(ex, 200, "ok");
                     case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
@@ -2967,26 +2971,26 @@ public final class ChickPkgTestSuite {
                     case "name/publish" -> { namePublishCalls.incrementAndGet(); sendText(ex, 200, "{\"Name\":\"k51dummy\"}"); }
                     case "pin/add" -> {
                         String resolved = arg != null && arg.endsWith("/bgm.ogg") ? cidLeafShared : arg;
-                        sendText(ex, 200, MiniJson.stringify(Map.of("Pins", List.of(resolved))));
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
                     }
                     case "pin/ls" -> {
                         if (cidMfsOther.equals(arg)) {
-                            sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(cidMfsOther, Map.of("Type", "indirect through " + cidA)))));
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(cidMfsOther, Map.of("Type", "indirect through " + cidA)))));
                         } else {
-                            sendText(ex, 200, MiniJson.stringify(Map.of("Keys", Map.of(arg == null ? "" : arg, Map.of("Type", "recursive")))));
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(arg == null ? "" : arg, Map.of("Type", "recursive")))));
                         }
                     }
                     case "pin/rm" -> { pinRmTargets.add(arg); sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}"); }
-                    case "files/stat" -> sendText(ex, 200, MiniJson.stringify(Map.of("Hash", mfsVal.get())));
+                    case "files/stat" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", mfsVal.get())));
                     case "files/rm" -> sendText(ex, 200, "");
                     case "ls" -> {
                         if (cidSigned.equals(arg)) {
-                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
                                     Map.of("Name", "chick-pkg.toml", "Hash", cidLeafShared, "Type", 2),
                                     Map.of("Name", PackageSigner.SIG_FILE_NAME, "Hash", cidLeafShared, "Type", 2),
                                     Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2)))))));
                         } else {
-                            sendText(ex, 200, MiniJson.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
                                     Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2, "Size", chartBody.length()),
                                     Map.of("Name", "bgm.ogg", "Hash", cidLeafShared, "Type", 2, "Size", bgmBody.length())))))));
                         }
@@ -3076,6 +3080,315 @@ public final class ChickPkgTestSuite {
             } finally {
                 http.stop(0);
             }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testGsonTomlJCodecs() throws Exception {
+        // 1. Gson Strictness.STRICT rejections, no HTML escaping, exact Long vs Double, depth cap
+        for (String badJson : List.of(
+                "",
+                "   ",
+                "{a:1}",
+                "{'a':1}",
+                "{\"a\":1,}",
+                "{\"a\":1} // comment",
+                "/* c */ {\"a\":1}",
+                "{\"a\":1} trailing",
+                "{\"a\":NaN}",
+                "{\"a\":Infinity}",
+                "{\"schemaVersion\":99,\"schemaVersion\":2}",
+                "{\"a\":{\"x\":1,\"x\":2}}",
+                "{\"a\":1,\"\\u0061\":2}",
+                "\"raw\nnewline\"",
+                "[".repeat(70) + "]".repeat(70))) {
+            expectThrows(IllegalArgumentException.class, "strict reject: " + badJson,
+                    () -> JsonCodec.parse(badJson));
+        }
+        String htmlLike = "https://example.test/?a=1&b=<tag>";
+        String compact = JsonCodec.stringify(Map.of("url", htmlLike));
+        check(compact.contains(htmlLike) && !compact.contains("\\u003d") && !compact.contains("\\u003c"),
+                "no HTML escaping in compact JSON: " + compact);
+        String pretty = JsonCodec.stringifyPretty(Map.of("url", htmlLike));
+        check(pretty.contains(htmlLike) && pretty.endsWith("\n"), "no HTML escaping in pretty JSON");
+        expectThrows(IllegalArgumentException.class, "reject NaN serialize",
+                () -> JsonCodec.stringify(Map.of("x", Double.NaN)));
+        var nums = JsonCodec.parseObject("{\"i\":2,\"f\":2.0,\"d\":2.5}");
+        check(nums.get("i") instanceof Long && nums.get("f") instanceof Double && nums.get("d") instanceof Double,
+                "exact Long vs Double preserved");
+        for (Number n : List.of(1L, 1, (short) 1, (byte) 1, 1.9, 1.0f)) {
+            Map<String, Object> values = Map.of("n", n);
+            Long expected = n instanceof Double || n instanceof Float ? null : 1L;
+            check(Objects.equals(JsonCodec.asLong(values, "n"), expected)
+                    && Objects.equals(TomlCodec.asLong(values, "n"), expected), "exact integer type " + n.getClass());
+        }
+        check("0.1".equals(JsonCodec.stringify(0.1f)), "float precision retained");
+        expectThrows(IllegalArgumentException.class, "non-string key", () -> JsonCodec.stringify(Map.of(1, true)));
+        expectThrows(IllegalArgumentException.class, "null key",
+                () -> JsonCodec.stringify(Collections.singletonMap(null, true)));
+        List<Object> cyclic = new ArrayList<>();
+        cyclic.add(Map.of("self", cyclic));
+        expectThrows(IllegalArgumentException.class, "cycle", () -> JsonCodec.stringifyPretty(cyclic));
+        var shared = List.of(1);
+        check("[[1],[1]]".equals(JsonCodec.stringify(List.of(shared, shared))), "shared JSON subtrees allowed");
+        String deep = "[".repeat(64) + "0" + "]".repeat(64);
+        Object atLimit = JsonCodec.parse(deep);
+        check(deep.equals(JsonCodec.stringify(atLimit)), "JSON depth 64 allowed");
+        expectThrows(IllegalArgumentException.class, "JSON depth 65", () -> JsonCodec.stringify(List.of(atLimit)));
+
+        Path root = Files.createTempDirectory("chickpkg-g30-");
+        try {
+            // 2. state.json & tx.journal schemaVersion strict fail-closed at JsonElement tree stage
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path stateFile = dataDir.resolve("state.json");
+            for (String badState : List.of(
+                    "{\"schemaVersion\":\"2\",\"packages\":{}}",
+                    "{\"schemaVersion\":2.5,\"packages\":{}}",
+                    "{\"schemaVersion\":2.0,\"packages\":{}}",
+                    "{\"schemaVersion\":99,\"packages\":{}}",
+                    "{\"schemaVersion\":0,\"packages\":{}}",
+                    "{\"schemaVersion\":true,\"packages\":{}}",
+                    "{\"schemaVersion\":null,\"packages\":{}}",
+                    "{\"schemaVersion\":2,\"x\":1e400}",
+                    "{\"schemaVersion\":99,\"schemaVersion\":2}",
+                    "{\"schemaVersion\":2} trailing")) {
+                Files.writeString(stateFile, badState, StandardCharsets.UTF_8);
+                expectThrows(IOException.class, "state.json fail-closed: " + badState,
+                        () -> ChickPkgConfig.State.load(dataDir));
+                check(badState.equals(Files.readString(stateFile, StandardCharsets.UTF_8)),
+                        "original state.json bytes untouched on error");
+            }
+            for (String prefix : List.of("", "\"schemaVersion\":1,")) {
+                for (String field : List.of("lastActivePeerId", "keyExportPendingPeerId", "lastReconciledEpochMs",
+                        "published", "kuboPeers", "legacyUnattributed")) {
+                    Files.writeString(stateFile, "{" + prefix + "\"" + field + "\":null}");
+                    expectIOException("v2 fields", () -> ChickPkgConfig.State.load(dataDir));
+                }
+            }
+            String validWithUnknown = "{\"schemaVersion\":2,\"packages\":{},\"customMeta\":{\"keep\":true}}";
+            Files.writeString(stateFile, validWithUnknown, StandardCharsets.UTF_8);
+            var loadedState = ChickPkgConfig.State.load(dataDir);
+            loadedState.save(dataDir);
+            var savedState = JsonCodec.parseObject(Files.readString(stateFile, StandardCharsets.UTF_8));
+            check(Boolean.TRUE.equals(JsonCodec.asObject(savedState, "customMeta").get("keep")),
+                    "state.json unknown keys preserved via extraFields");
+            Files.delete(stateFile);
+
+            Path journal = dataDir.resolve("tx.journal");
+            Path ipfs = root.resolve("ipfs");
+            Path staged = Files.createDirectories(ipfs.resolve(".staging-pack")).resolve("pending");
+            Path target = Files.createDirectories(ipfs.resolve("pack")).resolve("new.txt");
+            Files.writeString(staged, "pending");
+            Files.writeString(target, "installed");
+            var updater = new WalUpdater(dataDir, ipfs, null);
+            for (String version : List.of("2.9", "3.0", "3e0", "\"3\"", "99", "")) {
+                String badJournal = "{" + (version.isEmpty() ? "" : "\"schemaVersion\":" + version + ",")
+                        + "\"stage\":\"STAGING\",\"packageName\":\"pack\",\"createdTargets\":[\"new.txt\"]}";
+                Files.writeString(journal, badJournal);
+                if (!version.isEmpty()) {
+                    expectThrows(IOException.class, "tx.journal fail-closed: " + badJournal,
+                            () -> ChickPkgConfig.State.load(dataDir));
+                }
+                expectIOException("schemaVersion", updater::recoverIfNeeded);
+                check(Files.readString(journal).equals(badJournal) && Files.readString(staged).equals("pending")
+                        && Files.readString(target).equals("installed"), "rejected recovery leaves files intact: " + version);
+            }
+            Files.delete(journal);
+
+            // 3. config.toml lossless preservation (comments, blank lines, key order, unknown keys/tables)
+            String handEditedConfig = """
+                    # Global chick-pkg config header
+
+                    [policy]
+                    # Keep this seeding comment
+                    seeding = "none" # inline seeding comment
+                    custom_policy_flag = 42
+                    include_bga = true
+                    preserve_orig = true
+                    ipfs_root = "ipfs"
+                    gateway_fallback = false
+                    debug_log = false
+
+                    [kubo]
+                    # Kubo connection block
+                    rpc_url = ""
+                    auth_token_env = ""
+                    custom_kubo_note = "stay"
+
+                    [future_ext]
+                    feature_x = "keep-section"
+
+                    [[subscriptions]]
+                    # Sub A comment
+                    id = " sub-a "
+                    name = "SubA"
+                    source = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+                    enabled = true
+                    sub_extra = "keep-sub-extra"
+
+                    [[subscriptions]]
+                    id = "sub-remove"
+                    name = "SubRemove"
+                    source = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly"
+                    enabled = true
+                    """;
+            Path cfgFile = dataDir.resolve("config.toml");
+            Files.writeString(cfgFile, handEditedConfig.replace("\n", "\r\n"));
+            ChickPkgConfig.update(dataDir, cfg -> {
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.removeIf(s -> s.id().equals("sub-remove"));
+                cfg.subscriptions.replaceAll(s -> s.id().equals("sub-a")
+                        ? new ChickPkgConfig.Subscription(s.id(), s.name(), s.source(), false) : s);
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-b", "SubB", "example.org", true));
+            });
+            String savedCfgText = Files.readString(cfgFile, StandardCharsets.UTF_8);
+            check(savedCfgText.contains("\r\n") && !savedCfgText.replace("\r\n", "").contains("\n"),
+                    "config CRLF preserved");
+            check(savedCfgText.contains("# Global chick-pkg config header"), "config top comment preserved");
+            check(savedCfgText.contains("# Keep this seeding comment"), "config key-above comment preserved");
+            check(savedCfgText.contains("# inline seeding comment"), "config inline comment preserved");
+            check(savedCfgText.contains("# Kubo connection block"), "config table comment preserved");
+            check(savedCfgText.contains("# Sub A comment"), "config subscription comment preserved");
+            check(savedCfgText.contains("custom_policy_flag = 42"), "unknown policy key preserved");
+            check(savedCfgText.contains("custom_kubo_note = \"stay\""), "unknown kubo key preserved");
+            check(savedCfgText.contains("feature_x = \"keep-section\""), "unknown table preserved");
+            check(savedCfgText.contains("sub_extra = \"keep-sub-extra\""), "unknown subscription key preserved");
+            check(savedCfgText.indexOf("[policy]") < savedCfgText.indexOf("[kubo]"), "original table order preserved");
+            check(!savedCfgText.contains("sub-remove"), "removed subscription deleted");
+            var reloadedCfg = ChickPkgConfig.load(dataDir);
+            check(reloadedCfg.seeding == ChickPkgConfig.Seeding.full_pack
+                    && reloadedCfg.subscriptions.size() == 2
+                    && !reloadedCfg.subscriptions.get(0).enabled()
+                    && reloadedCfg.subscriptions.get(1).id().equals("sub-b"),
+                    "updated config values reloaded cleanly");
+
+            ChickPkgConfig.update(dataDir, cfg -> Collections.reverse(cfg.subscriptions));
+            String reordered = Files.readString(cfgFile);
+            var rows = TomlCodec.asTableArray(TomlCodec.parse(reordered), "subscriptions");
+            check(rows.size() == 2 && "sub-b".equals(rows.get(0).get("id")) && "sub-a".equals(rows.get(1).get("id"))
+                    && "keep-sub-extra".equals(rows.get(1).get("sub_extra")) && reordered.contains("# Sub A comment"),
+                    "reordered subscriptions retain comments and unknown keys by trimmed id");
+            Map<String, Object> sub = Map.of("id", "sub-a");
+            expectIOException("Duplicate", () -> TomlCodec.updateConfigDocument(null, Map.of(), Map.of(),
+                    List.of(sub, Map.of("id", " sub-a "))));
+            String duplicateRows = "[[subscriptions]]\nid = 'sub-a'\n[[subscriptions]]\nid = ' sub-a '\n";
+            expectIOException("Duplicate", () -> TomlCodec.updateConfigDocument(duplicateRows, Map.of(), Map.of(),
+                    List.of(sub)));
+
+            // Removing all subscriptions leaves comments & unknown sections intact
+            ChickPkgConfig.update(dataDir, cfg -> cfg.subscriptions.clear());
+            String afterClear = Files.readString(cfgFile, StandardCharsets.UTF_8);
+            check(!afterClear.contains("[[subscriptions]]") && afterClear.contains("# Global chick-pkg config header")
+                    && afterClear.contains("feature_x = \"keep-section\""),
+                    "clearing subscriptions keeps comments and unknown tables");
+
+            for (String kubo : List.of("kubo = { rpc_url = \"\" }", "kubo.rpc_url = \"\"")) {
+                Files.writeString(cfgFile, kubo + "\n");
+                ChickPkgConfig.update(dataDir, cfg -> cfg.authTokenEnv = "CHICKPKG_TEST_TOKEN");
+                check("CHICKPKG_TEST_TOKEN".equals(ChickPkgConfig.load(dataDir).authTokenEnv),
+                        "config update roundtrip: " + kubo);
+            }
+            String beforeInvalid = Files.readString(cfgFile);
+            var invalid = ChickPkgConfig.load(dataDir);
+            invalid.authTokenEnv = "invalid variable";
+            expectIOException("Invalid auth_token_env", () -> invalid.save(dataDir));
+            invalid.authTokenEnv = " TRIMMED ";
+            expectIOException("does not match", () -> invalid.save(dataDir));
+            check(beforeInvalid.equals(Files.readString(cfgFile)), "invalid config saves preserve original");
+
+            Map<String, Object> temporal = Map.of("day", LocalDate.of(2026, 12, 29),
+                    "time", LocalTime.of(12, 30, 45), "local", LocalDateTime.parse("2026-12-29T12:30:45"),
+                    "offset", OffsetDateTime.parse("2026-12-29T12:30:45+09:00"));
+            check(TomlCodec.parse(TomlCodec.stringify(temporal)).equals(temporal), "temporal TOML values roundtrip");
+            Files.writeString(cfgFile, TomlCodec.stringify(Map.of("custom", temporal)));
+            ChickPkgConfig.update(dataDir, cfg -> cfg.debugLog = true);
+            check(temporal.equals(TomlCodec.parse(Files.readString(cfgFile)).get("custom")),
+                    "config save preserves unknown temporal fields");
+            Map<String, Object> mixed = Map.of("items", List.of(Map.of("n", 1L), "text"));
+            check(TomlCodec.parse(TomlCodec.stringify(mixed)).equals(mixed), "mixed arrays are not table arrays");
+
+            // Syntax error in config.toml fails closed on load AND save (no silent overwrite)
+            String brokenCfg = "[policy]\nseeding = [unclosed\n";
+            Files.writeString(cfgFile, brokenCfg, StandardCharsets.UTF_8);
+            expectThrows(IOException.class, "TomlJ.hasErrors() load fail-closed", () -> ChickPkgConfig.load(dataDir));
+            expectThrows(IOException.class, "TomlJ.hasErrors() save fail-closed",
+                    () -> new ChickPkgConfig().save(dataDir));
+            check(brokenCfg.equals(Files.readString(cfgFile, StandardCharsets.UTF_8)),
+                    "broken config.toml untouched");
+
+            // 4. chick-pkg.toml lossless comment/blank-line/section preservation & fail-closed
+            Path packDir = Files.createDirectories(root.resolve("pack"));
+            Path metaFile = packDir.resolve(ChickPkgToml.FILE_NAME);
+            for (String schema : List.of("1.9", "4294967297")) {
+                String badSchema = "schema = " + schema + "\nid = 'my-pack'\n";
+                expectIOException("Unsupported chick-pkg.toml schema", () -> ChickPkgToml.parse(badSchema));
+                expectIOException("Unsupported chick-pkg.json schemaVersion", () -> ChickPkgManifest.parse(
+                        "{\"schemaVersion\":" + schema + "}", ChickPkgManifest.Limits.DEFAULT));
+                expectIOException("Unsupported signature schema",
+                        () -> PackageSigner.parseEnvelope("{\"schema\":" + schema + "}"));
+                Files.writeString(metaFile, badSchema);
+                expectIOException("Unsupported package schema", () -> PackagePublisher.writeMetadataToml(
+                        packDir, "my-pack", "New Pack", "2026-12-29", List.of(), "", false));
+                check(badSchema.equals(Files.readString(metaFile)), "unsupported metadata untouched");
+            }
+            for (String extra : List.of("", "note = 'stay'\n")) {
+                Files.writeString(metaFile, "[meta]\nauthors = ['Old']\nevent = 'Past'\n" + extra);
+                PackagePublisher.writeMetadataToml(packDir, "my-pack", "New Pack", "2026-12-29",
+                        List.of(), "", false);
+                String text = Files.readString(metaFile);
+                var meta = TomlCodec.asTable(TomlCodec.parse(text), "meta");
+                check(extra.isEmpty() ? meta == null && !text.contains("[meta]") : Map.of("note", "stay").equals(meta),
+                        "remove only empty legacy meta table");
+                var parsed = ChickPkgToml.parse(text);
+                check(parsed.id.equals("my-pack") && parsed.name.equals("New Pack") && parsed.version.equals("2026-12-29")
+                        && parsed.authors.isEmpty() && parsed.event.isEmpty() && !parsed.preserveStagefile,
+                        "metadata roundtrip after clearing legacy fields");
+            }
+            String commentedMeta = TomlCodec.updateTable("[meta] # keep\r\nevent = 'Past'\r\n",
+                    Map.of(), List.of(List.of("meta", "event")));
+            check(commentedMeta.contains("[meta] # keep") && commentedMeta.endsWith("\r\n"),
+                    "preserve commented meta header and CRLF");
+            String standalone = TomlCodec.updateTable("[meta]\n# keep\n\nevent = 'Past'\n",
+                    Map.of(), List.of(List.of("meta", "event")));
+            check(standalone.contains("[meta]") && standalone.contains("# keep"), "preserve standalone meta comment");
+            String handEditedMeta = """
+                    # Author package header
+                    schema = 1 # schema comment
+
+                    id = "my-pack"
+                    name = "Old Pack"
+                    version = "2026-1-1-r1"
+
+                    # BGA overrides comment
+                    [bga]
+                    include = ["extra.png"]
+
+                    [custom_meta]
+                    note = "preserve-me"
+                    """;
+            Files.writeString(metaFile, handEditedMeta, StandardCharsets.UTF_8);
+            PackagePublisher.writeMetadataToml(packDir, "my-pack", "New Pack", "2026-12-29-r2",
+                    List.of("Alice"), "Event 2026", true);
+            String savedMeta = Files.readString(metaFile, StandardCharsets.UTF_8);
+            check(savedMeta.contains("# Author package header"), "chick-pkg.toml top comment preserved");
+            check(savedMeta.contains("# schema comment"), "chick-pkg.toml inline comment preserved");
+            check(savedMeta.contains("# BGA overrides comment"), "chick-pkg.toml section comment preserved");
+            check(savedMeta.contains("note = \"preserve-me\""), "chick-pkg.toml unknown section preserved");
+            check(savedMeta.indexOf("version = \"2026-12-29-r2\"") < savedMeta.indexOf("[bga]"),
+                    "chick-pkg.toml key ordering preserved");
+            var parsedMeta = ChickPkgToml.parse(savedMeta);
+            check("New Pack".equals(parsedMeta.name) && "2026-12-29-r2".equals(parsedMeta.version)
+                    && parsedMeta.authors.equals(List.of("Alice")) && parsedMeta.bgaIncludeGlobs.equals(List.of("extra.png")),
+                    "chick-pkg.toml updated fields parsed");
+
+            String brokenMeta = "schema = 1\nid = \"unterminated\n";
+            Files.writeString(metaFile, brokenMeta, StandardCharsets.UTF_8);
+            expectThrows(IOException.class, "chick-pkg.toml parse fail-closed", () -> ChickPkgToml.parse(brokenMeta));
+            expectThrows(IOException.class, "chick-pkg.toml write fail-closed",
+                    () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
+            check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
+                    "broken chick-pkg.toml untouched");
         } finally {
             WalUpdater.deleteTree(root);
         }
