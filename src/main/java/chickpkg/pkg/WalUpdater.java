@@ -155,14 +155,33 @@ public final class WalUpdater {
                 createdTargets.add(PathSafety.resolveContained(packageDir, rel));
             }
         }
+        IOException rollbackError = null;
         for (Path target : createdTargets) {
-            ChickPkgConfig.deleteWithBackoff(target);
+            try {
+                ChickPkgConfig.deleteWithBackoff(target);
+            } catch (IOException e) {
+                if (rollbackError == null) rollbackError = e;
+                else rollbackError.addSuppressed(e);
+            }
         }
         for (var restore : restores.entrySet()) {
             Path target = restore.getKey();
-            Files.createDirectories(target.getParent());
-            // Retain the source in case a later restore fails and recovery is retried.
-            ChickPkgConfig.copyWithBackoff(restore.getValue(), target);
+            Path backup = restore.getValue();
+            try {
+                if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                        && Files.mismatch(target, backup) == -1L) {
+                    continue;
+                }
+                Files.createDirectories(target.getParent());
+                // Retain the source in case a later restore fails and recovery is retried.
+                ChickPkgConfig.copyWithBackoff(backup, target);
+            } catch (IOException e) {
+                if (rollbackError == null) rollbackError = e;
+                else rollbackError.addSuppressed(e);
+            }
+        }
+        if (rollbackError != null) {
+            throw rollbackError;
         }
 
         // Restore previous state.json entry if it had been mutated
@@ -344,6 +363,10 @@ public final class WalUpdater {
 
                     if (act.kind() == ThreeWayDiff.ActionKind.BACKUP_ORIG_AND_UPDATE) {
                         Path orig = nextOrigPath(packageDir, target, reservedPaths);
+                        String origRel = PathSafety.normalizeRelativePath(
+                                packageDir.relativize(orig.toAbsolutePath().normalize()).toString());
+                        plannedCreatedRels.add(origRel);
+                        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
                         ChickPkgConfig.copyWithBackoff(target, orig);
                         origBackups++;
                     }

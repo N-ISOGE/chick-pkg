@@ -1519,6 +1519,208 @@ public final class ChickPkgTestSuite {
             expectThrows(IOException.class, "malicious journal refused", normalUpdater::recoverIfNeeded);
             check("safe".equals(Files.readString(outsideVictim)), "outside file untouched");
             Files.deleteIfExists(normalUpdater.journalFile());
+            testWalRollbackHardening();
+        } finally {
+            server.stop(0);
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testWalRollbackHardening() throws Exception {
+        String cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String cidV2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+        String v1A = "#TITLE v1-a\n";
+        String v1B = "#TITLE v1-b\n";
+        String v2A = "#TITLE v2-a\n";
+        java.time.Instant oldInstant = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        java.nio.file.attribute.FileTime oldMtime = java.nio.file.attribute.FileTime.from(oldInstant);
+
+        HttpServer server = startContentServer(Map.of(
+                cidV1 + "/s/a.bms", v1A,
+                cidV1 + "/s/b.bms", v1B,
+                cidV2 + "/s/a.bms", v2A
+        ));
+        Path root = Files.createTempDirectory("chickpkg-wal-harden-");
+        try (KuboClient kubo = new KuboClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "")) {
+            // 1. Skip identical targets during rollback (mtime preserved, read-locked identical file does not abort rollback)
+            Path d1 = Files.createDirectories(root.resolve("d1"));
+            Path i1 = Files.createDirectories(root.resolve("i1"));
+            Path pkg1 = Files.createDirectories(i1.resolve("PackSame/s"));
+            Path rb1 = Files.createDirectories(i1.resolve(".staging-PackSame/rollback/s"));
+            Path sameTarget = Files.writeString(pkg1.resolve("same.bms"), "identical-bytes");
+            Files.setLastModifiedTime(sameTarget, oldMtime);
+            Files.writeString(rb1.resolve("same.bms"), "identical-bytes");
+            Path changedTarget = Files.writeString(pkg1.resolve("changed.bms"), "corrupted-v2");
+            Files.writeString(rb1.resolve("changed.bms"), "clean-v1");
+            Files.writeString(d1.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "pending", "RECOVERY_PENDING",
+                    "ipfsRoot", i1.toAbsolutePath().normalize().toString(),
+                    "packageId", "p1",
+                    "packageName", "PackSame",
+                    "targetCid", cidV2,
+                    "backups", List.of("s/same.bms", "s/changed.bms"),
+                    "createdTargets", List.of()
+            )));
+            WalUpdater updater1 = new WalUpdater(d1, i1, null);
+            if (File.separatorChar == '\\') {
+                try (var readLock = java.nio.channels.FileChannel.open(sameTarget,
+                        StandardOpenOption.READ,
+                        com.sun.nio.file.ExtendedOpenOption.NOSHARE_WRITE,
+                        com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)) {
+                    check(updater1.recoverIfNeeded(), "identical read-locked target skipped without aborting rollback");
+                }
+            } else {
+                check(updater1.recoverIfNeeded(), "identical target skipped during rollback");
+            }
+            check(Files.getLastModifiedTime(sameTarget).toInstant().equals(oldInstant),
+                    "identical target mtime preserved (copy skipped)");
+            check("clean-v1".equals(Files.readString(changedTarget)), "modified target restored from backup");
+            check(Files.notExists(updater1.journalFile()) && Files.notExists(i1.resolve(".staging-PackSame")),
+                    "journal and staging cleaned after identical-skip rollback");
+
+            // 2. Continue rollback past per-file IOExceptions in createdTargets and restores, collect suppressed errors,
+            //    retain state.json + tx.journal + stagingDir until retry succeeds
+            Path d2 = Files.createDirectories(root.resolve("d2"));
+            Path i2 = Files.createDirectories(root.resolve("i2"));
+            Path pkg2 = Files.createDirectories(i2.resolve("PackCont/s"));
+            Path rb2 = Files.createDirectories(i2.resolve(".staging-PackCont/rollback/s"));
+            ChickPkgConfig.State st2 = new ChickPkgConfig.State();
+            ChickPkgConfig.State.PackageRecord prevRec2 = new ChickPkgConfig.State.PackageRecord();
+            prevRec2.id = "p2";
+            prevRec2.name = "PackCont";
+            prevRec2.lastCid = cidV1;
+            prevRec2.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+            ChickPkgConfig.State.PackageRecord currRec2 = new ChickPkgConfig.State.PackageRecord();
+            currRec2.id = "p2";
+            currRec2.name = "PackCont";
+            currRec2.lastCid = cidV2;
+            currRec2.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
+            st2.packages.put("p2", currRec2);
+            st2.save(d2);
+
+            Path blockedCreated = Files.createDirectories(pkg2.resolve("new-blocked.bms"));
+            Files.writeString(blockedCreated.resolve("hold"), "x");
+            Path okCreated = Files.writeString(pkg2.resolve("new-ok.bms"), "temp-new");
+            Path identical2 = Files.writeString(pkg2.resolve("identical.bms"), "same-v1");
+            Files.setLastModifiedTime(identical2, oldMtime);
+            Files.writeString(rb2.resolve("identical.bms"), "same-v1");
+            Path blockedRestore = Files.createDirectories(pkg2.resolve("restore-blocked.bms"));
+            Files.writeString(blockedRestore.resolve("hold"), "x");
+            Files.writeString(rb2.resolve("restore-blocked.bms"), "restored-v1");
+            Path okRestore = Files.writeString(pkg2.resolve("restore-ok.bms"), "dirty-v2");
+            Files.writeString(rb2.resolve("restore-ok.bms"), "restored-ok-v1");
+
+            Map<String, Object> j2 = new LinkedHashMap<>();
+            j2.put("schemaVersion", 3);
+            j2.put("stage", "MOVED_NEW");
+            j2.put("pending", "RECOVERY_PENDING");
+            j2.put("ipfsRoot", i2.toAbsolutePath().normalize().toString());
+            j2.put("packageId", "p2");
+            j2.put("packageName", "PackCont");
+            j2.put("targetCid", cidV2);
+            j2.put("backups", List.of("s/identical.bms", "s/restore-blocked.bms", "s/restore-ok.bms"));
+            j2.put("createdTargets", List.of("s/new-blocked.bms", "s/new-ok.bms"));
+            j2.put("prevRecord", prevRec2.toMap());
+            Files.writeString(d2.resolve("tx.journal"), JsonCodec.stringifyPretty(j2));
+
+            WalUpdater updater2 = new WalUpdater(d2, i2, null);
+            IOException multiErr = expectThrows(IOException.class, "continued rollback rethrows collected error",
+                    updater2::recoverIfNeeded);
+            check(multiErr.getSuppressed().length == 1,
+                    "subsequent per-file rollback error attached via addSuppressed: " + multiErr.getSuppressed().length);
+            check(Files.notExists(okCreated), "createdTargets loop continued past failing entry");
+            check(Files.getLastModifiedTime(identical2).toInstant().equals(oldInstant),
+                    "identical restore skipped while continuing");
+            check("restored-ok-v1".equals(Files.readString(okRestore)), "restores loop continued past failing entry");
+            check(Files.isRegularFile(updater2.journalFile())
+                    && Files.readString(updater2.journalFile()).contains("\"MOVED_NEW\""),
+                    "tx.journal retained and not marked ROLLED_BACK on partial rollback error");
+            check(Files.isDirectory(i2.resolve(".staging-PackCont")), "stagingDir retained for retry");
+            check(cidV2.equals(ChickPkgConfig.State.load(d2).packages.get("p2").lastCid),
+                    "state.json not rolled back before all restores succeed");
+
+            // Unblock both failing targets and verify retry completes cleanly
+            WalUpdater.deleteTree(blockedCreated);
+            WalUpdater.deleteTree(blockedRestore);
+            check(updater2.recoverIfNeeded(), "retry recoverIfNeeded succeeds after unblocking");
+            check("restored-v1".equals(Files.readString(pkg2.resolve("restore-blocked.bms"))),
+                    "previously blocked file restored on retry");
+            check(Files.getLastModifiedTime(identical2).toInstant().equals(oldInstant),
+                    "identical target still skipped on retry");
+            check(Files.notExists(updater2.journalFile()) && Files.notExists(i2.resolve(".staging-PackCont")),
+                    "journal and staging cleaned after retry");
+            check(cidV1.equals(ChickPkgConfig.State.load(d2).packages.get("p2").lastCid),
+                    "state.json rolled back to cidV1 on retry");
+
+            // 3. .orig cleanup on rollback (Stage 3/4 crash AND mid-Stage-2 failure) without touching pre-existing .orig
+            Path d3 = Files.createDirectories(root.resolve("d3"));
+            Path i3 = Files.createDirectories(root.resolve("i3"));
+            ChickPkgConfig.State st3 = new ChickPkgConfig.State();
+            ChickPkgConfig.State.PackageRecord rec3 = new ChickPkgConfig.State.PackageRecord();
+            rec3.id = "p3";
+            rec3.name = "PackOrig";
+            rec3.address = cidV1;
+            ChickPkgManifest m1 = new ChickPkgManifest(1, "p3", "PackOrig", "1", "", List.of(),
+                    Map.of(
+                            "s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", v1A.length(), sha256(v1A), ChickPkgManifest.Category.CHART, false),
+                            "s/b.bms", new ChickPkgManifest.FileEntry("s/b.bms", v1B.length(), sha256(v1B), ChickPkgManifest.Category.CHART, false)
+                    ),
+                    List.of());
+            WalUpdater normal3 = new WalUpdater(d3, i3, kubo);
+            ThreeWayDiff.DiffPlan installPlan = ThreeWayDiff.compute(rec3.files, m1.files, i3.resolve("PackOrig"), true, true);
+            normal3.apply(st3, rec3, cidV1, m1, installPlan, true, true, null, null);
+
+            Path pkg3 = i3.resolve("PackOrig");
+            Files.writeString(pkg3.resolve("s/a.bms"), "#TITLE user-edit\n");
+            Files.writeString(pkg3.resolve("s/a.bms.orig"), "pre-existing-orig");
+
+            // 3a. Crash before COMMITTED after creating s/a.bms.orig.1
+            ChickPkgManifest m2KeepB = new ChickPkgManifest(1, "p3", "PackOrig", "2", "", List.of(),
+                    Map.of(
+                            "s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", v2A.length(), sha256(v2A), ChickPkgManifest.Category.CHART, false),
+                            "s/b.bms", new ChickPkgManifest.FileEntry("s/b.bms", v1B.length(), sha256(v1B), ChickPkgManifest.Category.CHART, false)
+                    ),
+                    List.of());
+            WalUpdater crashBeforeCommit = new WalUpdater(d3, i3, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+                if (next == WalUpdater.Stage.COMMITTED) throw new IOException("crash before COMMITTED");
+            });
+            ThreeWayDiff.DiffPlan plan3a = ThreeWayDiff.compute(rec3.files, m2KeepB.files, pkg3, true, true);
+            expectThrows(IOException.class, "crash before COMMITTED with .orig",
+                    () -> crashBeforeCommit.apply(st3, rec3, cidV2, m2KeepB, plan3a, true, true, null, null));
+            check(Files.isRegularFile(pkg3.resolve("s/a.bms.orig.1")), "new .orig.1 created during Stage 2");
+            List<Object> createdInJournal = JsonCodec.asList(
+                    JsonCodec.parseObject(Files.readString(normal3.journalFile())), "createdTargets");
+            check(createdInJournal != null && createdInJournal.contains("s/a.bms.orig.1"),
+                    "tx.journal records normalized forward-slash .orig path in createdTargets: " + createdInJournal);
+            check(normal3.recoverIfNeeded(), "rollback after crash with .orig");
+            check("#TITLE user-edit\n".equals(Files.readString(pkg3.resolve("s/a.bms"))), "user edit restored");
+            check(Files.notExists(pkg3.resolve("s/a.bms.orig.1")), "created .orig.1 deleted on rollback");
+            check("pre-existing-orig".equals(Files.readString(pkg3.resolve("s/a.bms.orig"))),
+                    "pre-existing .orig preserved on rollback");
+
+            // 3b. Mid-Stage-2 failure AFTER copying .orig.1, BEFORE writeJournal(Stage.BACKUP_OLD, ...)
+            ChickPkgConfig.State st3b = ChickPkgConfig.State.load(d3);
+            ChickPkgConfig.State.PackageRecord rec3b = st3b.packages.get("p3");
+            ChickPkgManifest m2DropB = new ChickPkgManifest(1, "p3", "PackOrig", "2", "", List.of(),
+                    Map.of("s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", v2A.length(), sha256(v2A), ChickPkgManifest.Category.CHART, false)),
+                    List.of());
+            ThreeWayDiff.DiffPlan plan3b = ThreeWayDiff.compute(rec3b.files, m2DropB.files, pkg3, true, true);
+            expectIOException("Local file changed during staging:", () -> normal3.apply(
+                    st3b, rec3b, cidV2, m2DropB, plan3b, ChickPkgConfig.Seeding.none, true, null, null,
+                    payloadDir -> Files.writeString(pkg3.resolve("s/b.bms"), "tampered-during-staging")));
+            check(Files.isRegularFile(pkg3.resolve("s/a.bms.orig.1")),
+                    "Stage 2 created .orig.1 before failing on later DELETE_MANAGED action");
+            List<Object> stage2Created = JsonCodec.asList(
+                    JsonCodec.parseObject(Files.readString(normal3.journalFile())), "createdTargets");
+            check(stage2Created != null && stage2Created.contains("s/a.bms.orig.1"),
+                    "tx.journal persisted .orig.1 before copying it in Stage 2: " + stage2Created);
+            check(normal3.recoverIfNeeded(), "rollback after mid-Stage-2 failure");
+            check(Files.notExists(pkg3.resolve("s/a.bms.orig.1")), "mid-Stage-2 .orig.1 cleaned up on rollback");
+            check("pre-existing-orig".equals(Files.readString(pkg3.resolve("s/a.bms.orig"))),
+                    "pre-existing .orig still preserved after mid-Stage-2 rollback");
+            check("#TITLE user-edit\n".equals(Files.readString(pkg3.resolve("s/a.bms"))), "user edit still intact");
         } finally {
             server.stop(0);
             WalUpdater.deleteTree(root);
