@@ -1069,6 +1069,10 @@ public final class KuboClient implements AutoCloseable {
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Timed out calling Kubo");
         } catch (ExecutionException e) {
+            if ((cancel != null && cancel.isCancelled()) || e.getCause() instanceof CancellationException) {
+                DebugLog.logElapsed("kubo.http.cancelled", t0, "host=" + hostPort + " path=" + path);
+                throw new CancelledException();
+            }
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e.getCause());
             if (e.getCause() instanceof ProtocolException pe && isTrailerProtocolError(pe)) {
                 throw new IOException("Kubo stream trailer error (X-Stream-Error): " + pe.getMessage(), pe);
@@ -1126,6 +1130,10 @@ public final class KuboClient implements AutoCloseable {
             DebugLog.logError("kubo.stream host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Timed out waiting for Kubo response headers");
         } catch (ExecutionException e) {
+            if ((cancel != null && cancel.isCancelled()) || e.getCause() instanceof CancellationException) {
+                DebugLog.logElapsed("kubo.stream.cancelled", t0, "host=" + hostPort + " path=" + path);
+                throw new CancelledException();
+            }
             DebugLog.logError("kubo.stream host=" + hostPort + " path=" + path, t0, e.getCause());
             if (e.getCause() instanceof IOException io) throw io;
             throw new IOException("Kubo stream error: " + e.getCause(), e.getCause());
