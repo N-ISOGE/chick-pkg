@@ -79,7 +79,7 @@ tools/chick-pkg/
 
 The Tool resolves two directories at startup.
 
-**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `indexes/`, `signatures/`, `cache/`, `chick-pkg.lock`, `pending-added.jsonl`, and `debug.log`. Precedence, first match wins:
+**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `indexes/`, `signatures/`, `cache/`, `chick-pkg.lock`, `locks/`, `pending-added.jsonl`, `debug.log`, and `debug.log.lock`. Precedence, first match wins:
 
 1. `--data-dir <dir>` command-line option.
 2. `CHICK_PKG_HOME` environment variable (non-blank).
@@ -119,10 +119,11 @@ Immediately at startup, before argument parsing, the Tool MUST redirect its lang
 | Lane | Methods | Execution |
 | --- | --- | --- |
 | Reader | all | Parses and dispatches lines in order. Never blocks on network work, except `shutdown` (§2.7). |
-| Worker (single thread, FIFO) | `download`, async control jobs (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin`) | Exactly one unit of work at a time. |
-| Control pool (2 threads) | `ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list`/`unpin` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. `chart.resolve` never queues behind a running download (§2.10). |
+| Download worker (single thread, FIFO) | `download` and the async job `pack.syncNow` | Exactly one at a time. Both hold `L0` across their transfer and pin steps, so the Tool serializes them in arrival order instead of letting them collide on `L0`. |
+| Maintenance worker (single thread, FIFO) | async control jobs: `pack.reconcile`, `ipfs.pinControl` `pin` and `unpin` | Exactly one job at a time, independent of the download worker. These jobs run their network work outside `L0` and take `L0` only for short commits, so a long reconcile or unpin never queues ahead of, or blocks, an in-game `download`. |
+| Control pool (2 threads) | `ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. `chart.resolve` never queues behind a running download (§2.10). |
 
-The Tool advertises `maxConcurrent: 1` in `initialize`. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order. Cross-process mutation (GUI, CLI, daemon) is serialized by the non-blocking data lock; a request that finds the lock held fails immediately rather than waiting (Spec 04 §2.6). The one exception is `download`, which waits for the lock with a bounded backoff (§2.5.2 step 1). The data lock serializes persistent-state read-modify-write sections only; publication performs signing, upload, and IPNS network operations outside those sections and acquires the lock separately when recording their results.
+The Tool advertises `maxConcurrent: 1` in `initialize`, which counts `download` requests. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order on the download worker, together with any `pack.syncNow` job. Maintenance jobs run on their own worker (FIFO, one at a time), so the Tool never serializes them with downloads in its own queues. Both kinds of work still write the same persistent state, and cross-process mutation (GUI, CLI, daemon) is serialized by the data lock `L0`. Every writer waits for `L0` with a bounded backoff (25 ms polls up to 2,000 ms) before it fails (Spec 04 §2.6). `download` and `pack.syncNow` hold `L0` across their transfer; maintenance jobs, the GUI and the CLI hold it only for short sections. `download` reports a lock that stays busy as `-32004` (§2.5.2 step 1); within one daemon this happens only when another process (GUI or CLI) holds `L0`. Long network operations (reconcile audits, publication upload and `name/publish`) run outside `L0`, and a publication serializes only against other publications of the same IPNS ID (`L1`, Spec 04 §2.6).
 
 ### 2.3 Method Summary
 
@@ -216,13 +217,13 @@ flowchart TD
     M -- yes --> R2[result files]
 ```
 
-1. **Lock and recover.** The Tool MUST acquire the data lock, reject a symlinked or reparse-point `ipfsRoot`, create it if absent, and run journal recovery without contacting Kubo (Spec 04 §2). Unlike other writers, `download` waits for a held lock. It polls every **25 ms** for up to **2,000 ms** and checks cancellation before each attempt. Only the "operation already in progress" refusal of Spec 04 §2.6 is retried, and any other I/O failure ends the wait at once. If the lock is still held at the deadline, the Tool MUST respond `-32004` `Data lock busy: another chick-pkg write still holds it after 2000 ms` with `fallbackUrl` (§3.2). A cancellation during the wait is answered `-32800`. CLI and GUI writes keep the immediate failure of Spec 04 §2.6, and `chart.resolve` never takes the lock (§2.10).
+1. **Lock and recover.** The Tool MUST acquire the data lock, reject a symlinked or reparse-point `ipfsRoot`, create it if absent, and run journal recovery without contacting Kubo (Spec 04 §2). `download` waits for a held lock with the bounded backoff of Spec 04 §2.6 item 2. It polls every **25 ms** for up to **2,000 ms** and checks cancellation before each attempt. Only the "operation already in progress" refusal of Spec 04 §2.6 is retried, and any other I/O failure ends the wait at once. If the lock is still held at the deadline, the Tool MUST respond `-32004` `Data lock busy: another chick-pkg write still holds it after 2000 ms` with `fallbackUrl` (§3.2). A cancellation during the wait is answered `-32800`. CLI and GUI writes use the same backoff and report the lock-busy error of Spec 04 §2.6, and `chart.resolve` never takes the lock (§2.10).
 2. **Local index first.** For each package record, look up `chartHashIndex["sha256:" + lower(sha256)]`; consult `chartHashIndex["md5:" + lower(md5)]` only if the SHA-256 lookup returned no relative path. If the selected file exists under `<ipfsRoot>/<record.name>/` and re-verifies (§2.5.1), respond immediately with that path. If the selected path fails re-verification, continue with the next record; MD5 is not retried after a stale SHA-256 index hit, and a non-blank `sha256` always controls verification. No Kubo RPC is made. The hash is re-verified against the file bytes (§2.5.1, at most 16 MiB) on every request.
 3. **Stored subscription indexes.** If the local index misses, the Tool MUST look for the requested hash in the verified generations stored by subscription sync (`<dataDir>/indexes/<id>.json`, Spec 04 §3.6) before it considers any hint.
    1. *Candidates.* Read every stored generation. A generation of a disabled subscription, and an unreadable or invalid generation, is skipped and never resolves a chart. Order the rest deterministically: signed generations first, then the order of the subscription in `config.toml`, then the package ID (string order).
    2. *Eligibility.* A generation qualifies only when a package record with a nonblank name exists for its ID, its root CID is a valid CID, a nonblank recorded `resolvedCid` equals that root CID, and, when the record has a `trustedIpnsId`, the generation is signed by exactly that signer.
    3. *Match.* The first `charts[]` entry of the first qualifying generation whose `sha256` equals the requested `sha256` is the match. Only when `sha256` is blank is `md5` compared with the chart's `md5`. `md5` is never a fallback when `sha256` is present, and `org_md5` parent hints never select a download.
-   4. *Lazy song-unit install.* The Tool MUST fetch only the files of the matched chart's song unit: every indexed file directly in the chart's directory or below it, or every root-level file for a chart at the package root, excluding reserved metadata paths. It plans the 3-way diff of Spec 04 §1 against the recorded files of that unit, opens Kubo, and applies the plan with **PARTIAL_APPLY** (Spec 04 §2.2) from the stored root CID.
+   4. *Lazy song-unit install.* The Tool MUST fetch only the files of the matched chart's song unit: every indexed file directly in the chart's directory or below it, or every root-level file for a chart at the package root, excluding reserved metadata paths. It plans the 3-way diff of Spec 04 §1 against the recorded files of that unit, opens Kubo, and applies the plan with **PARTIAL_APPLY** (Spec 04 §2.2) from the stored root CID. Under `policy.seeding = installed_only` the apply adds direct pins for the installed song and never links MFS; under `none` it adds nothing, and under `full_pack` it skips seeding with a warning (Spec 04 §2.2).
    5. *Verification.* A `StagingVerifier` MUST confirm that the staged (or already present) chart matches the requested hash before any commit. Otherwise the Tool MUST respond `-32001` `Indexed song did not contain requested chart hash` and leave no trace (§3.3). After the commit it re-verifies the installed chart and responds `-32001` `Installed song did not contain requested chart hash` on a mismatch.
    6. *Result.* The matched chart path is returned first, followed by the other charts the apply added or updated, in `download.result.files` only. The Tool MUST NOT append those paths to `pending-added.jsonl` and MUST NOT emit `library/added` for them (§2.8).
    7. *Failure.* On any failure the Tool attempts journal recovery before rethrowing, and the error maps through §3.2.
@@ -276,13 +277,13 @@ If the full `files` result would exceed the frame cap, the Tool MUST retry with 
 
 | Phase | Budget | Action |
 | --- | --- | --- |
-| 1. Graceful drain | 250 ms | Stop accepting worker tasks; wait for the worker to become idle. |
+| 1. Graceful drain | 250 ms | Stop accepting worker tasks; wait for the download worker and the maintenance worker to become idle (one shared budget). |
 | 2. Cancel downloads | 1,750 ms | Cancel all in-flight `download` tokens; wait again. |
-| 3. Cancel jobs | 1,500 ms | Cancel all async job tokens, interrupt the worker; wait again. |
+| 3. Cancel jobs | 1,500 ms | Cancel all async job tokens, interrupt both workers; wait again. |
 
-Each wait is entered only if the worker is still busy; the three conditional waits total at most 3,500 ms. The Tool then responds `{}` (if the request had an `id`). After the shutdown response, the common termination path additionally waits up to 9,500 ms for the control pool before forcing executor shutdown, then exits. The worst-case drain before the response is 3.5 s; the Host SHOULD allow at least 5 s before forcibly terminating the process, and MAY allow longer when a clean executor shutdown matters.
+Each wait is entered only if a worker is still busy; the three conditional waits total at most 3,500 ms. The Tool then responds `{}` (if the request had an `id`). After the shutdown response, the common termination path additionally waits up to 9,500 ms for the control pool before forcing executor shutdown, then exits. The worst-case drain before the response is 3.5 s; the Host SHOULD allow at least 5 s before forcibly terminating the process, and MAY allow longer when a clean executor shutdown matters.
 
-**stdin EOF** (without `shutdown`): the Tool MUST stop reading, wait up to 9.5 s for in-flight synchronous control calls, then cancel in-flight downloads and interrupt the worker. Interrupted transactions are recovered by the WAL on next start.
+**stdin EOF** (without `shutdown`): the Tool MUST stop reading, wait up to 9.5 s for in-flight synchronous control calls, then cancel in-flight downloads and interrupt both workers. Interrupted transactions are recovered by the WAL on next start.
 
 ### 2.8 `library/added` (`library.notify` v1)
 
@@ -306,16 +307,19 @@ Each wait is entered only if the worker is still busy; the three conditional wai
 | `pack.syncNow` | `id` or `subscriptionId` (optional) | async | job result `{"packages": n, "warnings": [≤20 strings]}` |
 | `pack.reconcile` | `id`/`subscriptionId` (optional), `verifyHashes` (boolean, optional) | async | job result = `ReconcileReport` (Spec 04 §5) |
 | `ipfs.pinControl` | `action: "list"`, optional `cid` | sync | Kubo `pin/ls?type=all` object plus `seedingStates` (`recursive` → `PINNED_FULL`, `direct` → `PINNED_INSTALLED`) and, if `cid` given, `seedingState` (default `UNPINNED`) |
-| `ipfs.pinControl` | `action: "unpin"`, `id`/`subscriptionId`, optional `scope` | sync | `{"ok", "id", "seedingState": "UNPINNED"\|"DRIFT_MFS", "pinsRemoved", "mfsRemoved", "mfsDriftBlocked", "warning"}` |
+| `ipfs.pinControl` | `action: "unpin"`, `id`/`subscriptionId`, optional `scope` | async | job result (rule 5) `{"ok", "id", "seedingState": "UNPINNED"\|"SHARED"\|"DRIFT_MFS"\|"UNKNOWN", "pinsRemoved", "mfsRemoved", "mfsDriftBlocked", "verified", "ownershipReleased", "peerKnown", "warning"}` |
 | `ipfs.pinControl` | `action: "pin"`, `cid` | async | job result `{"ok": true, "cid", "seedingState": "PINNED_FULL"}` |
-| `ipfs.pinControl` | `action: "unpin"`, `cid` (no `id`) | sync | `{"ok": true, "cid", "seedingState": "UNPINNED"}` |
+| `ipfs.pinControl` | `action: "unpin"`, `cid` (no `id`) | async | job result (rule 5) `{"ok", "cid", "seedingState": "UNPINNED"\|"PINNED_FULL"\|"PINNED_INSTALLED"\|"UNKNOWN", "verified", "pinKind"}` |
 
 Rules:
 
 1. The selected target is `id` when it is a string, otherwise `subscriptionId`. For `pack.syncNow`/`pack.reconcile`, the Tool MUST respond `-32602` `Invalid subscription id` when a target key is explicitly supplied and the selected value is null or blank. Omitting both keys targets all enabled subscriptions (sync) or all records (reconcile).
 2. `scope` applies only to ID-based unpin and is ignored elsewhere. It is case-insensitive: `both` (default when absent or `null`), `subscription_only`/`subscription`, `published_only`/`published`. Any other value, or a non-string, MUST yield `-32602`. Scoped unpin semantics are defined in Spec 04 §4.6.
 3. For `ipfs.pinControl`: `list` uses an optional string `cid` without CID validation. `unpin` uses a non-blank selected ID (rule 1) in preference to any `cid`, and that ID enables `scope` parsing; otherwise a valid raw `cid` may be used. `pin` requires a valid `cid`. A `cid` used for `pin` or raw `unpin` MUST match the CID grammar of Spec 04 §4.1. Anything else MUST yield `-32602` `Expected list, pin or unpin with a valid target`.
-4. Raw `cid` unpin MUST be refused with `-32002` when ownership protection applies (Spec 04 §4.5). With a known PeerID the check covers that peer's ownership records, all `legacyUnattributed` records, and all publication CIDs; with an unknown PeerID it additionally checks package mirrors and every peer. Ownership recorded solely against another known peer does not block raw unpin on the current peer. It waits at most 2 s for the data lock. A raw `pin` is not recorded as owned by any package.
+4. Raw `cid` unpin MUST be refused when ownership protection applies (Spec 04 §4.5); because it runs as a job (rule 5), the refusal ends the job `FAILED` with an explanatory message. With a known PeerID the check covers that peer's ownership records, all `legacyUnattributed` records, and all publication CIDs; with an unknown PeerID it additionally checks package mirrors and every peer. Ownership recorded solely against another known peer does not block raw unpin on the current peer. It waits at most 2 s for the data lock. A raw `pin` is not recorded as owned by any package.
+5. **Unpin is an asynchronous job.** `ipfs.pinControl` `unpin` (by ID or by raw `cid`) is accepted at once (§2.9.2) and runs on the maintenance worker (§2.2), because it takes the data lock and talks to Kubo and must not be abandoned by the 9-second control deadline of §2.9.4. It ends with `chickpkg/jobStatus` `SUCCEEDED` or `FAILED` (§2.9.3). The result reports what actually happened and MUST NOT claim `UNPINNED` unless the pins were released:
+   - *By ID.* `ok` is `false` and `seedingState` is `UNKNOWN` for an unknown target or an unavailable PeerID. `seedingState` is one of `UNPINNED`, `SHARED` (a released CID is still claimed by another record), `DRIFT_MFS` (a foreign MFS entry was kept) or `UNKNOWN` (Spec 04 §4.6). `peerKnown`, `ownershipReleased` and `verified` carry the three facts defined there, and `warning` is a string that is empty when there is nothing to report. A job that finished its inspection with `ok: false` still ends `SUCCEEDED`, so a Host MUST read `ok` and `seedingState`, not only the job state.
+   - *By raw `cid`.* After removing the pin the Tool inspects it again. `seedingState` is `UNPINNED` when it is absent, `PINNED_FULL` or `PINNED_INSTALLED` when a recursive or direct pin remains, and `UNKNOWN` otherwise. `ok` is `true` only when the pin is absent, `pinKind` is the inspected kind (`ABSENT`, `RECURSIVE`, `DIRECT`, `INDIRECT` or `UNKNOWN`), and `verified` is `false` only when the kind could not be determined.
 
 #### 2.9.2 Async Acceptance
 
@@ -358,7 +362,7 @@ A job is `CANCELLED` when it ended by cancellation or interruption; any other ex
 
 #### 2.9.4 Control Deadline Budget
 
-Synchronous control calls MUST be answered within **9 seconds** of dispatch. On expiry the Tool MUST respond `-32003` `Control request timed out`; a late completion MUST NOT produce a second response. The daemon schedules the timeout response after nine seconds and suppresses subsequent responses using an atomic completion flag. It calls `Future.cancel(false)`, so a running operation is not guaranteed to stop and may continue to mutate pins or state after the timeout response. Kubo control requests within that budget use a 10-second HTTP timeout and a 3-second connect timeout (Spec 04 §4.1). A synchronous result exceeding the frame cap MUST be answered `-32004` `Control response too large`. Any other exception from a synchronous control call is answered `-32003`, except a policy refusal, which is answered `-32002`.
+Synchronous control calls MUST be answered within **9 seconds** of dispatch. On expiry the Tool MUST respond `-32003` `Control request timed out`; a late completion MUST NOT produce a second response. The daemon schedules the timeout response after nine seconds and suppresses subsequent responses using an atomic completion flag. It calls `Future.cancel(false)`, so a running operation is not guaranteed to stop after the timeout response. This is why only read-only operations (`ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list`) are synchronous controls: every operation that mutates pins or state is an asynchronous job (§2.9.2). Kubo control requests within that budget use a 10-second HTTP timeout and a 3-second connect timeout (Spec 04 §4.1). A synchronous result exceeding the frame cap MUST be answered `-32004` `Control response too large`. Any other exception from a synchronous control call is answered `-32003`, except a policy refusal, which is answered `-32002`.
 
 ### 2.10 `chart.resolve` (`chart.resolve` v1)
 
@@ -424,7 +428,7 @@ If the response frame would exceed 1 MiB (§2.1 item 4), the Tool MUST repeatedl
 | `-32601` | Method not found | Unknown request method. | no |
 | `-32602` | Invalid params | Unsupported `protocolVersion`; `download` without hashes; invalid `chart.resolve` params (§2.10.1); invalid subscription id; invalid `scope`; invalid `pinControl` target. | no |
 | `-32001` | Not found | No local match, no stored index entry and no hint; downloaded or staged content lacks the requested hash; an indexed song lacks the requested hash. | download only |
-| `-32002` | Policy refused | `appendIpfs` without a resolvable base folder; refusing to overwrite a base-folder file when `.orig` backups are disabled or the target is not a regular file; raw unpin of an owned CID. | download only |
+| `-32002` | Policy refused | `appendIpfs` without a resolvable base folder; refusing to overwrite a base-folder file when `.orig` backups are disabled or the target is not a regular file. | download only |
 | `-32003` | Kubo / network | Transport-level Kubo failure (socket, DNS, HTTP timeout, protocol, TLS, stalled stream, Kubo HTTP error); control deadline expiry; any other synchronous control failure. | download only |
 | `-32004` | Placement / validation | Any other `download` failure: path safety, manifest or signature validation, size limits, data-lock contention (after the 2,000 ms backoff of §2.5.2 step 1), filesystem errors, internal errors, oversized responses. | download only |
 | `-32800` | Cancelled | Request cancelled via `$/cancelRequest` or shutdown. | **never** |
@@ -498,7 +502,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
-| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `publish-ipns-only`, `verify-offline` |
+| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline` |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
 | `--name <name>` | value | `key-gen`, `key-import-kubo` |
 | `--key <name>` | value | `sign`, `publish`, `publish-ipns-only` |
@@ -510,6 +514,8 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 | `--lifetime <dur>` | value | `publish`, `publish-ipns-only` (IPNS record lifetime, default `8760h`) |
 | `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `publish-ipns-only`, `peer-ack` |
 | `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish`, `publish`, `publish`, `reconcile`, `lookup` |
+| `--keep-pins`, `--allow-offline` | flag | `remove` |
+| `--published` | flag | `mfs-detach` |
 
 At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, or a missing command-specific required option, reports the same error object and exits `1`.
 
@@ -533,7 +539,10 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `sync [--id]` | — | `results[]`: `id`, `name`, `resolvedCid`, `upToDate`, `downloadedFiles`, `deletedFiles`, `origBackups`, `addedCharts[]`, `warnings[]` |
 | `reconcile [--id] [--verify-hashes]` | — | `ReconcileReport` fields (Spec 04 §5) |
 | `peer-ack [--confirm-peer]` | — | `peerId` |
-| `unpin --id [--scope]` | — | `id`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `warning` |
+| `unpin --id [--scope]` | — | `id`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `warning`, `verified`, `ownershipReleased`, `peerKnown`, `seedingState` (Spec 04 §4.6) |
+| `remove --id [--keep-pins] [--allow-offline]` | — | `id`, `releasePins`, `deletedDir`, `filesDeleted`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `kuboOfflineSkipped`, `warning` (`ok` is `false` for an unknown subscription) |
+| `mfs-detach --id [--published]` | — | `id`, `published`, `detached` |
+| `journal-quarantine` | — | `quarantinedPath` |
 | `config-get` | — | `kubo`, `policy`, `subscriptions[]` (§5.4) |
 | `config-set` | JSON | — |
 | `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
@@ -549,7 +558,13 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `lookup [--sha256] [--md5] [--include-parent]` | — | `status`, `candidates[]`, optional `truncated` (§2.10.3) |
 | `verify-offline --id [--mode]` | — | `id`, `mode` (lowercase), `status` (`PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`), `detail`, `driftFiles[]`, `missingFiles[]`, `tamperedFiles[]` (Spec 02 §5.2.2) |
 
-`lookup` runs the same lock-free, Kubo-free and write-free lookup as `chart.resolve` (§2.10) and returns its result keys. `--sha256` and `--md5` are validated exactly like the RPC params, and at least one is required. A malformed or missing hash is an ordinary failure. The 32-candidate cap applies, but the 1 MiB frame reduction does not. `verify-offline` takes the non-blocking data lock and never contacts Kubo.
+`lookup` runs the same lock-free, Kubo-free and write-free lookup as `chart.resolve` (§2.10) and returns its result keys. `--sha256` and `--md5` are validated exactly like the RPC params, and at least one is required. A malformed or missing hash is an ordinary failure. The 32-candidate cap applies, but the 1 MiB frame reduction does not. `verify-offline` takes the data lock with the bounded backoff of Spec 04 §2.6 and never contacts Kubo.
+
+**Operator maintenance commands.** These three commands change local state and take the data lock with the bounded backoff of Spec 04 §2.6.
+
+- `remove` removes a subscription (Spec 04 §2.7). `--keep-pins` sets `releasePins` to `false`: the subscription, its record and its files are removed but Kubo is not contacted, and the pins and MFS links stay on the node as orphans that `unpin --id` can still release (Spec 04 §4.6). Without it, pins and MFS links are released first. `--allow-offline` lets removal continue, with a warning, when Kubo is unreachable while pins are being released.
+- `mfs-detach` clears the local MFS tracking (`mfsPath`, `mfsCid`) of a package, or of a publication with `--published`, on the current peer, without any change to the remote MFS entry (Spec 04 §4.6). It is the operator's *Detach* choice for a `DRIFT_MFS` entry.
+- `journal-quarantine` moves a `tx.journal` that fails validation to `tx.journal.corrupt-<epochMs>` and reports the new path in `quarantinedPath`. It refuses a valid journal (Spec 04 §2.3).
 
 `meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
 
@@ -588,6 +603,6 @@ A `config.toml` with TOML syntax errors MUST be refused without being rewritten.
 The `"gui"` command launches a standalone window process sharing the same `dataDir` resolution (§1.4).
 
 1. Opening the window performs local-only inspection: configuration, legacy configuration fallback, endpoint discovery files, `state.json`, the journal overlay, the keystore, and installed-directory checks. It MUST NOT issue any Kubo RPC or network request. The node badge starts as `UNCHECKED`.
-2. Kubo is contacted only on explicit user actions (check node, sync, unpin, publish, key export, and subscription removal, which may contact Kubo to release ownership). Changing `rpc_url`, `seeding`, or `include_bga` resets the badge to `UNCHECKED`.
+2. Kubo is contacted only on explicit user actions (check node, sync, unpin, publish, key export, and subscription removal, which contacts Kubo to release ownership unless the user chose to keep the pins in the confirmation dialog). Changing `rpc_url`, `seeding`, or `include_bga` resets the badge to `UNCHECKED`.
 3. Policy edits are saved immediately. The Kubo RPC URL and token environment-variable name are persisted only after an explicit check reaches the configured node, so an unreachable or invalid endpoint never overwrites a working configuration.
 4. The GUI process holds no protocol channel to the Host; closing it MUST NOT affect a running `--stdio` process other than through shared, lock-serialized files.

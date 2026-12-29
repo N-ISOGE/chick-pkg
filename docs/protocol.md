@@ -14,7 +14,8 @@
   - Validates `protocolVersion == 1` (an error disables the downloader without restart loops).
   - Checks `params.capabilities.libraryAdded == true` before emitting `library/added` (draining any pending charts on `initialize`).
   - Checks `params.bmsRoots` coverage (exact match or parent directory containing the configured `ipfs/` directory), logs a warning to `stderr` if uncovered, and returns `{"maxConcurrent": 1, "ipfsRoot": "...", "ipfsRootCovered": true|false}`.
-- **Control Request Budget:** Synchronous control calls (`runControl`) enforce a 9-second deadline; long work (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin`) is accepted immediately (`{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`) and reported via `chickpkg/jobStatus` notifications (capped at 1 MiB with `truncated: true` if oversized).
+- **Worker split:** the download worker serializes the two jobs that hold the data lock `L0` across a transfer: `download` and `pack.syncNow`. They run one at a time in arrival order, so a sync and an in-game `download` queue behind each other instead of failing on `L0` with `-32004`. Maintenance jobs (`pack.reconcile`, `ipfs.pinControl` `pin` and `unpin`) run on a separate maintenance worker, one at a time. They do their network work outside `L0` and take it only briefly, so a long reconcile or unpin never blocks an in-game `download`. The read-only controls (`ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list`) run on a 2-thread control pool.
+- **Control Request Budget:** Synchronous control calls (`runControl`) enforce a 9-second deadline; every operation that changes pins or state (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin` and `unpin`) is accepted immediately (`{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`) and reported via `chickpkg/jobStatus` notifications (capped at 1 MiB with `truncated: true` if oversized).
 - **`download`:**
   - Uses `sha256` / `md5` and optional `hints` (`ipfs`, `appendIpfs`, `parentMd5`, `url`).
   - **Four-step resolution order** (the first step that yields the chart wins):
@@ -23,7 +24,8 @@
     3. **Legacy hints:** `hints.ipfs` / `hints.appendIpfs` as before.
     4. **Not found:** `-32001` (plus `error.data.fallbackUrl` when `hints.url` is an `http(s)` URL), with zero Kubo RPCs when no hint exists.
   - Verifies signatures on signed packages, and verifies the requested chart hash in staging before committing folder, state, pin, or MFS (standalone `hints.ipfs` and the indexed song install).
-  - **Write-lock backoff (`download` only):** if another write holds `chick-pkg.lock`, `download` polls every 25 ms for up to 2,000 ms (checking cancellation), then fails with `-32004` and `fallbackUrl`. CLI and GUI writes still fail immediately when the lock is held.
+  - **Write-lock backoff:** if another write holds `chick-pkg.lock` (the short data lock `L0`), every writer polls every 25 ms for up to 2,000 ms (checking cancellation). `download` then fails with `-32004` and `fallbackUrl`; CLI and GUI writes report a lock-busy error. `L0` is held only for short state commits and never across a reconcile audit, an upload or an IPNS `name/publish`.
+  - **Lock hierarchy (`L1` → `L0`):** publishing to an IPNS name first takes a per-IPNS-ID lock `L1` (`<dataDir>/locks/ipns-<id>.lock`, shared by all processes), then `L0` for short commits. Acquiring `L1` while holding `L0` fails immediately. Two publications of the same IPNS name are serialized; different names run in parallel.
   - Emits `download/progress` notifications throttled to at least 100 ms.
   - Error codes act as chain-control signals: `-32001` (not found), `-32002` (policy/limit refused), `-32003` (Kubo/network error), and `-32004` (placement/validation error) include `error.data.fallbackUrl` when `hints.url` starts with `http://` or `https://` so the host or orchestrator can continue fallback chains; `-32800` (cancelled) omits `fallbackUrl` to stop the chain immediately.
 - **`$/cancelRequest`:** Cancels an active download (by request `id`, responding with `-32800`) or an async control job (by `jobId`, emitting a `CANCELLED` `chickpkg/jobStatus`).
@@ -35,10 +37,10 @@
 | Method | Params | Behavior |
 | --- | --- | --- |
 | `ipfs.healthCheck` | none | Synchronous. Calls Kubo `POST /api/v0/version` and `POST /api/v0/diag/healthy`. |
-| `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous: returns `{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`, then emits `chickpkg/jobStatus`. |
-| `pack.reconcile` | optional `id`/`subscriptionId`, optional `verifyHashes` (`boolean`) | Asynchronous: runs 3-plane reconciliation and emits the `ReconcileReport` in `chickpkg/jobStatus.result`. |
+| `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous (download worker, serialized with `download`): returns `{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`, then emits `chickpkg/jobStatus`. |
+| `pack.reconcile` | optional `id`/`subscriptionId`, optional `verifyHashes` (`boolean`) | Asynchronous (maintenance worker): runs 3-plane reconciliation without holding the data lock during the Kubo audit and emits the `ReconcileReport` in `chickpkg/jobStatus.result`. |
 | `chart.resolve` | `sha256` and/or `md5` (hex), optional `includeParent` (boolean, default `false`) | Synchronous, read-only lookup on the control pool (9-second deadline; never queued behind a download). See [`chart.resolve`](#chartresolve-read-only-lookup) below. |
-| `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id`/`subscriptionId` or `cid`, optional `scope` | `list` and `unpin` are synchronous; `pin` (requires `cid`) runs asynchronously via `chickpkg/jobStatus`. |
+| `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id`/`subscriptionId` or `cid`, optional `scope` | `list` is a synchronous read-only call. `pin` (requires `cid`) and `unpin` (by `id` or by `cid`) are asynchronous jobs (`ACCEPTED`, then `chickpkg/jobStatus` `SUCCEEDED` or `FAILED`). The `unpin` result is honest: `ok`, `seedingState` (`UNPINNED`, `SHARED`, `DRIFT_MFS` or `UNKNOWN`), `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `verified`, `ownershipReleased`, `peerKnown` and `warning`. An unknown target or an unavailable peer is reported as `ok: false` / `UNKNOWN`, never as `UNPINNED`. A raw-`cid` unpin re-inspects the pin and reports `seedingState`, `verified` and `pinKind`. |
 
 ### `chart.resolve` (Read-Only Lookup)
 
@@ -109,7 +111,7 @@ mode = "full_install"                    # full_install | index_only (resolve an
 ```
 
 - `source_kind` must match the address (`snapshot` needs a CID, `subscription` needs IPNS or DNSLink) and is not changed implicitly after install; use the explicit source conversion (see the [Publishing Guide](publishing.md#3-signing-keys--security-boundaries)).
-- `index_only` reads only `chick-pkg-index.json`, `chick-pkg.toml` and `chick-pkg-sig.json`, verifies them and stores the generation (`pendingIndexCid` in `state.json`). It downloads and deletes no payload files. Switching an installed subscription from `full_install` to `index_only` keeps every local file.
+- `index_only` reads only `chick-pkg-index.json`, `chick-pkg.toml` and `chick-pkg-sig.json`, verifies them and stores the generation (`pendingIndexCid` in `state.json`). It downloads and deletes no payload files and, under every `seeding` value (including `full_pack`), creates no Kubo pin and no MFS link. Switching an installed subscription from `full_install` to `index_only` keeps every local file, pin and MFS link until you explicitly unpin or remove it.
 
 ### Kubo RPC Endpoint & Security Rules
 - **Blank `rpc_url`:** auto-discovers loopback Kubo from `$IPFS_PATH/api`, then `~/.ipfs/api` (or `/api` if none found), then `http://127.0.0.1:5001` (accepting IPv4/IPv6/localhost multiaddr or `127.0.0.1:<port>`; non-loopback `api` entries are ignored).
@@ -126,13 +128,15 @@ mode = "full_install"                    # full_install | index_only (resolve an
 - **Artifacts under `<dataDir>` (never inside `<ipfsRoot>/<name>/`):** `indexes/<id>.json` (verified index plus resolution metadata), `signatures/<id>.json` (the raw `chick-pkg-sig.json` text) and `cache/<id>.json` (volatile stat cache). The index is written last, so an interrupted swap leaves a detectable mismatched pair (`verify-offline` reports `INCOMPLETE`).
 - **Stat cache:** `cache/<id>.json` only lets the 3-way diff skip hashing a managed file whose size and modification time still match its recorded hash. It is bypassed by self-verification, staging verification and every destructive delete, and it is invalidated on an index swap, WAL apply or recovery, subscription removal or conversion, and an `ipfs_root` change.
 - **Offline resilience:** if resolution fails (Kubo or name resolution unreachable) the recorded CID is kept, the generation and record are marked `stale`, and the sync reports `upToDate: true` with a warning. A later successful sync clears `stale`.
-- **Partial installs:** a lazily installed song (`download` step 2) records `installedScope: "PARTIAL"` and leaves pins, other files and the recorded policy untouched. A later full sync completes the rest.
+- **Partial installs:** a lazily installed song (`download` step 2) records `installedScope: "PARTIAL"` and leaves other files and the recorded policy untouched. Under `seeding = installed_only` it adds direct `<cid>/<path>` pins for the installed song and accumulates them across generations (never an MFS link); under `none` it adds no pin; under `full_pack` it skips seeding with a warning. A later full sync completes the rest, and a `PARTIAL` record never sticks in `UPDATE_AVAILABLE` for the generation it was installed from.
 
 ### Seeding & ID-Scoped MFS
 - **`none` (default):** no extra Kubo pins and no MFS entries.
 - **`installed_only`:** pins installed files with `recursive=true` (preserving multi-chunk files > 1 MiB and tracking resolved leaf CIDs in `resolvedPins` so shared files across packages are not unpinned) and the package root with `recursive=false`. **Does not create an MFS link**, because linking the package root in MFS would GC-protect excluded video BGA files.
 - **`full_pack`:** recursively pins the package root and links `/chick-pkg/sub/<id>` (or `/chick-pkg/ondemand/<id>`).
 - **Published packs (`Keep seeding / Expose in MFS`):** recursively pins the uploaded root and links `/chick-pkg/pub/<id>`.
+- **Safe downgrade:** switching `full_pack` to `installed_only` adds the per-file pins first and removes the recursive root pin afterwards, so charts are never left unpinned in between. If Kubo reports that the root `is pinned recursively` (for example a pin shared with another package), the Client keeps that pin and warns instead of failing.
+- **Kubo pins are not reference-counted:** Kubo has one pin table per node and cannot say who pinned a CID, so `chick-pkg` never guesses an "external" owner. Pins migrated from `state.json` v1 (`legacyUnattributed`) are always protected from automatic release, and you choose explicitly whether removing a subscription should also release its pins (see [Operator Recovery & Diagnostics](#operator-recovery--diagnostics)). Run exactly one `chick-pkg` data directory per Kubo instance.
 - **Bidirectional CID guard:** Both MFS overwrite (`PinOwnership.safeMfsLink`) and MFS removal (`PinOwnership.safeMfsRemove`) check `/api/v0/files/stat` first and re-verify immediately before removal (`KuboClient.filesRmIfMatches`) against the `mfsCid` recorded in `state.json` v2 for that `peerId`. On mismatch, MFS modification is blocked and `DRIFT_MFS` is reported.
 
 ### Hybrid SoT & `state.json` v2 (`schemaVersion: 2`)
@@ -143,8 +147,20 @@ mode = "full_install"                    # full_install | index_only (resolve an
   - Legacy v1 flat pins are quarantined under `legacyUnattributed` (never blindly attributed or deleted).
   - First v2 write backs up the prior file to `state.json.v1.bak` (when not already present).
   - Strict integer `schemaVersion` validation (`1` or `2` only; unknown/corrupt schemas fail closed without overwriting disk).
-  - `tx.journal` v3 persists `ROLLED_BACK` before removing rollback backups (crash-idempotent rollback cleanup) and leaves `kuboPeers{}` intact.
+  - Forward compatibility: unknown keys inside `packages.<id>`, `published.<id>` and `kuboPeers.<peerId>.*.<id>` records (not only at the document root) are preserved on every load/save, so a newer build's additive fields survive an older build's rewrite.
+  - `tx.journal` v3 persists `ROLLED_BACK` before removing rollback backups (crash-idempotent rollback cleanup) and leaves `kuboPeers{}` intact. State load and recovery validate the journal with one shared rule (`schemaVersion` present and `2` or `3`, known `stage`); a journal that fails it blocks every sync until `--cli journal-quarantine` moves it aside.
   - `PackageService.UnpinScope` (`SUBSCRIPTION_ONLY`, `PUBLISHED_ONLY`, `BOTH`) prevents unpinning a subscription from unpinning a published pack that shares the same ID (GUI passes the specific scope; CLI/RPC default to `BOTH` unless `--scope` / `scope` is set).
+  - New subscription IDs may not start with `cid-` (reserved for on-demand packages) or contain path separators. An on-demand download whose `cid-<16>` ID already belongs to a subscription, or to a different CID, is refused instead of overwriting the existing record or folder.
+
+### Operator Recovery & Diagnostics
+
+- **Remove a subscription with or without its pins:** `--cli remove --id <id> [--keep-pins] [--allow-offline]` (and the GUI **Remove** confirmation checkbox) removes the subscription and its installed folder. By default it first releases the subscription's Kubo pins and MFS link; `--keep-pins` (checkbox cleared) leaves the pins and MFS on the node, does not contact Kubo, and keeps the per-node pin record as an orphan. `--allow-offline` continues with a warning when Kubo is unreachable.
+- **Release leftover pins later:** `--cli unpin --id <id>` (or `ipfs.pinControl` `unpin`) also finds the orphan record that a kept or offline removal left behind, so those pins can always be released.
+- **`DRIFT_MFS` Keep or Detach:** a foreign entry at a tracked MFS path is kept and flagged by default. `--cli mfs-detach --id <id> [--published]` instead clears only the local MFS tracking (`mfsPath`, `mfsCid`) without touching the remote entry.
+- **Corrupt `tx.journal`:** `--cli journal-quarantine` moves a journal that fails validation to `tx.journal.corrupt-<epochMs>` so sync and reconcile can proceed; it refuses a valid journal and never deletes anything.
+- **Diagnostic log (`debug_log = true`):** concurrent GUI, daemon and CLI processes share `debug.log` safely (a separate `debug.log.lock` guards the 2 MiB rotation), control and Unicode line-separator characters (`U+2028`, `U+2029`, `U+0085`, bidi controls) are replaced, URL query tokens (`token`, `access_token`, `api_key`, `auth`) and `X-API-Key` values are masked, and lines carry `job=<id>` (async job) or `dl=<n>` (download) so one request's lines can be followed.
+
+For the normative rules see the [Sync, WAL & State specification](https://github.com/N-ISOGE/chick-pkg/tree/main/specs/04-sync-wal-and-state-spec.md).
 
 ---
 
@@ -154,7 +170,8 @@ mode = "full_install"                    # full_install | index_only (resolve an
 Reconcile uses batched multi-arg `pin/ls?type=recursive|all&arg=...` (64 targets / 6,000-char query chunks with per-target fallback on failed chunks; never unfiltered `pin/ls?type=all`) and targeted `files/stat`:
 - **Local plane:** `PackageLifecycle` (`UNINSTALLED`, `SYNCING`, `APPLYING`, `INSTALLED`, `UPDATE_AVAILABLE`, `CLEANUP_PENDING`, `RECOVERY_PENDING`, `DISABLED`) + `localStatus` (`OK`, `DRIFT`, `MISSING`, `CLEANUP_PENDING`, `RECOVERY_PENDING`) and boolean `localDrift`.
 - **Node plane (`NodeReconcileState`):** `UNCHECKED`, `CHECKING`, `ONLINE`, `DEGRADED`, `KUBO_OFFLINE`. Changing `rpc_url`, `seeding`, or `include_bga` resets the GUI badge to `UNCHECKED`.
-- **Drift plane (`EnumSet<DriftKind>`, non-masking):** `DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`.
+- **Drift plane (`EnumSet<DriftKind>`, non-masking):** `DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`, plus `IPNS_PENDING` (a published CID that is not yet published to IPNS) and `RECHECK` (the entry changed while the audit ran; reconcile again).
+- **Snapshot-based and lock-free audit:** reconcile loads a short `state.json` snapshot, audits Kubo without holding the data lock, then briefly re-takes the lock and merges only `lastReconciledEpochMs` and a blank `lastActivePeerId`. Each package entry also reports `installedScope` (`NONE`, `PARTIAL` or `FULL`), so an `index_only` record, a lazily installed song and a full install are distinguishable.
 
 ### File 3-Way Tracking & Authoring / Runtime States
 - **File (client 3-way SHA-256):** `MANAGED`, `MODIFIED_BY_USER`, `EXCLUDED_BY_POLICY`, `USER_DELETED`, `UNTRACKED` (packaging-ignored files never enter the index).
@@ -175,7 +192,10 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
-| `--cli unpin --id <id> [--scope both\|subscription_only\|published_only]` | Removes pins and CID-verified MFS entry for the target package within the requested scope. |
+| `--cli unpin --id <id> [--scope both\|subscription_only\|published_only]` | Removes pins and CID-verified MFS entry for the target package within the requested scope, including an orphan pin record left by a kept-pins removal. Reports `seedingState`, `verified`, `ownershipReleased` and `peerKnown`. |
+| `--cli remove --id <id> [--keep-pins] [--allow-offline]` | Removes a subscription and its installed folder. Releases Kubo pins and MFS first unless `--keep-pins`; `--allow-offline` tolerates an unreachable Kubo. |
+| `--cli mfs-detach --id <id> [--published]` | Clears the local MFS tracking of a `DRIFT_MFS` package (or publication) without changing the remote MFS entry. |
+| `--cli journal-quarantine` | Moves a corrupt `tx.journal` to `tx.journal.corrupt-<epochMs>`; refuses a valid journal. |
 | `--cli config-get` / `--cli config-set` | Exports or atomically writes `config.toml` via JSON stdin (`kubo`, `policy`, `subscriptions`); `config-set` updates only these managed sections and, via TomlJ, preserves existing on-disk comments, blank lines, and unknown keys/tables in `config.toml`. |
 | `--cli scan-local --dir <path>` | Dry-runs local package classification (`chick-pkg.toml`, leaf charts, video BGA, ignores) and reports `authoring_state`. Fails if the data directory and package folder overlap. |
 | `--cli meta-get --dir <path>` / `--cli meta-save --dir <path>` | Reads (or suggests) and atomically writes `chick-pkg.toml` metadata via JSON stdin. `meta-get` also returns `absorb_nested` and `source_sha256`. `meta-save` takes `id`, `name`, `version`, `authors` (array), `preserve_stagefile`, optional `event` (blank = key removed), optional `absorb_nested` and optional `source_sha256` (the value from `meta-get`; the save fails if the file changed since). |
