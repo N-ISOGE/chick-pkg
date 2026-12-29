@@ -186,7 +186,7 @@ public final class PackageService {
         var trust = sourceTrust(parsed, ChickPkgConfig.State.loadSnapshot(dataDir), candidate);
         try (var kubo = openKubo()) {
             String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
-            var metadata = metadataNames(kubo.listDir(cid, false));
+            var metadata = probeRootMetadata(kubo, cid).names();
             boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
             var warnings = new ArrayList<String>();
             var report = new LinkedHashMap<String, Object>();
@@ -311,14 +311,13 @@ public final class PackageService {
             return offlineFallback(state, rec, e);
         }
 
-        List<KuboClient.LsLink> links;
+        Set<String> metadata;
         try {
-            links = kubo.listDir(resolvedCid, false);
+            metadata = probeRootMetadata(kubo, resolvedCid).names();
         } catch (IOException e) {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
             return offlineFallback(state, rec, e);
         }
-        var metadata = metadataNames(links);
         boolean indexed = metadata.contains(ChickPkgIndex.FILE_NAME);
         boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
         if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
@@ -437,13 +436,47 @@ public final class PackageService {
         rec.keyScope = "";
     }
 
-    private static Set<String> metadataNames(List<KuboClient.LsLink> links) throws IOException {
+    record RootMetadata(List<KuboClient.LsLink> links, Set<String> names) {
+        boolean hasSignature() {
+            return names.contains(PackageSigner.SIG_FILE_NAME);
+        }
+    }
+
+    /**
+     * Resolves whether an IPFS ls link is a directory, falling back to listing the target CID
+     * when the endpoint returns {@code Type: 0} (unspecified) despite {@code resolve-type=true}.
+     */
+    static boolean isDirectoryLink(KuboClient kubo, KuboClient.LsLink link) throws IOException {
+        if (link.isDirectory()) return true;
+        if (link.isUnknownType()) {
+            return !kubo.listDir(link.hash(), true).isEmpty();
+        }
+        return false;
+    }
+
+    /**
+     * Queries root links with {@code resolve-type=true}, falls back on {@code Type: 0} links,
+     * requires non-directory entries, and matches {@code chick-pkg-index.json}, {@code chick-pkg.toml},
+     * {@code chick-pkg-sig.json}, and {@code chick-pkg.json} with exact lowercase.
+     */
+    static RootMetadata probeRootMetadata(KuboClient kubo, String cid) throws IOException {
+        List<KuboClient.LsLink> links = kubo.listDir(cid, true);
+        return new RootMetadata(links, probeRootMetadata(kubo, links));
+    }
+
+    static Set<String> probeRootMetadata(KuboClient kubo, List<KuboClient.LsLink> links) throws IOException {
         Set<String> names = new HashSet<>();
         for (var link : links) {
             String name = link.name();
-            if ("chick-pkg.json".equals(name) && !link.isDirectory()) names.add(name);
-            if (!PathSafety.isReservedMetadataPath(name)) continue;
-            if (link.isDirectory() || !names.add(name) || !(ChickPkgToml.FILE_NAME.equals(name)
+            boolean isJson = "chick-pkg.json".equals(name);
+            boolean isReserved = PathSafety.isReservedMetadataPath(name);
+            if (!isJson && !isReserved) continue;
+            boolean isDir = isDirectoryLink(kubo, link);
+            if (isJson) {
+                if (!isDir) names.add(name);
+                continue;
+            }
+            if (isDir || !names.add(name) || !(ChickPkgToml.FILE_NAME.equals(name)
                     || ChickPkgIndex.FILE_NAME.equals(name) || PackageSigner.SIG_FILE_NAME.equals(name)))
                 throw new IOException("Reserved metadata path: " + name);
         }
@@ -1469,10 +1502,10 @@ public final class PackageService {
     }
 
     ChickPkgManifest verifiedManifest(KuboClient kubo, String cid, String fallbackId,
-            KuboClient.CancellationToken cancel, List<KuboClient.LsLink> links,
+            KuboClient.CancellationToken cancel, Set<String> metadata,
             ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust)
             throws IOException {
-        var remote = readGeneration(kubo, cid, fallbackId, fallbackId, cancel, metadataNames(links));
+        var remote = readGeneration(kubo, cid, fallbackId, fallbackId, cancel, metadata);
         if (!trust.expectedDelegatedIpns().isEmpty()) {
             // An existing subscription can also pin this package by its authenticated ID (e.g. DNSLink).
             for (var prior : state.packages.values()) {
@@ -1557,40 +1590,80 @@ public final class PackageService {
             Map<String, ChickPkgManifest.FileEntry> out,
             List<String> cp932Warnings
     ) throws IOException {
-        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null);
+        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null, Set.of());
     }
 
     private void walkLsTree(KuboClient kubo, String cid, String prefix,
             Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings, ChickPkgToml meta) throws IOException {
+        walkLsTree(kubo, cid, prefix, out, cp932Warnings, meta, BgaClassifier.declaredSubpackagePathsLower(meta));
+    }
+
+    private static boolean hasNestedTomlLink(KuboClient kubo, List<KuboClient.LsLink> links) throws IOException {
+        for (var l : links) {
+            if (ChickPkgToml.FILE_NAME.equalsIgnoreCase(l.name()) && !isDirectoryLink(kubo, l)) return true;
+        }
+        return false;
+    }
+
+    private void walkLsTree(KuboClient kubo, String cid, String prefix,
+            Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings,
+            ChickPkgToml meta, Set<String> declaredSubPathsLower) throws IOException {
         List<KuboClient.LsLink> links = kubo.listDir(cid, true);
-        if (meta != null && !meta.absorbNested && !prefix.isEmpty() && links.stream().anyMatch(l ->
-                ChickPkgToml.FILE_NAME.equalsIgnoreCase(l.name()) && !l.isDirectory())) return;
-        for (KuboClient.LsLink link : links) {
-            String rawRel = prefix.isEmpty() ? link.name() : prefix + "/" + link.name();
-            String rel = PathSafety.normalizeRelativePath(rawRel);
-            if (PathSafety.isReservedMetadataPath(rel)
-                    && (meta == null || link.isDirectory()
-                        || !(ChickPkgToml.FILE_NAME.equals(rel) || PackageSigner.SIG_FILE_NAME.equals(rel))))
-                throw new IOException("Reserved metadata path in payload: " + rel);
-            boolean isDir = link.isDirectory();
-            if (link.isUnknownType()) {
-                // Defensive fallback if an endpoint ignores resolve-type=true
-                isDir = !kubo.listDir(link.hash(), true).isEmpty();
+        boolean isRoot = prefix.isEmpty();
+        if (meta != null && !isRoot) {
+            int slash = prefix.lastIndexOf('/');
+            String dirName = slash < 0 ? prefix : prefix.substring(slash + 1);
+            if (BgaClassifier.classifyDirectoryExclusion(dirName, prefix, meta.absorbNested,
+                    declaredSubPathsLower, () -> hasNestedTomlLink(kubo, links)) != BgaClassifier.DirExclusion.NONE) {
+                return;
             }
-            if (isDir) {
-                if (meta != null && meta.subpackages.stream().anyMatch(s -> s.path().equalsIgnoreCase(rel))) continue;
-                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta);
-            } else {
-                if (meta != null && (PackageSigner.SIG_FILE_NAME.equals(link.name())
-                        || (!prefix.isEmpty() && ChickPkgToml.FILE_NAME.equals(link.name())))) continue;
-                if (out.size() >= limits.maxEntries()) {
-                    throw new IOException("Entry count exceeds limit (" + limits.maxEntries() + ")");
+        }
+        for (KuboClient.LsLink link : links) {
+            String name = link.name();
+            String rawRel = isRoot ? name : prefix + "/" + name;
+            boolean isDir = isDirectoryLink(kubo, link);
+            if (meta != null) {
+                if (isRoot && PathSafety.isReservedMetadataPath(name)
+                        && (isDir || !(ChickPkgToml.FILE_NAME.equals(name)
+                            || PackageSigner.SIG_FILE_NAME.equals(name)
+                            || ChickPkgIndex.FILE_NAME.equals(name)))) {
+                    throw new IOException("Reserved metadata path in payload: " + name);
                 }
-                ChickPkgManifest.Category cat = PathSafety.isChartPath(rel)
-                        ? ChickPkgManifest.Category.CHART
-                        : ChickPkgManifest.Category.OTHER;
-                out.put(rel, new ChickPkgManifest.FileEntry(rel, -1L, "", cat, false));
-                if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
+                if (isDir) {
+                    if (BgaClassifier.classifyDirectoryExclusion(name, rawRel, meta.absorbNested,
+                            declaredSubPathsLower, null) != BgaClassifier.DirExclusion.NONE) {
+                        continue;
+                    }
+                    walkLsTree(kubo, link.hash(), rawRel, out, cp932Warnings, meta, declaredSubPathsLower);
+                } else {
+                    if (BgaClassifier.isExcludedTraversalFile(name, rawRel, isRoot, meta.absorbNested)) continue;
+                    String rel = PathSafety.normalizeRelativePath(rawRel);
+                    if (out.size() >= limits.maxEntries()) {
+                        throw new IOException("Entry count exceeds limit (" + limits.maxEntries() + ")");
+                    }
+                    ChickPkgManifest.Category cat = PathSafety.isChartPath(rel)
+                            ? ChickPkgManifest.Category.CHART
+                            : ChickPkgManifest.Category.OTHER;
+                    out.put(rel, new ChickPkgManifest.FileEntry(rel, -1L, "", cat, false));
+                    if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
+                }
+            } else {
+                String rel = PathSafety.normalizeRelativePath(rawRel);
+                if (PathSafety.isReservedMetadataPath(rel)) {
+                    throw new IOException("Reserved metadata path in payload: " + rel);
+                }
+                if (isDir) {
+                    walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, null, Set.of());
+                } else {
+                    if (out.size() >= limits.maxEntries()) {
+                        throw new IOException("Entry count exceeds limit (" + limits.maxEntries() + ")");
+                    }
+                    ChickPkgManifest.Category cat = PathSafety.isChartPath(rel)
+                            ? ChickPkgManifest.Category.CHART
+                            : ChickPkgManifest.Category.OTHER;
+                    out.put(rel, new ChickPkgManifest.FileEntry(rel, -1L, "", cat, false));
+                    if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
+                }
             }
         }
     }

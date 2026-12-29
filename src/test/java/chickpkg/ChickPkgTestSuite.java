@@ -84,6 +84,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
                 ChickPkgTest::runAll);
+        run("Unified local/remote traversal exclusions, casing and root-link probe (Group 36)",
+                ChickPkgTestSuite::testUnifiedTraversalAndRootProbe);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5566,6 +5568,382 @@ public final class ChickPkgTestSuite {
                         && cliPkgIpns.equals(cliPublished.get("ipnsId"))
                         && cliPubGen.get("ipns_id").equals(cliPublished.get("signerIpnsId")),
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
+            } finally {
+                server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testUnifiedTraversalAndRootProbe() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-unify-traversal-");
+        try {
+            Path keyData = Files.createDirectories(root.resolve("key-data"));
+            var pubKey = ChickPkgKeyStore.generateKey(keyData, "unify-pub", ChickPkgToml.KeyScope.publisher);
+
+            // 1. Local vs remote parity: dot-directories (.git, .beatoraja-cache) > maxEntries,
+            //    declared subpackage with unnormalized names, undeclared nested root with mixed-case TOML.
+            Path localPack = Files.createDirectories(root.resolve("local-pack"));
+            String tomlText = "schema = 1\nid = 'unify-pack'\nname = 'Unify Pack'\nversion = '2026-12-29-r1'\n"
+                    + "[[subpackages]]\nid = 'child'\npath = 'sub'\ncid = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'\n";
+            Files.writeString(localPack.resolve(ChickPkgToml.FILE_NAME), tomlText);
+            Files.createDirectories(localPack.resolve("song"));
+            String bmsText = "#TITLE Unified\n#ARTIST Test\n";
+            Files.writeString(localPack.resolve("song/a.bms"), bmsText);
+            Files.writeString(localPack.resolve(".DS_Store"), "junk");
+            Files.writeString(localPack.resolve("Thumbs.db"), "junk");
+            Files.createDirectories(localPack.resolve(".git"));
+            Files.createDirectories(localPack.resolve(".beatoraja-cache"));
+            for (int i = 0; i < 5; i++) {
+                Files.writeString(localPack.resolve(".git/obj" + i), "git-" + i);
+                Files.writeString(localPack.resolve(".beatoraja-cache/c" + i), "cache-" + i);
+            }
+            Files.createDirectories(localPack.resolve("sub"));
+            Files.writeString(localPack.resolve("sub/inner.bms"), "#TITLE Sub\n");
+            Files.createDirectories(localPack.resolve("nested"));
+            Files.writeString(localPack.resolve("nested/CHICK-PKG.TOML"), "schema = 1\nid = 'nested'\n");
+            Files.writeString(localPack.resolve("nested/n.bms"), "#TITLE Nested\n");
+
+            var localScan = BgaClassifier.scanLocalPackage(localPack);
+            check(localScan.files().keySet().equals(Set.of(ChickPkgToml.FILE_NAME, "song/a.bms")),
+                    "G36: local scan retains only root TOML and song/a.bms");
+            var signedEnv = PackageSigner.signLocalPackage(localPack, pubKey);
+            String sigJson = Files.readString(localPack.resolve(PackageSigner.SIG_FILE_NAME));
+            String expectedDigest = PackageSigner.computeFilesDigest(localScan.files());
+
+            // Also prepare an absorb_nested = true package with mixed-case nested CHICK-PKG.TOML
+            Path absorbPack = Files.createDirectories(root.resolve("absorb-pack"));
+            String absorbToml = "schema = 1\nid = 'absorb-pack'\nname = 'Absorb Pack'\nversion = '2026-12-29-r1'\nabsorb_nested = true\n";
+            Files.writeString(absorbPack.resolve(ChickPkgToml.FILE_NAME), absorbToml);
+            Files.createDirectories(absorbPack.resolve("nested"));
+            Files.writeString(absorbPack.resolve("nested/CHICK-PKG.TOML"), "schema = 1\nid = 'inner'\n");
+            String extraBms = "#TITLE Absorbed\n";
+            Files.writeString(absorbPack.resolve("nested/extra.bms"), extraBms);
+            var absorbLocalScan = BgaClassifier.scanLocalPackage(absorbPack);
+            check(absorbLocalScan.files().keySet().equals(Set.of(ChickPkgToml.FILE_NAME, "nested/extra.bms")),
+                    "G36: local absorb_nested excludes mixed-case nested CHICK-PKG.TOML");
+            PackageSigner.signLocalPackage(absorbPack, pubKey);
+            String absorbSigJson = Files.readString(absorbPack.resolve(PackageSigner.SIG_FILE_NAME));
+
+            // 2. PackageSigner.computeFilesDigest skips only exact lowercase metadata names
+            var digestMap = new LinkedHashMap<>(localScan.files());
+            digestMap.put("chick-pkg-sig.json", new ChickPkgManifest.FileEntry("chick-pkg-sig.json", 2, sha256("{}"), ChickPkgManifest.Category.OTHER, false));
+            digestMap.put("chick-pkg-index.json", new ChickPkgManifest.FileEntry("chick-pkg-index.json", 2, sha256("{}"), ChickPkgManifest.Category.OTHER, false));
+            check(expectedDigest.equals(PackageSigner.computeFilesDigest(digestMap)),
+                    "G36: computeFilesDigest skips exact lowercase sig and index");
+            var upperSigMap = new LinkedHashMap<>(localScan.files());
+            upperSigMap.put("CHICK-PKG-SIG.JSON", new ChickPkgManifest.FileEntry("CHICK-PKG-SIG.JSON", 2, sha256("{}"), ChickPkgManifest.Category.OTHER, false));
+            check(!expectedDigest.equals(PackageSigner.computeFilesDigest(upperSigMap)),
+                    "G36: computeFilesDigest does NOT skip uppercase CHICK-PKG-SIG.JSON");
+
+            // Prepare CIDs for fake Kubo
+            String cidMain = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            String cidSong = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+            String cidGit = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac";
+            String cidCache = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad";
+            String cidSub = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae";
+            String cidNested = "bafybeiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaf";
+            String cidAbsorb = "bafybeibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            String cidAbsorbNested = "bafybeibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc";
+            String cidType0 = "bafybeicccccccccccccccccccccccccccccccccccccccccccccccccccc";
+            String cidType0File = "bafybeicccccccccccccccccccccccccccccccccccccccccccccccccccd";
+            String cidType0Song = "bafybeiccccccccccccccccccccccccccccccccccccccccccccccccccce";
+            String cidDirSig = "bafybeidddddddddddddddddddddddddddddddddddddddddddddddddddd";
+            String cidDirToml = "bafybeieeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+            String cidUpperSig = "bafybeiffffffffffffffffffffffffffffffffffffffffffffffffffff";
+            String cidJsonBadUpper = "bafybeigggggggggggggggggggggggggggggggggggggggggggggggggggg";
+            String cidJsonBadObs = "bafybeihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+            String cidDirJson = "bafybeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii";
+            String cidDirJsonSub = "bafybeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiij";
+            String cidLegacyBig = "bafybeijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj";
+            String cidCollision = "bafybeikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+            String cidCollisionDir = "bafybeikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkl";
+
+            Map<String, List<Map<String, Object>>> lsMap = new HashMap<>();
+            Map<String, String> catMap = new HashMap<>();
+            List<String> rootResolveTypeParams = new CopyOnWriteArrayList<>();
+
+            // cidMain: remote TOML tree with .git (5 files), .beatoraja-cache (5 files),
+            // declared subpackage 'sub' with unnormalized child names, undeclared 'nested' with CHICK-PKG.TOML + unnormalized child
+            lsMap.put(cidMain, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", ".DS_Store", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "Thumbs.db", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", ".git", "Type", 1, "Hash", cidGit),
+                    Map.of("Name", ".beatoraja-cache", "Type", 1, "Hash", cidCache),
+                    Map.of("Name", "sub", "Type", 1, "Hash", cidSub),
+                    Map.of("Name", "nested", "Type", 1, "Hash", cidNested),
+                    Map.of("Name", "song", "Type", 1, "Hash", cidSong)
+            ));
+            List<Map<String, Object>> gitLinks = new ArrayList<>();
+            List<Map<String, Object>> cacheLinks = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                gitLinks.add(Map.of("Name", "obj" + i, "Type", 2, "Hash", cidType0File));
+                cacheLinks.add(Map.of("Name", "c" + i, "Type", 2, "Hash", cidType0File));
+            }
+            lsMap.put(cidGit, gitLinks);
+            lsMap.put(cidCache, cacheLinks);
+            lsMap.put(cidSub, List.of(
+                    Map.of("Name", "bad trailing ", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "CON.txt", "Type", 2, "Hash", cidType0File)
+            ));
+            lsMap.put(cidNested, List.of(
+                    Map.of("Name", "CHICK-PKG.TOML", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "evil trailing ", "Type", 2, "Hash", cidType0File)
+            ));
+            lsMap.put(cidSong, List.of(Map.of("Name", "a.bms", "Type", 2, "Hash", cidType0File)));
+            catMap.put(cidMain + "/" + ChickPkgToml.FILE_NAME, tomlText);
+            catMap.put(cidMain + "/" + PackageSigner.SIG_FILE_NAME, sigJson);
+            catMap.put(cidMain + "/song/a.bms", bmsText);
+
+            // cidAbsorb: absorb_nested = true with mixed-case nested CHICK-PKG.TOML
+            lsMap.put(cidAbsorb, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "nested", "Type", 1, "Hash", cidAbsorbNested)
+            ));
+            lsMap.put(cidAbsorbNested, List.of(
+                    Map.of("Name", "CHICK-PKG.TOML", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "extra.bms", "Type", 2, "Hash", cidType0File)
+            ));
+            catMap.put(cidAbsorb + "/" + ChickPkgToml.FILE_NAME, absorbToml);
+            catMap.put(cidAbsorb + "/" + PackageSigner.SIG_FILE_NAME, absorbSigJson);
+            catMap.put(cidAbsorb + "/nested/extra.bms", extraBms);
+
+            // cidType0: endpoint returns Type: 0 for ALL links; fallback resolves files vs dirs
+            lsMap.put(cidType0File, List.of()); // empty ls -> file
+            lsMap.put(cidType0, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 0, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 0, "Hash", cidType0File),
+                    Map.of("Name", "song", "Type", 0, "Hash", cidType0Song)
+            ));
+            lsMap.put(cidType0Song, List.of(Map.of("Name", "a.bms", "Type", 0, "Hash", cidType0File)));
+            catMap.put(cidType0 + "/" + ChickPkgToml.FILE_NAME, tomlText);
+            catMap.put(cidType0 + "/" + PackageSigner.SIG_FILE_NAME, sigJson);
+            catMap.put(cidType0 + "/song/a.bms", bmsText);
+
+            // cidDirSig: directory named chick-pkg-sig.json reported with Type: 0 (non-empty ls -> dir)
+            lsMap.put(cidDirSig, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 0, "Hash", cidSong),
+                    Map.of("Name", "song", "Type", 1, "Hash", cidSong)
+            ));
+            // cidDirToml: directory named chick-pkg.toml reported with Type: 0 (non-empty ls -> dir)
+            lsMap.put(cidDirToml, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 0, "Hash", cidSong),
+                    Map.of("Name", "song", "Type", 1, "Hash", cidSong)
+            ));
+            // cidUpperSig: case-variant CHICK-PKG-SIG.JSON at root
+            lsMap.put(cidUpperSig, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "CHICK-PKG-SIG.JSON", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "song", "Type", 1, "Hash", cidSong)
+            ));
+            // cidJsonBadUpper / cidJsonBadObs: signed chick-pkg.json with case-variant signature entries
+            String bmsSha = sha256(bmsText);
+            String jsonUpperPayload = "{\"schemaVersion\":1,\"id\":\"jpack\",\"name\":\"JPack\",\"version\":\"1.0\",\"files\":["
+                    + "{\"path\":\"song/a.bms\",\"fileSize\":" + bmsText.length() + ",\"sha256\":\"" + bmsSha + "\",\"category\":\"chart\"},"
+                    + "{\"path\":\"CHICK-PKG-SIG.JSON\",\"fileSize\":2,\"sha256\":\"" + sha256("{}") + "\",\"category\":\"other\"}"
+                    + "]}";
+            String jsonObsPayload = "{\"schemaVersion\":1,\"id\":\"jpack\",\"name\":\"JPack\",\"version\":\"1.0\",\"files\":["
+                    + "{\"path\":\"song/a.bms\",\"fileSize\":" + bmsText.length() + ",\"sha256\":\"" + bmsSha + "\",\"category\":\"chart\"},"
+                    + "{\"path\":\"CHICK-PKG.SIG.JSON\",\"fileSize\":2,\"sha256\":\"" + sha256("{}") + "\",\"category\":\"other\"}"
+                    + "]}";
+            lsMap.put(cidJsonBadUpper, List.of(
+                    Map.of("Name", "chick-pkg.json", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidType0File)
+            ));
+            catMap.put(cidJsonBadUpper + "/chick-pkg.json", jsonUpperPayload);
+            catMap.put(cidJsonBadUpper + "/" + PackageSigner.SIG_FILE_NAME, sigJson);
+            lsMap.put(cidJsonBadObs, List.of(
+                    Map.of("Name", "chick-pkg.json", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidType0File)
+            ));
+            catMap.put(cidJsonBadObs + "/chick-pkg.json", jsonObsPayload);
+            catMap.put(cidJsonBadObs + "/" + PackageSigner.SIG_FILE_NAME, sigJson);
+
+            // cidDirJson: directory named chick-pkg.json (Type: 0 -> non-empty ls -> dir) ignored as manifest
+            lsMap.put(cidDirJson, List.of(
+                    Map.of("Name", "chick-pkg.json", "Type", 0, "Hash", cidDirJsonSub),
+                    Map.of("Name", "song.bms", "Type", 2, "Hash", cidType0File)
+            ));
+            lsMap.put(cidDirJsonSub, List.of(Map.of("Name", "inside.txt", "Type", 2, "Hash", cidType0File)));
+            catMap.put(cidDirJson + "/song.bms", bmsText);
+            catMap.put(cidDirJson + "/chick-pkg.json/inside.txt", "not a manifest");
+
+            // cidLegacyBig: legacy plain-tree CID (no TOML) with .git containing 5 files > maxEntries=3
+            lsMap.put(cidLegacyBig, List.of(
+                    Map.of("Name", ".git", "Type", 1, "Hash", cidGit),
+                    Map.of("Name", "song.bms", "Type", 2, "Hash", cidType0File)
+            ));
+            // cidCollision: TOML tree with case-colliding retained files
+            lsMap.put(cidCollision, List.of(
+                    Map.of("Name", ChickPkgToml.FILE_NAME, "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "song", "Type", 1, "Hash", cidCollisionDir)
+            ));
+            lsMap.put(cidCollisionDir, List.of(
+                    Map.of("Name", "a.bms", "Type", 2, "Hash", cidType0File),
+                    Map.of("Name", "A.bms", "Type", 2, "Hash", cidType0File)
+            ));
+            catMap.put(cidCollision + "/" + ChickPkgToml.FILE_NAME, tomlText);
+
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                if (!"POST".equals(ex.getRequestMethod())) { sendText(ex, 405, ""); return; }
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (ex.getRequestURI().getPath()) {
+                    case "/api/v0/ls" -> {
+                        if (cidMain.equals(arg) || cidType0.equals(arg)) {
+                            rootResolveTypeParams.add(arg + ":" + first(q, "resolve-type"));
+                        }
+                        var links = lsMap.getOrDefault(arg, List.of());
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                    }
+                    case "/api/v0/cat" -> {
+                        String body = catMap.get(arg);
+                        if (body == null) sendText(ex, 404, "missing " + arg);
+                        else sendText(ex, 200, body);
+                    }
+                    case "/api/v0/files/stat" -> {
+                        String body = catMap.get(arg.startsWith("/ipfs/") ? arg.substring(6) : arg);
+                        if (body == null) sendText(ex, 404, "missing");
+                        else sendText(ex, 200, "{\"Size\":" + body.getBytes(StandardCharsets.UTF_8).length + "}");
+                    }
+                    case "/api/v0/pin/add", "/api/v0/pin/rm" -> sendText(ex, 200, "{}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    default -> sendText(ex, 404, "unsupported");
+                }
+            });
+            server.start();
+            try {
+                String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                var smallLimits = new ChickPkgManifest.Limits(
+                        ChickPkgManifest.DEFAULT_MAX_PACKAGE_DOWNLOAD_BYTES,
+                        ChickPkgManifest.DEFAULT_MAX_TOTAL_EXTRACT_BYTES,
+                        ChickPkgManifest.DEFAULT_MAX_SINGLE_FILE_BYTES,
+                        3 // smaller than the 10 files inside .git + .beatoraja-cache!
+                );
+
+                // A. Remote sync of cidMain with maxEntries=3 succeeds, skips dot-dirs/sub/nested before normalization & counting,
+                //    verifies signature, and matches local files_digest!
+                Path d1 = Files.createDirectories(root.resolve("d1"));
+                var cfg1 = new ChickPkgConfig();
+                cfg1.kuboEndpoint = endpoint;
+                cfg1.seeding = ChickPkgConfig.Seeding.none;
+                cfg1.subscriptions.add(new ChickPkgConfig.Subscription("unify", "Unify Pack", cidMain, true));
+                cfg1.save(d1);
+                var svc1 = new PackageService(d1, d1, smallLimits);
+                var res1 = svc1.syncSubscriptions("unify", null, null);
+                check(res1.size() == 1 && res1.get(0).downloadedFiles() == 2,
+                        "G36: remote TOML sync skips dot-dirs/subpackages/nested before maxEntries and normalization");
+                var state1 = ChickPkgConfig.State.load(d1);
+                check(expectedDigest.equals(state1.packages.get("unify").signedFilesDigest),
+                        "G36: remote signedFilesDigest matches local scan digest");
+                check(rootResolveTypeParams.contains(cidMain + ":true"),
+                        "G36: syncOne probes root with resolve-type=true");
+
+                // B. Remote sync of absorb_nested=true excludes mixed-case nested CHICK-PKG.TOML and matches local digest
+                Path d2 = Files.createDirectories(root.resolve("d2"));
+                var cfg2 = new ChickPkgConfig();
+                cfg2.kuboEndpoint = endpoint;
+                cfg2.seeding = ChickPkgConfig.Seeding.none;
+                cfg2.subscriptions.add(new ChickPkgConfig.Subscription("absorb", "Absorb Pack", cidAbsorb, true));
+                cfg2.save(d2);
+                var svc2 = new PackageService(d2, d2, smallLimits);
+                var res2 = svc2.syncSubscriptions("absorb", null, null);
+                check(res2.size() == 1 && res2.get(0).downloadedFiles() == 2,
+                        "G36: remote absorb_nested excludes mixed-case nested CHICK-PKG.TOML");
+
+                // C. Type: 0 link fallback in syncOne, inspectRemote, and ChartDownloadService.downloadByRequest
+                Path d3 = Files.createDirectories(root.resolve("d3"));
+                var cfg3 = new ChickPkgConfig();
+                cfg3.kuboEndpoint = endpoint;
+                cfg3.seeding = ChickPkgConfig.Seeding.none;
+                cfg3.subscriptions.add(new ChickPkgConfig.Subscription("t0", "TypeZero", cidType0, true));
+                cfg3.save(d3);
+                var svc3 = new PackageService(d3, d3, smallLimits);
+                var inspectedT0 = svc3.inspectRemote(cidType0);
+                check(Boolean.TRUE.equals(inspectedT0.get("ok")) && Boolean.TRUE.equals(inspectedT0.get("signatureValid")),
+                        "G36: inspectRemote resolves Type: 0 links via fallback");
+                var resT0 = svc3.syncSubscriptions("t0", null, null);
+                check(resT0.size() == 1 && resT0.get(0).downloadedFiles() == 2,
+                        "G36: syncOne resolves Type: 0 links via fallback");
+                Path d3Od = Files.createDirectories(root.resolve("d3-od"));
+                var cfg3Od = new ChickPkgConfig();
+                cfg3Od.kuboEndpoint = endpoint;
+                cfg3Od.seeding = ChickPkgConfig.Seeding.none;
+                cfg3Od.save(d3Od);
+                var svc3Od = new PackageService(d3Od, d3Od, smallLimits);
+                var odRes = svc3Od.downloadByRequest(bmsSha, null, cidType0, null, List.of(), null, null);
+                check(odRes.matchedCharts().size() == 1,
+                        "G36: on-demand downloadByRequest resolves Type: 0 links and verifies signature");
+                check(rootResolveTypeParams.contains(cidType0 + ":true"),
+                        "G36: on-demand probe uses resolve-type=true");
+
+                // D. Directory-typed & case-variant root metadata rejected across syncOne, inspectRemote, downloadByRequest, appendIpfs
+                for (String badCid : List.of(cidDirSig, cidDirToml, cidUpperSig)) {
+                    Path dBad = Files.createDirectories(root.resolve("bad-" + badCid.substring(badCid.length() - 6)));
+                    var cfgBad = new ChickPkgConfig();
+                    cfgBad.kuboEndpoint = endpoint;
+                    cfgBad.seeding = ChickPkgConfig.Seeding.none;
+                    cfgBad.subscriptions.add(new ChickPkgConfig.Subscription("bad", "Bad", badCid, true));
+                    cfgBad.save(dBad);
+                    var svcBad = new PackageService(dBad, dBad, smallLimits);
+                    expectIOException("Reserved metadata path", () -> svcBad.syncSubscriptions("bad", null, null));
+                    expectIOException("Reserved metadata path", () -> svcBad.inspectRemote(badCid));
+                    expectIOException("Reserved metadata path",
+                            () -> svcBad.downloadByRequest(bmsSha, null, badCid, null, List.of(), null, null));
+                }
+                // Append path also rejects case-variant / directory-typed signature via shared probe
+                expectIOException("Reserved metadata path",
+                        () -> svc3Od.downloadByRequest(sha256("other"), null, null, cidUpperSig,
+                                List.of(PackageService.md5OfFile(odRes.matchedCharts().get(0))), null, null));
+
+                // E. Signed chick-pkg.json with CHICK-PKG-SIG.JSON or CHICK-PKG.SIG.JSON is rejected
+                for (String badJsonCid : List.of(cidJsonBadUpper, cidJsonBadObs)) {
+                    Path dJ = Files.createDirectories(root.resolve("json-" + badJsonCid.substring(badJsonCid.length() - 6)));
+                    var cfgJ = new ChickPkgConfig();
+                    cfgJ.kuboEndpoint = endpoint;
+                    cfgJ.seeding = ChickPkgConfig.Seeding.none;
+                    cfgJ.subscriptions.add(new ChickPkgConfig.Subscription("j", "JPack", badJsonCid, true));
+                    cfgJ.save(dJ);
+                    var svcJ = new PackageService(dJ, dJ, smallLimits);
+                    expectIOException("Reserved metadata path in payload", () -> svcJ.syncSubscriptions("j", null, null));
+                }
+
+                // F. Directory named chick-pkg.json (Type: 0 -> dir) is ignored as manifest (falls back to legacy plain tree)
+                Path dDirJson = Files.createDirectories(root.resolve("dir-json"));
+                var cfgDirJson = new ChickPkgConfig();
+                cfgDirJson.kuboEndpoint = endpoint;
+                cfgDirJson.seeding = ChickPkgConfig.Seeding.none;
+                cfgDirJson.subscriptions.add(new ChickPkgConfig.Subscription("dj", "DirJson", cidDirJson, true));
+                cfgDirJson.save(dDirJson);
+                var svcDirJson = new PackageService(dDirJson, dDirJson, smallLimits);
+                var djRes = svcDirJson.syncSubscriptions("dj", null, null);
+                check(djRes.size() == 1 && djRes.get(0).downloadedFiles() == 2,
+                        "G36: directory named chick-pkg.json is ignored as JSON manifest");
+
+                // G. Guardrails: legacy plain-tree CID still enforces maxEntries, and case-colliding payload files still fail
+                Path dLeg = Files.createDirectories(root.resolve("legacy-big"));
+                var cfgLeg = new ChickPkgConfig();
+                cfgLeg.kuboEndpoint = endpoint;
+                cfgLeg.seeding = ChickPkgConfig.Seeding.none;
+                cfgLeg.subscriptions.add(new ChickPkgConfig.Subscription("leg", "Legacy", cidLegacyBig, true));
+                cfgLeg.save(dLeg);
+                var svcLeg = new PackageService(dLeg, dLeg, smallLimits);
+                expectIOException("Entry count exceeds limit", () -> svcLeg.syncSubscriptions("leg", null, null));
+
+                Path dCol = Files.createDirectories(root.resolve("col"));
+                var cfgCol = new ChickPkgConfig();
+                cfgCol.kuboEndpoint = endpoint;
+                cfgCol.seeding = ChickPkgConfig.Seeding.none;
+                cfgCol.subscriptions.add(new ChickPkgConfig.Subscription("col", "Collision", cidCollision, true));
+                cfgCol.save(dCol);
+                var svcCol = new PackageService(dCol, dCol, smallLimits);
+                expectIOException("Case-insensitive path collision", () -> svcCol.syncSubscriptions("col", null, null));
             } finally {
                 server.stop(0);
             }

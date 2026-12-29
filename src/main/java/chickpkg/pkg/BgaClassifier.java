@@ -115,10 +115,7 @@ public final class BgaClassifier {
         List<String> rawRelPaths = new ArrayList<>();
         List<String> excludedSubPackages = new ArrayList<>();
         List<String> ignoredPaths = new ArrayList<>();
-        Set<String> declaredSubPaths = new HashSet<>();
-        for (ChickPkgToml.SubpackageRef ref : meta.subpackages) {
-            declaredSubPaths.add(ref.path().toLowerCase(Locale.ROOT));
-        }
+        Set<String> declaredSubPaths = declaredSubpackagePathsLower(meta);
         walkRespectingNestedPackages(root, root, meta.absorbNested, declaredSubPaths,
                 rawRelPaths, excludedSubPackages, ignoredPaths);
 
@@ -220,6 +217,69 @@ public final class BgaClassifier {
         }
     }
 
+    enum DirExclusion {
+        NONE,
+        IGNORED,
+        NESTED_PACKAGE
+    }
+
+    @FunctionalInterface
+    interface IoBooleanSupplier {
+        boolean getAsBoolean() throws IOException;
+    }
+
+    static Set<String> declaredSubpackagePathsLower(ChickPkgToml meta) {
+        if (meta == null || meta.subpackages.isEmpty()) return Set.of();
+        Set<String> declared = new HashSet<>(meta.subpackages.size());
+        for (ChickPkgToml.SubpackageRef ref : meta.subpackages) {
+            declared.add(ref.path().toLowerCase(Locale.ROOT));
+        }
+        return declared;
+    }
+
+    /**
+     * Evaluates directory exclusions before path normalization and entry counting:
+     * dot-directories / {@code .beatoraja-*} directories, declared subpackages (case-insensitive),
+     * and undeclared nested package roots when {@code absorbNested} is false.
+     */
+    static DirExclusion classifyDirectoryExclusion(
+            String dirName,
+            String rawRelDir,
+            boolean absorbNested,
+            Set<String> declaredSubPathsLower,
+            IoBooleanSupplier hasNestedToml
+    ) throws IOException {
+        if (dirName.startsWith(".") || dirName.toLowerCase(Locale.ROOT).startsWith(".beatoraja-")) {
+            return DirExclusion.IGNORED;
+        }
+        if (rawRelDir != null && !rawRelDir.isEmpty()) {
+            String normalizedRel = rawRelDir.replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (declaredSubPathsLower.contains(normalizedRel)) {
+                return DirExclusion.NESTED_PACKAGE;
+            }
+        }
+        if (!absorbNested && hasNestedToml != null && hasNestedToml.getAsBoolean()) {
+            return DirExclusion.NESTED_PACKAGE;
+        }
+        return DirExclusion.NONE;
+    }
+
+    /**
+     * Evaluates file exclusions before path normalization and entry counting:
+     * exact lowercase root {@code chick-pkg-sig.json} / {@code chick-pkg-index.json},
+     * built-in default ignored paths, and absorbed nested {@code chick-pkg.toml} (case-insensitive).
+     */
+    static boolean isExcludedTraversalFile(String fileName, String rawRelPath, boolean isRoot, boolean absorbNested) {
+        String unified = rawRelPath.replace('\\', '/');
+        if (isRoot && (unified.equals(PackageSigner.SIG_FILE_NAME) || unified.equals(ChickPkgIndex.FILE_NAME))) {
+            return true;
+        }
+        if (isDefaultIgnoredPath(unified)) {
+            return true;
+        }
+        return absorbNested && !isRoot && fileName.equalsIgnoreCase(ChickPkgToml.FILE_NAME);
+    }
+
     private static boolean hasNestedMetadataFile(Path dir) throws IOException {
         try (var s = Files.list(dir)) {
             return s.anyMatch(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
@@ -241,13 +301,14 @@ public final class BgaClassifier {
         try (var stream = Files.list(dir)) {
             children = stream.sorted().toList();
         }
+        boolean isRoot = dir.equals(root);
         for (Path child : children) {
             PathSafety.rejectSymlinkOrReparsePoint(child);
             String leaf = child.getFileName().toString();
-            if (dir.equals(root) && PathSafety.isObsoleteSignaturePath(leaf))
+            if (isRoot && PathSafety.isObsoleteSignaturePath(leaf))
                 throw new IOException("Obsolete root signature file 'chick-pkg.sig.json' found; delete it and re-sign to generate '"
                         + PackageSigner.SIG_FILE_NAME + "'");
-            if (dir.equals(root) && PathSafety.isReservedMetadataPath(leaf)
+            if (isRoot && PathSafety.isReservedMetadataPath(leaf)
                     && (!Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)
                         || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals(PackageSigner.SIG_FILE_NAME)
                             || leaf.equals(ChickPkgIndex.FILE_NAME))))
@@ -255,13 +316,13 @@ public final class BgaClassifier {
             if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                 String dirName = child.getFileName().toString();
                 String relDir = root.relativize(child).toString().replace('\\', '/');
-                if (dirName.startsWith(".") || dirName.toLowerCase(Locale.ROOT).startsWith(".beatoraja-")) {
+                DirExclusion dirExcl = classifyDirectoryExclusion(dirName, relDir, absorbNested,
+                        declaredSubPathsLower, () -> hasNestedMetadataFile(child));
+                if (dirExcl == DirExclusion.IGNORED) {
                     outIgnored.add(relDir + "/");
                     continue;
                 }
-                boolean isDeclaredSub = declaredSubPathsLower.contains(relDir.toLowerCase(Locale.ROOT));
-                boolean hasNestedToml = hasNestedMetadataFile(child);
-                if (isDeclaredSub || (hasNestedToml && !absorbNested)) {
+                if (dirExcl == DirExclusion.NESTED_PACKAGE) {
                     excludedNested.add(relDir);
                     continue;
                 }
@@ -270,12 +331,7 @@ public final class BgaClassifier {
             } else if (Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
                 String fileName = child.getFileName().toString();
                 String rawRel = root.relativize(child).toString().replace('\\', '/');
-                if (rawRel.equals(PackageSigner.SIG_FILE_NAME) || rawRel.equals(ChickPkgIndex.FILE_NAME)
-                        || isDefaultIgnoredPath(rawRel)) {
-                    outIgnored.add(rawRel);
-                    continue;
-                }
-                if (absorbNested && !dir.equals(root) && fileName.equalsIgnoreCase(ChickPkgToml.FILE_NAME)) {
+                if (isExcludedTraversalFile(fileName, rawRel, isRoot, absorbNested)) {
                     outIgnored.add(rawRel);
                     continue;
                 }
