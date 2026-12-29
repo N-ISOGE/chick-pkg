@@ -1,5 +1,6 @@
 package chickpkg.ui;
 
+import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.ChickPkgConfig;
 
@@ -21,6 +22,8 @@ public final class PanelText {
             .cp-badge { -fx-background-color: derive(-fx-base, -6%); -fx-background-radius: 10; \
             -fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-size: 0.92em; }
             .cp-hint { -fx-text-fill: derive(-fx-text-base-color, 40%); -fx-font-size: 0.92em; }
+            .cp-recovery { -fx-background-color: derive(-fx-accent, 85%); -fx-border-color: -fx-accent; \
+            -fx-border-width: 0 0 1 0; }
             """;
 
     /** Stylesheet as a data URL, so no jar URL connection stays open after the class loader closes. */
@@ -71,9 +74,15 @@ public final class PanelText {
         put("lbl.name", "Name", "名前", "이름");
         put("lbl.source", "DNSLink, IPNS, or CID", "DNSLink・IPNS・CID", "DNSLink, IPNS 또는 CID");
         put("btn.add", "+ Add", "+ 追加", "+ 추가");
-        put("hint.legacy", "Older pin records will bind to the active Kubo PeerID on the next Check or Sync.",
-                "以前のピン記録は次回の確認または同期で現在の Kubo PeerID に関連付けられます。",
-                "이전 핀 기록은 다음 확인 또는 동기화 때 현재 Kubo PeerID에 연결됩니다.");
+        put("hint.legacy", "Pin records from an older state version have no known Kubo PeerID and stay quarantined: they are protected from automatic unpinning and never bound automatically. Re-pin or manage them manually.",
+                "古い状態バージョンのピン記録は Kubo PeerID が不明なため隔離されたままです。自動でピン解除されず、自動で関連付けられることもありません。手動で再ピン留めまたは管理してください。",
+                "이전 상태 버전의 핀 기록은 Kubo PeerID를 알 수 없어 격리된 상태로 유지됩니다. 자동으로 핀 해제되지 않으며 자동으로 연결되지도 않습니다. 수동으로 다시 핀 고정하거나 관리하세요.");
+        put("rec.banner", "An interrupted install transaction (tx.journal) is pending. Recover it before syncing or changing the save folder.",
+                "中断されたインストール処理 (tx.journal) が残っています。同期や保存フォルダーの変更の前に復旧してください。",
+                "중단된 설치 트랜잭션(tx.journal)이 남아 있습니다. 동기화하거나 저장 폴더를 바꾸기 전에 복구하세요.");
+        put("btn.recoverNow", "Recover Now", "今すぐ復旧", "지금 복구");
+        put("st.recovering", "Recovering interrupted transaction...", "中断された処理を復旧中...", "중단된 트랜잭션 복구 중...");
+        put("st.recovered", "Recovery complete", "復旧が完了しました", "복구 완료");
         put("title.policy", "Policy", "ポリシー", "정책");
         put("lbl.seeding", "Seeding", "シード", "시딩");
         put("seed.none", "None", "なし", "없음");
@@ -110,10 +119,21 @@ public final class PanelText {
         put("chk.stagefile", "Keep stagefile", "STAGEFILE を保持", "STAGEFILE 유지");
         put("btn.saveToml", "Save chick-pkg.toml", "chick-pkg.toml を保存", "chick-pkg.toml 저장");
         put("lbl.key", "Signing key", "署名鍵", "서명 키");
+        put("lbl.publisherKey", "Publisher key (local signing)", "発行者キー (ローカル署名)", "발행자 키 (로컬 서명)");
+        put("lbl.packIpnsKey", "Pack IPNS key (online pointer)", "パックIPNSキー (オンライン)", "팩 IPNS 키 (온라인 포인터)");
         put("hint.keyBackup", "Keys are stored in %s; back them up before deleting tools/chick-pkg/.",
                 "鍵は %s に保存されます。tools/chick-pkg/ 削除前にバックアップしてください。",
                 "키는 %s에 저장됩니다. tools/chick-pkg/ 삭제 전에 백업하세요.");
+        put("hint.publisherKey", "Local-only signing key — never uploaded to Kubo.",
+                "ローカル専用の署名キー — Kuboサーバーへは送信されません。",
+                "로컬 전용 서명 키 — Kubo 서버로 전송되지 않습니다.");
+        put("hint.packIpnsKey", "The publisher key signs a delegation to this pack IPNS key. Only this key is imported to Kubo.",
+                "発行者キーがこのパックのIPNSキーに署名委任します。リモートKuboにはこのキーのみ登録されます。",
+                "발행자 키가 이 팩의 IPNS 키를 서명 위임합니다. 원격 Kubo에는 이 키만 등록됩니다.");
         put("btn.newKey", "New key...", "新しい鍵...", "새 키...");
+        put("btn.newPublisherKey", "+ New publisher key", "+ 新規発行者キー", "+ 새 발행자 키");
+        put("btn.newPackIpnsKey", "+ New pack IPNS key", "+ 新規パックIPNSキー", "+ 새 팩 IPNS 키");
+        put("btn.manageKeys", "Manage keys...", "キー管理...", "키 관리...");
         put("btn.importKey", "Import to Kubo", "Kubo に取り込む", "Kubo로 가져오기");
         put("chk.keep", "Keep seeding / Expose in MFS", "シード継続 / MFS に公開", "시딩 유지 / MFS에 노출");
         put("chk.ipns", "Also publish to IPNS", "IPNS にも公開", "IPNS에도 게시");
@@ -122,6 +142,62 @@ public final class PanelText {
         put("btn.copy", "Copy", "コピー", "복사");
         put("btn.addSub", "Add to subscriptions", "購読に追加", "구독에 추가");
         put("dlg.newKey", "Key name", "鍵の名前", "키 이름");
+        put("dlg.newPublisherKey", "Display name", "表示名", "표시 이름");
+        put("dlg.newPackIpnsKey", "Display name", "表示名", "표시 이름");
+        put("prompt.publisherKeyName", "e.g. My Event Team", "例: My Event Team", "예: My Event Team");
+        put("prompt.packIpnsKeyName", "e.g. my-pack-ipns", "例: my-pack-ipns", "예: my-pack-ipns");
+        put("dlg.keyManager", "Key Management", "キー管理", "키 관리");
+        put("col.keyName", "Display name", "表示名", "표시 이름");
+        put("col.keyRole", "Role", "役割", "역할");
+        put("col.keySync", "Kubo sync", "Kubo 同期", "Kubo 동기화");
+        put("col.keyCreated", "Created", "作成日", "생성일");
+        put("col.keyLastUsed", "Last used", "最終使用", "최근 사용");
+        put("role.publisher", "Publisher signing", "制作者署名", "제작자 서명");
+        put("role.package", "IPNS pointer", "IPNS ポインター", "IPNS 포인터");
+        put("sync.localOnly", "Local only", "ローカル専用", "로컬 전용");
+        put("sync.syncedKubo", "Synced to Kubo", "Kubo 同期済み", "Kubo 동기화됨");
+        put("sync.pendingSync", "Not synced", "未同期", "미동기화");
+        put("sync.drift", "Drift", "ドリフト", "드리프트");
+        put("btn.keyRename", "Rename...", "名前変更...", "이름 변경...");
+        put("btn.keyDelete", "Delete...", "削除...", "삭제...");
+        put("btn.keyExportRecovery", "Export recovery code...", "リカバリーコード出力...", "복구 코드 내보내기...");
+        put("btn.keyImportRecovery", "Import recovery code...", "リカバリーコード取込...", "복구 코드 가져오기...");
+        put("dlg.keyRename", "New display name", "新しい表示名", "새 표시 이름");
+        put("dlg.keyDelete", "Delete key '%s' (%s)?\n\nThis cannot be undone unless you backed up a recovery code. You will no longer be able to sign or update packages using this key.",
+                "キー '%s' (%s) を削除しますか?\n\nリカバリーコードをバックアップしていない場合、元に戻せません。このキーによる署名・パッケージ更新ができなくなります。",
+                "키 '%s' (%s)을(를) 삭제할까요?\n\n복구 코드를 백업하지 않았다면 되돌릴 수 없습니다. 이 키로 서명하거나 패키지를 업데이트할 수 없게 됩니다.");
+        put("dlg.keyExportTitle", "Export Recovery Code", "リカバリーコード出力", "복구 코드 내보내기");
+        put("dlg.keyExportPrompt", "Enter a passphrase (at least 8 characters) to encrypt '%s' into a single-line recovery code.",
+                "'%s' を1行リカバリーコードに暗号化するためのパスフレーズ(8文字以上)を入力してください。",
+                "'%s' 키를 한 줄 복구 코드로 암호화할 암호(최소 8자)를 입력하세요.");
+        put("dlg.keyExportResult", "Store this encrypted recovery code and passphrase in a safe place. Never share them publicly.",
+                "この暗号化リカバリーコードとパスフレーズは安全に保管し、公開しないでください。",
+                "이 암호화된 복구 코드와 암호를 안전한 곳에 보관하고 공개하지 마세요.");
+        put("dlg.keyImportTitle", "Import Recovery Code", "リカバリーコード取込", "복구 코드 가져오기");
+        put("lbl.passphrase", "Passphrase", "パスフレーズ", "암호");
+        put("lbl.passphraseConfirm", "Confirm passphrase", "パスフレーズ確認", "암호 확인");
+        put("lbl.recoveryCode", "Recovery code", "リカバリーコード", "복구 코드");
+        put("err.passphraseShort", "Passphrase must be at least 8 characters.",
+                "パスフレーズは8文字以上で入力してください。",
+                "암호는 최소 8자 이상이어야 합니다.");
+        put("err.passphraseMismatch", "Passphrases do not match.",
+                "パスフレーズが一致しません。",
+                "암호가 일치하지 않습니다.");
+        put("err.selectPublisherKey", "Select or create a publisher key before publishing.",
+                "公開する前に発行者キーを選択または作成してください。",
+                "게시하기 전에 발행자 키를 선택하거나 생성하세요.");
+        put("err.selectPackIpnsKey", "Select or create a pack IPNS key when publishing to IPNS.",
+                "IPNS に公開する場合はパック IPNS キーを選択または作成してください。",
+                "IPNS에 게시하려면 팩 IPNS 키를 선택하거나 생성하세요.");
+        put("hint.keyManagerEmpty", "No keys yet. Create a publisher key or import a recovery code.",
+                "キーがまだありません。発行者キーを作成するか、リカバリーコードを取り込んでください。",
+                "등록된 키가 없습니다. 발행자 키를 생성하거나 복구 코드를 가져오세요.");
+        put("st.keyCreated", "Key created: %s", "キーを作成しました: %s", "키 생성됨: %s");
+        put("st.keyRenamed", "Key renamed: %s", "キー名を変更しました: %s", "키 이름 변경됨: %s");
+        put("st.keyDeleted", "Key deleted: %s", "キーを削除しました: %s", "키 삭제됨: %s");
+        put("st.keyRecovered", "Key imported from recovery code: %s",
+                "リカバリーコードからキーを取り込みました: %s", "복구 코드에서 키를 가져왔습니다: %s");
+        put("st.copied", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
         put("dlg.importKey", "Send the private signing key to the Kubo node at %s?",
                 "署名用の秘密鍵を %s の Kubo ノードへ送信しますか?", "서명용 개인 키를 %s의 Kubo 노드로 보낼까요?");
         put("dlg.remote", "This endpoint is not on this computer.", "この接続先はこのコンピューター上にありません。",
@@ -130,9 +206,9 @@ public final class PanelText {
                 "Kubo PeerID가 마지막으로 확인한 노드와 다릅니다.");
         put("dlg.peerUnknown", "The Kubo PeerID could not be verified.", "Kubo の PeerID を確認できませんでした。",
                 "Kubo PeerID를 확인할 수 없습니다.");
-        put("dlg.replaceSub", "Subscription '%s' already exists. Replace its source with '%s'?",
-                "購読 '%s' は既に存在します。ソースを '%s' に置き換えますか?",
-                "구독 '%s'이(가) 이미 있습니다. 원본을 '%s'(으)로 바꿀까요?");
+        put("dlg.replaceSub", "Subscription '%s' already exists. Replace its source with '%s'?\n\nSwitching between subscription addresses keeps the pinned publisher and clears the cached index. Switching to or from a fixed CID snapshot resets stored signer trust. Installed files are kept.",
+                "購読 '%s' は既に存在します。ソースを '%s' に置き換えますか?\n\n購読アドレス間の変更では固定済みの発行者(publisher)を維持し、キャッシュ済みインデックスを消去します。固定 CID スナップショットとの切り替えでは保存済みの署名者の信頼もリセットされます。インストール済みファイルは保持されます。",
+                "구독 '%s'이(가) 이미 있습니다. 원본을 '%s'(으)로 바꿀까요?\n\n구독 주소 간 전환은 고정된 발행자(publisher) 신뢰를 유지하고 캐시된 인덱스만 비웁니다. 고정 CID 스냅샷으로(또는 스냅샷에서) 전환하면 저장된 서명자 신뢰도 초기화됩니다. 설치된 파일은 유지됩니다.");
         put("err.endpointChanged", "Kubo endpoint or PeerID changed before key export; retry to confirm.",
                 "鍵を送信する前に Kubo の接続先または PeerID が変わりました。再度確認してください。",
                 "키를 보내기 전에 Kubo 연결 대상 또는 PeerID가 바뀌었습니다. 다시 확인해 주세요.");
@@ -205,6 +281,9 @@ public final class PanelText {
         put("pub.d.ok", "CID %s", "CID %s", "CID %s");
         put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 발행됨");
         put("pub.d.warnMfs", "CID %s (MFS note: %s)", "CID %s (MFS 注意: %s)", "CID %s (MFS 주의: %s)");
+        put("pub.ipnsStale", "CID uploaded (%s), IPNS not updated: the publication changed while publishing (retry IPNS to update the pointer)",
+                "CID アップロード完了 (%s)、IPNS は未更新: 公開中に公開内容が変わりました (IPNS を再試行してポインターを更新してください)",
+                "CID 업로드 완료 (%s), IPNS 미갱신: 게시 중 게시 내용이 바뀌었습니다 (IPNS를 재시도해 포인터를 갱신하세요)");
         put("pub.partialCancelled", "CID uploaded (%s), IPNS publish cancelled",
                 "CID アップロード完了 (%s)、IPNS 公開はキャンセルされました",
                 "CID 업로드 완료 (%s), IPNS 발행이 취소되었습니다");
@@ -344,6 +423,29 @@ public final class PanelText {
         if (epochMs <= 0) return t(locale, "never");
         return DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
                 .format(Instant.ofEpochMilli(epochMs));
+    }
+
+    public static String compactDate(long epochMs) {
+        if (epochMs <= 0) return "-";
+        return DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
+                .format(Instant.ofEpochMilli(epochMs));
+    }
+
+    public static String keyRoleLabel(Locale locale, PublisherProfileMeta meta) {
+        if (meta == null) return "";
+        if (meta.isPublisher()) return t(locale, "role.publisher");
+        String base = t(locale, "role.package");
+        return meta.boundPackageId().isBlank() ? base : base + " (" + meta.boundPackageId() + ")";
+    }
+
+    public static String syncStateLabel(Locale locale, PublisherProfileMeta.SyncState state) {
+        if (state == null) return t(locale, "sync.pendingSync");
+        return switch (state) {
+            case LOCAL_ONLY -> t(locale, "sync.localOnly");
+            case SYNCED_KUBO -> t(locale, "sync.syncedKubo");
+            case PENDING_SYNC -> t(locale, "sync.pendingSync");
+            case DRIFT -> t(locale, "sync.drift");
+        };
     }
 
     public static String orNone(Locale locale, String value) {

@@ -120,7 +120,7 @@ Immediately at startup, before argument parsing, the Tool MUST redirect its lang
 | --- | --- | --- |
 | Reader | all | Parses and dispatches lines in order. Never blocks on network work, except `shutdown` (§2.7). |
 | Download worker (single thread, FIFO) | `download` and the async job `pack.syncNow` | Exactly one at a time. Both hold `L0` across their transfer and pin steps, so the Tool serializes them in arrival order instead of letting them collide on `L0`. |
-| Maintenance worker (single thread, FIFO) | async control jobs: `pack.reconcile`, `ipfs.pinControl` `pin` and `unpin` | Exactly one job at a time, independent of the download worker. These jobs run their network work outside `L0` and take `L0` only for short commits, so a long reconcile or unpin never queues ahead of, or blocks, an in-game `download`. |
+| Maintenance worker (single thread, FIFO) | async control jobs: `pack.reconcile`, `ipfs.pinControl` `pin` and `unpin` | Exactly one job at a time, independent of the download worker. The reconcile audit runs outside `L0`. Ownership changes can hold `L0` during Kubo calls, so a download can still wait or time out on the shared lock. |
 | Control pool (2 threads) | `ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. `chart.resolve` never queues behind a running download (§2.10). |
 
 The Tool advertises `maxConcurrent: 1` in `initialize`, which counts `download` requests. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order on the download worker, together with any `pack.syncNow` job. Maintenance jobs run on their own worker (FIFO, one at a time), so the Tool never serializes them with downloads in its own queues. Both kinds of work still write the same persistent state, and cross-process mutation (GUI, CLI, daemon) is serialized by the data lock `L0`. Every writer waits for `L0` with a bounded backoff (25 ms polls up to 2,000 ms) before it fails (Spec 04 §2.6). `download` and `pack.syncNow` hold `L0` across their transfer; maintenance jobs, the GUI and the CLI hold it only for short sections. `download` reports a lock that stays busy as `-32004` (§2.5.2 step 1); within one daemon this happens only when another process (GUI or CLI) holds `L0`. Long network operations (reconcile audits, publication upload and `name/publish`) run outside `L0`, and a publication serializes only against other publications of the same IPNS ID (`L1`, Spec 04 §2.6).
@@ -162,8 +162,10 @@ The Host MUST send `initialize` as the first request.
 **Result**
 
 ```json
-{"maxConcurrent": 1, "ipfsRoot": "/abs/game/ipfs", "ipfsRootCovered": true}
+{"maxConcurrent": 1, "recoveryPending": false, "ipfsRoot": "/abs/game/ipfs", "ipfsRootCovered": true}
 ```
+
+**Pending recovery.** `handleInitialize` reports `recoveryPending` from the presence of `tx.journal` without executing WAL recovery. While true, the Tool MUST defer the outbox drain. Otherwise the following delivery rule applies.
 
 **Post-response outbox flush.** After sending the result, if `libraryAdded` was negotiated, the Tool MUST attempt to drain the pending outbox (`<dataDir>/pending-added.jsonl`) and emit its paths as `library/added` (§2.8). A lock or I/O failure may defer delivery.
 
@@ -232,7 +234,7 @@ flowchart TD
    1. Resolve the address; non-CID forms go through `name/resolve` (Spec 04 §4). Addresses are trimmed. `ipfs://` and `ipns://` are recognized case-insensitively and any suffix beginning with `/`, `?`, or `#` is stripped. Embedded `/ipfs/` and `/ipns/` path components are recognized. A leading `_dnslink.` is stripped before name resolution. A `name/resolve` response is accepted when its `Path` parses as a CID.
    2. The on-demand package id and folder name MUST be `cid-` + the first 16 characters of the resolved CID. Remote metadata (`chick-pkg.toml` `name`, manifest `name`) MUST NOT select the folder, preventing a remote package from hijacking an existing folder.
    3. The record's `origin` is `ON_DEMAND` unless an existing record already carries an origin.
-   4. If the address is an IPNS key beginning `k51`, that key becomes the trusted signer. A trusted package without `chick-pkg-sig.json` (matched case-insensitively at the root) MUST be refused.
+   4. For `ipns://<package-k51>`, the Tool MUST apply the same two checks as `syncOne` (Spec 02 §5.2). Require `chick-pkg-sig.json` and match the non-empty canonical lowercase base36 `delegated_ipns` to the package pointer. Verify the v3 signature under a distinct offline `publisher` and enforce the record’s publisher pin or TOFU on first contact. A missing signature also fails for any previously trusted signer.
    5. Read metadata in this order: `chick-pkg-index.json` (Spec 01 §6), else `chick-pkg.toml` (Spec 01), else `chick-pkg.json`, else a plain legacy tree (§4). A signed package MUST have one of the three manifests; signatures are verified per Spec 02.
    6. Compute the 3-way plan and apply it through the WAL (Spec 04 §1–§2). When `hints.appendIpfs` is absent, the apply MUST run with the staging verifier of §3.3.
 6. **Diff hint (`hints.appendIpfs`).** Processed after step 5 per §4.3.
@@ -281,9 +283,9 @@ If the full `files` result would exceed the frame cap, the Tool MUST retry with 
 | 2. Cancel downloads | 1,750 ms | Cancel all in-flight `download` tokens; wait again. |
 | 3. Cancel jobs | 1,500 ms | Cancel all async job tokens, interrupt both workers; wait again. |
 
-Each wait is entered only if a worker is still busy; the three conditional waits total at most 3,500 ms. The Tool then responds `{}` (if the request had an `id`). After the shutdown response, the common termination path additionally waits up to 9,500 ms for the control pool before forcing executor shutdown, then exits. The worst-case drain before the response is 3.5 s; the Host SHOULD allow at least 5 s before forcibly terminating the process, and MAY allow longer when a clean executor shutdown matters.
+Each wait is entered only if a worker is still busy; the three conditional waits share a single unified shutdown budget of **5,000 ms** (`SHUTDOWN_BUDGET_MS`) with the control pool. The Tool responds `{}` (if the request had an `id`), drains remaining control requests within the remaining shutdown budget (sending a single timeout error for any unanswered control request when the budget expires), and forces executor shutdown before exiting. The Host SHOULD allow at least 5 s before forcibly terminating the process.
 
-**stdin EOF** (without `shutdown`): the Tool MUST stop reading, wait up to 9.5 s for in-flight synchronous control calls, then cancel in-flight downloads and interrupt both workers. Interrupted transactions are recovered by the WAL on next start.
+**stdin EOF** (without `shutdown`): the Tool MUST stop reading, cancel in-flight downloads and jobs, and drain active control requests and workers within the same shared **5,000 ms** shutdown budget before exiting. Inbound lines exceeding **1 MiB** are discarded through the next newline without emitting a response (logged via `DebugLog`). Interrupted transactions are recovered by the WAL on the next recovery operation.
 
 ### 2.8 `library/added` (`library.notify` v1)
 
@@ -293,7 +295,7 @@ Each wait is entered only if a worker is still busy; the three conditional waits
 
 1. Emitted only when the Host set `capabilities.libraryAdded: true`.
 2. **Outbox.** Subscription syncs performed by any mode (`--cli sync`, GUI, `pack.syncNow`) append the accumulated newly added or updated chart paths, one absolute path per line, to `<dataDir>/pending-added.jsonl` under the data lock, after the entire selected sync loop completes successfully. Despite its extension the outbox is plain newline-delimited text. A lock or I/O failure may defer delivery.
-3. **Delivery.** The outbox is drained (read and deleted under the data lock) only by a successful `initialize` that negotiated `libraryAdded`, including a later `initialize` within the same process. Paths added by `pack.syncNow` during a session are therefore delivered at a subsequent successful `initialize`, which may be the next session's. Delivery is at-most-once.
+3. **Delivery.** The outbox is drained (read and deleted under the data lock) only by a successful `initialize` that negotiated `libraryAdded` and reported `recoveryPending: false`, including a later `initialize` within the same process. Paths added by `pack.syncNow` during a session are therefore delivered at a subsequent successful `initialize`, which may be the next session's. Delivery is at-most-once.
 4. **Chunking.** Paths are split across as many notifications as needed so that each line holds at most **10,000** paths and at most **1 MiB** including `\n`. A single path whose own frame would exceed 1 MiB is dropped.
 5. `download` results, including the charts that a lazy song-unit install (§2.5.2 step 3) adds, are delivered in the `download` response, not via `library/added`. Such an install MUST NOT append anything to `pending-added.jsonl`.
 
@@ -469,7 +471,7 @@ Historic difficulty tables carry per-chart fields that Hosts map onto `download`
 2. Each relative path is normalized and validated (Spec 01 path rules), the tree is rejected on case-insensitive collisions, and the entry count limit applies.
 3. Files are classified `CHART` (chart extension, §2.5.1) or `OTHER`. No video-BGA classification is applied to manifest-less trees. Non-CP932-encodable paths produce a warning, not a failure.
 4. Sizes and SHA-256 are recorded from the actual streamed bytes; when no size is known, `files/stat` supplies an expected size for truncation detection. A failed stat leaves the expected size unspecified.
-5. Unsigned plain trees are accepted only when no trusted signer is bound (§2.5.2 step 5.4).
+5. Unsigned plain trees are accepted only when no delegated package pointer or pinned signer requires a signature (§2.5.2 step 5.4).
 
 ### 4.3 Append Diffs (`hints.appendIpfs`)
 
@@ -502,18 +504,23 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
-| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline` |
+| `--id <id>` | value | `inspect`, `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-kubo` (fallback when `--name` is omitted) |
+| `--address <address>` | value | `inspect` (IPNS, DNSLink or CID, takes precedence over `--id`) |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
-| `--name <name>` | value | `key-gen`, `key-import-kubo` |
-| `--key <name>` | value | `sign`, `publish`, `publish-ipns-only` |
+| `--name <name>` | value | `key-gen` (display name), `key-rename` (new display name), `key-import-kubo` (package key ID or name) |
+| `--key <name>` | value | `sign` (offline publisher key), `publish` (offline publisher key), `publish-ipns-only` (legacy fallback for `--ipns-key`) |
+| `--ipns-key <key>` | value | `sign` (optional Tier 2 package key to embed `delegated_ipns`), `publish` (required with `--ipns`), `publish-ipns-only` (Tier 2 package key) |
 | `--cid <cid>` | value | `publish-ipns-only` |
 | `--scope <scope>` | value | `key-gen` (`publisher`\|`package`), `unpin` (`both`\|`subscription_only`\|`published_only`; also `subscription` and `published`, case-insensitive after trimming; a blank scope defaults to `both`) |
+| `--bind-package <id>` | value | `key-gen` (optional 1:1 package binding for `package`-scope keys) |
+| `--passphrase-env <env>` | value | `key-export-recovery`, `key-import-recovery` (environment variable name matching `[A-Za-z_][A-Za-z0-9_]{0,127}` whose value is ≥ 8 characters) |
+| `--code <code>` | value | `key-import-recovery` (`chickpkg-key-v1:...` encrypted recovery string) |
 | `--trusted <key\|k51…>` | value | `verify-sig` |
 | `--sha256 <64 hex>`, `--md5 <32 hex>` | value | `lookup` |
 | `--mode <mode>` | value | `verify-offline` (`full`\|`non_bga`\|`installed_only`, case-insensitive after trimming; default `full`) |
 | `--lifetime <dur>` | value | `publish`, `publish-ipns-only` (IPNS record lifetime, default `8760h`) |
 | `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `publish-ipns-only`, `peer-ack` |
-| `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish`, `publish`, `publish`, `reconcile`, `lookup` |
+| `--ipns`, `--no-seeding`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish` (`--no-seeding` and `--no-mfs` are equivalent), `reconcile`, `lookup` |
 | `--keep-pins`, `--allow-offline` | flag | `remove` |
 | `--published` | flag | `mfs-detach` |
 
@@ -535,6 +542,8 @@ At the parser level, a value option whose next argument is missing or begins wit
 | Command | stdin | Result keys (besides `ok`) |
 | --- | --- | --- |
 | `version-check` | — | `version`, `commit`, `endpoint` |
+| `inspect --address "<ipns://...\|bafy...>"` or `inspect --id <subscription>` | — | `address`, `sourceKind`, `resolvedCid`, `signed`, `signatureValid`, `signatureError`, `publisherIpnsId`, `delegatedIpns`, `packageId`, `packageName`, `version`, `fileCount`, `chartCount`, `charts[]` (first 200 paths), `warnings[]`. Reads via Kubo without saving trust, files or pins. Invalid signatures and missing required signatures set `ok=false` and exit 1. |
+| `recover` | — | `recovered` is true if the pending journal was processed under the data lock, false if none existed. Requires no Kubo connection. |
 | `status` | — | `subscriptions[]`: `id`, `name`, `address`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
 | `sync [--id]` | — | `results[]`: `id`, `name`, `resolvedCid`, `upToDate`, `downloadedFiles`, `deletedFiles`, `origBackups`, `addedCharts[]`, `warnings[]` |
 | `reconcile [--id] [--verify-hashes]` | — | `ReconcileReport` fields (Spec 04 §5) |
@@ -548,13 +557,17 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
 | `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `source_sha256` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`, in which case `source_sha256` is `""`) |
 | `meta-save --dir` | JSON | `path` |
-| `key-gen --name [--scope]` | — | public key record: `name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms` |
-| `key-list` | — | `keys[]` (public key records) |
-| `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public key record |
-| `sign --dir --key` | — | signature envelope fields, `authoring_state: "SIGNED"` |
+| `key-gen --name [--scope] [--bind-package]` | — | public profile metadata: `key_id`, `display_name`, `name`, `kubo_key_name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms`, `last_used_at_epoch_ms`, `sync_state`, optional `bound_package_id` |
+| `key-list` | — | `keys[]` (public profile metadata from `<keyId>.meta.json`; legacy detection parses unpaired JSON including any secret fields, returning public fields only) |
+| `key-rename --id --name` | — | `key` (updated public profile metadata; changes `display_name` while keeping `key_id` and `kubo_key_name` immutable) |
+| `key-delete --id` | — | `id` (deleted `key_id`; removes both `<keyId>.meta.json` and `<keyId>.json`) |
+| `key-export-recovery --id --passphrase-env` | — | `recoveryCode` (`chickpkg-key-v1:...` PBKDF2-HMAC-SHA256 + AES-256-GCM encrypted backup) |
+| `key-import-recovery --code --passphrase-env` | — | `key` (imported public profile metadata; never overwrites an existing key) |
+| `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public profile metadata (`package` keys only; offline `publisher` keys are rejected) |
+| `sign --dir --key [--ipns-key]` | — | signature envelope fields (including optional `delegated_ipns` when `--ipns-key` is supplied), `authoring_state: "SIGNED"` |
 | `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` (`SIGNED`, `DIRTY`, `INVALID` or `INDEXED`) |
-| `publish --dir --key [--no-mfs] [--ipns] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
-| `publish-ipns-only --id --cid --key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
+| `publish --dir --key [--ipns --ipns-key] [--no-seeding\|--no-mfs] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId` (delegated package `k51…` or `""`), `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, optional `keyId`, `signerIpnsId`, `ipnsKeyId`, `ipnsKeyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
+| `publish-ipns-only --id --cid --ipns-key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
 | `lookup [--sha256] [--md5] [--include-parent]` | — | `status`, `candidates[]`, optional `truncated` (§2.10.3) |
 | `verify-offline --id [--mode]` | — | `id`, `mode` (lowercase), `status` (`PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`), `detail`, `driftFiles[]`, `missingFiles[]`, `tamperedFiles[]` (Spec 02 §5.2.2) |
 
@@ -568,7 +581,9 @@ At the parser level, a value option whose next argument is missing or begins wit
 
 `meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
 
-`key-gen` defaults `--scope` to `publisher`. A key name of `self` (any case) is rejected. `sign` and `publish` load the key with a full key-pair consistency check and bind a `package` key to the package ID on first use (Spec 02 §6.4). `publish --ipns` MUST fail before signing unless `--key` names a `package` key (`IPNS publishing requires a package key`). A `publisher` key can still publish the CID without `--ipns`. `publish` refuses to move a recorded publication to a different key name or folder unless `--allow-republish-change` is given (Spec 02 §6.6). `publish-ipns-only` requires the stored publication record for `--id` to carry exactly `--cid`, the same key name and the same IPNS ID (`Refusing stale IPNS publish`, `Refusing IPNS publish with mismatched key`) and a `package` key bound to `--id`.
+`key-gen` defaults `--scope` to `publisher`; `--bind-package <id>` is valid only with `--scope package`. Display names allow spaces and Unicode (1–80 chars, no control characters); `self` (any case) is rejected. `key-import-kubo` accepts only Tier 2 `package` keys (`Publisher keys are offline-only and cannot be imported to Kubo`). `sign` and `publish` require an offline `publisher` key for `--key` (`Package signing requires an offline publisher key`), perform a full key-pair consistency check, and optionally embed `delegated_ipns` from a Tier 2 `package` key (`--ipns-key`). `publish --ipns` MUST fail before signing unless `--ipns-key` names a `package` key (`IPNS publishing requires a package key (--ipns-key)` / `IPNS publishing requires a package key`), binding the package key to the package ID on first use (Spec 02 §6.4). A `publisher` key publishes the CID alone without `--ipns`. `--cli sign --ipns-key` MUST enforce `bindPackageId` against the manifest ID, including the reverse uniqueness check. The envelope MUST omit `delegated_ipns` for CID-only signing. If present, the value MUST be a non-empty canonical lowercase base36 Ed25519 k51 distinct from the publisher.
+
+For the same publisher and directory, first promotion from CID-only to IPNS requires no override. A changed publisher, established delegation or directory requires `--allow-republish-change` (Spec 02 §6.6). Compare actual `signerIpnsId` and `ipnsId` even when the local key IDs or names match. `publish-ipns-only` requires `--ipns-key` (accepting `--key` as a legacy fallback) naming a `package` key bound to `--id` whose `ipnsId` and key ID/name match the stored publication (`Refusing stale IPNS publish`, `Refusing IPNS publish with mismatched key`).
 
 ### 5.4 `config-get` / `config-set`
 
@@ -594,7 +609,7 @@ At the parser level, a value option whose next argument is missing or begins wit
    - `[[subscriptions]]`: rows are matched by `id`; rows with unrequested ids are removed, surviving rows are updated key-by-key in place, new rows are appended, and row order follows the request. An empty list removes the array.
    - All other tables, keys, comments, blank lines, and ordering are preserved; the line separator is CRLF iff the existing file contains CRLF, else LF.
 4. Re-parse the generated document and refuse to write unless it parses and decodes to exactly the requested configuration.
-5. Write atomically and durably (Spec 04 §2.5), then refresh subscription lifecycles in `state.json`.
+5. Follow `saveLocked` (Spec 04 §3.5). A pending `tx.journal` blocks `ipfs_root` changes. Persist subscription lifecycles from the raw state snapshot.
 
 A `config.toml` with TOML syntax errors MUST be refused without being rewritten.
 
@@ -602,7 +617,7 @@ A `config.toml` with TOML syntax errors MUST be refused without being rewritten.
 
 The `"gui"` command launches a standalone window process sharing the same `dataDir` resolution (§1.4).
 
-1. Opening the window performs local-only inspection: configuration, legacy configuration fallback, endpoint discovery files, `state.json`, the journal overlay, the keystore, and installed-directory checks. It MUST NOT issue any Kubo RPC or network request. The node badge starts as `UNCHECKED`.
+1. Opening the window performs local-only inspection: configuration, legacy configuration fallback, endpoint discovery files, `state.json`, the journal overlay, the keystore, and installed-directory checks. It MUST NOT issue any Kubo RPC or network request. The node badge starts as `UNCHECKED`. If a journal is pending, display a recovery banner and defer recovery to an explicit action.
 2. Kubo is contacted only on explicit user actions (check node, sync, unpin, publish, key export, and subscription removal, which contacts Kubo to release ownership unless the user chose to keep the pins in the confirmation dialog). Changing `rpc_url`, `seeding`, or `include_bga` resets the badge to `UNCHECKED`.
 3. Policy edits are saved immediately. The Kubo RPC URL and token environment-variable name are persisted only after an explicit check reaches the configured node, so an unreachable or invalid endpoint never overwrites a working configuration.
 4. The GUI process holds no protocol channel to the Host; closing it MUST NOT affect a running `--stdio` process other than through shared, lock-serialized files.

@@ -56,7 +56,18 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
     description = "Verify root README, all bundled docs and the repository-only specs/ suite exist, are non-empty, and contain no broken relative links."
     doLast {
         val docsDir = file("docs")
-        val required = listOf("README.md", "architecture-uml.md", "package-format.md", "publishing.md", "legacy-table-ipfs.md", "protocol.md")
+        val required = listOf(
+            "README.md",
+            "architecture-uml.md",
+            "package-format.md",
+            "publishing.md",
+            "legacy-table-ipfs.md",
+            "protocol.md",
+            "guides/README.md",
+            "guides/quickstart-player.md",
+            "guides/quickstart-author.md",
+            "guides/quickstart-operator.md"
+        )
         val linkRegex = Regex("""\[[^\]]+]\(([^)#]+)(?:#[^)]+)?\)""")
         fun checkLinks(baseDir: File, docFile: File, label: String) {
             check(docFile.isFile) { "Missing required doc: $label" }
@@ -72,7 +83,8 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
         }
         checkLinks(projectDir, file("README.md"), "README.md")
         for (name in required) {
-            checkLinks(docsDir, docsDir.resolve(name), "docs/$name")
+            val docFile = docsDir.resolve(name)
+            checkLinks(docFile.parentFile, docFile, "docs/$name")
         }
         // Repository-only open specifications: validated here but intentionally NOT packaged into distZip.
         val specsDir = file("specs")
@@ -217,13 +229,13 @@ val verifyDistZip = tasks.register("verifyDistZip") {
     inputs.file(zipFile)
     doLast {
         val expectedJars = listOf(
-            "tools/chick-pkg/lib/chick-pkg.jar",
-            "tools/chick-pkg/lib/gson-2.15.0.jar",
-            "tools/chick-pkg/lib/tomlj-2.2.0.jar"
+            "chick-pkg/lib/chick-pkg.jar",
+            "chick-pkg/lib/gson-2.15.0.jar",
+            "chick-pkg/lib/tomlj-2.2.0.jar"
         )
         val pinnedSha256 = mapOf(
-            "tools/chick-pkg/lib/gson-2.15.0.jar" to "96d3dd843dc2911de01cdabcd50064cb9e860353102a0a78c96fd833d396fc7d",
-            "tools/chick-pkg/lib/tomlj-2.2.0.jar" to "e1fc98734f3b4285b4f87d1f1f473300c83791f2fb406feb86bca67e371896e7"
+            "chick-pkg/lib/gson-2.15.0.jar" to "96d3dd843dc2911de01cdabcd50064cb9e860353102a0a78c96fd833d396fc7d",
+            "chick-pkg/lib/tomlj-2.2.0.jar" to "e1fc98734f3b4285b4f87d1f1f473300c83791f2fb406feb86bca67e371896e7"
         )
         val hostClass = Regex("""^(META-INF/versions/[^/]+/)?bms/player/beatoraja/""")
         ZipFile(zipFile.get().asFile).use { zip ->
@@ -255,12 +267,12 @@ val verifyDistZip = tasks.register("verifyDistZip") {
                 }
                 check(leaked.isEmpty()) { "$jarName must not contain host classes: ${leaked.take(10)}" }
             }
-            val toolJson = zip.getEntry("tools/chick-pkg/tool.json")
-            check(toolJson != null) { "distZip missing tools/chick-pkg/tool.json" }
+            val toolJson = zip.getEntry("chick-pkg/tool.json")
+            check(toolJson != null) { "distZip missing chick-pkg/tool.json" }
             val toolText = zip.getInputStream(toolJson).use { it.readBytes().toString(Charsets.UTF_8) }
             check("\"lib/*\"" in toolText) { "tool.json must reference \"lib/*\" on its launch classpath" }
-            val notices = zip.getEntry("tools/chick-pkg/licenses/THIRD_PARTY_NOTICES.md")
-            check(notices != null && notices.size > 0) { "distZip missing or empty tools/chick-pkg/licenses/THIRD_PARTY_NOTICES.md" }
+            val notices = zip.getEntry("chick-pkg/licenses/THIRD_PARTY_NOTICES.md")
+            check(notices != null && notices.size > 0) { "distZip missing or empty chick-pkg/licenses/THIRD_PARTY_NOTICES.md" }
         }
     }
 }
@@ -271,11 +283,11 @@ tasks.named("check") {
 
 val distZip = tasks.register<Zip>("distZip") {
     group = "distribution"
-    description = "Package tools/chick-pkg/ distribution ZIP."
+    description = "Package chick-pkg/ distribution ZIP (extract into <beatoraja>/tools/)."
     dependsOn("jar", verifyBundleDocs)
     archiveBaseName.set("chick-pkg")
     archiveVersion.set(project.version.toString())
-    into("tools/chick-pkg") {
+    into("chick-pkg") {
         from("tool.json")
         from(tasks.named("jar")) {
             into("lib")

@@ -311,7 +311,8 @@ public final class ChickPkgConfig {
     void saveLocked(Path dataDir) throws IOException {
         // Legacy IDs may be retained, but never introduced through a new save or edit.
         Set<String> existingIds = new HashSet<>();
-        for (var sub : load(dataDir).subscriptions) existingIds.add(sub.id());
+        ChickPkgConfig previous = load(dataDir);
+        for (var sub : previous.subscriptions) existingIds.add(sub.id());
         for (var sub : subscriptions) {
             if (!existingIds.contains(sub.id())) validateNewSubscriptionId(sub.id());
         }
@@ -325,8 +326,22 @@ public final class ChickPkgConfig {
         if (!fromMap(TomlCodec.parse(out)).toMap(null).equals(expected)) {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
+        if (hasPendingJournal(dataDir)) {
+            // Fails closed on a corrupt journal before anything is written.
+            State.load(dataDir);
+            if (!nonBlank(previous.ipfsRoot, DEFAULT_IPFS_ROOT).equals(nonBlank(ipfsRoot, DEFAULT_IPFS_ROOT))) {
+                throw new IOException(
+                        "Pending tx.journal exists; recover or quarantine the journal before changing ipfs_root");
+            }
+        }
         writeAtomicDurable(configFile, out);
-        updateSubscriptions(State.load(dataDir), dataDir);
+        // Journal overlays (RECOVERY_PENDING/CLEANUP_PENDING, synthetic stubs) must never reach state.json.
+        updateSubscriptions(State.loadSnapshot(dataDir), dataDir);
+    }
+
+    /** True when an unfinished install transaction journal is present. Read-only. */
+    public static boolean hasPendingJournal(Path dataDir) {
+        return dataDir != null && Files.isRegularFile(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS);
     }
 
     public Path resolveIpfsRoot(Path gameBaseDir) {
@@ -415,7 +430,7 @@ public final class ChickPkgConfig {
                     "signedAtEpochMs", "authenticatedPackageId", "signedFilesDigest", "keyScope", "lastCid",
                     "installedScope", "resolvedCid", "resolvedAtEpochMs", "stale", "pendingIndexCid",
                     "directPins", "pinnedCid", "includeBga", "tracksExclusions", "lastSyncEpochMs", "files",
-                    "chartHashIndex");
+                    "chartHashIndex", "delegatedIpns", "sourceKind");
             private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id;
             public String origin = "SUBSCRIPTION";
@@ -433,6 +448,8 @@ public final class ChickPkgConfig {
             public String authenticatedPackageId = "";
             public String signedFilesDigest = "";
             public String keyScope = "";
+            public String delegatedIpns = "";
+            public String sourceKind = "";
             public PackageLifecycle lifecycle = PackageLifecycle.UNINSTALLED;
 
             public SeedingState seedingState() {
@@ -460,6 +477,8 @@ public final class ChickPkgConfig {
                 m.put("authenticatedPackageId", authenticatedPackageId);
                 if (!signedFilesDigest.isBlank()) m.put("signedFilesDigest", signedFilesDigest);
                 m.put("keyScope", keyScope);
+                if (delegatedIpns != null && !delegatedIpns.isBlank()) m.put("delegatedIpns", delegatedIpns);
+                if (sourceKind != null && !sourceKind.isBlank()) m.put("sourceKind", sourceKind);
                 m.put("lastCid", lastCid == null ? "" : lastCid);
                 if (!installedScope.isEmpty()) m.put("installedScope", installedScope);
                 if (!resolvedCid.isEmpty()) m.put("resolvedCid", resolvedCid);
@@ -499,6 +518,8 @@ public final class ChickPkgConfig {
                 r.stale = Boolean.TRUE.equals(JsonCodec.asBoolean(pm, "stale"));
                 r.pendingIndexCid = nonNull(JsonCodec.asString(pm, "pendingIndexCid"));
                 r.keyScope = nonNull(JsonCodec.asString(pm, "keyScope"));
+                r.delegatedIpns = nonNull(JsonCodec.asString(pm, "delegatedIpns"));
+                r.sourceKind = nonNull(JsonCodec.asString(pm, "sourceKind"));
                 r.lifecycle = PackageLifecycle.valueOf(nonBlank(JsonCodec.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));
                 r.directPins = readPins(pm);
@@ -578,7 +599,9 @@ public final class ChickPkgConfig {
         public static final class PublishedRecord {
             private static final Set<String> KNOWN_FIELDS = Set.of(
                     "id", "name", "version", "localDir", "cid", "ipnsId", "ipnsPublished", "keyName",
-                    "publishedAtEpochMs", "publishedFilesDigest", "signedAtEpochMs", "cidProfile");
+                    "keyId", "signerIpnsId", "ipnsKeyId", "ipnsKeyName",
+                    "publishedAtEpochMs", "publishedFilesDigest", "signedAtEpochMs", "cidProfile",
+                    "lastPublishedIpnsId", "lastSignerIpnsId");
             private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id = "";
             public String name = "";
@@ -588,10 +611,16 @@ public final class ChickPkgConfig {
             public String ipnsId = "";
             public boolean ipnsPublished;
             public String keyName = "";
+            public String keyId = "";
+            public String signerIpnsId = "";
+            public String ipnsKeyId = "";
+            public String ipnsKeyName = "";
             public long publishedAtEpochMs;
             public String publishedFilesDigest = "";
             public long signedAtEpochMs = 0L;
             public String cidProfile = "";
+            public String lastPublishedIpnsId = "";
+            public String lastSignerIpnsId = "";
 
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
@@ -603,10 +632,17 @@ public final class ChickPkgConfig {
                 m.put("ipnsId", ipnsId);
                 m.put("ipnsPublished", ipnsPublished);
                 m.put("keyName", keyName);
+                if (keyId != null && !keyId.isBlank()) m.put("keyId", keyId);
+                if (signerIpnsId != null && !signerIpnsId.isBlank()) m.put("signerIpnsId", signerIpnsId);
+                if (ipnsKeyId != null && !ipnsKeyId.isBlank()) m.put("ipnsKeyId", ipnsKeyId);
+                if (ipnsKeyName != null && !ipnsKeyName.isBlank()) m.put("ipnsKeyName", ipnsKeyName);
                 m.put("publishedAtEpochMs", publishedAtEpochMs);
                 if (!publishedFilesDigest.isBlank()) m.put("publishedFilesDigest", publishedFilesDigest);
                 if (signedAtEpochMs > 0) m.put("signedAtEpochMs", signedAtEpochMs);
                 if (!cidProfile.isBlank()) m.put("cidProfile", cidProfile);
+                if (lastPublishedIpnsId != null && !lastPublishedIpnsId.isBlank())
+                    m.put("lastPublishedIpnsId", lastPublishedIpnsId);
+                if (lastSignerIpnsId != null && !lastSignerIpnsId.isBlank()) m.put("lastSignerIpnsId", lastSignerIpnsId);
                 extraFields.forEach(m::putIfAbsent);
                 return m;
             }
@@ -621,10 +657,16 @@ public final class ChickPkgConfig {
                 r.ipnsId = nonNull(JsonCodec.asString(m, "ipnsId"));
                 r.ipnsPublished = Boolean.TRUE.equals(m.get("ipnsPublished"));
                 r.keyName = nonNull(JsonCodec.asString(m, "keyName"));
+                r.keyId = nonBlank(JsonCodec.asString(m, "keyId"), r.keyName);
+                r.signerIpnsId = nonNull(JsonCodec.asString(m, "signerIpnsId"));
+                r.ipnsKeyId = nonNull(JsonCodec.asString(m, "ipnsKeyId"));
+                r.ipnsKeyName = nonNull(JsonCodec.asString(m, "ipnsKeyName"));
                 r.publishedAtEpochMs = number(m, "publishedAtEpochMs");
                 r.publishedFilesDigest = nonNull(JsonCodec.asString(m, "publishedFilesDigest"));
                 r.signedAtEpochMs = number(m, "signedAtEpochMs");
                 r.cidProfile = nonNull(JsonCodec.asString(m, "cidProfile"));
+                r.lastPublishedIpnsId = nonNull(JsonCodec.asString(m, "lastPublishedIpnsId"));
+                r.lastSignerIpnsId = nonNull(JsonCodec.asString(m, "lastSignerIpnsId"));
                 m.forEach((field, value) -> {
                     if (!KNOWN_FIELDS.contains(field)) r.extraFields.put(field, value);
                 });

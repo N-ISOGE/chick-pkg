@@ -153,8 +153,10 @@ public final class ChartDownloadService {
     }
 
     private boolean validGeneration(PackageIndexStore.StoredIndex stored, ChickPkgConfig.State.PackageRecord rec) {
-        if (!stored.signed()) return rec.trustedIpnsId.isBlank() && rec.authenticatedPackageId.isBlank();
         try {
+            String delegation = PackageService.storedDelegation(rec);
+            if (!stored.signed()) return delegation.isEmpty() && rec.trustedIpnsId.isBlank()
+                    && rec.authenticatedPackageId.isBlank();
             var signature = PackageIndexStore.loadSignature(dataDir, stored.id());
             if (signature.isEmpty()) return false;
             var env = PackageSigner.parseEnvelope(signature.get());
@@ -167,7 +169,7 @@ public final class ChartDownloadService {
                     && (rec.signedFilesDigest.isBlank() || rec.signedFilesDigest.equals(digest))
                     && rec.signedAtEpochMs <= env.signedAtEpochMs()
                     && PackageSigner.verifyEnvelope(env, index.id(), index.version(), null, digest, null,
-                            stored.signerIpnsId()).valid();
+                            rec.trustedIpnsId, delegation).valid();
         } catch (IOException | IllegalArgumentException invalid) {
             return false;
         }
@@ -367,14 +369,18 @@ public final class ChartDownloadService {
                     rec.origin = "ON_DEMAND";
                     rec.id = pkgId;
                     rec.name = pkgId;
+                    // A CID alias of an already delegated generation must retain both verification layers.
+                    if (existingRec != null && !"ipns".equals(parsed.kind())
+                            && !PackageService.storedDelegation(existingRec).isEmpty()) {
+                        resolvedIpfs = "ipns://" + PackageService.storedDelegation(existingRec);
+                        parsed = KuboClient.parseAddress(resolvedIpfs);
+                    }
+                    var trust = PackageService.sourceTrust(parsed, state, rec);
                     rec.address = resolvedIpfs;
-                    String trusted = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")
-                            ? parsed.target() : rec.trustedIpnsId;
+                    rec.resolvedCid = cid;
+                    rec.resolvedAtEpochMs = System.currentTimeMillis();
                     var topLinks = kubo.listDir(cid, false);
-                    boolean signed = topLinks.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
-                    if (!signed && !trusted.isBlank()) throw new IOException("Missing signature for trusted package");
-                    ChickPkgManifest manifest = service.readManifest(kubo, cid, pkgId, pkgId, cancel, topLinks,
-                            signed ? rec : null, trusted);
+                    var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, topLinks, state, rec, trust);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
@@ -412,7 +418,7 @@ public final class ChartDownloadService {
                         throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
                     List<Path> diffCharts = stageAndCommitAppendIpfs(
-                            kubo, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
+                            kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
                     indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
                     allCharts.addAll(diffCharts);
                 }
@@ -537,6 +543,7 @@ public final class ChartDownloadService {
      */
     private List<Path> stageAndCommitAppendIpfs(
             KuboClient kubo,
+            ChickPkgConfig.State state,
             Path ipfsRoot,
             Path baseDir,
             String appendIpfsHint,
@@ -548,15 +555,16 @@ public final class ChartDownloadService {
     ) throws IOException {
         PathSafety.rejectSymlinkOrReparsePoint(baseDir);
         KuboClient.ParsedAddress diffAddr = KuboClient.parseAddress(appendIpfsHint);
+        var candidate = new ChickPkgConfig.State.PackageRecord();
+        var trust = PackageService.sourceTrust(diffAddr, state, candidate);
         String diffCid = "cid".equals(diffAddr.kind()) ? diffAddr.target() : kubo.resolveName(diffAddr.target());
-        String stageName = ".staging-diff-" + diffCid.substring(0, Math.min(16, diffCid.length()));
-        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, stageName);
-        WalUpdater.deleteTree(stagingDir);
-        Files.createDirectories(stagingDir);
+        Path stagingDir = Files.createTempDirectory(ipfsRoot, ".staging-diff-");
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
             List<KuboClient.LsLink> links = kubo.listDir(diffCid, true);
+            boolean signed = links.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
+            if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
             long cumulative = 0;
             if (links.isEmpty()) {
                 Path tmp = stagingDir.resolve("single-payload");
@@ -569,16 +577,28 @@ public final class ChartDownloadService {
                 stagedRelToFile.put(rel, finalStaged);
             } else {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-                service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                if (signed) {
+                    // Only authenticated descriptors may supply payload. Never append the source's own metadata.
+                    var manifest = service.verifiedManifest(kubo, diffCid, "append", cancel, links,
+                            state, candidate, trust);
+                    tree.putAll(manifest.files);
+                    tree.remove(ChickPkgToml.FILE_NAME);
+                } else {
+                    service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                }
                 PathSafety.checkCaseCollisions(tree.keySet());
-                for (String rel : tree.keySet()) {
+                for (var entry : tree.entrySet()) {
+                    String rel = entry.getKey();
+                    var descriptor = entry.getValue();
+                    if (signed && (descriptor.fileSize() < 0 || descriptor.sha256().isBlank()))
+                        throw new IOException("Incomplete signed file descriptor: " + rel);
                     if (cancel != null) cancel.throwIfCancelled();
                     long remaining = limits.maxPackageDownloadBytes() - cumulative;
                     Path staged = PathSafety.resolveContained(stagingDir, rel);
-                    long statSize = kubo.statFileSize(diffCid + "/" + rel);
+                    long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
                     KuboClient.CatResult res = kubo.catToFile(
                             diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
-                            statSize >= 0 ? statSize : null, null, cancel, progress);
+                            statSize >= 0 ? statSize : null, signed ? descriptor.sha256() : null, cancel, progress);
                     cumulative += res.bytes();
                     stagedRelToFile.put(rel, staged);
                 }
@@ -598,7 +618,7 @@ public final class ChartDownloadService {
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(baseDir, stagedRelToFile, preserveOrig);
+            return commitAppend(baseDir, stagedRelToFile, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
         } finally {
             WalUpdater.deleteTree(stagingDir);
         }
@@ -611,14 +631,33 @@ public final class ChartDownloadService {
         void run() throws IOException;
     }
 
-    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig)
-            throws IOException {
+    private static Set<String> managedPaths(ChickPkgConfig.State state, Path root, Path baseDir) throws IOException {
+        var paths = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for (var rec : state.packages.values()) {
+            if (rec.files.isEmpty()) continue;
+            Path owner = PathSafety.validateContainedChildDir(root, rec.name);
+            if (!baseDir.startsWith(owner)) continue;
+            for (String path : rec.files.keySet()) paths.add(owner.resolve(path).normalize().toString());
+        }
+        return paths;
+    }
+
+    private static void checkAppendTarget(Path target, Set<String> managed) throws IOException {
+        String name = target.getFileName().toString();
+        if (PathSafety.isReservedMetadataPath(name) || "chick-pkg.json".equalsIgnoreCase(name)
+                || managed.contains(target.toString()))
+            throw new PackageService.PolicyRefusedException("Refusing to overwrite managed file: " + name);
+    }
+
+    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig,
+            Set<String> managed) throws IOException {
         List<AppendMove> moves = new ArrayList<>();
         List<Path> charts = new ArrayList<>();
         Set<Path> backups = new HashSet<>();
         Set<Path> directories = new LinkedHashSet<>();
         for (var entry : staged.entrySet()) {
             Path target = PathSafety.resolveContained(baseDir, entry.getKey());
+            for (Path p = target; !p.equals(baseDir); p = p.getParent()) checkAppendTarget(p, managed);
             collectMissingParents(target.getParent(), directories);
             Path backup = null;
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
@@ -626,6 +665,7 @@ public final class ChartDownloadService {
                     throw new PackageService.PolicyRefusedException("Refusing to overwrite existing file in base folder: " + entry.getKey());
                 }
                 backup = WalUpdater.nextOrigPath(target);
+                checkAppendTarget(backup, managed);
                 backups.add(backup);
             }
             moves.add(new AppendMove(entry.getValue(), target, backup));
