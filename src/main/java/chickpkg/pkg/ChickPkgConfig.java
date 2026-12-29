@@ -175,7 +175,7 @@ public final class ChickPkgConfig {
         return cfg;
     }
 
-    public Map<String, Object> toMap(State state) {
+    public Map<String, Object> toMap(StateView state) {
         Map<String, Object> root = new LinkedHashMap<>();
         Map<String, Object> kuboMap = new LinkedHashMap<>();
         kuboMap.put("rpc_url", automatic && discovered.equals(kuboEndpoint) ? "" : kuboEndpoint);
@@ -246,10 +246,12 @@ public final class ChickPkgConfig {
     }
 
     public void save(Path dataDir) throws IOException {
+        save(dataDir, null);
+    }
+
+    public void save(Path dataDir, Path gameBaseDir) throws IOException {
         try (var lock = acquireDataLock(dataDir)) {
-            saveLocked(dataDir);
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
+            saveLocked(dataDir, gameBaseDir);
         }
     }
 
@@ -258,16 +260,26 @@ public final class ChickPkgConfig {
 
     /** Loads, edits, validates and saves the configuration under the data lock. */
     public static ChickPkgConfig update(Path dataDir, Edit edit) throws IOException {
+        return update(dataDir, null, edit);
+    }
+
+    /** Loads, edits, validates and saves the configuration under the data lock, using gameBaseDir for pre-save WAL recovery. */
+    public static ChickPkgConfig update(Path dataDir, Path gameBaseDir, Edit edit) throws IOException {
         try (var lock = acquireDataLock(dataDir)) {
             var cfg = load(dataDir);
             edit.apply(cfg);
-            cfg.saveLocked(dataDir);
+            cfg.saveLocked(dataDir, gameBaseDir);
             return cfg;
         }
     }
 
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
+        saveLocked(dataDir, null);
+    }
+
+    // Caller holds the data lock throughout the read-modify-write operation.
+    void saveLocked(Path dataDir, Path gameBaseDir) throws IOException {
         Map<String, Object> expected = toMap(null);
         fromMap(expected);
         Path configFile = dataDir.resolve("config.toml");
@@ -278,8 +290,54 @@ public final class ChickPkgConfig {
         if (!fromMap(TomlCodec.parse(out)).toMap(null).equals(expected)) {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
+        Path journal = dataDir.resolve("tx.journal");
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) {
+            ChickPkgConfig previousCfg = existing != null ? fromMap(TomlCodec.parse(existing)) : load(dataDir);
+            if (isIpfsRootChanged(previousCfg, this, gameBaseDir)) {
+                Path prevRoot = resolvePreviousIpfsRootForRecovery(previousCfg, gameBaseDir);
+                PathSafety.rejectSymlinkOrReparsePoint(prevRoot);
+                try {
+                    new WalUpdater(dataDir, prevRoot, null).recoverIfNeeded();
+                } catch (IOException e) {
+                    throw new IOException("Cannot change policy.ipfs_root while pending tx.journal recovery under previous root ("
+                            + prevRoot + ") failed: " + e.getMessage(), e);
+                }
+                if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Cannot change policy.ipfs_root while tx.journal still exists after recovery under previous root ("
+                            + prevRoot + ")");
+                }
+            }
+        }
         writeAtomicDurable(configFile, out);
-        updateSubscriptions(State.load(dataDir), dataDir);
+        updateSubscriptions(State.loadSnapshot(dataDir), dataDir);
+    }
+
+    private static boolean isIpfsRootChanged(ChickPkgConfig previous, ChickPkgConfig next, Path gameBaseDir) {
+        String prevRaw = nonBlank(previous.ipfsRoot, DEFAULT_IPFS_ROOT);
+        String nextRaw = nonBlank(next.ipfsRoot, DEFAULT_IPFS_ROOT);
+        if (gameBaseDir != null) {
+            return !previous.resolveIpfsRoot(gameBaseDir).equals(next.resolveIpfsRoot(gameBaseDir));
+        }
+        Path prevPath = Path.of(prevRaw);
+        Path nextPath = Path.of(nextRaw);
+        if (prevPath.isAbsolute() && nextPath.isAbsolute()) {
+            return !prevPath.normalize().equals(nextPath.normalize());
+        }
+        return !prevRaw.equals(nextRaw);
+    }
+
+    private static Path resolvePreviousIpfsRootForRecovery(ChickPkgConfig previous, Path gameBaseDir) throws IOException {
+        String prevRaw = nonBlank(previous.ipfsRoot, DEFAULT_IPFS_ROOT);
+        Path configured = Path.of(prevRaw);
+        if (configured.isAbsolute()) {
+            return configured.normalize();
+        }
+        if (gameBaseDir == null) {
+            throw new IOException("Cannot change policy.ipfs_root while tx.journal is pending: "
+                    + "previous relative ipfs_root '" + prevRaw
+                    + "' requires gameBaseDir to verify and recover. Run recovery before changing ipfs_root.");
+        }
+        return previous.resolveIpfsRoot(gameBaseDir);
     }
 
     public Path resolveIpfsRoot(Path gameBaseDir) {
@@ -346,7 +404,104 @@ public final class ChickPkgConfig {
     private static String nonBlank(String s, String fallback) { return s == null || s.isBlank() ? fallback : s.trim(); }
     private static boolean boolOr(Boolean b, boolean fallback) { return b == null ? fallback : b; }
 
-    public static final class State {
+    /**
+     * Read-only view of state.json, optionally overlaid with pending tx.journal lifecycle entries.
+     * Deliberately exposes no save() method so journal overlays can never be persisted to disk.
+     */
+    public static sealed class StateView permits State {
+        public int loadedSchemaVersion = State.STATE_SCHEMA_VERSION;
+        public String lastActivePeerId = "";
+        public String keyExportPendingPeerId = "";
+        public long lastReconciledEpochMs = 0L;
+        public final Map<String, State.PackageRecord> packages;
+        public final Map<String, State.PublishedRecord> published;
+        public final Map<String, State.PeerKuboState> kuboPeers;
+        public final Map<String, State.LegacyPinRecord> legacyUnattributed;
+
+        protected StateView() {
+            this.packages = new LinkedHashMap<>();
+            this.published = new LinkedHashMap<>();
+            this.kuboPeers = new LinkedHashMap<>();
+            this.legacyUnattributed = new LinkedHashMap<>();
+        }
+
+        StateView(State snapshot) {
+            this.loadedSchemaVersion = snapshot.loadedSchemaVersion;
+            this.lastActivePeerId = snapshot.lastActivePeerId;
+            this.keyExportPendingPeerId = snapshot.keyExportPendingPeerId;
+            this.lastReconciledEpochMs = snapshot.lastReconciledEpochMs;
+            this.packages = Collections.unmodifiableMap(snapshot.packages);
+            this.published = Collections.unmodifiableMap(snapshot.published);
+            this.kuboPeers = Collections.unmodifiableMap(snapshot.kuboPeers);
+            this.legacyUnattributed = Collections.unmodifiableMap(snapshot.legacyUnattributed);
+        }
+
+        private boolean anyOther(String peerId, State.OwnerKey exclude,
+                java.util.function.Predicate<State.PeerPinRecord> matches) {
+            if (peerId == null || peerId.isBlank()) return false;
+            var peer = kuboPeers.get(peerId);
+            if (peer == null) return false;
+            for (var e : peer.packages.entrySet()) {
+                boolean same = exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same && matches.test(e.getValue())) return true;
+            }
+            for (var e : peer.published.entrySet()) {
+                boolean same = exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same && matches.test(e.getValue())) return true;
+            }
+            return false;
+        }
+
+        public boolean isCidPinnedByOther(String peerId, State.OwnerKey exclude, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
+            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
+                    || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
+        }
+
+        public boolean isCidPinnedByAny(String peerId, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            if (isCidPinnedByOther(peerId, (State.OwnerKey) null, cid)) return true;
+            for (var legacy : legacyUnattributed.values()) {
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
+            }
+            for (var pub : published.values()) {
+                if (cid.equals(pub.cid)) return true;
+            }
+            return false;
+        }
+
+        public boolean isMfsPathUsedByOther(String peerId, State.OwnerKey exclude, String mfsPath) {
+            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
+        }
+
+        public boolean isCidPinnedByOther(State.OwnerKey exclude, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            for (var e : packages.entrySet()) {
+                if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
+            }
+            for (var e : published.entrySet()) {
+                if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                if (cid.equals(e.getValue().cid)) return true;
+            }
+            for (var peer : kuboPeers.values()) {
+                for (var e : peer.packages.entrySet()) {
+                    if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
+                            || e.getValue().resolvedPins.containsValue(cid)) return true;
+                }
+                for (var e : peer.published.entrySet()) {
+                    if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
+                            || e.getValue().resolvedPins.containsValue(cid)) return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static final class State extends StateView {
         public record ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve, FileState state) {
             public ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve) {
                 this(sha256, fileSize, category, preserve, FileState.MANAGED);
@@ -628,86 +783,18 @@ public final class ChickPkgConfig {
             public boolean isPublished() { return kind == OwnerKind.PUBLISHED; }
         }
 
-        public int loadedSchemaVersion = STATE_SCHEMA_VERSION;
-        public String lastActivePeerId = "";
-        public String keyExportPendingPeerId = "";
-        public long lastReconciledEpochMs = 0L;
-        public final Map<String, PublishedRecord> published = new LinkedHashMap<>();
-        public final Map<String, PeerKuboState> kuboPeers = new LinkedHashMap<>();
-        public final Map<String, LegacyPinRecord> legacyUnattributed = new LinkedHashMap<>();
         private final Map<String, Object> extraFields = new LinkedHashMap<>();
+
+        public State() {
+            super();
+        }
 
         public PeerKuboState peerState(String peerId) {
             if (peerId == null || peerId.isBlank()) return null;
             return kuboPeers.computeIfAbsent(peerId, key -> new PeerKuboState());
         }
 
-        private boolean anyOther(String peerId, OwnerKey exclude, java.util.function.Predicate<PeerPinRecord> matches) {
-            if (peerId == null || peerId.isBlank()) return false;
-            var peer = kuboPeers.get(peerId);
-            if (peer == null) return false;
-            for (var e : peer.packages.entrySet()) {
-                boolean same = exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id());
-                if (!same && matches.test(e.getValue())) return true;
-            }
-            for (var e : peer.published.entrySet()) {
-                boolean same = exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id());
-                if (!same && matches.test(e.getValue())) return true;
-            }
-            return false;
-        }
-
-        public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
-            if (cid == null || cid.isBlank()) return false;
-            if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
-            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
-                    || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
-        }
-
-        public boolean isCidPinnedByAny(String peerId, String cid) {
-            if (cid == null || cid.isBlank()) return false;
-            if (isCidPinnedByOther(peerId, (OwnerKey) null, cid)) return true;
-            for (var legacy : legacyUnattributed.values()) {
-                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
-            }
-            for (var pub : published.values()) {
-                if (cid.equals(pub.cid)) return true;
-            }
-            return false;
-        }
-
-        public boolean isMfsPathUsedByOther(String peerId, OwnerKey exclude, String mfsPath) {
-            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
-        }
-
-        public final Map<String, PackageRecord> packages = new LinkedHashMap<>();
-
-        public boolean isCidPinnedByOther(OwnerKey exclude, String cid) {
-            if (cid == null || cid.isBlank()) return false;
-            for (var e : packages.entrySet()) {
-                if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
-            }
-            for (var e : published.entrySet()) {
-                if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                if (cid.equals(e.getValue().cid)) return true;
-            }
-            for (var peer : kuboPeers.values()) {
-                for (var e : peer.packages.entrySet()) {
-                    if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
-                            || e.getValue().resolvedPins.containsValue(cid)) return true;
-                }
-                for (var e : peer.published.entrySet()) {
-                    if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
-                    if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)
-                            || e.getValue().resolvedPins.containsValue(cid)) return true;
-                }
-            }
-            return false;
-        }
-
-        public static State load(Path dataDir) throws IOException {
+        public static StateView load(Path dataDir) throws IOException {
             State state = loadSnapshot(dataDir);
             // The journal is authoritative across crashes between the two atomic writes.
             Path journal = dataDir.resolve("tx.journal");
@@ -743,13 +830,13 @@ public final class ChickPkgConfig {
                                 ? PackageLifecycle.CLEANUP_PENDING : PackageLifecycle.RECOVERY_PENDING;
                     }
                 } catch (NoSuchFileException ignored) {
-                    return loadSnapshot(dataDir);
+                    return new StateView(loadSnapshot(dataDir));
                 }
             }
-            return state;
+            return new StateView(state);
         }
 
-        static State loadSnapshot(Path dataDir) throws IOException {
+        public static State loadSnapshot(Path dataDir) throws IOException {
             Path file = dataDir.resolve("state.json");
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;

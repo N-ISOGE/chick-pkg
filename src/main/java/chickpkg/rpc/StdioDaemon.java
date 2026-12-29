@@ -4,6 +4,7 @@ import chickpkg.ipfs.KuboClient;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 
 import java.io.*;
@@ -287,6 +288,13 @@ public final class StdioDaemon {
         }
         Map<String, Object> caps = JsonCodec.asObject(params, "capabilities");
         libraryAddedSupported = Boolean.TRUE.equals(JsonCodec.asBoolean(caps, "libraryAdded"));
+
+        try {
+            WalUpdater.recoverOfflineIfNeeded(dataDir, gameBaseDir);
+        } catch (IOException e) {
+            logOut.println("WARNING: WAL recovery skipped during initialize: " + e.getMessage());
+            DebugLog.log("wal.recover.startup", "entrypoint=stdio outcome=skipped err=" + e.getMessage());
+        }
 
         Path resolvedIpfsRoot = null;
         boolean ipfsRootCovered = false;

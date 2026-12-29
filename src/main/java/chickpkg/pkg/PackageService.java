@@ -125,7 +125,7 @@ public final class PackageService {
             try (KuboClient kubo = openKubo(cfg)) {
                 WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
                 updater.recoverIfNeeded();
-                ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
+                ChickPkgConfig.State state = ChickPkgConfig.State.loadSnapshot(dataDir);
                 cfg.updateSubscriptions(state, dataDir);
                 for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
                     if (!sub.enabled()) continue;
@@ -432,7 +432,7 @@ public final class PackageService {
             }
             cfg.subscriptions.removeIf(s -> id.equals(s.id()));
             state.save(dataDir);
-            cfg.saveLocked(dataDir);
+            cfg.saveLocked(dataDir, gameBaseDir);
             return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
                     offlineSkipped, String.join("; ", warnings));
         }
@@ -519,7 +519,7 @@ public final class PackageService {
         }
     }
 
-    public static String verifyKeyExportTarget(KuboClient kubo, ChickPkgConfig cfg, ChickPkgConfig.State state,
+    public static String verifyKeyExportTarget(KuboClient kubo, ChickPkgConfig cfg, ChickPkgConfig.StateView state,
             KeyExportApproval approval) throws IOException {
         String currentPeer = kubo.tryPeerId().orElse("");
         if (approval != null) {
@@ -794,7 +794,7 @@ public final class PackageService {
                     String status = localStatus(rec, root, verifyHashes, token, audit.details);
                     var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
                     if (peerId.isBlank() && state.kuboPeers.isEmpty())
-                        pins = PinOwnership.packagePins(state, "", rec);
+                        pins = PinOwnership.readPackagePins(state, "", rec);
                     if (reachable) audit.checkNode(kubo, pins, changed, token);
                     totalPinsChecked += audit.pinsChecked;
                     if (audit.incomplete) node = NodeReconcileState.DEGRADED;
@@ -826,8 +826,7 @@ public final class PackageService {
                 long checkedAt = System.currentTimeMillis();
                 if (overrideCfg == null) {
                     // Keep lifecycle overrides from the journal out of the persisted snapshot.
-                    var snapshot = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)
-                            ? ChickPkgConfig.State.loadSnapshot(dataDir) : state;
+                    var snapshot = ChickPkgConfig.State.loadSnapshot(dataDir);
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = checkedAt;
                     snapshot.save(dataDir);

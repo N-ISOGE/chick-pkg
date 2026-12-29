@@ -72,13 +72,30 @@ public final class WalUpdater {
     }
 
     /**
+     * Runs locked offline WAL recovery if a pending tx.journal exists, without contacting Kubo.
+     */
+    public static boolean recoverOfflineIfNeeded(Path dataDir, Path gameBaseDir) throws IOException {
+        Path journal = dataDir.resolve("tx.journal");
+        if (Files.notExists(journal, LinkOption.NOFOLLOW_LINKS)) return false;
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            if (Files.notExists(journal, LinkOption.NOFOLLOW_LINKS)) return false;
+            ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
+            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            return new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
+        }
+    }
+
+    /**
      * Recovers any incomplete transaction using strictly validated relative paths under ipfsRoot.
      * Refuses invalid journals without performing filesystem deletions.
      * Retains tx.journal if any restore/delete fails.
      */
     public boolean recoverIfNeeded() throws IOException {
         Path jf = journalFile();
-        if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (Files.notExists(jf, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Invalid tx.journal: symlink or non-regular file");
+        }
 
         String raw = Files.readString(jf, StandardCharsets.UTF_8);
         JsonCodec.VersionedObject parsed;
@@ -95,6 +112,7 @@ public final class WalUpdater {
         Map<String, Object> j = parsed.object();
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
+        PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
         String stageStr = JsonCodec.asString(j, "stage");
         String rawPkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
@@ -116,7 +134,7 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
             if (rec != null) {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
@@ -167,7 +185,7 @@ public final class WalUpdater {
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);

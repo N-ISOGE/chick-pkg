@@ -41,7 +41,7 @@ final class ChartDownloadService {
     /** Thin source-resolution seam for on-demand song.download (future subscribed-manifest lazy lookup hooks here). */
     private ChartSource resolveChartSource(
             ChickPkgConfig cfg,
-            ChickPkgConfig.State state,
+            ChickPkgConfig.StateView state,
             String sha256,
             String md5,
             String ipfsHint,
@@ -82,7 +82,7 @@ final class ChartDownloadService {
             Files.createDirectories(ipfsRoot);
 
             new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
-            ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State state = ChickPkgConfig.State.loadSnapshot(dataDir);
             Path existing = findExistingChart(state, ipfsRoot, sha256, md5);
             if (existing != null) {
                 DebugLog.logElapsed("download.route", t0, "branch=local_hit sha256=" + shortHash(sha256)
@@ -377,7 +377,7 @@ final class ChartDownloadService {
         }
     }
 
-    private static Path findExistingChart(ChickPkgConfig.State state, Path ipfsRoot, String sha256, String md5) {
+    private static Path findExistingChart(ChickPkgConfig.StateView state, Path ipfsRoot, String sha256, String md5) {
         for (ChickPkgConfig.State.PackageRecord rec : state.packages.values()) {
             String rel = null;
             if (sha256 != null) rel = rec.chartHashIndex.get("sha256:" + sha256.toLowerCase(Locale.ROOT));
@@ -394,7 +394,7 @@ final class ChartDownloadService {
         return null;
     }
 
-    private static Path findBaseFolderByParentMd5(ChickPkgConfig.State state, Path ipfsRoot, List<String> parentMd5) {
+    private static Path findBaseFolderByParentMd5(ChickPkgConfig.StateView state, Path ipfsRoot, List<String> parentMd5) {
         if (parentMd5 == null || parentMd5.isEmpty()) return null;
         for (String h : parentMd5) {
             Path p = findExistingChart(state, ipfsRoot, null, h);

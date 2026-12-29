@@ -9,6 +9,7 @@ import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.rpc.StdioDaemon;
 import chickpkg.util.DebugLog;
 
@@ -113,8 +114,20 @@ public final class Main {
         return svc.importKeyToKubo(key, null);
     }
 
+    private static void recoverOfflineStartup(Path dataDir, Path gameBaseDir, String cmd) {
+        try {
+            WalUpdater.recoverOfflineIfNeeded(dataDir, gameBaseDir);
+        } catch (IOException e) {
+            System.err.println("WARNING: WAL recovery skipped before --cli " + cmd + ": " + e.getMessage());
+            DebugLog.log("wal.recover.startup", "entrypoint=cli cmd=" + cmd + " outcome=skipped err=" + e.getMessage());
+        }
+    }
+
     private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
             Map<String, String> options) throws IOException {
+        if (Set.of("config-get", "status", "sync", "reconcile", "peer-ack", "unpin", "publish", "key-import-kubo").contains(cmd)) {
+            recoverOfflineStartup(dataDir, gameBaseDir, cmd);
+        }
         PackageService svc = new PackageService(dataDir, gameBaseDir);
         Map<String, Object> resp = new LinkedHashMap<>();
         switch (cmd) {
@@ -126,7 +139,7 @@ public final class Main {
                 var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
                 if (!json.keySet().containsAll(List.of("kubo", "policy", "subscriptions")))
                     throw new IOException("Missing configuration sections");
-                ChickPkgConfig.fromMap(json).save(dataDir);
+                ChickPkgConfig.fromMap(json).save(dataDir, gameBaseDir);
                 resp.put("ok", true);
             }
             case "key-gen" -> {
@@ -234,7 +247,7 @@ public final class Main {
             }
             case "status" -> {
                 ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
-                ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+                ChickPkgConfig.StateView st = ChickPkgConfig.State.load(dataDir);
                 List<Map<String, Object>> items = new ArrayList<>();
                 for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
                     ChickPkgConfig.State.PackageRecord rec = st.packages.get(sub.id());

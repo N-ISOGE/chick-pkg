@@ -9,6 +9,7 @@ import chickpkg.pkg.ChickPkgConfig.Seeding;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 import javafx.application.Platform;
 import javafx.geometry.HPos;
@@ -88,7 +89,7 @@ public final class ChickPkgGui {
     private ComboBox<String> keyBox;
 
     /** Snapshot of local files; collected off the JavaFX thread. */
-    private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
+    private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.StateView state, List<String> keys,
             Path ipfsRoot, Set<String> installedDirs) {}
 
     private record PublishRequest(String folder, String keyName, boolean keep, boolean ipns) {}
@@ -393,6 +394,15 @@ public final class ChickPkgGui {
     // ---- local state ----
 
     private Local readLocal() throws IOException {
+        return readLocal(dataDir, gameRoot);
+    }
+
+    private static Local readLocal(Path dataDir, Path gameRoot) throws IOException {
+        try {
+            WalUpdater.recoverOfflineIfNeeded(dataDir, gameRoot);
+        } catch (IOException e) {
+            DebugLog.log("wal.recover.startup", "entrypoint=gui outcome=skipped err=" + e.getMessage());
+        }
         var cfg = ChickPkgConfig.load(dataDir);
         var state = ChickPkgConfig.State.load(dataDir);
         List<String> keys = new ArrayList<>();
@@ -470,7 +480,7 @@ public final class ChickPkgGui {
             if (!on) DebugLog.log("gui.debug_toggle", "enabled=false");
             DebugLog.configure(dataDir, "gui", on);
             if (on) DebugLog.log("gui.debug_toggle", "enabled=true file=" + logPath);
-            ChickPkgConfig.update(dataDir, cfg -> cfg.debugLog = on);
+            ChickPkgConfig.update(dataDir, gameRoot, cfg -> cfg.debugLog = on);
             return readLocal();
         }, loaded -> {
             local = loaded;
@@ -494,7 +504,7 @@ public final class ChickPkgGui {
         boolean showSyncHint = nextSeeding != null && nextSeeding != Seeding.none && previousSeeding != nextSeeding;
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> {
+            ChickPkgConfig.update(dataDir, gameRoot, cfg -> {
                 cfg.seeding = seeding;
                 cfg.includeBga = bga;
                 cfg.preserveOrig = preserve;
@@ -516,7 +526,7 @@ public final class ChickPkgGui {
         String previous = lastSubmittedSaveFolder;
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> cfg.ipfsRoot = target);
+            ChickPkgConfig.update(dataDir, gameRoot, cfg -> cfg.ipfsRoot = target);
             DebugLog.logElapsed("gui.save_folder", t0, "ipfsRoot=" + target);
             return readLocal();
         }, loaded -> {
@@ -553,7 +563,7 @@ public final class ChickPkgGui {
 
     private void savePending(PendingSave save) throws IOException {
         if (save == null) return;
-        ChickPkgConfig.update(dataDir, save.edit());
+        ChickPkgConfig.update(dataDir, gameRoot, save.edit());
         fx(() -> {
             if (editGeneration == save.generation()) connectionDirty = false;
         });
@@ -897,7 +907,7 @@ public final class ChickPkgGui {
         }
         submit(null, token -> {
             KuboClient.parseAddress(source);
-            ChickPkgConfig.update(dataDir, cfg -> {
+            ChickPkgConfig.update(dataDir, gameRoot, cfg -> {
                 var ids = cfg.subscriptions.stream().map(ChickPkgConfig.Subscription::id).toList();
                 String id = PanelText.subscriptionId(name, source, ids);
                 cfg.subscriptions.add(new ChickPkgConfig.Subscription(id,
@@ -1197,7 +1207,7 @@ public final class ChickPkgGui {
         boolean exists = local != null && local.cfg().subscriptions.stream().anyMatch(s -> s.id().equals(pub.id()));
         if (exists && !confirm(t("dlg.replaceSub", pub.id(), source))) return;
         submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> {
+            ChickPkgConfig.update(dataDir, gameRoot, cfg -> {
                 cfg.subscriptions.removeIf(s -> s.id().equals(pub.id()));
                 cfg.subscriptions.add(new ChickPkgConfig.Subscription(pub.id(),
                         PathSafety.validatePackageName(pub.name()), source, true));

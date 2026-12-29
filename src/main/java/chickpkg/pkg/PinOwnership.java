@@ -67,6 +67,23 @@ final class PinOwnership {
         var peer = state.peerState(peerId);
         if (peer != null)
             return peer.packages.computeIfAbsent(record.id, id -> new ChickPkgConfig.State.PeerPinRecord());
+        return legacyPackagePins(state, record);
+    }
+
+    static ChickPkgConfig.State.PeerPinRecord readPackagePins(ChickPkgConfig.StateView state, String peerId,
+            ChickPkgConfig.State.PackageRecord record) {
+        if (peerId != null && !peerId.isBlank()) {
+            var peer = state.kuboPeers.get(peerId);
+            if (peer != null) {
+                return peer.packages.getOrDefault(record.id, new ChickPkgConfig.State.PeerPinRecord());
+            }
+            return new ChickPkgConfig.State.PeerPinRecord();
+        }
+        return legacyPackagePins(state, record);
+    }
+
+    private static ChickPkgConfig.State.PeerPinRecord legacyPackagePins(ChickPkgConfig.StateView state,
+            ChickPkgConfig.State.PackageRecord record) {
         var pins = new ChickPkgConfig.State.PeerPinRecord();
         if (state.kuboPeers.isEmpty() && !state.legacyUnattributed.containsKey(record.id)) {
             pins.pinnedCid = Objects.toString(record.pinnedCid, "");

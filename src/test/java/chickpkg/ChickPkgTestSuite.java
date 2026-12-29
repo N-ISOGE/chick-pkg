@@ -69,6 +69,7 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Read-only StateView, journal-guided ipfs_root recovery, and startup recovery (Group 31)", ChickPkgTestSuite::testReadOnlyStateViewsAndJournalGuidedRecovery);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -621,7 +622,7 @@ public final class ChickPkgTestSuite {
             expectThrows(IOException.class, "wrong IPNS key", () -> svc.syncSubscriptions("wrong", null, null));
             svc.syncSubscriptions("right", null, null);
             svc.syncSubscriptions("sub", null, null);
-            var installed = ChickPkgConfig.State.load(root);
+            var installed = ChickPkgConfig.State.loadSnapshot(root);
             var rec = installed.packages.get("sub");
             check(rec.signedAtEpochMs == envelope.signedAtEpochMs() && rec.signedAtEpochMs > 0
                     && envelope.id().equals(rec.authenticatedPackageId), "authenticated version persisted");
@@ -1355,7 +1356,7 @@ public final class ChickPkgTestSuite {
                 "cid-item":{"directPins":["direct"]},"empty":{}}}
                 """;
         Files.writeString(file, legacy);
-        var state = ChickPkgConfig.State.load(dir);
+        var state = ChickPkgConfig.State.loadSnapshot(dir);
         check(state.loadedSchemaVersion == 1 && Files.notExists(backup) && Files.readString(file).equals(legacy),
                 "read-only migration");
         check(state.packages.get("sub").origin.equals("SUBSCRIPTION")
@@ -1488,7 +1489,7 @@ public final class ChickPkgTestSuite {
             check(contentV1.equals(Files.readString(ipfsRoot.resolve("PackOne/s/a.bms"))), "rolled back to v1");
             check(!Files.exists(ipfsRoot.resolve("PackOne/s/new.bms")), "partial new file removed");
             check(!Files.exists(ipfsRoot.resolve(".staging-PackOne")), "staging cleaned");
-            ChickPkgConfig.State recoveredState = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State recoveredState = ChickPkgConfig.State.loadSnapshot(dataDir);
             check(cidV1.equals(recoveredState.packages.get("p1").lastCid), "state.json rolled back to cidV1");
 
             if (File.separatorChar == '\\') {
@@ -1754,14 +1755,14 @@ public final class ChickPkgTestSuite {
                     == ChickPkgConfig.PackageLifecycle.INSTALLED, "cached fallback retains installed lifecycle");
 
             svc.unpinSubscription("sub1");
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.StateView st = ChickPkgConfig.State.load(dataDir);
             check(st.packages.get("sub1").pinnedCid.isEmpty(), "unpin cleared pinnedCid");
             ChickPkgConfig cfgAfterUnpin = ChickPkgConfig.load(dataDir);
             check(cfgAfterUnpin.subscriptions.get(0).enabled(), "unpin keeps subscription enabled");
 
             // Verify legacy package (no chick-pkg.json) records real SHA-256 & chartHashIndex
             failResolve.set(false);
-            ChickPkgConfig.State legacyState = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.StateView legacyState = ChickPkgConfig.State.load(dataDir);
             check(!legacyState.packages.get("sub1").files.get("a/c.bms").sha256().isBlank(), "real SHA-256 stored");
         } finally {
             server.stop(0);
@@ -1957,7 +1958,7 @@ public final class ChickPkgTestSuite {
                 check(removedPins.equals(List.of(subCid)), "only sub pin removed: " + removedPins);
                 check(removedMfs.equals(List.of("/chick-pkg/sub/shared-pack")), "only sub mfs removed: " + removedMfs);
                 var stAfterSub = ChickPkgConfig.State.load(dataDir);
-                check(pubCid.equals(stAfterSub.peerState("12D3KooWScopePeer").published.get("shared-pack").pinnedCid),
+                check(pubCid.equals(stAfterSub.kuboPeers.get("12D3KooWScopePeer").published.get("shared-pack").pinnedCid),
                         "published pin untouched after sub-only unpin");
 
                 var r2 = svc.unpinTarget("shared-pack", PackageService.UnpinScope.PUBLISHED_ONLY);
@@ -2207,7 +2208,7 @@ public final class ChickPkgTestSuite {
                 check(!pinMap.containsKey(sameCid), "P0-3: last owner removal unpins CID");
 
                 // P1-1: installed_only record whose root CID is actually pinned RECURSIVE on Kubo
-                st = ChickPkgConfig.State.load(dataDir);
+                st = ChickPkgConfig.State.loadSnapshot(dataDir);
                 var instP = st.peerState("PeerA").packages.get("same-id");
                 instP.pinnedCid = sameCid;
                 instP.directPins = new ArrayList<>(List.of(sameCid, sameCid + "/a.bms"));
@@ -2301,7 +2302,7 @@ public final class ChickPkgTestSuite {
 
             String customState = "{\"schemaVersion\":2,\"lastActivePeerId\":\"PeerX\",\"futureExt\":\"keep-me\",\"packages\":{}}";
             Files.writeString(dataDir.resolve("state.json"), customState);
-            var stLoaded = ChickPkgConfig.State.load(dataDir);
+            var stLoaded = ChickPkgConfig.State.loadSnapshot(dataDir);
             stLoaded.save(dataDir);
             var savedState = JsonCodec.parseObject(Files.readString(dataDir.resolve("state.json")));
             check("keep-me".equals(JsonCodec.asString(savedState, "futureExt")), "unknown state.json key preserved");
@@ -3032,7 +3033,7 @@ public final class ChickPkgTestSuite {
                 var svc = new PackageService(dataDir, gameDir);
                 svc.syncSubscriptions(null, null, null);
                 var afterSync = ChickPkgConfig.State.load(dataDir);
-                check(cidLeafShared.equals(afterSync.peerState("PeerOld").packages.get("pack-a").resolvedPins.get(cidA + "/bgm.ogg")),
+                check(cidLeafShared.equals(afterSync.kuboPeers.get("PeerOld").packages.get("pack-a").resolvedPins.get(cidA + "/bgm.ogg")),
                         "P0rev: resolved leaf CID recorded");
                 check(!afterSync.packages.get("pack-a").installRoot.isBlank(), "P0rev: installRoot recorded");
                 pinRmTargets.clear();
@@ -3060,7 +3061,7 @@ public final class ChickPkgTestSuite {
 
                 // P0-09: Stale publishIpnsOnly refused without calling name/publish
                 var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.publisher);
-                var st = ChickPkgConfig.State.load(dataDir);
+                var st = ChickPkgConfig.State.loadSnapshot(dataDir);
                 var pub = new ChickPkgConfig.State.PublishedRecord();
                 pub.id = "my-pub"; pub.name = "MyPub"; pub.cid = cidB; pub.keyName = "k";
                 st.published.put("my-pub", pub);
@@ -3168,7 +3169,7 @@ public final class ChickPkgTestSuite {
             }
             String validWithUnknown = "{\"schemaVersion\":2,\"packages\":{},\"customMeta\":{\"keep\":true}}";
             Files.writeString(stateFile, validWithUnknown, StandardCharsets.UTF_8);
-            var loadedState = ChickPkgConfig.State.load(dataDir);
+            var loadedState = ChickPkgConfig.State.loadSnapshot(dataDir);
             loadedState.save(dataDir);
             var savedState = JsonCodec.parseObject(Files.readString(stateFile, StandardCharsets.UTF_8));
             check(Boolean.TRUE.equals(JsonCodec.asObject(savedState, "customMeta").get("keep")),
@@ -3389,6 +3390,343 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testReadOnlyStateViewsAndJournalGuidedRecovery() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-readonly-journal-");
+        try {
+            // 1. Compile-time & runtime separation: StateView has no save()/peerState(), unmodifiable maps,
+            //    and ChickPkgConfig.saveLocked never persists journal overlays into state.json.
+            boolean hasSaveOnView = Arrays.stream(ChickPkgConfig.StateView.class.getMethods())
+                    .anyMatch(m -> "save".equals(m.getName()) || "peerState".equals(m.getName()));
+            check(!hasSaveOnView, "StateView must not expose save() or peerState()");
+            check(ChickPkgConfig.State.class.getMethod("load", Path.class).getReturnType() == ChickPkgConfig.StateView.class,
+                    "State.load must return StateView");
+            check(ChickPkgConfig.State.class.getMethod("loadSnapshot", Path.class).getReturnType() == ChickPkgConfig.State.class,
+                    "State.loadSnapshot must return writable State");
+
+            Path data1 = Files.createDirectories(root.resolve("case1-data"));
+            Path game1 = Files.createDirectories(root.resolve("case1-game"));
+            Path oldRoot1 = Files.createDirectories(game1.resolve("ipfs"));
+            var cfg1 = new ChickPkgConfig();
+            cfg1.ipfsRoot = "ipfs";
+            cfg1.subscriptions.add(new ChickPkgConfig.Subscription("sub-a", "PackA", ROOT_CID, true));
+            cfg1.subscriptions.add(new ChickPkgConfig.Subscription("sub-b", "PackB", ROOT_CID, true));
+            cfg1.save(data1, game1);
+
+            var initState = new ChickPkgConfig.State();
+            var recA = new ChickPkgConfig.State.PackageRecord();
+            recA.id = "sub-a";
+            recA.name = "PackA";
+            recA.lastCid = ROOT_CID;
+            recA.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+            initState.packages.put("sub-a", recA);
+            initState.save(data1);
+
+            // Create an active tx.journal for sub-a (existing) and verify overlay + unmodifiable view
+            Files.writeString(data1.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "ipfsRoot", oldRoot1.toString(),
+                    "packageId", "sub-ghost",
+                    "packageName", "GhostPack",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            ChickPkgConfig.StateView view = ChickPkgConfig.State.load(data1);
+            check(view.getClass() == ChickPkgConfig.StateView.class, "State.load returns exact StateView runtime class");
+            check(view.packages.get("sub-ghost").lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING,
+                    "State.load overlays synthetic pending record");
+            expectThrows(UnsupportedOperationException.class, "StateView.packages is unmodifiable",
+                    () -> view.packages.put("x", new ChickPkgConfig.State.PackageRecord()));
+            expectThrows(UnsupportedOperationException.class, "StateView.published is unmodifiable",
+                    () -> view.published.put("x", new ChickPkgConfig.State.PublishedRecord()));
+
+            // Disabling sub-b (without changing ipfs_root) triggers updateSubscriptions -> must NOT persist sub-ghost!
+            ChickPkgConfig.update(data1, game1, c -> {
+                c.subscriptions.clear();
+                c.subscriptions.add(new ChickPkgConfig.Subscription("sub-a", "PackA", ROOT_CID, true));
+                c.subscriptions.add(new ChickPkgConfig.Subscription("sub-b", "PackB", ROOT_CID, false));
+            });
+            ChickPkgConfig.State rawSnap = ChickPkgConfig.State.loadSnapshot(data1);
+            check(!rawSnap.packages.containsKey("sub-ghost"), "saveLocked must not persist synthetic journal stub to state.json");
+            check(rawSnap.packages.get("sub-b").lifecycle == ChickPkgConfig.PackageLifecycle.DISABLED,
+                    "saveLocked still persists subscription lifecycle change on snapshot");
+            Files.deleteIfExists(data1.resolve("tx.journal"));
+
+            // 2. Automatic recover-then-change for ipfs_root (relative prior root with MOVED_NEW rollback)
+            Path data2 = Files.createDirectories(root.resolve("case2-data"));
+            Path game2 = Files.createDirectories(root.resolve("case2-game"));
+            Path priorRoot2 = Files.createDirectories(game2.resolve("ipfs"));
+            Path newRoot2 = Files.createDirectories(root.resolve("case2-new-root"));
+            var cfg2 = new ChickPkgConfig();
+            cfg2.ipfsRoot = "ipfs";
+            cfg2.subscriptions.add(new ChickPkgConfig.Subscription("p1", "Pack1", ROOT_CID, true));
+            cfg2.save(data2, game2);
+
+            Path pkgDir2 = Files.createDirectories(priorRoot2.resolve("Pack1"));
+            Path stagingDir2 = Files.createDirectories(priorRoot2.resolve(".staging-Pack1"));
+            Path rollbackDir2 = Files.createDirectories(stagingDir2.resolve("rollback"));
+            Files.writeString(pkgDir2.resolve("song.bms"), "corrupted-v2");
+            Files.writeString(pkgDir2.resolve("new-extra.bms"), "extra-created");
+            Files.writeString(rollbackDir2.resolve("song.bms"), "original-v1");
+            var st2 = new ChickPkgConfig.State();
+            var r2 = new ChickPkgConfig.State.PackageRecord();
+            r2.id = "p1"; r2.name = "Pack1"; r2.lastCid = "cid-v2"; r2.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
+            st2.packages.put("p1", r2);
+            st2.save(data2);
+            Map<String, Object> prevRec2 = new LinkedHashMap<>();
+            prevRec2.put("id", "p1"); prevRec2.put("name", "Pack1"); prevRec2.put("lastCid", "cid-v1"); prevRec2.put("lifecycle", "INSTALLED");
+            Files.writeString(data2.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "ipfsRoot", priorRoot2.toString(),
+                    "packageId", "p1",
+                    "packageName", "Pack1",
+                    "targetCid", "cid-v2",
+                    "backups", List.of("song.bms"),
+                    "createdTargets", List.of("new-extra.bms"),
+                    "prevRecord", prevRec2)));
+
+            // Calling update WITHOUT gameBaseDir for a relative prior root MUST fail closed without changing config.toml
+            expectIOException("requires gameBaseDir", () -> ChickPkgConfig.update(data2, c -> c.ipfsRoot = newRoot2.toString()));
+            check("ipfs".equals(ChickPkgConfig.load(data2).ipfsRoot), "config.toml unchanged when gameBaseDir missing");
+            check(Files.exists(data2.resolve("tx.journal")), "tx.journal preserved on fail-closed rejection");
+
+            // Calling update WITH gameBaseDir recovers under priorRoot2 and then persists newRoot2!
+            ChickPkgConfig.update(data2, game2, c -> c.ipfsRoot = newRoot2.toString());
+            check(newRoot2.toString().equals(ChickPkgConfig.load(data2).ipfsRoot), "new ipfs_root persisted after recovery");
+            check(Files.notExists(data2.resolve("tx.journal")), "tx.journal removed after pre-save recovery");
+            check(Files.notExists(stagingDir2), "staging directory cleaned up under prior root");
+            check("original-v1".equals(Files.readString(pkgDir2.resolve("song.bms"))), "backed-up file restored under prior root");
+            check(Files.notExists(pkgDir2.resolve("new-extra.bms")), "createdTarget deleted under prior root");
+            check("cid-v1".equals(ChickPkgConfig.State.loadSnapshot(data2).packages.get("p1").lastCid), "prevRecord restored");
+
+            // 3. Fail-closed rejections: mismatched journal ipfsRoot, missing backup, and symlink prior root
+            Path data3 = Files.createDirectories(root.resolve("case3-data"));
+            Path game3 = Files.createDirectories(root.resolve("case3-game"));
+            Path priorRoot3 = Files.createDirectories(game3.resolve("ipfs"));
+            Path forgedRoot = Files.createDirectories(root.resolve("case3-forged"));
+            Path forgedStaging = Files.createDirectories(forgedRoot.resolve(".staging-Pack3"));
+            Files.writeString(forgedStaging.resolve("victim.txt"), "do-not-delete");
+            Path newRoot3 = Files.createDirectories(root.resolve("case3-new"));
+            var cfg3 = new ChickPkgConfig();
+            cfg3.ipfsRoot = "ipfs";
+            cfg3.save(data3, game3);
+
+            // 3a. Forged journal pointing to a different ipfsRoot -> rejected, forgedRoot untouched, config.toml unchanged
+            Files.writeString(data3.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "COMMITTED",
+                    "ipfsRoot", forgedRoot.toString(),
+                    "packageId", "p3",
+                    "packageName", "Pack3",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            expectIOException("Restore previous ipfs_root", () -> ChickPkgConfig.update(data3, game3, c -> c.ipfsRoot = newRoot3.toString()));
+            check("ipfs".equals(ChickPkgConfig.load(data3).ipfsRoot), "config.toml untouched on mismatched journal root");
+            check(Files.exists(forgedStaging.resolve("victim.txt")), "unverified journal ipfsRoot never trusted or touched");
+
+            // 3b. Missing rollback backup -> rejected, config.toml unchanged
+            Files.writeString(data3.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "ipfsRoot", priorRoot3.toString(),
+                    "packageId", "p3",
+                    "packageName", "Pack3",
+                    "backups", List.of("missing.bms"),
+                    "createdTargets", List.of())));
+            expectIOException("Missing or invalid rollback backup", () -> ChickPkgConfig.update(data3, game3, c -> c.ipfsRoot = newRoot3.toString()));
+            check("ipfs".equals(ChickPkgConfig.load(data3).ipfsRoot), "config.toml untouched on failed rollback");
+            check(Files.exists(data3.resolve("tx.journal")), "tx.journal retained on failed rollback");
+
+            // 3c. Symlink prior ipfs_root -> rejected by PathSafety, config.toml unchanged
+            Path realTarget = Files.createDirectories(root.resolve("case3-real"));
+            Path symlinkRoot = game3.resolve("symlink-ipfs");
+            boolean symlinkCreated = false;
+            try {
+                Files.createSymbolicLink(symlinkRoot, realTarget);
+                symlinkCreated = true;
+            } catch (UnsupportedOperationException | IOException ignored) {
+                // Symlink creation may require privileges on some Windows setups.
+            }
+            if (symlinkCreated) {
+                Files.deleteIfExists(data3.resolve("tx.journal"));
+                ChickPkgConfig.update(data3, game3, c -> c.ipfsRoot = symlinkRoot.toString());
+                Files.writeString(data3.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                        "schemaVersion", 3,
+                        "stage", "COMMITTED",
+                        "ipfsRoot", symlinkRoot.toString(),
+                        "packageId", "p3",
+                        "packageName", "Pack3",
+                        "backups", List.of(),
+                        "createdTargets", List.of())));
+                expectIOException("Symlink or reparse point rejected",
+                        () -> ChickPkgConfig.update(data3, game3, c -> c.ipfsRoot = newRoot3.toString()));
+                check(symlinkRoot.toString().equals(ChickPkgConfig.load(data3).ipfsRoot),
+                        "config.toml untouched when prior root is symlink");
+            }
+
+            // 4. Startup recovery across all three entrypoints: StdioDaemon, ChickPkgGui, and Main CLI
+            // 4a. StdioDaemon.handleInitialize recovers pending COMMITTED journal offline and does not crash on unrecoverable journal
+            Path data4 = Files.createDirectories(root.resolve("case4-stdio-data"));
+            Path game4 = Files.createDirectories(root.resolve("case4-stdio-game"));
+            Path root4 = Files.createDirectories(game4.resolve("ipfs"));
+            Path staging4 = Files.createDirectories(root4.resolve(".staging-Pack4"));
+            Files.writeString(staging4.resolve("temp.dat"), "tmp");
+            var cfg4 = new ChickPkgConfig();
+            cfg4.ipfsRoot = "ipfs";
+            cfg4.kuboEndpoint = "http://127.0.0.1:1"; // unreachable Kubo -> proves 100% offline recovery
+            cfg4.save(data4, game4);
+            var st4 = new ChickPkgConfig.State();
+            var r4 = new ChickPkgConfig.State.PackageRecord();
+            r4.id = "p4"; r4.name = "Pack4"; r4.lastCid = ROOT_CID; r4.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
+            st4.packages.put("p4", r4);
+            st4.save(data4);
+            Files.writeString(data4.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "COMMITTED",
+                    "ipfsRoot", root4.toString(),
+                    "packageId", "p4",
+                    "packageName", "Pack4",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            Path pendingChart = root4.resolve("Pack4/a.bms");
+            ChickPkgConfig.appendPendingAddedCharts(data4, List.of(pendingChart));
+
+            String initReq = JsonCodec.stringify(Map.of(
+                    "jsonrpc", "2.0", "id", 1, "method", "initialize",
+                    "params", Map.of("protocolVersion", 1, "bmsRoots", List.of(game4.toString()),
+                            "capabilities", Map.of("libraryAdded", true)))) + "\n";
+            ByteArrayOutputStream daemonOut = new ByteArrayOutputStream();
+            ByteArrayOutputStream daemonErr = new ByteArrayOutputStream();
+            new StdioDaemon(data4, game4, new ByteArrayInputStream(initReq.getBytes(StandardCharsets.UTF_8)),
+                    new PrintStream(daemonOut, true, StandardCharsets.UTF_8),
+                    new PrintStream(daemonErr, true, StandardCharsets.UTF_8)).run();
+            check(Files.notExists(data4.resolve("tx.journal")), "StdioDaemon.initialize recovered tx.journal");
+            check(Files.notExists(staging4), "StdioDaemon.initialize cleaned up staging");
+            check(ChickPkgConfig.State.loadSnapshot(data4).packages.get("p4").lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED,
+                    "StdioDaemon.initialize updated lifecycle to INSTALLED");
+            String daemonLines = daemonOut.toString(StandardCharsets.UTF_8);
+            check(daemonLines.contains("\"maxConcurrent\":1") && daemonLines.contains("library/added"),
+                    "StdioDaemon.initialize returned result and drained library/added");
+
+            // Unrecoverable journal must NOT crash StdioDaemon.initialize
+            Files.writeString(data4.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "ipfsRoot", root4.toString(),
+                    "packageId", "p4",
+                    "packageName", "Pack4",
+                    "backups", List.of("missing-backup.bms"),
+                    "createdTargets", List.of())));
+            ByteArrayOutputStream daemonOut2 = new ByteArrayOutputStream();
+            ByteArrayOutputStream daemonErr2 = new ByteArrayOutputStream();
+            new StdioDaemon(data4, game4, new ByteArrayInputStream(initReq.getBytes(StandardCharsets.UTF_8)),
+                    new PrintStream(daemonOut2, true, StandardCharsets.UTF_8),
+                    new PrintStream(daemonErr2, true, StandardCharsets.UTF_8)).run();
+            check(daemonOut2.toString(StandardCharsets.UTF_8).contains("\"maxConcurrent\":1"),
+                    "StdioDaemon.initialize still succeeds when WAL recovery fails");
+            check(daemonErr2.toString(StandardCharsets.UTF_8).contains("WAL recovery skipped"),
+                    "StdioDaemon.initialize logs warning when WAL recovery fails");
+
+            // 4b. ChickPkgGui.readLocal recovers pending journal offline and still opens when recovery fails
+            Path data5 = Files.createDirectories(root.resolve("case5-gui-data"));
+            Path game5 = Files.createDirectories(root.resolve("case5-gui-game"));
+            Path root5 = Files.createDirectories(game5.resolve("ipfs"));
+            Path staging5 = Files.createDirectories(root5.resolve(".staging-Pack5"));
+            var cfg5 = new ChickPkgConfig();
+            cfg5.ipfsRoot = "ipfs";
+            cfg5.kuboEndpoint = "http://127.0.0.1:1";
+            cfg5.save(data5, game5);
+            var st5 = new ChickPkgConfig.State();
+            var r5 = new ChickPkgConfig.State.PackageRecord();
+            r5.id = "p5"; r5.name = "Pack5"; r5.lastCid = ROOT_CID; r5.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
+            st5.packages.put("p5", r5);
+            st5.save(data5);
+            Files.writeString(data5.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "COMMITTED",
+                    "ipfsRoot", root5.toString(),
+                    "packageId", "p5",
+                    "packageName", "Pack5",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            var readLocalMethod = chickpkg.ui.ChickPkgGui.class.getDeclaredMethod("readLocal", Path.class, Path.class);
+            readLocalMethod.setAccessible(true);
+            Object localRes = readLocalMethod.invoke(null, data5, game5);
+            var localStateField = localRes.getClass().getDeclaredMethod("state");
+            localStateField.setAccessible(true);
+            ChickPkgConfig.StateView guiState = (ChickPkgConfig.StateView) localStateField.invoke(localRes);
+            check(Files.notExists(data5.resolve("tx.journal")) && Files.notExists(staging5),
+                    "ChickPkgGui.readLocal recovered tx.journal and cleaned staging");
+            check(guiState.packages.get("p5").lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED,
+                    "ChickPkgGui.readLocal sees recovered INSTALLED lifecycle");
+
+            // Unrecoverable journal (missing backup) must NOT prevent ChickPkgGui.readLocal from returning local state
+            Files.writeString(data5.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "MOVED_NEW",
+                    "ipfsRoot", root5.toString(),
+                    "packageId", "p5",
+                    "packageName", "Pack5",
+                    "backups", List.of("missing.bms"),
+                    "createdTargets", List.of())));
+            Object localRes2 = readLocalMethod.invoke(null, data5, game5);
+            ChickPkgConfig.StateView guiState2 = (ChickPkgConfig.StateView) localStateField.invoke(localRes2);
+            check(guiState2.packages.get("p5").lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING,
+                    "ChickPkgGui.readLocal still opens and shows RECOVERY_PENDING when recovery fails");
+
+            // 4c. Main CLI (--cli status and --cli config-set) recovers pending journal offline
+            Path data6 = Files.createDirectories(root.resolve("case6-cli-data"));
+            Path game6 = Files.createDirectories(root.resolve("case6-cli-game"));
+            Path root6 = Files.createDirectories(game6.resolve("ipfs"));
+            Path staging6 = Files.createDirectories(root6.resolve(".staging-Pack6"));
+            var cfg6 = new ChickPkgConfig();
+            cfg6.ipfsRoot = "ipfs";
+            cfg6.kuboEndpoint = "http://127.0.0.1:1";
+            cfg6.subscriptions.add(new ChickPkgConfig.Subscription("p6", "Pack6", ROOT_CID, true));
+            cfg6.save(data6, game6);
+            var st6 = new ChickPkgConfig.State();
+            var r6 = new ChickPkgConfig.State.PackageRecord();
+            r6.id = "p6"; r6.name = "Pack6"; r6.lastCid = ROOT_CID; r6.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
+            st6.packages.put("p6", r6);
+            st6.save(data6);
+            Files.writeString(data6.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "COMMITTED",
+                    "ipfsRoot", root6.toString(),
+                    "packageId", "p6",
+                    "packageName", "Pack6",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            var statusOut = JsonCodec.parseObject(cli(data6, 0, "status", "--game-dir", game6.toString()));
+            var statusItem = (Map<?, ?>) JsonCodec.asList(statusOut, "subscriptions").get(0);
+            check("INSTALLED".equals(statusItem.get("lifecycle")), "CLI status recovered journal and reported INSTALLED");
+            check(Files.notExists(data6.resolve("tx.journal")) && Files.notExists(staging6),
+                    "CLI status removed tx.journal and staging");
+
+            // CLI config-set recovers pending journal under prior root before changing ipfs_root
+            Path newRoot6 = Files.createDirectories(root.resolve("case6-new-root"));
+            Path staging6b = Files.createDirectories(root6.resolve(".staging-Pack6"));
+            Files.writeString(data6.resolve("tx.journal"), JsonCodec.stringifyPretty(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "COMMITTED",
+                    "ipfsRoot", root6.toString(),
+                    "packageId", "p6",
+                    "packageName", "Pack6",
+                    "backups", List.of(),
+                    "createdTargets", List.of())));
+            var nextCfg6 = ChickPkgConfig.load(data6);
+            nextCfg6.ipfsRoot = newRoot6.toString();
+            String setJson = JsonCodec.stringify(nextCfg6.toMap(null));
+            var setOut = JsonCodec.parseObject(cliWithInput(data6, 0, setJson, "config-set", "--game-dir", game6.toString()));
+            check(Boolean.TRUE.equals(setOut.get("ok")), "CLI config-set succeeded after pre-save recovery");
+            check(newRoot6.toString().equals(ChickPkgConfig.load(data6).ipfsRoot), "CLI config-set saved new ipfs_root");
+            check(Files.notExists(data6.resolve("tx.journal")) && Files.notExists(staging6b),
+                    "CLI config-set recovered and cleaned up journal under prior root");
         } finally {
             WalUpdater.deleteTree(root);
         }
