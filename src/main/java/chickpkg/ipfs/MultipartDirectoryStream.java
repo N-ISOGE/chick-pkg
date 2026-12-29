@@ -7,6 +7,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,11 +35,25 @@ final class MultipartDirectoryStream extends InputStream {
     private final AtomicReference<InputStream> currentFile = new AtomicReference<>();
     private String currentPath = "";
     private long sentBytes;
-    private boolean closingQueued;
+    private final Map<String, String> digests = new LinkedHashMap<>();
+    private final Map<String, Long> sizes = new LinkedHashMap<>();
+    private final MessageDigest digest;
+    private long fileBytes;
+
+    Map<String, String> streamedDigests() { return Map.copyOf(digests); }
+    Map<String, Long> streamedSizes() { return Map.copyOf(sizes); }
+
+    private volatile boolean closingQueued;
+    boolean finishedFiles() { return closingQueued; }
     private volatile boolean closed;
 
     MultipartDirectoryStream(Path rootDir, List<String> paths, String boundary,
             KuboClient.CancellationToken token, KuboClient.UploadProgress uploadProgress) {
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
         this.rootDir = rootDir;
         this.paths = paths;
         this.boundary = boundary;
@@ -70,6 +89,8 @@ final class MultipartDirectoryStream extends InputStream {
                 if (active != null) {
                     int n = active.read(dst, off + total, len - total);
                     if (n > 0) {
+                        digest.update(dst, off + total, n);
+                        fileBytes += n;
                         total += n;
                         sentBytes += n;
                         if (uploadProgress != null) {
@@ -77,6 +98,9 @@ final class MultipartDirectoryStream extends InputStream {
                         }
                         continue;
                     }
+                    digests.put(currentPath, HexFormat.of().formatHex(digest.digest()));
+                    sizes.put(currentPath, fileBytes);
+                    fileBytes = 0;
                     closeCurrentFile();
                     buf = CRLF;
                     bufPos = 0;

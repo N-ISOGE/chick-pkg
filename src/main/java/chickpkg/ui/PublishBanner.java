@@ -1,119 +1,107 @@
 package chickpkg.ui;
 
+import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
-import javafx.scene.control.Control;
 import javafx.scene.control.Label;
 import javafx.scene.control.ProgressBar;
+import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
- * Pure JavaFX view component rendered above the subscriptions/published tree to display
- * live package publish progress, cancellation, and outcome-specific recovery actions.
+ * Pure JavaFX view component shown at the top of the publish card. It lists one row per publish
+ * attempt (accumulated in-session) with live progress, cancellation, and outcome-specific recovery actions.
+ * The container is hidden and unmanaged while it has no rows.
  */
 final class PublishBanner {
+    /** Localized stage/outcome shown next to the package name. */
+    enum Stage { WAITING, SIGNING, UPLOADING, MFS, IPNS, DONE, PARTIAL, FAILED, CANCELLED }
+
+    private static final double MAX_LIST_HEIGHT = 180;
+
+    private final Locale locale;
+    private final Consumer<Row> onCancel, onRetryIpns, onCopyCid, onAddSub, onRetry;
     private final VBox container;
-    private final Label label;
-    private final ProgressBar progress;
-    private final HBox actionsRow;
-    private final Button cancelBtn;
-    private final Button retryIpnsBtn;
-    private final Button copyCidBtn;
-    private final Button addSubBtn;
-    private final Button retryBtn;
-    private final Button dismissBtn;
+    private final VBox rowsBox;
+    private final List<Row> rows = new ArrayList<>();
+    private boolean busy;
 
     PublishBanner(
             Locale locale,
-            Runnable onCancel,
-            Runnable onRetryIpns,
-            Runnable onCopyCid,
-            Runnable onAddSub,
-            Runnable onRetry
+            Consumer<Row> onCancel,
+            Consumer<Row> onRetryIpns,
+            Consumer<Row> onCopyCid,
+            Consumer<Row> onAddSub,
+            Consumer<Row> onRetry
     ) {
-        label = new Label();
-        label.setWrapText(true);
-        progress = new ProgressBar(0);
-        progress.setMaxWidth(Double.MAX_VALUE);
+        this.locale = locale;
+        this.onCancel = onCancel;
+        this.onRetryIpns = onRetryIpns;
+        this.onCopyCid = onCopyCid;
+        this.onAddSub = onAddSub;
+        this.onRetry = onRetry;
 
-        cancelBtn = button(PanelText.t(locale, "btn.cancel"), onCancel);
-        retryIpnsBtn = button(PanelText.t(locale, "btn.retryIpns"), onRetryIpns);
-        copyCidBtn = button(PanelText.t(locale, "btn.copy"), onCopyCid);
-        addSubBtn = button(PanelText.t(locale, "btn.addSub"), onAddSub);
-        retryBtn = button(PanelText.t(locale, "btn.retry"), onRetry);
-        dismissBtn = button(PanelText.t(locale, "btn.dismiss"), this::hide);
-
-        actionsRow = new HBox(6);
-        actionsRow.setAlignment(Pos.CENTER_LEFT);
-        HBox topRow = new HBox(8, label, spacer(), cancelBtn);
-        topRow.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(label, Priority.ALWAYS);
-
-        container = new VBox(6, topRow, progress, actionsRow);
-        container.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 8;");
-        hide();
+        rowsBox = new VBox(6);
+        rowsBox.setPadding(new Insets(1));
+        ScrollPane scroll = new ScrollPane(rowsBox);
+        scroll.setFitToWidth(true);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
+        scroll.setMaxHeight(MAX_LIST_HEIGHT);
+        scroll.setStyle("-fx-background-color: transparent; -fx-border-color: transparent;");
+        container = new VBox(scroll);
+        updateVisibility();
     }
 
     Node node() {
         return container;
     }
 
-    /** Buttons that trigger background worker actions and should be disabled while busy. */
-    List<Control> busyManagedButtons() {
-        return List.of(retryIpnsBtn, addSubBtn, retryBtn);
+    /** Adds a new row at the top (newest first) in the waiting state. */
+    Row addRow(String title, Object tag) {
+        Row row = new Row(title, tag);
+        rows.add(row);
+        rowsBox.getChildren().add(0, row.box);
+        row.applyBusy();
+        updateVisibility();
+        return row;
     }
 
-    void showProgress(String text, double value) {
-        label.setText(text);
-        progress.setProgress(value);
-        progress.setVisible(true);
-        progress.setManaged(true);
-        cancelBtn.setVisible(true);
-        cancelBtn.setManaged(true);
-        cancelBtn.setDisable(false);
-        actionsRow.getChildren().clear();
-        actionsRow.setVisible(false);
-        actionsRow.setManaged(false);
-        container.setVisible(true);
-        container.setManaged(true);
+    /** Disables worker-bound recovery actions on every row while the serialized worker is busy. */
+    void setBusy(boolean busy) {
+        this.busy = busy;
+        rows.forEach(Row::applyBusy);
     }
 
-    void markCancelling(String text) {
-        cancelBtn.setDisable(true);
-        label.setText(text);
+    int rowCount() {
+        return rows.size();
     }
 
-    void showOutcome(String text, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
-        label.setText(text);
-        progress.setVisible(false);
-        progress.setManaged(false);
-        cancelBtn.setVisible(false);
-        cancelBtn.setManaged(false);
-        actionsRow.getChildren().clear();
-        if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
-        if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
-        if (canRetry) actionsRow.getChildren().add(retryBtn);
-        actionsRow.getChildren().addAll(spacer(), dismissBtn);
-        actionsRow.setVisible(true);
-        actionsRow.setManaged(true);
-        container.setVisible(true);
-        container.setManaged(true);
+    private void remove(Row row) {
+        rows.remove(row);
+        rowsBox.getChildren().remove(row.box);
+        updateVisibility();
     }
 
-    void hide() {
-        container.setVisible(false);
-        container.setManaged(false);
+    private void updateVisibility() {
+        boolean any = !rows.isEmpty();
+        container.setVisible(any);
+        container.setManaged(any);
     }
 
     private static Button button(String text, Runnable handler) {
         Button b = new Button(text);
+        b.setMinWidth(Region.USE_PREF_SIZE);
         b.setOnAction(e -> handler.run());
         return b;
     }
@@ -122,5 +110,110 @@ final class PublishBanner {
         Region r = new Region();
         HBox.setHgrow(r, Priority.ALWAYS);
         return r;
+    }
+
+    private String t(String key) {
+        return PanelText.t(locale, key);
+    }
+
+    /** One publish attempt. */
+    final class Row {
+        private final VBox box;
+        private final Label title;
+        private final Label stageLabel;
+        private final Label detail;
+        private final ProgressBar progress;
+        private final HBox actionsRow;
+        private final Button cancelBtn, retryIpnsBtn, copyCidBtn, addSubBtn, retryBtn, dismissBtn;
+        private final Object tag;
+        private boolean cancelling;
+
+        private Row(String titleText, Object tag) {
+            this.tag = tag;
+            title = new Label(titleText);
+            title.setStyle("-fx-font-weight: bold;");
+            title.setMinWidth(0);
+            stageLabel = new Label();
+            stageLabel.setMinWidth(Region.USE_PREF_SIZE);
+            detail = new Label();
+            detail.setWrapText(true);
+            detail.setMinHeight(Region.USE_PREF_SIZE);
+            detail.setMaxWidth(Double.MAX_VALUE);
+            progress = new ProgressBar(0);
+            progress.setMaxWidth(Double.MAX_VALUE);
+
+            cancelBtn = button(t("btn.cancel"), () -> onCancel.accept(this));
+            retryIpnsBtn = button(t("btn.retryIpns"), () -> onRetryIpns.accept(this));
+            copyCidBtn = button(t("btn.copyCid"), () -> onCopyCid.accept(this));
+            addSubBtn = button(t("btn.addSub"), () -> onAddSub.accept(this));
+            retryBtn = button(t("btn.retry"), () -> onRetry.accept(this));
+            dismissBtn = button(t("btn.dismissRow"), () -> remove(this));
+            dismissBtn.setTooltip(new Tooltip(t("btn.dismiss")));
+
+            actionsRow = new HBox(6);
+            actionsRow.setAlignment(Pos.CENTER_LEFT);
+            HBox topRow = new HBox(8, title, spacer(), stageLabel, cancelBtn);
+            topRow.setAlignment(Pos.CENTER_LEFT);
+            HBox.setHgrow(title, Priority.ALWAYS);
+
+            box = new VBox(4, topRow, detail, progress, actionsRow);
+            box.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 6 8 6 8;");
+            showProgress(Stage.WAITING, "", -1.0);
+        }
+
+        Object tag() {
+            return tag;
+        }
+
+        /** Running or queued: progress bar and Cancel, no recovery actions. */
+        void showProgress(Stage stage, String detailText, double value) {
+            if (stage == Stage.WAITING) cancelling = false;
+            stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
+            setDetail(cancelling ? t("pub.cancelling") : detailText);
+            progress.setProgress(value);
+            show(progress, true);
+            show(cancelBtn, true);
+            cancelBtn.setDisable(cancelling);
+            actionsRow.getChildren().clear();
+            show(actionsRow, false);
+        }
+
+        void markCancelling(String text) {
+            cancelling = true;
+            cancelBtn.setDisable(true);
+            setDetail(text);
+        }
+
+        /** Finished (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
+        void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
+            stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
+            setDetail(detailText);
+            show(progress, false);
+            show(cancelBtn, false);
+            actionsRow.getChildren().clear();
+            if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
+            if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
+            if (canRetry) actionsRow.getChildren().add(retryBtn);
+            actionsRow.getChildren().addAll(spacer(), dismissBtn);
+            show(actionsRow, true);
+            applyBusy();
+        }
+
+        private void applyBusy() {
+            retryIpnsBtn.setDisable(busy);
+            addSubBtn.setDisable(busy);
+            retryBtn.setDisable(busy);
+        }
+
+        private void setDetail(String text) {
+            boolean has = text != null && !text.isBlank();
+            detail.setText(has ? text : "");
+            show(detail, has);
+        }
+
+        private void show(Node node, boolean visible) {
+            node.setVisible(visible);
+            node.setManaged(visible);
+        }
     }
 }

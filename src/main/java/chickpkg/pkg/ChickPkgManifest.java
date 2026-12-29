@@ -125,6 +125,8 @@ public final class ChickPkgManifest {
             @SuppressWarnings("unchecked")
             Map<String, Object> fm = (Map<String, Object>) m;
             String relPath = PathSafety.normalizeRelativePath(JsonCodec.asString(fm, "path"));
+            if (PathSafety.isReservedMetadataPath(relPath))
+                throw new IOException("Reserved metadata path in payload: " + relPath);
             Long fileSizeObj = JsonCodec.asLong(fm, "fileSize");
             long fileSize = fileSizeObj == null ? -1L : fileSizeObj;
             if (fileSize < 0) {
