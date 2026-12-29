@@ -88,6 +88,7 @@ public final class ChickPkgGui {
     private Button saveBrowse;
     private HBox recoveryBar;
     private Label summaryLabel, legacyHint, policyHint;
+    private PeerChangeBanner peerChangeBanner;
     private PublishBanner publishBanner;
     private TreeView<PackageTreeRow> tree;
     private TextField addName, addSource;
@@ -309,7 +310,8 @@ public final class ChickPkgGui {
         addRow(grid, 0, t("lbl.rpc"), rpcField);
         addRow(grid, 1, t("lbl.token"), tokenField);
         addRow(grid, 2, t("lbl.save"), saveRow);
-        return card(header(t("title.conn"), badge, check), grid);
+        peerChangeBanner = new PeerChangeBanner(locale, this::acceptNewPeer);
+        return card(header(t("title.conn"), badge, check), grid, peerChangeBanner.node());
     }
 
     // ---- Card 2: subscriptions & packages ----
@@ -764,14 +766,6 @@ public final class ChickPkgGui {
         return initialLoaded && connectionDirty ? new PendingSave(connectionEdit(), editGeneration) : null;
     }
 
-    private void savePending(PendingSave save) throws IOException {
-        if (save == null) return;
-        ChickPkgConfig.update(dataDir, save.edit());
-        fx(() -> {
-            if (editGeneration == save.generation()) connectionDirty = false;
-        });
-    }
-
     // ---- tree ----
 
     private void rebuildTree() {
@@ -902,9 +896,29 @@ public final class ChickPkgGui {
     }
 
     private void updateBadge() {
-        if (report == null) badge.setText(t("badge.unchecked"));
-        else badge.setText(PanelText.badge(locale, report.nodeState().name(), report.kuboVersion(),
-                report.peerId(), report.peerChanged()));
+        if (report == null) {
+            badge.setText(t("badge.unchecked"));
+            badge.setTooltip(null);
+            badge.getStyleClass().remove("cp-badge-warn");
+        } else {
+            badge.setText(PanelText.badge(locale, report.nodeState().name(), report.kuboVersion(),
+                    report.peerId(), report.peerChanged()));
+            String tip = PanelText.badgeTooltip(locale, report.nodeState().name(), report.kuboVersion(),
+                    report.previousPeerId(), report.peerId(), report.peerChanged());
+            badge.setTooltip(tip == null || tip.isBlank() ? null : new Tooltip(tip));
+            if (report.peerChanged()) {
+                if (!badge.getStyleClass().contains("cp-badge-warn")) badge.getStyleClass().add("cp-badge-warn");
+            } else {
+                badge.getStyleClass().remove("cp-badge-warn");
+            }
+        }
+        if (peerChangeBanner != null) {
+            if (report != null && report.peerChanged()) {
+                peerChangeBanner.show(report.previousPeerId(), report.peerId(), report.kuboVersion());
+            } else {
+                peerChangeBanner.hide();
+            }
+        }
     }
 
     private PackageTreeRow selected() {
@@ -938,38 +952,67 @@ public final class ChickPkgGui {
         applyChecked(result, expectedCheckGen, true);
     }
 
-    private void checkKubo() {
-        var edit = pendingEdit();
-        long gen = checkGeneration;
-        boolean alreadyPeerChanged = (report != null && report.peerChanged());
-        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        submit(t("st.checking"), token -> {
-            ChickPkgConfig transientCfg = null;
-            if (edit != null) {
-                var copy = ChickPkgConfig.load(dataDir);
-                edit.edit().apply(copy);
-                transientCfg = ChickPkgConfig.fromMap(copy.toMap(null));
-            }
-            var svc = new PackageService(dataDir, gameRoot);
-            var rep = svc.reconcile(transientCfg, null, false, token);
-            boolean applied = false;
-            boolean reachable = rep.nodeState() == PackageService.NodeReconcileState.ONLINE
-                    || (rep.nodeState() == PackageService.NodeReconcileState.DEGRADED
-                            && rep.kuboVersion() != null && !rep.kuboVersion().isBlank());
-            if (edit != null && reachable) {
-                savePending(edit);
-                applied = true;
-                // Record the explicitly applied node as the active peer so subsequent checks do not stick on PEER_CHANGED,
-                // while keeping keyExportPendingPeerId armed in state.json for private key export confirmation.
-                if (rep.peerChanged() && !rep.peerId().isBlank()) {
-                    svc.acknowledgePeer(rep.peerId());
-                }
-            } else if (edit == null && alreadyPeerChanged && rep.peerChanged()
-                    && reachable
-                    && !rep.peerId().isBlank()) {
+    public record CheckKuboOutcome(PackageService.ReconcileReport report, boolean applied) {}
+
+    /**
+     * Executes a Kubo health check / reconcile on a background thread.
+     * On unchanged endpoints ({@code pendingEdit == null}), this is strictly read-only and never
+     * acknowledges a changed PeerID. On edited endpoints, a reachable node saves the config,
+     * acknowledges the newly applied peer (arming {@code keyExportPendingPeerId}), and immediately
+     * re-reconciles so the returned report clears {@code PEER_CHANGED}.
+     */
+    public static CheckKuboOutcome executeCheckKubo(Path dataDir, Path gameRoot,
+            ChickPkgConfig.Edit pendingEdit, KuboClient.CancellationToken token) throws IOException {
+        return executeCheckKubo(dataDir, gameRoot, pendingEdit, null, token);
+    }
+
+    private static CheckKuboOutcome executeCheckKubo(Path dataDir, Path gameRoot,
+            ChickPkgConfig.Edit pendingEdit, Runnable onSaved, KuboClient.CancellationToken token) throws IOException {
+        ChickPkgConfig transientCfg = null;
+        if (pendingEdit != null) {
+            var copy = ChickPkgConfig.load(dataDir);
+            pendingEdit.apply(copy);
+            transientCfg = ChickPkgConfig.fromMap(copy.toMap(null));
+        }
+        var svc = new PackageService(dataDir, gameRoot);
+        var rep = svc.reconcile(transientCfg, null, false, token);
+        boolean applied = false;
+        boolean reachable = rep.nodeState() == PackageService.NodeReconcileState.ONLINE
+                || (rep.nodeState() == PackageService.NodeReconcileState.DEGRADED
+                        && rep.kuboVersion() != null && !rep.kuboVersion().isBlank());
+        if (pendingEdit != null && reachable) {
+            ChickPkgConfig.update(dataDir, pendingEdit);
+            if (onSaved != null) onSaved.run();
+            applied = true;
+            // Record the explicitly applied node as the active peer and immediately re-reconcile so
+            // peerChanged and DriftKind.PEER_CHANGED clear, while keeping keyExportPendingPeerId armed.
+            if (rep.peerChanged() && !rep.peerId().isBlank()) {
                 svc.acknowledgePeer(rep.peerId());
                 rep = svc.reconcile(null, false, token);
             }
+        }
+        return new CheckKuboOutcome(rep, applied);
+    }
+
+    /** Explicitly accepts {@code expectedPeerId} and immediately re-reconciles the node. */
+    public static PackageService.ReconcileReport executeAcceptPeer(Path dataDir, Path gameRoot,
+            String expectedPeerId, KuboClient.CancellationToken token) throws IOException {
+        var svc = new PackageService(dataDir, gameRoot);
+        svc.acknowledgePeer(expectedPeerId);
+        return svc.reconcile(null, false, token);
+    }
+
+    private void checkKubo() {
+        var edit = pendingEdit();
+        long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.checking"), token -> {
+            Runnable onSaved = edit == null ? null : () -> fx(() -> {
+                if (editGeneration == edit.generation()) connectionDirty = false;
+            });
+            var outcome = executeCheckKubo(dataDir, gameRoot, edit == null ? null : edit.edit(), onSaved, token);
+            var rep = outcome.report();
+            boolean applied = outcome.applied();
             if (DebugLog.isEnabled()) {
                 var drifts = EnumSet.noneOf(PackageService.DriftKind.class);
                 drifts.addAll(rep.keyDrifts());
@@ -987,6 +1030,24 @@ public final class ChickPkgGui {
             boolean applied = done.getValue();
             applyChecked(done.getKey(), gen, edit == null || applied);
             status((applied ? t("st.connApplied") : t("st.checked")) + " · " + badge.getText());
+        });
+    }
+
+    private void acceptNewPeer(String expectedPeerId) {
+        if (expectedPeerId == null || expectedPeerId.isBlank()) return;
+        long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.acceptingPeer"), token -> {
+            var rep = executeAcceptPeer(dataDir, gameRoot, expectedPeerId, token);
+            if (DebugLog.isEnabled()) {
+                DebugLog.logElapsed("gui.accept_peer", t0, "endpoint=" + rep.endpoint()
+                        + " node=" + rep.nodeState() + " peerId=" + rep.peerId()
+                        + " peerChanged=" + rep.peerChanged());
+            }
+            return new Checked(rep, readLocal());
+        }, result -> {
+            applyChecked(result, gen);
+            status(t("st.peerAccepted") + " · " + badge.getText());
         });
     }
 
@@ -2023,6 +2084,7 @@ public final class ChickPkgGui {
         busy = Math.max(0, busy + delta);
         boolean now = busy > 0;
         actions.forEach(c -> c.setDisable(now));
+        if (peerChangeBanner != null) peerChangeBanner.setBusy(now);
         if (publishBanner != null) publishBanner.setBusy(now);
         updateSelectionButtons();
     }

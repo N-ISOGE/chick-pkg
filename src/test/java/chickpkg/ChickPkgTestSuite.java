@@ -3594,9 +3594,24 @@ public final class ChickPkgTestSuite {
         check(PanelText.summaryLine(en, 3, 1, 2).endsWith(" · 2 published"), "published count");
         check(PanelText.badge(en, null, "", "", false).equals("UNCHECKED"), "initial badge");
         check(PanelText.badge(en, "KUBO_OFFLINE", "", "", false).equals("KUBO_OFFLINE"), "offline badge");
-        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED"), "peer badge");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED · Peer 12D3…efgh"),
+                "peer badge includes short PeerID");
+        check(PanelText.badge(en, "ONLINE", "0.43.0", "", true).equals("PEER_CHANGED"), "peer badge without peerId");
         check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("Kubo v0.43.0 · Peer 12D3…efgh"),
                 "online badge");
+        check(PanelText.badgeTooltip(en, "UNCHECKED", "", "", "", false) == null, "unchecked badge has no tooltip");
+        check(PanelText.badgeTooltip(en, "KUBO_OFFLINE", "", "", "", false) == null, "offline badge has no tooltip");
+        for (Locale loc : List.of(en, ja, ko)) {
+            String tip = PanelText.badgeTooltip(loc, "ONLINE", "0.34.1", "12D3KooWPrevPeer", "12D3KooWNewPeer", true);
+            check(tip != null && tip.contains("0.34.1") && tip.contains("12D3KooWPrevPeer")
+                    && tip.contains("12D3KooWNewPeer"), "peerChanged tooltip shows version and full PeerIDs for " + loc);
+            for (String key : List.of("peer.banner.title", "peer.banner.body", "peer.banner.previous",
+                    "peer.banner.detected", "peer.banner.keyExportNote", "btn.acceptPeer",
+                    "st.acceptingPeer", "st.peerAccepted")) {
+                String val = PanelText.t(loc, key);
+                check(val != null && !val.isBlank() && !val.equals(key), "localized key " + key + " for " + loc);
+            }
+        }
 
         check(!PanelText.isRemoteRpc(""), "blank RPC is local discovery");
         check(!PanelText.isRemoteRpc("http://127.0.0.1:5001"), "loopback RPC");
@@ -3703,13 +3718,112 @@ public final class ChickPkgTestSuite {
             WalUpdater.deleteTree(scopeTmp);
         }
 
+        // Verify headless peer-change flows: read-only repeated Check Kubo, explicit Accept new peer, and edited-endpoint re-reconcile
+        Path peerTmp = Files.createTempDirectory("chick-pkg-peer-banner-");
+        try {
+            Path dataDir = peerTmp.resolve("data");
+            Path gameRoot = peerTmp.resolve("game");
+            Files.createDirectories(dataDir);
+            Files.createDirectories(gameRoot);
+            String prevPeer = "12D3KooWPeerA000000";
+            String nextPeer = "12D3KooWPeerB111111";
+            String thirdPeer = "12D3KooWPeerC222222";
+            HttpServer mock1 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            mock1.createContext("/api/v0/", ex -> {
+                switch (ex.getRequestURI().getPath()) {
+                    case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.43.0\"}");
+                    case "/api/v0/diag/healthy" -> sendText(ex, 200, "true");
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"" + nextPeer + "\"}");
+                    case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            HttpServer mock2 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            mock2.createContext("/api/v0/", ex -> {
+                switch (ex.getRequestURI().getPath()) {
+                    case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.44.0\"}");
+                    case "/api/v0/diag/healthy" -> sendText(ex, 200, "true");
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"" + thirdPeer + "\"}");
+                    case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            mock1.start();
+            mock2.start();
+            try {
+                String url1 = "http://127.0.0.1:" + mock1.getAddress().getPort();
+                String url2 = "http://127.0.0.1:" + mock2.getAddress().getPort();
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = url1;
+                cfg.save(dataDir);
+                var st = new ChickPkgConfig.State();
+                st.lastActivePeerId = prevPeer;
+                var pkgRec = new ChickPkgConfig.State.PackageRecord();
+                pkgRec.id = "pack-a";
+                pkgRec.name = "Pack A";
+                pkgRec.lastCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+                st.packages.put("pack-a", pkgRec);
+                st.save(dataDir);
+
+                // 1) Repeated Check Kubo on unchanged endpoint must stay strictly read-only
+                var check1 = chickpkg.ui.ChickPkgGui.executeCheckKubo(dataDir, gameRoot, null, null);
+                var check2 = chickpkg.ui.ChickPkgGui.executeCheckKubo(dataDir, gameRoot, null, null);
+                check(!check1.applied() && !check2.applied(), "unchanged Check Kubo does not save config");
+                check(check1.report().peerChanged() && check2.report().peerChanged(),
+                        "second Check Kubo still reports peerChanged");
+                check(prevPeer.equals(check2.report().previousPeerId()) && nextPeer.equals(check2.report().peerId()),
+                        "report exposes both previous and detected PeerIDs");
+                check(check2.report().packages().get(0).drifts().contains(PackageService.DriftKind.PEER_CHANGED),
+                        "package retains PEER_CHANGED drift before explicit accept");
+                check(prevPeer.equals(ChickPkgConfig.State.load(dataDir).lastActivePeerId),
+                        "state.lastActivePeerId remains unchanged after two Check Kubo clicks");
+
+                // 2) Explicit Accept new peer persists lastActivePeerId, arms keyExportPendingPeerId, and clears PEER_CHANGED
+                var acceptedRep = chickpkg.ui.ChickPkgGui.executeAcceptPeer(dataDir, gameRoot, nextPeer, null);
+                check(!acceptedRep.peerChanged(), "accept peer clears peerChanged");
+                check(!acceptedRep.packages().get(0).drifts().contains(PackageService.DriftKind.PEER_CHANGED),
+                        "accept peer clears package PEER_CHANGED drift");
+                var stAccepted = ChickPkgConfig.State.load(dataDir);
+                check(nextPeer.equals(stAccepted.lastActivePeerId), "accept peer updates lastActivePeerId");
+                check(nextPeer.equals(stAccepted.keyExportPendingPeerId),
+                        "accept peer keeps keyExportPendingPeerId armed");
+                var svcCheck = new PackageService(dataDir, gameRoot);
+                try (var kubo = svcCheck.openKubo(ChickPkgConfig.load(dataDir))) {
+                    expectIOException("explicit peer confirmation", () ->
+                            PackageService.verifyKeyExportTarget(kubo, ChickPkgConfig.load(dataDir), stAccepted, null));
+                }
+
+                // 3) Edited endpoint saves config, acknowledges peer, re-reconciles, and clears PEER_CHANGED immediately
+                var edited = chickpkg.ui.ChickPkgGui.executeCheckKubo(dataDir, gameRoot, c -> c.kuboEndpoint = url2, null);
+                check(edited.applied(), "edited endpoint applied");
+                check(url2.equals(ChickPkgConfig.load(dataDir).kuboEndpoint), "edited endpoint persisted");
+                check(!edited.report().peerChanged(), "edited endpoint re-reconcile clears peerChanged");
+                check(thirdPeer.equals(edited.report().peerId()), "edited endpoint report has new peerId");
+                check(!edited.report().packages().get(0).drifts().contains(PackageService.DriftKind.PEER_CHANGED),
+                        "edited endpoint clears package PEER_CHANGED drift");
+                check(PanelText.badge(en, edited.report().nodeState().name(), edited.report().kuboVersion(),
+                        edited.report().peerId(), edited.report().peerChanged()).equals("Kubo v0.44.0 · Peer 12D3…2222"),
+                        "edited endpoint badge shows connected Kubo version and short PeerID");
+                var stEdited = ChickPkgConfig.State.load(dataDir);
+                check(thirdPeer.equals(stEdited.lastActivePeerId) && thirdPeer.equals(stEdited.keyExportPendingPeerId),
+                        "edited endpoint updates lastActivePeerId and arms keyExportPendingPeerId");
+            } finally {
+                mock1.stop(0);
+                mock2.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(peerTmp);
+        }
+
         check(PanelText.subscriptionId("Be Happy!", "x", List.of("be-happy")).equals("be-happy-2"), "unique ID");
         check(PanelText.subscriptionId("", "songs.example.org", List.of()).equals("songs-example-org"), "ID from source");
 
         String url = PanelText.stylesheetDataUrl();
         check(url.startsWith("data:text/css;base64,"), "stylesheet is a data URL");
         String css = new String(Base64.getDecoder().decode(url.substring(url.indexOf(',') + 1)), StandardCharsets.UTF_8);
-        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-hint"))
+        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-badge-warn", ".cp-peer-banner", ".cp-hint"))
             check(css.contains(cls), "stylesheet defines " + cls);
 
         Path jar = Path.of("build", "libs", "chick-pkg.jar");
@@ -3717,6 +3831,7 @@ public final class ChickPkgTestSuite {
         try (var zip = new java.util.zip.ZipFile(jar.toFile())) {
             var names = zip.stream().map(java.util.zip.ZipEntry::getName).toList();
             check(names.contains("chickpkg/ui/ChickPkgGui.class"), "jar contains ChickPkgGui");
+            check(names.contains("chickpkg/ui/PeerChangeBanner.class"), "jar contains PeerChangeBanner");
             check(names.stream().noneMatch(n -> n.startsWith("bms/player/beatoraja/")), "jar excludes host classes");
         }
     }

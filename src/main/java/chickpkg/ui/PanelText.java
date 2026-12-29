@@ -21,6 +21,18 @@ public final class PanelText {
             .cp-section-title { -fx-font-weight: bold; -fx-font-size: 1.08em; }
             .cp-badge { -fx-background-color: derive(-fx-base, -6%); -fx-background-radius: 10; \
             -fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-size: 0.92em; }
+            .cp-badge-warn { -fx-background-color: #ffdea7; -fx-border-color: #fcbb2f; \
+            -fx-text-fill: #5e4200; -fx-font-weight: bold; }
+            .cp-peer-banner { -fx-background-color: #fff6e0; -fx-background-radius: 6; \
+            -fx-border-color: #fcbb2f; -fx-border-radius: 6; -fx-padding: 10; -fx-spacing: 8; }
+            .cp-peer-banner-title { -fx-font-weight: bold; -fx-text-fill: #271900; }
+            .cp-peer-banner-sub { -fx-text-fill: #5e4200; -fx-font-size: 0.92em; }
+            .cp-peer-box { -fx-background-color: #ffffff; -fx-background-radius: 4; \
+            -fx-border-color: #f0c96d; -fx-border-radius: 4; -fx-padding: 6 10 6 10; }
+            .cp-peer-key { -fx-font-family: "Monospaced"; -fx-font-size: 0.92em; -fx-text-fill: #3e484f; }
+            .cp-peer-val { -fx-font-family: "Monospaced"; -fx-font-size: 0.92em; -fx-text-fill: #1a1c1c; }
+            .cp-peer-val-new { -fx-font-family: "Monospaced"; -fx-font-size: 0.92em; -fx-font-weight: bold; -fx-text-fill: #1a1c1c; }
+            .cp-btn-primary { -fx-base: #006386; -fx-text-fill: #ffffff; -fx-font-weight: bold; }
             .cp-hint { -fx-text-fill: derive(-fx-text-base-color, 40%); -fx-font-size: 0.92em; }
             .cp-recovery { -fx-background-color: derive(-fx-accent, 85%); -fx-border-color: -fx-accent; \
             -fx-border-width: 0 0 1 0; }
@@ -61,6 +73,18 @@ public final class PanelText {
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
+        put("peer.banner.title", "Kubo PeerID changed", "Kubo PeerID が変更されました", "Kubo PeerID가 변경되었습니다");
+        put("peer.banner.titleVer", "Kubo PeerID changed (Kubo v%s)",
+                "Kubo PeerID が変更されました (Kubo v%s)", "Kubo PeerID가 변경되었습니다 (Kubo v%s)");
+        put("peer.banner.body", "Check Kubo will not accept this node automatically. Confirm before updating the active peer.",
+                "「Kubo を確認」ではこのノードを自動承認しません。確認してからアクティブなピアを更新してください。",
+                "'Kubo 확인'으로는 이 노드를 자동 승인하지 않습니다. 확인 후 활성 피어를 업데이트하세요.");
+        put("peer.banner.previous", "Previous PeerID:", "前回の PeerID:", "이전 PeerID:");
+        put("peer.banner.detected", "Detected PeerID:", "検出された PeerID:", "감지된 PeerID:");
+        put("peer.banner.keyExportNote", "Private key exports still prompt separately.",
+                "秘密鍵のエクスポート時には別途確認が表示されます。",
+                "개인 키 내보내기 시에는 별도로 확인 창이 표시됩니다.");
+        put("btn.acceptPeer", "Accept new peer", "新しいピアを承認", "새 피어 승인");
         put("lbl.rpc", "Kubo RPC", "Kubo RPC", "Kubo RPC");
         put("lbl.token", "Token env", "トークン環境変数", "토큰 환경 변수");
         put("lbl.save", "Save folder", "保存フォルダー", "저장 폴더");
@@ -234,6 +258,8 @@ public final class PanelText {
         put("st.checking", "Checking Kubo...", "Kubo を確認中...", "Kubo 확인 중...");
         put("st.checked", "Kubo check complete", "Kubo の確認が完了しました", "Kubo 확인 완료");
         put("st.connApplied", "Kubo verified & connection saved", "Kubo を確認し接続設定を保存しました", "Kubo 확인 및 연결 설정 저장됨");
+        put("st.acceptingPeer", "Accepting new Kubo peer...", "新しい Kubo ピアを承認中...", "새 Kubo 피어 승인 중...");
+        put("st.peerAccepted", "Peer accepted", "新しいピアを承認しました", "새 피어가 승인되었습니다");
         put("st.syncing", "Syncing...", "同期中...", "동기화 중...");
         put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
@@ -375,9 +401,31 @@ public final class PanelText {
     public static String badge(Locale locale, String nodeState, String version, String peerId, boolean peerChanged) {
         if (nodeState == null || "UNCHECKED".equals(nodeState)) return t(locale, "badge.unchecked");
         if ("KUBO_OFFLINE".equals(nodeState)) return "KUBO_OFFLINE";
-        if (peerChanged) return "PEER_CHANGED";
+        if (peerChanged) {
+            return (peerId == null || peerId.isBlank()) ? "PEER_CHANGED" : "PEER_CHANGED · Peer " + shortPeer(peerId);
+        }
         String text = "Kubo v" + version + " · Peer " + shortPeer(peerId);
         return "DEGRADED".equals(nodeState) ? text + " · DEGRADED" : text;
+    }
+
+    public static String peerChangeTitle(Locale locale, String version) {
+        return version == null || version.isBlank()
+                ? t(locale, "peer.banner.title")
+                : t(locale, "peer.banner.titleVer", version);
+    }
+
+    public static String badgeTooltip(Locale locale, String nodeState, String version,
+            String previousPeerId, String peerId, boolean peerChanged) {
+        if (nodeState == null || "UNCHECKED".equals(nodeState) || "KUBO_OFFLINE".equals(nodeState)) return null;
+        if (peerChanged) {
+            String prev = (previousPeerId == null || previousPeerId.isBlank()) ? t(locale, "peer.unknown") : previousPeerId;
+            String curr = (peerId == null || peerId.isBlank()) ? t(locale, "peer.unknown") : peerId;
+            return peerChangeTitle(locale, version) + "\n"
+                    + t(locale, "peer.banner.previous") + " " + prev + "\n"
+                    + t(locale, "peer.banner.detected") + " " + curr;
+        }
+        if (peerId == null || peerId.isBlank()) return null;
+        return t(locale, "lbl.peerId", peerId);
     }
 
     public static String shortPeer(String peerId) {
