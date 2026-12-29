@@ -1,42 +1,46 @@
 # chick-pkg Architecture & UML Design Reference
 
-This document describes the standalone architecture of `chick-pkg` under beatoraja 0.9.0's process-isolated external tool model (zero host Java class contracts, separate `--stdio` RPC daemon and `--gui` JavaFX 17 settings window), its PeerID-scoped state model (`state.json` v2), its seeding-scoped MFS ownership guards, and its 3-plane orthogonal reconciliation engine.
+This document describes the modular architecture of `chick-pkg` under beatoraja 0.9.0's process-isolated external tool model (zero host Java class contracts, separate `--stdio` RPC daemon and `--gui` JavaFX 17 settings window), its PeerID-scoped state model (`state.json` v2), its shared-CID pin & MFS ownership guards (`PinOwnership`), its local 4-stage WAL (`WalUpdater`), and its 3-plane orthogonal reconciliation engine.
 
 ---
 
-## 1. Module Map & Ownership Boundaries
+## 1. Module Map & Enforced Layer Boundaries
 
-`chick-pkg` is a pure-Java 17 standalone plugin (zero external runtime dependencies, zero `bms/player/beatoraja/` class references) structured into **6 cohesive modules**:
+`chick-pkg` is a pure-Java 17 standalone plugin (zero external runtime dependencies, zero `bms/player/beatoraja/` class references — enforced by `verifyJarExcludesHostApi` and `verifyArchitectureBoundaries`) organized into **6 cohesive modules + zero-domain Leaf utilities (25 Java files)**:
 
-| Module | Package / Classes | Responsibility | Boundary / Contract |
+| Layer / Module | Package / Classes | Responsibility | Enforced Boundary |
 | --- | --- | --- | --- |
-| **M1. Standalone Settings & Publish GUI** | `chickpkg.ui` (`ChickPkgGui`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`--gui`, launched by beatoraja's `Open settings` via `tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView`, Policy, collapsed Publish, plus status/Save/Close footer. | Runs in its own JVM process (`${java} -cp lib/* chickpkg.Main --gui`); zero Kubo RPC on open; single serialized daemon worker; `data:text/css;base64` stylesheet. |
-| **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon`, `chickpkg.json.MiniJson` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`song.download`, `library/added`, control RPC), `--gui` standalone window, and `--cli` one-shot JSON scripting commands. | Strict JSON-RPC 2.0 on stdout (`--stdio`), single-line JSON on stdout (`--cli`), logs strictly on stderr. Headless `--stdio`/`--cli` never load JavaFX classes. |
-| **M3. Metadata & Classifier** | `chickpkg.toml.MiniToml`, `chickpkg.pkg.ChickPkgToml`, `ChickPkgManifest`, `BgaClassifier` | `./chick-pkg.toml` parsing, leaf chart reverse-tracing at any depth, video-only BGA classification, 2-tier ignore rules, nested package boundaries, CP932 fallback warnings. | `BgaClassifier.scanLocalPackage(...)`, `ChickPkgToml.parse(...)`, `ChickPkgManifest.parse(...)`. |
-| **M4. Identity & Trust** | `chickpkg.crypto.ChickPkgKeyStore`, `chickpkg.crypto.PackageSigner` | Plugin-owned Ed25519 keystore (`~/.chick-pkg/keys/`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` v2 length-prefixed signing, rollback & subpackage chain verification. | Explicit `key_algo` / `key_format`, TOFU + IPNS + package ID + monotonic `signed_at_epoch_ms` enforcement. |
-| **M5. State, Diff, WAL, Reconcile & Publish** | `chickpkg.pkg.ChickPkgConfig`, `PackageService`, `PackagePublisher`, `ThreeWayDiff`, `WalUpdater` | `config.toml` & `state.json` v2 (per-PeerID Kubo tracking, `.v1.bak`, fail-closed `schemaVersion > 2`), `tx.journal` v3 4-stage atomic WAL, 3-plane Reconcile, `UnpinScope`, package publishing. | `PackageService` (consumer/reconcile) & `PackagePublisher` (authoring/publish). |
-| **M6. IPFS / Kubo Transport & Path Safety** | `chickpkg.ipfs.KuboClient`, `chickpkg.ipfs.PathSafety` | POST-only Kubo HTTP RPC v0 client (loopback discovery, streaming `addDirectory`, targeted `isPinned`, `filesStat`/`filesRm`/`mfsLinkPath`, `tryPeerId`, `namePublish`, idle watchdog) and containment/filename guards. | Loopback-only or HTTPS+Bearer for private key import; bidirectional `files/stat` CID verification for `/chick-pkg/*`. |
+| **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.MiniJson`, `chickpkg.toml.MiniToml`, `chickpkg.ipfs.PathSafety` | Atomic durable writes & NTFS backoff retries, `chick-pkg.lock`, opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid>]`), strict JSON/TOML codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package (`verifyArchitectureBoundaries`). |
+| **M1. Standalone GUI (`--gui`)** | `chickpkg.ui` (`ChickPkgGui`, `PublishBanner`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView` + collapsible `PublishBanner` (live progress, cancel, outcome recovery), Policy, collapsed Publish, and `Debug log` / status / `Close` footer. | Runs in its own JVM process; zero Kubo RPC on open; single serialized daemon worker; cannot import `chickpkg.rpc`. |
+| **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`download`, `library/added`, control RPCs), `--gui` standalone window, and `--cli` one-shot JSON scripting commands. | `stdout` strictly NDJSON/JSON; logs strictly on `stderr` (or opt-in `debug.log`). `chickpkg.rpc` cannot import `javafx.*` or `chickpkg.ui`. |
+| **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgManifest`, `BgaClassifier`, `ThreeWayDiff`) | `./chick-pkg.toml` parsing (`<year>-<month>-<day>-<tag>` with legacy `YYYYMMDD` compatibility), leaf chart reverse-tracing at any depth, video-only BGA classification, 2-tier ignores, 3-way SHA-256 diff planning. | Pure classification and diff planning with no Kubo RPC mutations. |
+| **M4. Identity & Trust** | `chickpkg.crypto` (`ChickPkgKeyStore`, `PackageSigner`) | Plugin-owned Ed25519 keystore (`<dataDir>/keys/`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` (`SIG_SCHEMA = 1`, v2 length-prefixed payload), rollback & subpackage chain verification. | Uses `util.AtomicFiles` directly; forbidden from importing `ChickPkgConfig` (`verifyArchitectureBoundaries`). |
+| **M5. Domain Core (State, WAL, Pin/MFS, Sync, Download, Publish)** | `chickpkg.pkg` (`ChickPkgConfig`, `PackageService`, `ChartDownloadService`, `WalUpdater`, `PinOwnership`, `PackagePublisher`) | `config.toml` & `state.json` v2 (per-PeerID Kubo tracking, `OwnerKey`, `resolvedPins`, `installRoot`, `keyExportPendingPeerId`, `.v1.bak`, fail-closed `schemaVersion`), local 4-stage WAL + idempotent `ROLLED_BACK` recovery (`WalUpdater`), remote Kubo pin/MFS guard (`PinOwnership`), subscription sync/reconcile/remove (`PackageService`), on-demand chart download & append diffs (`ChartDownloadService`), and signing/streaming upload/IPNS publishing (`PackagePublisher`). | Clean separation of local file WAL (`WalUpdater`) vs remote Kubo pins/MFS (`PinOwnership`) vs on-demand downloads (`ChartDownloadService`). |
+| **M6. IPFS / Kubo Transport** | `chickpkg.ipfs` (`KuboClient`, `MultipartDirectoryStream`, `PathSafety`) | POST-only Kubo HTTP RPC v0 client (loopback discovery, single-stream 256 KiB buffered `MultipartDirectoryStream`, 64-arg batched `findMissingPins`, `pinType`, `pinAddResolved`, `filesStat`/`filesRmIfMatches`/`mfsLinkPathChecked`, `tryPeerId`, `namePublish`, idle watchdog, bulk log noise suppression). | `chickpkg.ipfs` may import only `chickpkg.json` and `chickpkg.util` (never higher layers). |
 
 ```mermaid
 flowchart TB
     HOST["beatoraja 0.9.0 Host (Unmodified)<br/>ToolRegistry · ExternalToolManager · ExternalToolsView · SongDownloadService"]
-    M1["M1. Standalone GUI (--gui)<br/>ChickPkgGui · PackageTreeRow · PanelText"]
-    M2["M2. Protocol & CLI (--stdio / --cli)<br/>Main · StdioDaemon · MiniJson"]
-    M3["M3. Metadata & Classifier<br/>MiniToml · ChickPkgToml · BgaClassifier · Manifest"]
-    M4["M4. Identity & Trust<br/>ChickPkgKeyStore · PackageSigner"]
-    M5["M5. State / WAL / Reconcile / Publish<br/>ChickPkgConfig · PackageService · PackagePublisher · ThreeWayDiff · WalUpdater"]
-    M6["M6. Kubo Transport & Path Safety<br/>KuboClient · PathSafety"]
+    M1["M1. Standalone GUI (--gui)<br/>ChickPkgGui · PublishBanner · PackageTreeRow · PanelText"]
+    M2["M2. Protocol & CLI (--stdio / --cli)<br/>Main · StdioDaemon"]
+    M5["M5. Domain Core (pkg)<br/>PackageService · ChartDownloadService · PackagePublisher<br/>WalUpdater · PinOwnership · ChickPkgConfig"]
+    M3["M3. Metadata & Diff (pkg)<br/>ChickPkgToml · ChickPkgManifest · BgaClassifier · ThreeWayDiff"]
+    M4["M4. Identity & Trust (crypto)<br/>ChickPkgKeyStore · PackageSigner"]
+    M6["M6. IPFS Transport (ipfs)<br/>KuboClient · MultipartDirectoryStream · PathSafety"]
+    LEAF["Zero-Domain Leaves<br/>util.AtomicFiles · util.DebugLog · json.MiniJson · toml.MiniToml"]
 
     HOST -->|"spawns subprocess (tool.json gui)"| M1
     HOST <-->|"spawns subprocess (--stdio NDJSON)"| M2
-    M1 -->|"direct in-process calls"| M5
+    M1 --> M5
     M1 --> M4
     M2 --> M5
     M5 --> M3
     M5 --> M4
     M5 --> M6
     M4 --> M3
-    M3 --> M6
+    M4 --> LEAF
+    M6 --> LEAF
+    M3 --> LEAF
 ```
 
 ---
@@ -54,30 +58,31 @@ flowchart LR
     end
 
     subgraph GuiProc["Subprocess 1: chickpkg.Main --gui (JavaFX 17 Modena)"]
-        UI["ChickPkgGui (4 Cards + ScrollPane + Save/Close Footer)"]
+        UI["ChickPkgGui + PublishBanner (4 Cards + DebugLog/Close Footer)"]
     end
 
     subgraph RpcProc["Subprocess 2: chickpkg.Main --stdio (Headless NDJSON)"]
-        STDIO["StdioDaemon (Protocol v1 + Async Control RPC)"]
+        STDIO["StdioDaemon (Protocol v1 download + Async Control RPC)"]
     end
 
     subgraph Core["Shared Core inside chick-pkg.jar (Pure Java 17, 0 External Deps)"]
-        SVC["PackageService (Sync, Reconcile, UnpinScope, On-Demand)"]
-        PUB["PackagePublisher (Meta, Sign, Upload, MFS, IPNS)"]
-        BGA["BgaClassifier + ChickPkgToml + MiniToml"]
+        SVC["PackageService (Sync, Reconcile, UnpinScope, Remove, Key Gate)"]
+        CDS["ChartDownloadService (On-Demand download, StagingVerifier, appendIpfs)"]
+        PUB["PackagePublisher (Meta, Sign, Upload, MFS, IPNS, publishIpnsOnly)"]
+        PIN["PinOwnership (Shared-CID Pins, CID-Guarded MFS)"]
+        WAL["WalUpdater (4-Stage Local WAL v3, ROLLED_BACK, Junction-Safe deleteTree)"]
         CRYPTO["ChickPkgKeyStore + PackageSigner (Ed25519)"]
-        DIFF["ThreeWayDiff (3-Way SHA-256)"]
-        WAL["WalUpdater (4-Stage Atomic WAL v3)"]
-        KUBO_C["KuboClient (POST /api/v0/* + Targeted Pin + MFS + Watchdog)"]
+        KUBO_C["KuboClient + MultipartDirectoryStream (POST /api/v0/*)"]
+        UTIL["AtomicFiles + DebugLog"]
     end
 
-    subgraph Storage["Local Filesystem (Shared CHICK_PKG_HOME + FileLock)"]
-        DATA["~/.chick-pkg/ (config.toml, state.json v2, tx.journal v3, keys/)"]
+    subgraph Storage["Local Filesystem (Shared Data Dir + chick-pkg.lock)"]
+        DATA["tools/chick-pkg/data/ (config.toml, state.json v2, tx.journal v3, keys/, debug.log)"]
         GAME["<gameRoot>/ipfs/<pack>/ (Songs, Charts, Stagefiles, Optional Video BGA)"]
     end
 
     subgraph IPFS["IPFS Network (Kubo v0.42+ / v0.43+)"]
-        LOCAL["Local Kubo RPC (127.0.0.1 via ~/.ipfs/api)"]
+        LOCAL["Local Kubo RPC (127.0.0.1 via $IPFS_PATH/api or ~/.ipfs/api)"]
         REMOTE["Remote Kubo RPC (LAN HTTP / Authenticated HTTPS)"]
         SWARM["P2P Bitswap Swarm"]
     end
@@ -86,25 +91,27 @@ flowchart LR
     ETV -->|"Open settings"| ETM
     ETM -->|"ProcessBuilder (cwd=tools/chick-pkg)"| UI
     TR --> SDS
-    SDS <-->|"NDJSON (song.download, library/added)"| STDIO
+    SDS <-->|"NDJSON (download, library/added)"| STDIO
     SDS -->|"re-verifies chart hash"| SDB
 
     UI --> SVC
     UI --> PUB
     UI --> CRYPTO
     STDIO --> SVC
-    SVC --> BGA
-    SVC --> CRYPTO
-    SVC --> DIFF
+    SVC --> CDS
     SVC --> WAL
-    SVC --> KUBO_C
-    PUB --> BGA
-    PUB --> CRYPTO
-    PUB --> KUBO_C
+    SVC --> PIN
+    PUB --> PIN
+    WAL --> PIN
     WAL --> GAME
+    CDS --> WAL
+    SVC --> KUBO_C
+    PUB --> KUBO_C
+    PIN --> KUBO_C
     SVC --> DATA
     PUB --> DATA
-    CRYPTO --> DATA
+    CRYPTO --> UTIL
+    UTIL --> DATA
 
     KUBO_C -->|"blank rpc_url (loopback auto-detect)"| LOCAL
     KUBO_C -->|"explicit rpc_url (key-import: loopback or HTTPS+Bearer)"| REMOTE
@@ -127,21 +134,32 @@ classDiagram
     class ChickPkgGui {
         -ExecutorService worker
         -CancellationToken running
+        -PublishBanner publishBanner
         +launch(dataDir, gameRoot)$ void
         +createWindowRoot(dataDir, gameRoot, locale) Parent
-        +commit() void
         +dispose() void
-        -reloadLocal(initial) void
         -checkKubo() void
-        -confirmClose(owner) boolean
+        -syncNow() void
+        -runPublish(...) void
+        -retryIpnsOnly() void
+    }
+
+    class PublishBanner {
+        +node() Node
+        +busyManagedButtons() List~Control~
+        +showProgress(text, value) void
+        +markCancelling(text) void
+        +showOutcome(text, retryIpns, hasCid, retry) void
+        +hide() void
     }
 
     class StdioDaemon {
         -PackageService service
         +run() void
-        -handleInitialize() void
-        -handleDownload() void
-        -handleControl() void
+        -handleInitialize(id, params) void
+        -handleDownload(id, params) void
+        -handleControl(id, method, params) void
+        -handleShutdown(id) void
     }
 
     class PackageService {
@@ -149,80 +167,108 @@ classDiagram
         -Path gameBaseDir
         +openKubo(cfg) KuboClient
         +syncSubscriptions(id, cancel, progress) List~SyncSummary~
-        +reconcile(id, verifyHashes, cancel) ReconcileReport
+        +reconcile(overrideCfg, id, verifyHashes, cancel) ReconcileReport
         +unpinTarget(id, scope) UnpinResult
-        +downloadByRequest(sha256, md5, ipfs, appendIpfs, parentMd5) DownloadOutcome
+        +removeSubscription(id, allowOffline, expectedDir) RemoveResult
+        +unpinRawCid(cid) void
+        +acknowledgePeer(expectedPeerId) String
+        +importKeyToKubo(key, approval) boolean
+        +downloadByRequest(...) DownloadOutcome
+    }
+
+    class ChartDownloadService {
+        ~downloadByRequest(...) DownloadOutcome
+        -resolveChartSource(...) ChartSource
+        -stageAndCommitAppendIpfs(...) List~Path~
     }
 
     class PackagePublisher {
+        +readMetadata(dir) Map
         +writeMetadataToml(...) Path
-        +publish(dataDir, gameDir, dir, key, keepSeedingAndMfs, ipns, lifetime, cancel, log) PublishResult
+        +publish(..., approval, cancel, log, progress) PublishResult
+        +publishIpnsOnly(..., approval, cancel, log) String
+    }
+
+    class PinOwnership {
+        ~safeMfsLink(kubo, path, expectedPrev, newCid) boolean
+        ~safeMfsRemove(kubo, path, expectedCid) boolean
+        ~packagePins(state, peerId, record) PeerPinRecord
+        ~replacePins(kubo, state, peerId, owner, pins, root, direct, ...) void
+        ~removeLink(kubo, state, peerId, owner, pins) boolean
+        ~reconcilePins(kubo, state, record, root, direct, cancel, warnings) void
+    }
+
+    class WalUpdater {
+        +recoverIfNeeded() boolean
+        +apply(state, rec, cid, manifest, plan, seeding, includeBga, cancel, progress, verifier) ApplyResult
+        +nextOrigPath(pkgDir, target, reserved) Path
+        +deleteTree(dir) void
     }
 
     class ChickPkgConfig {
         +String kuboEndpoint
-        +String kuboAuthTokenEnv
+        +String authTokenEnv
         +Seeding seeding
+        +boolean debugLog
         +List~Subscription~ subscriptions
         +load(dataDir) ChickPkgConfig
-        +save(dataDir) void
+        +update(dataDir, edit) ChickPkgConfig
     }
 
-    class StateV2 {
-        +int schemaVersion = 2
+    class State {
+        +int loadedSchemaVersion
+        +String lastActivePeerId
+        +String keyExportPendingPeerId
         +Map~String,PackageRecord~ packages
         +Map~String,PublishedRecord~ published
-        +Map~String,PeerState~ kuboPeers
-        +Map~String,LegacyPin~ legacyUnattributed
-        +isCidPinnedByOther(peerId, excludeId, cid) boolean
-        +isMfsPathUsedByOther(peerId, excludeId, mfsPath) boolean
+        +Map~String,PeerKuboState~ kuboPeers
+        +Map~String,LegacyPinRecord~ legacyUnattributed
+        +isCidPinnedByOther(peerId, excludeOwner, cid) boolean
+        +isMfsPathUsedByOther(peerId, excludeOwner, mfsPath) boolean
     }
 
     class KuboClient {
         +version() VersionInfo
         +tryPeerId() Optional~String~
-        +healthCheck() HealthInfo
+        +healthCheck() Map~String,Object~
         +resolveName(name) String
-        +listDirectory(cid) List~LsLink~
+        +listDir(cid, resolveType) List~LsLink~
         +catToFile(...) CatResult
-        +isPinned(cid, recursive) boolean
-        +pinAdd(cid) void
-        +pinAddFile(cid, recursive) void
-        +pinRemove(cid) void
+        +addDirectory(..., uploadProgress) String
+        +findMissingPins(targets, recursiveOnly, cancel) Set~String~
+        +pinType(cidOrPath) PinKind
+        +pinAddResolved(cidOrPath, recursive, cancel) List~String~
         +filesStat(path) Optional~String~
-        +filesRm(path) void
-        +mfsLinkPath(path, cid) void
-        +keyImportPkcs8Pem(name, pem) String
-        +keyList() Map
-    }
-
-    class WalUpdater {
-        +recoverIfNeeded() boolean
-        +apply(state, rec, cid, manifest, plan, seeding, includeBga) ApplyResult
-        +safeMfsLink(kubo, path, expectedCid, targetCid) boolean
-        +safeMfsRemove(kubo, path, expectedCid) boolean
+        +filesRmIfMatches(path, expectedCid) boolean
+        +mfsLinkPathChecked(path, cid, existing) String
     }
 
     Main --> ChickPkgGui : --gui
     Main --> StdioDaemon : --stdio
     Main --> PackageService : --cli
+    ChickPkgGui --> PublishBanner
     ChickPkgGui --> PackageService
     ChickPkgGui --> PackagePublisher
     StdioDaemon --> PackageService
+    PackageService --> ChartDownloadService
     PackageService --> ChickPkgConfig
-    PackageService --> StateV2
+    PackageService --> State
     PackageService --> WalUpdater
+    PackageService --> PinOwnership
     PackageService --> KuboClient
+    ChartDownloadService --> WalUpdater
+    PackagePublisher --> PinOwnership
     PackagePublisher --> KuboClient
-    PackagePublisher --> WalUpdater
+    WalUpdater --> PinOwnership
     WalUpdater --> KuboClient
+    PinOwnership --> KuboClient
 ```
 
 ---
 
 ## 4. Key Runtime Sequences
 
-### 4.1 Standalone GUI Launch, Zero-RPC Open, Reconcile & Clean Exit
+### 4.1 Standalone GUI Launch, Zero-RPC Open, Transient Probe & Clean Exit
 
 ```mermaid
 sequenceDiagram
@@ -237,49 +283,56 @@ sequenceDiagram
     Host->>Gui: ProcessBuilder(${java}, -cp, lib/*, chickpkg.Main, --gui) [cwd=tools/chick-pkg]
     Gui->>Worker: load config.toml, state.json v2, keys/
     Note over Gui,Kubo: Zero Kubo RPC on open (badge = UNCHECKED)
-    User->>Gui: Click "Check Kubo"
-    Gui->>Worker: persist pending edits -> reconcile(id=null)
-    Worker->>Svc: reconcile()
-    Svc->>Kubo: POST /api/v0/version, /id, /key/list, targeted /pin/ls, /files/stat
+    User->>Gui: Edit RPC URL and click "Check Kubo"
+    Gui->>Worker: reconcile(transientCfg) — does NOT save unverified URL yet
+    Worker->>Svc: reconcile(transientCfg, null, false, token)
+    Svc->>Kubo: POST /api/v0/version, /diag/healthy, /id, /key/list, batched /pin/ls, /files/stat
     Kubo-->>Svc: Actual node/pin/MFS/key state
-    Svc-->>Worker: ReconcileReport (Local x Node x EnumSet<DriftKind>)
+    alt Reachable (ONLINE or DEGRADED with version)
+        Worker->>Svc: savePending(edit) + acknowledgePeer(peerId)
+        Note over Svc: Persists keyExportPendingPeerId in state.json if PeerID changed
+    else KUBO_OFFLINE
+        Note over Gui: Existing saved config.toml remains untouched
+    end
     Worker-->>Gui: Platform.runLater -> update badge & TreeView
-    User->>Gui: Click "Save" / "Close"
-    Gui->>Gui: commit() -> ChickPkgConfig.update (no Kubo RPC)
-    Gui->>Worker: dispose() -> cancel token + shutdownNow + await 1500ms -> Platform.exit()
+    User->>Gui: Click "Close" or WM_CLOSE
+    Gui->>Gui: confirmClose() (warns if busy or unapplied RPC edit)
+    Gui->>Worker: onHidden -> dispose() -> cancel token + shutdownNow + await 1500ms (Platform.setImplicitExit)
 ```
 
-### 4.2 Publishing, Key-Transfer Gate & Bidirectional MFS Guard
+### 4.2 Publishing, Single-Stream Upload, MFS-Before-IPNS & Partial IPNS Recovery
 
 ```mermaid
 sequenceDiagram
     actor Author
-    participant Gui as ChickPkgGui / CLI
-    participant KS as ChickPkgKeyStore (~/.chick-pkg/keys/)
-    participant Signer as PackageSigner
+    participant Gui as ChickPkgGui + PublishBanner
     participant Pub as PackagePublisher
+    participant KS as ChickPkgKeyStore (<dataDir>/keys/)
+    participant Signer as PackageSigner
+    participant Pin as PinOwnership
     participant Kubo as Kubo Node
 
-    Author->>Gui: Publish (optional Keep seeding / MFS, optional IPNS)
-    Gui->>KS: loadKey(keyName)
-    Gui->>Signer: signLocalPackage(dir, key) -> chick-pkg.sig.json
-    Gui->>Pub: publish(keepSeedingAndMfs, publishIpns)
-    Pub->>Kubo: POST /api/v0/add (cid-v1, raw-leaves, 1 MiB, pin=keepSeedingAndMfs)
-    Kubo-->>Pub: root CID
-    opt keepSeedingAndMfs == true
-        Pub->>Kubo: POST /api/v0/files/stat?arg=/chick-pkg/pub/<id>
-        alt Absent or matches state.kuboPeers[peerId].published[id].mfsCid
-            Pub->>Kubo: files/rm (if exists) + files/cp /ipfs/<cid> /chick-pkg/pub/<id>
-        else External CID mismatch
-            Pub-->>Gui: Refuse overwrite + report DRIFT_MFS
+    Author->>Gui: Click "Publish" (Keep seeding/MFS, optional IPNS)
+    opt publishIpns == true
+        Gui->>Gui: probeForKeyExport() + confirmKeyExport() if remote / changed / pending / unknown peer
+    end
+    Gui->>Pub: publish(..., approval, token, progress)
+    Pub->>KS: loadKey(keyName)
+    Pub->>Signer: signLocalPackage(dir, key) -> chick-pkg.sig.json
+    Pub->>Kubo: POST /api/v0/add (256 KiB single-stream MultipartDirectoryStream, pin=keep)
+    Kubo-->>Pub: root CID (streaming UploadProgress updates PublishBanner every >=180ms)
+    Pub->>Pin: replacePins + safeMfsLink(/chick-pkg/pub/<id>) [files/stat + filesRmIfMatches guard]
+    Pub->>Pub: Persist state.json v2 (published.<id>, ipnsPublished=false) BEFORE IPNS
+    opt publishIpns == true
+        Pub->>Kubo: key/list -> (if absent: verifyKeyExportTarget + key/import) -> name/publish
+        alt IPNS succeeds
+            Pub->>Pub: Update state.json (ipnsPublished=true, clear keyExportPendingPeerId)
+            Pub-->>Gui: PublishResult (ipnsPublished=true)
+        else IPNS fails or cancelled
+            Pub-->>Gui: PartialPublishException (preserves uploaded CID & MFS)
+            Gui-->>Author: PublishBanner shows "Retry IPNS only" -> PackagePublisher.publishIpnsOnly()
         end
     end
-    opt publishIpns == true
-        Note over Gui,Kubo: Confirm + re-verify before sending private key to remote / changed / unverified PeerID
-        Pub->>Kubo: POST /api/v0/key/import (loopback or HTTPS+Bearer only)
-        Pub->>Kubo: POST /api/v0/name/publish?arg=/ipfs/<cid>&key=<name>&lifetime=<ttl>
-    end
-    Pub-->>Gui: Persist state.json v2 (published + kuboPeers[peerId].published)
 ```
 
 ---
@@ -291,8 +344,8 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Local["Local Plane (state.json SoT)"]
-        L1["PackageLifecycle<br/>UNINSTALLED..INSTALLED / RECOVERY_PENDING"]
-        L2["Local File Check<br/>OK / DRIFT (missing or hash mismatch)"]
+        L1["PackageLifecycle<br/>UNINSTALLED..INSTALLED / CLEANUP_PENDING / RECOVERY_PENDING"]
+        L2["Local File Check<br/>OK / DRIFT (size check; SHA-256 when verifyHashes=true)"]
     end
 
     subgraph Node["Kubo Node Plane (NodeReconcileState)"]
@@ -311,7 +364,7 @@ flowchart LR
     end
 ```
 
-### 5.2 Package Lifecycle & File 3-Way Tracking
+### 5.2 Package Lifecycle & 4-Stage Local WAL (`tx.journal` v3)
 
 ```mermaid
 stateDiagram-v2
@@ -323,13 +376,18 @@ stateDiagram-v2
     SYNCING --> INSTALLED : download/verify failed (local intact)
     SYNCING --> UNINSTALLED : initial sync failed
     APPLYING --> INSTALLED : WAL COMMITTED + cleanup ok
-    APPLYING --> CLEANUP_PENDING : COMMITTED, staging locked
+    APPLYING --> CLEANUP_PENDING : COMMITTED or ROLLED_BACK, cleanup pending
     APPLYING --> RECOVERY_PENDING : interrupted < COMMITTED
     CLEANUP_PENDING --> INSTALLED : next run cleanup ok
-    RECOVERY_PENDING --> INSTALLED : next run rollback ok
+    RECOVERY_PENDING --> INSTALLED : rollback restores previous record (or removes initial record)
     INSTALLED --> DISABLED : disabled
     DISABLED --> INSTALLED : re-enabled
 ```
+
+- **WAL Crash Idempotency:** During recovery of `STAGING` / `BACKUP_OLD` / `MOVED_NEW`, `WalUpdater.recoverIfNeeded()` validates all backup and created paths first, restores files and previous `PackageRecord`, persists durable `Stage.ROLLED_BACK` to `tx.journal`, and only then deletes `.staging-<name>` and `tx.journal`. A crash mid-cleanup resumes cleanly as `ROLLED_BACK`.
+- **Junction Safety:** `WalUpdater.deleteTree` uses `Files.walkFileTree` (`NOFOLLOW_LINKS`) and calls `PathSafety.rejectSymlinkOrReparsePoint` on every visited directory so nested NTFS junctions cannot delete files outside the package folder.
+
+### 5.3 File 3-Way Tracking
 
 ```mermaid
 stateDiagram-v2
@@ -342,28 +400,9 @@ stateDiagram-v2
     MANAGED --> USER_DELETED : deleted by user
 
     EXCLUDED_BY_POLICY --> MANAGED : BGA toggled ON (re-downloaded)
-    MODIFIED_BY_USER --> MODIFIED_BY_USER : kept / backed up as .orig
-    USER_DELETED --> USER_DELETED : never auto-restored
-    UNTRACKED --> UNTRACKED : never touched
+    MODIFIED_BY_USER --> MANAGED : updated after non-colliding .orig backup (preserve_orig=true)
+    USER_DELETED --> USER_DELETED : excluded BGA stays deleted
+    UNTRACKED --> UNTRACKED : preserved unless colliding with incoming path
 ```
 
----
-
-## 6. WAL v3 4-Stage Atomic Commit & Recovery
-
-`tx.journal` (`schemaVersion: 3`) records local package state transitions so crash recovery restores only local SoT fields (`packages.<id>`) while preserving `kuboPeers{}` across nodes:
-
-```mermaid
-flowchart TD
-    START["Acquire chick-pkg.lock"] --> S1["1. STAGING (same volume as ipfs/: /api/v0/cat + size/SHA-256 + force)"]
-    S1 --> S2["2. BACKUP_OLD (copy targets -> rollback/ + .orig; write tx.journal v3)"]
-    S2 --> S3["3. MOVED_NEW (NTFS backoff move payload -> ipfs/<pack>/ + delete removed)"]
-    S3 --> S3P["reconcilePins (per-PeerID) + safeMfsLink/Remove + atomic state.json v2 + pending-added.jsonl"]
-    S3P --> S4["4. COMMITTED (write tx.journal COMMITTED -> delete staging/ & journal)"]
-    S4 --> OK["Package.INSTALLED"]
-
-    S3 -. "Crash / NTFS lock exhausted (< COMMITTED)" .-> REC["Next run: restore rollback/, remove new targets, restore local record (kuboPeers intact)"]
-    S4 -. "Cleanup locked (>= COMMITTED)" .-> CLN["Remain CLEANUP_PENDING; retry cleanup on next run"]
-```
-
-See also: [Overview & Setup](README.md), [Protocol & CLI](protocol.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table IPFS Rules](legacy-table-ipfs.md).
+See also: [Overview & Setup](README.md), [Host Protocol v1, Settings, State & CLI](protocol.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table IPFS Rules](legacy-table-ipfs.md).
