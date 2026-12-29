@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
  * - Separates immutable {@code keyId} / Kubo-safe {@code kuboKeyName} from free-form {@code displayName}
  *   (spaces and Unicode allowed), and keeps public metadata ({@code <keyId>.meta.json}) readable without
  *   touching private keys or probe-signing.
- * - Uses atomic no-overwrite creation under L0 data lock, POSIX 0600 or Windows ACL owner-only permissions
+ * - Uses separate no-overwrite moves under L0 data lock, POSIX 0600 or Windows ACL owner-only permissions
  *   best-effort, and optional PBKDF2-HMAC-SHA256 + AES-256-GCM 1-line recovery code export/import.
  */
 public final class ChickPkgKeyStore implements PublisherIdentityStore {
@@ -43,6 +43,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             "Package signing requires an offline publisher key";
 
     private static final int KEY_SCHEMA = 2;
+    private static final int MAX_RECOVERY_CODE_LENGTH = 16 * 1024;
+    private static final Pattern IPNS_ID_PATTERN = Pattern.compile("k51[0-9a-z]{59}");
     private static final int MAX_DISPLAY_NAME_LEN = 80;
     private static final int PBKDF2_ITERATIONS = 210_000;
     private static final int SALT_BYTES = 16;
@@ -81,7 +83,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             String displayName,
             String kuboKeyName,
             long lastUsedAtEpochMs,
-            PublisherProfileMeta.SyncState syncState
+            PublisherProfileMeta.SyncState syncState,
+            Path keysDirectory
     ) {
         public KeyRecord {
             name = Objects.requireNonNull(name, "name");
@@ -93,6 +96,15 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
                     ? PublisherProfileMeta.SyncState.LOCAL_ONLY
                     : PublisherProfileMeta.SyncState.PENDING_SYNC)
                     : syncState;
+        }
+
+        // Detached records have no on-disk authority for a Kubo export.
+        public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
+                String publicKeyB64, String ipnsId, String privateKeyPkcs8B64, long createdAtEpochMs,
+                String boundPackageId, String displayName, String kuboKeyName, long lastUsedAtEpochMs,
+                PublisherProfileMeta.SyncState syncState) {
+            this(name, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, privateKeyPkcs8B64,
+                    createdAtEpochMs, boundPackageId, displayName, kuboKeyName, lastUsedAtEpochMs, syncState, null);
         }
 
         public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
@@ -140,10 +152,15 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         return dataDir.toAbsolutePath().normalize().resolve("keys");
     }
 
-    /** Validates an immutable keyId / Kubo key name (strict ASCII slug, never "self"). */
+    private static boolean isKeyId(String id) {
+        return id != null && KEY_ID_PATTERN.matcher(id).matches() && !"self".equalsIgnoreCase(id)
+                && !id.toLowerCase(Locale.ROOT).endsWith(".meta");
+    }
+
+    /** The .meta suffix belongs to public metadata, including on case-insensitive filesystems. */
     public static String validateKeyName(String name) throws IOException {
-        if (name == null || "self".equalsIgnoreCase(name.trim()) || !KEY_ID_PATTERN.matcher(name.trim()).matches()) {
-            throw new IOException("Invalid key name (expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}): " + name);
+        if (name == null || !isKeyId(name.trim())) {
+            throw new IOException("Invalid key name (reserved self or .meta suffix, or invalid slug): " + name);
         }
         return name.trim();
     }
@@ -248,12 +265,9 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             restrictDirPermissionsBestEffort(dir);
 
             List<PublisherProfileMeta> existing = listProfilesUnlocked(dir);
-            for (var p : existing) {
-                if (p.displayName().equalsIgnoreCase(cleanDisplay) || p.keyId().equalsIgnoreCase(cleanDisplay)) {
-                    throw new IOException("Key already exists: " + cleanDisplay);
-                }
-            }
-            String keyId = allocateKeyId(dir, cleanDisplay);
+            checkDisplayName(existing, cleanDisplay, null);
+            checkBinding(dir, existing, cleanBound, null);
+            String keyId = allocateKeyId(dir, cleanDisplay, existing);
             Path secretFile = PathSafety.resolveContained(dir, keyId + ".json");
             Path metaFile = PathSafety.resolveContained(dir, keyId + META_SUFFIX);
             if (Files.exists(secretFile, LinkOption.NOFOLLOW_LINKS) || Files.exists(metaFile, LinkOption.NOFOLLOW_LINKS)) {
@@ -262,11 +276,16 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
             KeyPairGenerator kpg = KeyPairGenerator.getInstance("Ed25519");
             KeyPair kp = kpg.generateKeyPair();
-            byte[] pkcs8 = kp.getPrivate().getEncoded();
             byte[] x509 = kp.getPublic().getEncoded();
             byte[] rawPub = extractRawEd25519PublicKey(x509);
             String pubB64 = Base64.getEncoder().encodeToString(rawPub);
-            String privB64 = Base64.getEncoder().encodeToString(pkcs8);
+            byte[] pkcs8 = kp.getPrivate().getEncoded();
+            String privB64;
+            try {
+                privB64 = Base64.getEncoder().encodeToString(pkcs8);
+            } finally {
+                Arrays.fill(pkcs8, (byte) 0);
+            }
             String ipnsId = ipnsIdFromRawPublicKey(rawPub);
             long now = System.currentTimeMillis();
             PublisherProfileMeta.SyncState syncState = effectiveScope == ChickPkgToml.KeyScope.publisher
@@ -274,7 +293,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
                     : PublisherProfileMeta.SyncState.PENDING_SYNC;
 
             KeyRecord rec = new KeyRecord(keyId, DEFAULT_KEY_ALGO, DEFAULT_KEY_FORMAT, effectiveScope,
-                    pubB64, ipnsId, privB64, now, cleanBound, cleanDisplay, keyId, 0L, syncState);
+                    pubB64, ipnsId, privB64, now, cleanBound, cleanDisplay, keyId, 0L, syncState, dir);
             writeProfilePair(secretFile, metaFile, rec, false);
             return rec;
         } catch (IOException e) {
@@ -285,8 +304,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
     }
 
     /**
-     * Lists public profile metadata ONLY without reading private keys, constructing PrivateKey objects,
-     * or running Ed25519 probe signatures.
+     * Reads public sidecars for paired keys. Legacy detection parses unpaired JSON files,
+     * but does not construct private keys or run probe signatures.
      */
     public static List<PublisherProfileMeta> listProfiles(Path dataDir) throws IOException {
         Path dir = keysDir(dataDir);
@@ -308,27 +327,56 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             String fn = p.getFileName().toString();
             if (!fn.endsWith(META_SUFFIX)) continue;
             String id = fn.substring(0, fn.length() - META_SUFFIX.length());
-            byId.put(id, readPublicMetaFile(p, id));
+            if (id.toLowerCase(Locale.ROOT).endsWith(".meta")) continue;
+            var fields = readFields(p, id);
+            // An old key named x.meta could leave its secret at x.meta.json.
+            if (fields.containsKey("private_key_pkcs8") && (id + ".meta").equalsIgnoreCase(
+                    JsonCodec.asString(fields, fields.containsKey("key_id") ? "key_id" : "name"))) continue;
+            var meta = parseSidecar(fields, id);
+            if (Files.isRegularFile(dir.resolve(id + ".json"), LinkOption.NOFOLLOW_LINKS)) {
+                byId.put(id, meta);
+            }
         }
         // Pass 2: backward-compatible fallback for legacy <name>.json files without a .meta.json sibling.
         for (Path p : entries) {
             if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
             String fn = p.getFileName().toString();
-            if (!fn.endsWith(".json") || fn.endsWith(META_SUFFIX)) continue;
+            if (!fn.endsWith(".json") || fn.toLowerCase(Locale.ROOT).endsWith(META_SUFFIX)) continue;
             String id = fn.substring(0, fn.length() - 5);
             if (byId.containsKey(id)) continue;
-            byId.put(id, readPublicMetaFile(p, id));
+            var fields = readFields(p, id);
+            if (isLegacy(fields)) byId.put(id, parseProfile(fields, id));
         }
         return new ArrayList<>(byId.values());
     }
 
-    private static PublisherProfileMeta readPublicMetaFile(Path file, String expectedKeyId) throws IOException {
+    private static Map<String, Object> readFields(Path file, String expectedKeyId) throws IOException {
         PathSafety.rejectSymlinkOrReparsePoint(file);
-        Map<String, Object> m;
         try {
-            m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+            return JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
         } catch (IllegalArgumentException e) {
             throw new IOException("Malformed keystore metadata: " + expectedKeyId, e);
+        }
+    }
+
+    private static boolean isLegacy(Map<String, Object> fields) {
+        return !fields.containsKey("schema") || Long.valueOf(1).equals(JsonCodec.asLong(fields, "schema"));
+    }
+
+    private static PublisherProfileMeta parseSidecar(Map<String, Object> fields, String id) throws IOException {
+        if (fields.containsKey("private_key_pkcs8") || isLegacy(fields)) {
+            throw new IOException("Invalid keystore metadata: " + id);
+        }
+        return parseProfile(fields, id);
+    }
+
+    private static PublisherProfileMeta parseProfile(Map<String, Object> m, String expectedKeyId) throws IOException {
+        if (!isLegacy(m) && (!Long.valueOf(KEY_SCHEMA).equals(JsonCodec.asLong(m, "schema"))
+                || !expectedKeyId.equals(m.get("key_id"))
+                || !DEFAULT_KEY_ALGO.equals(m.get("key_algo"))
+                || !DEFAULT_KEY_FORMAT.equals(m.get("key_format"))
+                || !("publisher".equals(m.get("key_scope")) || "package".equals(m.get("key_scope"))))) {
+            throw new IOException("Invalid keystore schema or key descriptors: " + expectedKeyId);
         }
         String keyId = Optional.ofNullable(JsonCodec.asString(m, "key_id"))
                 .filter(s -> !s.isBlank())
@@ -356,9 +404,21 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         if (pubB64 == null || pubB64.isBlank() || ipnsId == null || ipnsId.isBlank()) {
             throw new IOException("Corrupt keystore entry: " + keyId);
         }
-        if (!(m.getOrDefault("bound_package_id", "") instanceof String bound)
-                || (!bound.isEmpty() && (scope != ChickPkgToml.KeyScope.package_scope
-                || !PACKAGE_ID_PATTERN.matcher(bound).matches()))) {
+        try {
+            if (!ipnsIdFromRawPublicKey(Base64.getDecoder().decode(pubB64)).equals(ipnsId)) {
+                throw new IOException("Keystore public key/IPNS mismatch: " + keyId);
+            }
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Invalid public key encoding: " + keyId, e);
+        }
+        if (!(m.getOrDefault("bound_package_id", "") instanceof String bound)) {
+            throw new IOException("Invalid bound_package_id");
+        }
+        if (bound.isEmpty() && m.containsKey("bound_package_id") && !isLegacy(m)) {
+            throw new IOException("Empty bound_package_id must be omitted");
+        }
+        if (!bound.isEmpty() && (scope != ChickPkgToml.KeyScope.package_scope
+                || !PACKAGE_ID_PATTERN.matcher(bound).matches())) {
             throw new IOException("Invalid bound_package_id");
         }
         Long created = JsonCodec.asLong(m, "created_at_epoch_ms");
@@ -380,20 +440,22 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
                 pubB64, ipnsId, bound, created == null ? 0L : created, lastUsed == null ? 0L : lastUsed, syncState);
     }
 
-    /** Resolves a keyId, kuboKeyName, or displayName to its public metadata without touching private keys. */
+    /** Resolves public metadata, falling back to single-file legacy entries only. */
     public static PublisherProfileMeta loadProfileMeta(Path dataDir, String keyRef) throws IOException {
         if (keyRef == null || keyRef.isBlank()) throw new IOException("Key name or id is required");
         String ref = keyRef.trim();
         Path dir = keysDir(dataDir);
         PathSafety.rejectSymlinkOrReparsePoint(dir);
-        if (KEY_ID_PATTERN.matcher(ref).matches() && !"self".equalsIgnoreCase(ref)) {
+        if (isKeyId(ref)) {
+            Path file = PathSafety.resolveContained(dir, ref + ".json");
             Path metaFile = PathSafety.resolveContained(dir, ref + META_SUFFIX);
-            if (Files.isRegularFile(metaFile, LinkOption.NOFOLLOW_LINKS)) {
-                return readPublicMetaFile(metaFile, ref);
-            }
-            Path legacyFile = PathSafety.resolveContained(dir, ref + ".json");
-            if (Files.isRegularFile(legacyFile, LinkOption.NOFOLLOW_LINKS)) {
-                return readPublicMetaFile(legacyFile, ref);
+            if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isRegularFile(metaFile, LinkOption.NOFOLLOW_LINKS)) {
+                    return parseSidecar(readFields(metaFile, ref), ref);
+                }
+                var fields = readFields(file, ref);
+                if (!isLegacy(fields)) throw new IOException("Missing keystore metadata: " + ref);
+                return parseProfile(fields, ref);
             }
         }
         List<PublisherProfileMeta> matches = new ArrayList<>();
@@ -414,7 +476,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         Path dir = keysDir(dataDir);
         PathSafety.rejectSymlinkOrReparsePoint(dir);
         String resolvedId;
-        if (KEY_ID_PATTERN.matcher(ref).matches() && !"self".equalsIgnoreCase(ref)
+        if (isKeyId(ref)
                 && Files.isRegularFile(PathSafety.resolveContained(dir, ref + ".json"), LinkOption.NOFOLLOW_LINKS)) {
             resolvedId = ref;
         } else {
@@ -430,32 +492,60 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Key not found in keystore: " + cleanId);
         }
-        Map<String, Object> m;
-        try {
-            m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Malformed keystore entry: " + cleanId, e);
-        }
+        var m = readFields(file, cleanId);
         String privB64 = JsonCodec.asString(m, "private_key_pkcs8");
         if (privB64 == null || privB64.isBlank()) {
             throw new IOException("Corrupt keystore entry: " + cleanId);
         }
+        var secret = parseProfile(m, cleanId);
         Path metaFile = PathSafety.resolveContained(dir, cleanId + META_SUFFIX);
-        PublisherProfileMeta meta = Files.isRegularFile(metaFile, LinkOption.NOFOLLOW_LINKS)
-                ? readPublicMetaFile(metaFile, cleanId)
-                : readPublicMetaFile(file, cleanId);
-        // Ensure public key / IPNS ID in secret file matches meta file if both exist.
-        String secretPub = JsonCodec.asString(m, "public_key");
-        String secretIpns = JsonCodec.asString(m, "ipns_id");
-        if (!Objects.equals(secretPub, meta.publicKeyB64()) || !Objects.equals(secretIpns, meta.ipnsId())) {
-            throw new IOException("Keystore metadata/secret mismatch: " + cleanId);
+        PublisherProfileMeta meta = secret;
+        if (Files.isRegularFile(metaFile, LinkOption.NOFOLLOW_LINKS)) {
+            meta = parseSidecar(readFields(metaFile, cleanId), cleanId);
+            checkIdentity(secret, meta);
+        } else if (!isLegacy(m) || !Files.notExists(metaFile, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing or invalid keystore metadata: " + cleanId);
         }
-        var key = new KeyRecord(meta.keyId(), meta.keyAlgo(), meta.keyFormat(), meta.keyScope(),
-                meta.publicKeyB64(), meta.ipnsId(), privB64, meta.createdAtEpochMs(),
-                meta.boundPackageId(), meta.displayName(), meta.kuboKeyName(),
-                meta.lastUsedAtEpochMs(), meta.syncState());
+        var key = new KeyRecord(secret.keyId(), secret.keyAlgo(), secret.keyFormat(), secret.keyScope(),
+                secret.publicKeyB64(), secret.ipnsId(), privB64, secret.createdAtEpochMs(),
+                secret.boundPackageId(), meta.displayName(), secret.kuboKeyName(),
+                meta.lastUsedAtEpochMs(), meta.syncState(), dir);
         verifyKeyPair(key);
         return key;
+    }
+
+    private static void checkIdentity(PublisherProfileMeta secret, PublisherProfileMeta other) throws IOException {
+        if (!secret.keyId().equals(other.keyId()) || secret.keyScope() != other.keyScope()
+                || !secret.boundPackageId().equals(other.boundPackageId())
+                || !secret.keyAlgo().equals(other.keyAlgo()) || !secret.keyFormat().equals(other.keyFormat())
+                || !secret.publicKeyB64().equals(other.publicKeyB64()) || !secret.ipnsId().equals(other.ipnsId())) {
+            throw new IOException("Keystore metadata/secret mismatch: " + secret.keyId());
+        }
+    }
+
+    private static boolean nameTaken(List<PublisherProfileMeta> profiles, String name, String exceptId) {
+        return profiles.stream().anyMatch(p -> !p.keyId().equals(exceptId)
+                && (p.displayName().equalsIgnoreCase(name) || p.keyId().equalsIgnoreCase(name)));
+    }
+
+    private static void checkDisplayName(List<PublisherProfileMeta> profiles, String name, String exceptId)
+            throws IOException {
+        if (nameTaken(profiles, name, exceptId)) throw new IOException("Key already exists: " + name);
+    }
+
+    private static void checkBinding(Path dir, List<PublisherProfileMeta> profiles, String packageId, String exceptId)
+            throws IOException {
+        if (packageId.isEmpty()) return;
+        for (var profile : profiles) {
+            if (profile.keyId().equals(exceptId)) continue;
+            // A modified sidecar must not hide another key's existing binding.
+            var file = PathSafety.resolveContained(dir, profile.keyId() + ".json");
+            var secret = parseProfile(readFields(file, profile.keyId()), profile.keyId());
+            checkIdentity(secret, profile);
+            if (packageId.equals(secret.boundPackageId())) {
+                throw new IOException("Package already bound to another key: " + packageId);
+            }
+        }
     }
 
     public static void verifyKeyPair(KeyRecord key) throws IOException {
@@ -477,11 +567,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             Path dir = keysDir(dataDir);
             var key = loadKey(dataDir, keyRef);
             if (cleanDisplay.equals(key.displayName())) return key.meta();
-            for (var p : listProfilesUnlocked(dir)) {
-                if (!p.keyId().equals(key.keyId()) && p.displayName().equalsIgnoreCase(cleanDisplay)) {
-                    throw new IOException("Key already exists: " + cleanDisplay);
-                }
-            }
+            checkDisplayName(listProfilesUnlocked(dir), cleanDisplay, key.keyId());
             var updated = new KeyRecord(key.keyId(), key.keyAlgo(), key.keyFormat(), key.keyScope(),
                     key.publicKeyB64(), key.ipnsId(), key.privateKeyPkcs8B64(), key.createdAtEpochMs(),
                     key.boundPackageId(), cleanDisplay, key.kuboKeyName(), key.lastUsedAtEpochMs(), key.syncState());
@@ -498,8 +584,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             var meta = loadProfileMeta(dataDir, keyRef);
             Path secretFile = PathSafety.resolveContained(dir, meta.keyId() + ".json");
             Path metaFile = PathSafety.resolveContained(dir, meta.keyId() + META_SUFFIX);
-            AtomicFiles.deleteWithBackoff(metaFile);
             AtomicFiles.deleteWithBackoff(secretFile);
+            AtomicFiles.deleteWithBackoff(metaFile);
         }
     }
 
@@ -510,6 +596,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             Path dir = keysDir(dataDir);
             var key = loadKey(dataDir, keyRef);
             if (key.keyScope() != ChickPkgToml.KeyScope.package_scope) throw new IOException("Expected package key");
+            checkBinding(dir, listProfilesUnlocked(dir), packageId, key.keyId());
             if (packageId.equals(key.boundPackageId())) return key;
             if (!key.boundPackageId().isBlank()) throw new IOException("Key already bound to " + key.boundPackageId());
             var updated = new KeyRecord(key.keyId(), key.keyAlgo(), key.keyFormat(), key.keyScope(),
@@ -557,13 +644,24 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
      * Strictly refuses offline publisher keys.
      */
     public static String toPkcs8Pem(KeyRecord rec) throws IOException {
-        if (rec.keyScope() == ChickPkgToml.KeyScope.publisher) {
+        if (rec.keyScope() != ChickPkgToml.KeyScope.package_scope) {
             throw new IOException(ERR_PUBLISHER_OFFLINE_ONLY);
         }
-        verifyKeyPair(rec);
-        byte[] der = Base64.getDecoder().decode(rec.privateKeyPkcs8B64());
-        String body = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
-        return "-----BEGIN PRIVATE KEY-----\n" + body + "\n-----END PRIVATE KEY-----\n";
+        Path dir = rec.keysDirectory();
+        if (dir == null) throw new IOException("Kubo export requires a stored package key");
+        PathSafety.rejectSymlinkOrReparsePoint(dir);
+        var current = loadKeyById(dir, rec.keyId());
+        checkIdentity(current.meta(), rec.meta());
+        if (!current.privateKeyPkcs8B64().equals(rec.privateKeyPkcs8B64())) {
+            throw new IOException("Keystore key changed: " + rec.keyId());
+        }
+        byte[] der = Base64.getDecoder().decode(current.privateKeyPkcs8B64());
+        try {
+            String body = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
+            return "-----BEGIN PRIVATE KEY-----\n" + body + "\n-----END PRIVATE KEY-----\n";
+        } finally {
+            Arrays.fill(der, (byte) 0);
+        }
     }
 
     /** Exports an encrypted 1-line recovery code (PBKDF2-HMAC-SHA256 + AES-256-GCM) for backup/transfer. */
@@ -578,9 +676,9 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         byte[] plain = JsonCodec.stringify(payload).getBytes(StandardCharsets.UTF_8);
         byte[] salt = new byte[SALT_BYTES];
         byte[] iv = new byte[GCM_IV_BYTES];
-        SECURE_RANDOM.nextBytes(salt);
-        SECURE_RANDOM.nextBytes(iv);
         try {
+            SECURE_RANDOM.nextBytes(salt);
+            SECURE_RANDOM.nextBytes(iv);
             SecretKeySpec aesKey = deriveRecoveryKey(passphrase, salt);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
@@ -599,7 +697,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     /** Imports an encrypted 1-line recovery code into the local keystore without overwriting existing keys. */
     public static PublisherProfileMeta importRecoveryCode(Path dataDir, String code, char[] passphrase) throws IOException {
-        if (code == null || !code.trim().startsWith(RECOVERY_PREFIX)) {
+        if (code == null || code.length() > MAX_RECOVERY_CODE_LENGTH || !code.trim().startsWith(RECOVERY_PREFIX)) {
             throw new IOException("Invalid recovery code format");
         }
         if (passphrase == null || passphrase.length < 8) {
@@ -628,46 +726,35 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         }
         try {
             Map<String, Object> m = JsonCodec.parseObject(new String(plain, StandardCharsets.UTF_8));
-            String displayName = validateDisplayName(Optional.ofNullable(JsonCodec.asString(m, "display_name"))
-                    .orElse(JsonCodec.asString(m, "name")));
-            String rawId = Optional.ofNullable(JsonCodec.asString(m, "key_id"))
-                    .orElse(JsonCodec.asString(m, "name"));
-            ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parseOptional(JsonCodec.asString(m, "key_scope"));
-            if (scope == null) throw new IOException("Invalid key_scope in recovery code");
-            String pubB64 = JsonCodec.asString(m, "public_key");
+            // The v1 transport carries a schema-2 profile. Do not apply legacy defaults here.
+            if (isLegacy(m) || m.containsKey("version") || m.containsKey("algorithm")) {
+                throw new IOException("Unsupported recovery payload version or algorithm");
+            }
+            String rawId = validateKeyName(JsonCodec.asString(m, "key_id"));
+            var profile = parseProfile(m, rawId);
+            String displayName = validateDisplayName(JsonCodec.asString(m, "display_name"));
             String privB64 = JsonCodec.asString(m, "private_key_pkcs8");
-            String ipnsId = JsonCodec.asString(m, "ipns_id");
-            String bound = Optional.ofNullable(JsonCodec.asString(m, "bound_package_id")).orElse("");
-            Long created = JsonCodec.asLong(m, "created_at_epoch_ms");
-            if (pubB64 == null || privB64 == null || ipnsId == null) {
-                throw new IOException("Incomplete recovery payload");
-            }
-            if (!bound.isEmpty() && (scope != ChickPkgToml.KeyScope.package_scope || !PACKAGE_ID_PATTERN.matcher(bound).matches())) {
-                throw new IOException("Invalid bound_package_id in recovery payload");
-            }
+            if (privB64 == null || privB64.isBlank()) throw new IOException("Incomplete recovery payload");
             try (var ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, null)) {
                 Path dir = keysDir(dataDir);
                 PathSafety.rejectSymlinkOrReparsePoint(dir);
                 Files.createDirectories(dir);
                 restrictDirPermissionsBestEffort(dir);
-                for (var existing : listProfilesUnlocked(dir)) {
-                    if (existing.ipnsId().equals(ipnsId)) {
-                        throw new IOException("Key already exists in keystore: " + existing.displayName());
-                    }
-                    if (existing.displayName().equalsIgnoreCase(displayName)) {
-                        throw new IOException("Key display name already exists: " + displayName);
+                var existing = listProfilesUnlocked(dir);
+                checkDisplayName(existing, displayName, null);
+                checkBinding(dir, existing, profile.boundPackageId(), null);
+                for (var other : existing) {
+                    if (other.ipnsId().equals(profile.ipnsId())) {
+                        throw new IOException("Key already exists in keystore: " + other.displayName());
                     }
                 }
-                String keyId = (rawId != null && KEY_ID_PATTERN.matcher(rawId).matches() && !"self".equalsIgnoreCase(rawId)
+                String keyId = !nameTaken(existing, rawId, null)
                         && Files.notExists(PathSafety.resolveContained(dir, rawId + ".json"), LinkOption.NOFOLLOW_LINKS)
-                        && Files.notExists(PathSafety.resolveContained(dir, rawId + META_SUFFIX), LinkOption.NOFOLLOW_LINKS))
-                        ? rawId : allocateKeyId(dir, displayName);
-                PublisherProfileMeta.SyncState syncState = scope == ChickPkgToml.KeyScope.publisher
-                        ? PublisherProfileMeta.SyncState.LOCAL_ONLY
-                        : PublisherProfileMeta.SyncState.PENDING_SYNC;
-                KeyRecord rec = new KeyRecord(keyId, DEFAULT_KEY_ALGO, DEFAULT_KEY_FORMAT, scope,
-                        pubB64, ipnsId, privB64, created == null ? System.currentTimeMillis() : created,
-                        bound, displayName, keyId, 0L, syncState);
+                        && Files.notExists(PathSafety.resolveContained(dir, rawId + META_SUFFIX), LinkOption.NOFOLLOW_LINKS)
+                        ? rawId : allocateKeyId(dir, displayName, existing);
+                KeyRecord rec = new KeyRecord(keyId, profile.keyAlgo(), profile.keyFormat(), profile.keyScope(),
+                        profile.publicKeyB64(), profile.ipnsId(), privB64, profile.createdAtEpochMs(),
+                        profile.boundPackageId(), displayName, keyId, 0L, null, dir);
                 verifyKeyPair(rec);
                 writeProfilePair(PathSafety.resolveContained(dir, keyId + ".json"),
                         PathSafety.resolveContained(dir, keyId + META_SUFFIX), rec, false);
@@ -682,10 +769,12 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     private static SecretKeySpec deriveRecoveryKey(char[] passphrase, byte[] salt) throws GeneralSecurityException {
         PBEKeySpec spec = new PBEKeySpec(passphrase, salt, PBKDF2_ITERATIONS, 256);
+        byte[] key = null;
         try {
-            byte[] key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+            key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
             return new SecretKeySpec(key, "AES");
         } finally {
+            if (key != null) Arrays.fill(key, (byte) 0);
             spec.clearPassword();
         }
     }
@@ -694,8 +783,9 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         if (!DEFAULT_KEY_ALGO.equalsIgnoreCase(rec.keyAlgo())) {
             throw new IOException("Unsupported signing key_algo: " + rec.keyAlgo());
         }
+        byte[] der = null;
         try {
-            byte[] der = Base64.getDecoder().decode(rec.privateKeyPkcs8B64());
+            der = Base64.getDecoder().decode(rec.privateKeyPkcs8B64());
             PrivateKey priv = KeyFactory.getInstance("Ed25519").generatePrivate(new PKCS8EncodedKeySpec(der));
             Signature sig = Signature.getInstance("Ed25519");
             sig.initSign(priv);
@@ -703,6 +793,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             return sig.sign();
         } catch (GeneralSecurityException | IllegalArgumentException e) {
             throw new IOException("Ed25519 signing failed: " + e.getMessage(), e);
+        } finally {
+            if (der != null) Arrays.fill(der, (byte) 0);
         }
     }
 
@@ -747,7 +839,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     /** Extracts the 32-byte raw Ed25519 public key directly from a k51... libp2p-key CIDv1 IPNS ID. */
     public static byte[] rawPublicKeyFromIpnsId(String ipnsId) throws IOException {
-        if (ipnsId == null || !ipnsId.startsWith("k") || ipnsId.length() < 50) {
+        if (ipnsId == null || !IPNS_ID_PATTERN.matcher(ipnsId).matches()) {
             throw new IOException("Unsupported IPNS CIDv1 key format: " + ipnsId);
         }
         byte[] raw;
@@ -790,8 +882,9 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         return decoded;
     }
 
-    private static String allocateKeyId(Path dir, String cleanDisplay) throws IOException {
-        if (KEY_ID_PATTERN.matcher(cleanDisplay).matches() && !"self".equalsIgnoreCase(cleanDisplay)) {
+    private static String allocateKeyId(Path dir, String cleanDisplay, List<PublisherProfileMeta> existing)
+            throws IOException {
+        if (isKeyId(cleanDisplay)) {
             Path existingSecret = PathSafety.resolveContained(dir, cleanDisplay + ".json");
             Path existingMeta = PathSafety.resolveContained(dir, cleanDisplay + META_SUFFIX);
             if (Files.notExists(existingSecret, LinkOption.NOFOLLOW_LINKS)
@@ -811,7 +904,8 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             String candidate = slug + "-" + HexFormat.of().formatHex(rand);
             Path s = PathSafety.resolveContained(dir, candidate + ".json");
             Path m = PathSafety.resolveContained(dir, candidate + META_SUFFIX);
-            if (Files.notExists(s, LinkOption.NOFOLLOW_LINKS) && Files.notExists(m, LinkOption.NOFOLLOW_LINKS)) {
+            if (!nameTaken(existing, candidate, null) && Files.notExists(s, LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(m, LinkOption.NOFOLLOW_LINKS)) {
                 return candidate;
             }
         }
@@ -823,11 +917,20 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         publicMap.put("schema", KEY_SCHEMA);
         Map<String, Object> secretMap = new LinkedHashMap<>(publicMap);
         secretMap.put("private_key_pkcs8", rec.privateKeyPkcs8B64());
+        // Each move is separate. Roll back a failed second move. After a crash, readers
+        // reject incomplete schema-2 pairs and mismatched bindings.
+        String previous = replace ? Files.readString(secretFile, StandardCharsets.UTF_8) : null;
         writeKeyAtomically(secretFile, JsonCodec.stringifyPretty(secretMap), replace);
-        if (replace) {
-            AtomicFiles.writeAtomicDurable(metaFile, JsonCodec.stringifyPretty(publicMap));
-        } else {
-            writeKeyAtomically(metaFile, JsonCodec.stringifyPretty(publicMap), false);
+        try {
+            writeKeyAtomically(metaFile, JsonCodec.stringifyPretty(publicMap), replace);
+        } catch (IOException failure) {
+            try {
+                if (replace) writeKeyAtomically(secretFile, previous, true);
+                else AtomicFiles.deleteWithBackoff(secretFile);
+            } catch (IOException rollback) {
+                failure.addSuppressed(rollback);
+            }
+            throw failure;
         }
     }
 
@@ -853,6 +956,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             moved = true;
             restrictPermissionsBestEffort(target);
         } finally {
+            Arrays.fill(bytes, (byte) 0);
             if (!moved) {
                 try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
             }

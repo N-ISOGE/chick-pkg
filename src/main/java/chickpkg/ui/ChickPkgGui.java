@@ -10,6 +10,7 @@ import chickpkg.pkg.ChickPkgConfig.Seeding;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleStringProperty;
@@ -84,6 +85,8 @@ public final class ChickPkgGui {
     private VBox root;
     private Label badge;
     private TextField rpcField, tokenField, saveField;
+    private Button saveBrowse;
+    private HBox recoveryBar;
     private Label summaryLabel, legacyHint, policyHint;
     private PublishBanner publishBanner;
     private TreeView<PackageTreeRow> tree;
@@ -97,7 +100,7 @@ public final class ChickPkgGui {
 
     /** Snapshot of local files; collected off the JavaFX thread (public key metadata only). */
     private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state,
-            List<PublisherProfileMeta> keys, Path ipfsRoot, Set<String> installedDirs) {}
+            List<PublisherProfileMeta> keys, Path ipfsRoot, Set<String> installedDirs, boolean recoveryPending) {}
 
     private record PublishRequest(String folder, String publisherKeyId, String ipnsKeyId,
             String ipnsKeyName, boolean keep, boolean ipns) {}
@@ -229,6 +232,7 @@ public final class ChickPkgGui {
         VBox bottom = new VBox(new Separator(), footer);
 
         BorderPane frame = new BorderPane(scroll);
+        frame.setTop(recoveryBar());
         frame.setBottom(bottom);
         try {
             frame.getStylesheets().add(PanelText.stylesheetDataUrl());
@@ -297,6 +301,7 @@ public final class ChickPkgGui {
             chooseDirectory(saveField, local == null ? gameRoot : local.ipfsRoot());
             if (!Objects.equals(before, saveField.getText())) autoSaveSaveFolder();
         });
+        saveBrowse = browse;
         configInputs.addAll(List.of(rpcField, tokenField, saveField, browse));
         HBox saveRow = new HBox(6, saveField, browse);
         HBox.setHgrow(saveField, Priority.ALWAYS);
@@ -483,8 +488,58 @@ public final class ChickPkgGui {
         return pane;
     }
 
+    // ---- interrupted transaction recovery ----
+
+    /** Hidden until a pending tx.journal is seen; recovery runs only when the user asks for it. */
+    private Node recoveryBar() {
+        Label text = new Label(t("rec.banner"));
+        text.setWrapText(true);
+        text.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(text, Priority.ALWAYS);
+        Button recover = action(t("btn.recoverNow"), this::recoverNow);
+        recover.setMinWidth(Region.USE_PREF_SIZE);
+        recoveryBar = new HBox(8, text, recover);
+        recoveryBar.setAlignment(Pos.CENTER_LEFT);
+        recoveryBar.setPadding(new Insets(8, 12, 8, 12));
+        style(recoveryBar, "cp-recovery");
+        recoveryBar.setVisible(false);
+        recoveryBar.setManaged(false);
+        return recoveryBar;
+    }
+
+    /** Changing ipfs_root while a journal is pending would strand the recovery, so the save folder is locked. */
+    private void updateRecoveryUi() {
+        boolean pending = local != null && local.recoveryPending();
+        recoveryBar.setVisible(pending);
+        recoveryBar.setManaged(pending);
+        if (initialLoaded) {
+            saveField.setDisable(pending);
+            saveBrowse.setDisable(pending);
+        }
+    }
+
+    /** Offline journal recovery under the data lock on the background worker; Kubo is not contacted. */
+    private void recoverNow() {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.recovering"), token -> {
+            try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+                var cfg = ChickPkgConfig.load(dataDir);
+                boolean recovered = new WalUpdater(dataDir, cfg.resolveIpfsRoot(gameRoot), null).recoverIfNeeded();
+                DebugLog.logElapsed("gui.recover", t0, "recovered=" + recovered);
+            }
+            return readLocal();
+        }, loaded -> {
+            applyLocal(loaded, false);
+            status(t("st.recovered"));
+        }, err -> {
+            status(t("st.error", PanelText.message(err)));
+            reloadLocal(false);
+        });
+    }
+
     // ---- local state ----
 
+    /** Strictly read-only: no RPC, no data lock, no recovery. */
     private Local readLocal() throws IOException {
         var cfg = ChickPkgConfig.load(dataDir);
         var state = ChickPkgConfig.State.load(dataDir);
@@ -503,7 +558,8 @@ public final class ChickPkgGui {
                 // An unsafe name is reported as missing.
             }
         }
-        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed);
+        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed,
+                ChickPkgConfig.hasPendingJournal(dataDir));
     }
 
     private void reloadLocal(boolean fields) {
@@ -535,6 +591,7 @@ public final class ChickPkgGui {
                 configInputs.forEach(c -> c.setDisable(false));
             }
         }
+        updateRecoveryUi();
         refreshKeyCombos(null, null);
         rebuildTree();
     }
@@ -665,7 +722,7 @@ public final class ChickPkgGui {
     }
 
     private void autoSaveSaveFolder() {
-        if (populating || !initialLoaded) return;
+        if (populating || !initialLoaded || (local != null && local.recoveryPending())) return;
         String raw = saveField.getText().trim();
         String target = raw.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : raw;
         if (target.equals(lastSubmittedSaveFolder)) return;
@@ -1784,6 +1841,13 @@ public final class ChickPkgGui {
                 status(displayName + " · " + detail);
                 return;
             }
+            if (ipns && !res.ipnsPublished()) {
+                // IPNS_STALE: the CID is committed but the IPNS pointer was deliberately not updated.
+                String detail = t("pub.ipnsStale", shortCid(res.cid()));
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false);
+                status(displayName + " · " + detail);
+                return;
+            }
             if (ipns) peerChangedUnconfirmed = false;
             if (!res.warnings().isEmpty()) {
                 String warnings = String.join("; ", res.warnings());
@@ -1890,11 +1954,23 @@ public final class ChickPkgGui {
         boolean exists = local != null && local.cfg().subscriptions.stream().anyMatch(s -> s.id().equals(pub.id()));
         if (exists && !confirm(t("dlg.replaceSub", pub.id(), source))) return;
         submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> {
-                cfg.subscriptions.removeIf(s -> s.id().equals(pub.id()));
-                cfg.subscriptions.add(new ChickPkgConfig.Subscription(pub.id(),
-                        PathSafety.validatePackageName(pub.name()), source, true));
-            });
+            var current = ChickPkgConfig.load(dataDir).subscriptions.stream()
+                    .filter(s -> s.id().equals(pub.id())).findFirst().orElse(null);
+            if (current != null) {
+                if (!exists) throw new IOException("Subscription '" + pub.id() + "' was added meanwhile; retry to confirm");
+                // Same contract as the CLI: an explicit, confirmed conversion that resets signer trust when needed.
+                var kind = "cid".equals(KuboClient.parseAddress(source).kind())
+                        ? ChickPkgConfig.SourceKind.snapshot : ChickPkgConfig.SourceKind.subscription;
+                new PackageService(dataDir, gameRoot).convertSubscriptionSource(pub.id(), source, kind,
+                        current.mode(), true);
+            } else {
+                String name = PathSafety.validatePackageName(pub.name());
+                ChickPkgConfig.update(dataDir, cfg -> {
+                    if (cfg.subscriptions.stream().anyMatch(s -> s.id().equals(pub.id())))
+                        throw new IOException("Subscription '" + pub.id() + "' was added meanwhile; retry to confirm");
+                    cfg.subscriptions.add(new ChickPkgConfig.Subscription(pub.id(), name, source, true));
+                });
+            }
             return readLocal();
         }, loaded -> {
             applyLocal(loaded, false);

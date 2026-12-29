@@ -11,6 +11,7 @@ import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.rpc.StdioDaemon;
 import chickpkg.util.DebugLog;
 
@@ -52,7 +53,7 @@ public final class Main {
                         options.put(option, "true");
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
-                        "--confirm-peer", "--sha256", "--md5", "--mode" -> {
+                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
@@ -78,8 +79,11 @@ public final class Main {
             String runMode = stdio ? "stdio" : gui ? "gui" : "cli";
             boolean debugEnabled = false;
             try {
-                boolean lookup = "cli".equals(runMode) && "lookup".equals(cliCommand);
-                debugEnabled = !lookup && ChickPkgConfig.load(dataDir).debugLog;
+                boolean readOnly = "cli".equals(runMode) && cliCommand != null && switch (cliCommand) {
+                    case "status", "lookup", "verify-offline", "config-get", "key-list", "inspect" -> true;
+                    default -> false;
+                };
+                debugEnabled = !readOnly && ChickPkgConfig.load(dataDir).debugLog;
             } catch (IOException ignored) {}
             DebugLog.configure(dataDir, runMode, debugEnabled);
             DebugLog.log("startup", "mode=" + runMode + " dataDir=" + dataDir + " gameRoot=" + gameBaseDir
@@ -275,7 +279,14 @@ public final class Main {
                     if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
                         throw new IOException("IPNS delegation requires a package key");
                     }
-                    delegatedIpns = ipnsKey.ipnsId();
+                    if (publisherKey.keyScope() != ChickPkgToml.KeyScope.publisher)
+                        throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+                    var meta = BgaClassifier.scanLocalPackage(scanDir, dataDir).metadata();
+                    if (meta.keyScope != null && meta.keyScope != ChickPkgToml.KeyScope.publisher)
+                        throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+                    var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
+                    if (!bound.ipnsId().equals(ipnsKey.ipnsId())) throw new IOException("Keystore key changed");
+                    delegatedIpns = bound.ipnsId();
                 }
                 var envelope = PackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
                 resp.put("ok", true);
@@ -418,6 +429,24 @@ public final class Main {
                 resp.put("ok", true);
                 resp.put("quarantinedPath", moved.toString());
             }
+            case "recover" -> {
+                try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+                    var cfg = ChickPkgConfig.load(dataDir);
+                    var updater = new WalUpdater(dataDir, cfg.resolveIpfsRoot(gameBaseDir), null);
+                    resp.put("recovered", updater.recoverIfNeeded());
+                    resp.put("ok", true);
+                }
+            }
+            case "inspect" -> {
+                String address = options.get("--address");
+                if (address == null && targetId != null) {
+                    address = ChickPkgConfig.load(dataDir).subscriptions.stream()
+                            .filter(s -> s.id().equals(targetId)).map(ChickPkgConfig.Subscription::source)
+                            .findFirst().orElseThrow(() -> new IOException("Unknown subscription: " + targetId));
+                }
+                if (address == null || address.isBlank()) throw new IOException("--address or --id is required for inspect");
+                resp.putAll(svc.inspectRemote(address));
+            }
             case "lookup" -> {
                 // Same lock-free, write-free lookup as the chart.resolve RPC.
                 var result = ChartDownloadService.readOnly(dataDir, gameBaseDir).resolveReadOnly(
@@ -449,7 +478,8 @@ public final class Main {
         out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
         if (Boolean.FALSE.equals(resp.get("valid"))
-                || "verify-offline".equals(cmd) && Boolean.FALSE.equals(resp.get("ok"))) System.exit(1);
+                || ("verify-offline".equals(cmd) || "inspect".equals(cmd)) && Boolean.FALSE.equals(resp.get("ok")))
+            System.exit(1);
     }
 
     private static char[] readPassphraseEnv(String envName) throws IOException {
@@ -468,7 +498,9 @@ public final class Main {
     }
 
     private static void printUsage() {
-        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|recover|inspect|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+        System.err.println("  --cli inspect --address <ipns://k51...|example.org|bafy...>  (or --id <subscription>)");
+        System.err.println("  --cli recover  (offline journal recovery)");
         System.err.println("  --cli key-gen --name <displayName> [--scope publisher|package] [--bind-package <id>]");
         System.err.println("  --cli key-rename --id <keyIdOrName> --name <newDisplayName>");
         System.err.println("  --cli key-delete --id <keyIdOrName>");

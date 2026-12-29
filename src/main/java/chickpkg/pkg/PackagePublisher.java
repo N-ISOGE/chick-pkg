@@ -348,6 +348,9 @@ public final class PackagePublisher {
                 pub.keyId = publisherKey.keyId();
                 pub.keyName = publisherKey.displayName();
                 pub.signerIpnsId = publisherKey.ipnsId();
+                pub.lastSignerIpnsId = pub.signerIpnsId;
+                // Preserve the previous pointer even when upgrading during a CID-only upload.
+                if (pub.lastPublishedIpnsId.isBlank()) pub.lastPublishedIpnsId = pub.ipnsId;
                 pub.ipnsKeyId = ipnsKeyId;
                 pub.ipnsKeyName = ipnsKeyName;
                 pub.ipnsId = ipnsId;
@@ -409,12 +412,17 @@ public final class PackagePublisher {
         if (old == null || allowChange) return;
         boolean dirChanged = !dir.toAbsolutePath().normalize()
                 .equals(Path.of(old.localDir).toAbsolutePath().normalize());
-        String prevKeyId = (old.keyId == null || old.keyId.isBlank()) ? old.keyName : old.keyId;
-        boolean publisherChanged = !publisherKey.keyId().equals(prevKeyId);
-        String prevIpnsKeyId = (old.ipnsKeyId == null || old.ipnsKeyId.isBlank()) ? old.ipnsKeyName : old.ipnsKeyId;
-        boolean ipnsKeyChanged = prevIpnsKeyId != null && !prevIpnsKeyId.isBlank()
-                && ipnsKey != null
-                && !ipnsKey.keyId().equals(prevIpnsKeyId) && !ipnsKey.kuboKeyName().equals(prevIpnsKeyId);
+        String previousKey = old.keyId.isBlank() ? old.keyName : old.keyId;
+        boolean publisherChanged = !previousKey.isBlank() && !publisherKey.keyId().equals(previousKey)
+                || !old.signerIpnsId.isBlank() && !publisherKey.ipnsId().equals(old.signerIpnsId)
+                || !old.lastSignerIpnsId.isBlank() && !publisherKey.ipnsId().equals(old.lastSignerIpnsId);
+        // A pending pointer also needs protection before the first successful name/publish.
+        String previousPointerKey = old.ipnsKeyId.isBlank() ? old.ipnsKeyName : old.ipnsKeyId;
+        boolean ipnsKeyChanged = ipnsKey != null && (
+                !old.lastPublishedIpnsId.isBlank() && !ipnsKey.ipnsId().equals(old.lastPublishedIpnsId)
+                || !old.ipnsId.isBlank() && !ipnsKey.ipnsId().equals(old.ipnsId)
+                || !old.ipnsId.isBlank() && !previousPointerKey.isBlank()
+                    && !ipnsKey.keyId().equals(previousPointerKey) && !ipnsKey.kuboKeyName().equals(previousPointerKey));
         if (dirChanged || publisherChanged || ipnsKeyChanged) {
             throw new IOException("Changing publication key or folder requires --allow-republish-change");
         }
@@ -589,15 +597,16 @@ public final class PackagePublisher {
             String imported = kubo.keyImportPkcs8Pem(kuboKeyName, ChickPkgKeyStore.toPkcs8Pem(ipnsKey));
             if (!ipnsId.equals(imported)) throw new IOException("Imported Kubo key ID mismatch");
         }
-        token.throwIfCancelled();
-        String lifetime = ipnsLifetime == null || ipnsLifetime.isBlank() ? "8760h" : ipnsLifetime;
-        if (!ipnsId.equals(kubo.namePublish(cid, kuboKeyName, lifetime, token)))
-            throw new IOException("Published IPNS name does not match signing key");
+        // The key is present even if name/publish is later cancelled or fails.
         try {
             ChickPkgKeyStore.touchProfileUsage(dataDir, ipnsKey.keyId(), PublisherProfileMeta.SyncState.SYNCED_KUBO);
         } catch (IOException ignored) {
             // Usage and sync state metadata update is non-critical.
         }
+        token.throwIfCancelled();
+        String lifetime = ipnsLifetime == null || ipnsLifetime.isBlank() ? "8760h" : ipnsLifetime;
+        if (!ipnsId.equals(kubo.namePublish(cid, kuboKeyName, lifetime, token)))
+            throw new IOException("Published IPNS name does not match signing key");
         try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
             ChickPkgConfig.State.load(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
@@ -607,6 +616,8 @@ public final class PackagePublisher {
                 return false;
             }
             pub.ipnsPublished = true;
+            pub.lastPublishedIpnsId = ipnsId;
+            if (!pub.signerIpnsId.isBlank()) pub.lastSignerIpnsId = pub.signerIpnsId;
             if (!confirmedPeer.isBlank()) {
                 if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = confirmedPeer;
                 if (confirmedPeer.equals(state.keyExportPendingPeerId)) state.keyExportPendingPeerId = "";

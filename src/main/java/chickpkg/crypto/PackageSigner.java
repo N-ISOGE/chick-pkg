@@ -89,7 +89,7 @@ public final class PackageSigner {
             m.put("key_scope", keyScope.wireValue());
             m.put("public_key", publicKeyB64);
             m.put("ipns_id", ipnsId);
-            if (!delegatedIpns.isBlank()) m.put("delegated_ipns", delegatedIpns);
+            if (!delegatedIpns.isEmpty()) m.put("delegated_ipns", delegatedIpns);
             m.put("files_digest", filesDigest);
             List<Map<String, Object>> subs = new ArrayList<>();
             for (ChickPkgToml.SubpackageRef ref : subpackages) {
@@ -318,7 +318,7 @@ public final class PackageSigner {
         String delegatedIpns = "";
         if (m.containsKey("delegated_ipns")) {
             Object rawDelegated = m.get("delegated_ipns");
-            if (!(rawDelegated instanceof String s)) {
+            if (!(rawDelegated instanceof String s) || s.isEmpty()) {
                 throw new IOException("Invalid delegated_ipns");
             }
             delegatedIpns = validateDelegatedIpns(s, ipnsId);
@@ -422,7 +422,7 @@ public final class PackageSigner {
         if (!derivedIpns.equals(env.ipnsId())) {
             return invalid(env, "Envelope ipns_id does not match public_key");
         }
-        if (!env.delegatedIpns().isBlank()) {
+        if (!env.delegatedIpns().isEmpty()) {
             try {
                 validateDelegatedIpns(env.delegatedIpns(), env.ipnsId());
             } catch (IOException e) {

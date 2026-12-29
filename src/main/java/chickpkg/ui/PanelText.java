@@ -22,6 +22,8 @@ public final class PanelText {
             .cp-badge { -fx-background-color: derive(-fx-base, -6%); -fx-background-radius: 10; \
             -fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-size: 0.92em; }
             .cp-hint { -fx-text-fill: derive(-fx-text-base-color, 40%); -fx-font-size: 0.92em; }
+            .cp-recovery { -fx-background-color: derive(-fx-accent, 85%); -fx-border-color: -fx-accent; \
+            -fx-border-width: 0 0 1 0; }
             """;
 
     /** Stylesheet as a data URL, so no jar URL connection stays open after the class loader closes. */
@@ -72,9 +74,15 @@ public final class PanelText {
         put("lbl.name", "Name", "名前", "이름");
         put("lbl.source", "DNSLink, IPNS, or CID", "DNSLink・IPNS・CID", "DNSLink, IPNS 또는 CID");
         put("btn.add", "+ Add", "+ 追加", "+ 추가");
-        put("hint.legacy", "Older pin records will bind to the active Kubo PeerID on the next Check or Sync.",
-                "以前のピン記録は次回の確認または同期で現在の Kubo PeerID に関連付けられます。",
-                "이전 핀 기록은 다음 확인 또는 동기화 때 현재 Kubo PeerID에 연결됩니다.");
+        put("hint.legacy", "Pin records from an older state version have no known Kubo PeerID and stay quarantined: they are protected from automatic unpinning and never bound automatically. Re-pin or manage them manually.",
+                "古い状態バージョンのピン記録は Kubo PeerID が不明なため隔離されたままです。自動でピン解除されず、自動で関連付けられることもありません。手動で再ピン留めまたは管理してください。",
+                "이전 상태 버전의 핀 기록은 Kubo PeerID를 알 수 없어 격리된 상태로 유지됩니다. 자동으로 핀 해제되지 않으며 자동으로 연결되지도 않습니다. 수동으로 다시 핀 고정하거나 관리하세요.");
+        put("rec.banner", "An interrupted install transaction (tx.journal) is pending. Recover it before syncing or changing the save folder.",
+                "中断されたインストール処理 (tx.journal) が残っています。同期や保存フォルダーの変更の前に復旧してください。",
+                "중단된 설치 트랜잭션(tx.journal)이 남아 있습니다. 동기화하거나 저장 폴더를 바꾸기 전에 복구하세요.");
+        put("btn.recoverNow", "Recover Now", "今すぐ復旧", "지금 복구");
+        put("st.recovering", "Recovering interrupted transaction...", "中断された処理を復旧中...", "중단된 트랜잭션 복구 중...");
+        put("st.recovered", "Recovery complete", "復旧が完了しました", "복구 완료");
         put("title.policy", "Policy", "ポリシー", "정책");
         put("lbl.seeding", "Seeding", "シード", "시딩");
         put("seed.none", "None", "なし", "없음");
@@ -198,9 +206,9 @@ public final class PanelText {
                 "Kubo PeerID가 마지막으로 확인한 노드와 다릅니다.");
         put("dlg.peerUnknown", "The Kubo PeerID could not be verified.", "Kubo の PeerID を確認できませんでした。",
                 "Kubo PeerID를 확인할 수 없습니다.");
-        put("dlg.replaceSub", "Subscription '%s' already exists. Replace its source with '%s'?",
-                "購読 '%s' は既に存在します。ソースを '%s' に置き換えますか?",
-                "구독 '%s'이(가) 이미 있습니다. 원본을 '%s'(으)로 바꿀까요?");
+        put("dlg.replaceSub", "Subscription '%s' already exists. Replace its source with '%s'?\n\nSwitching between subscription addresses keeps the pinned publisher and clears the cached index. Switching to or from a fixed CID snapshot resets stored signer trust. Installed files are kept.",
+                "購読 '%s' は既に存在します。ソースを '%s' に置き換えますか?\n\n購読アドレス間の変更では固定済みの発行者(publisher)を維持し、キャッシュ済みインデックスを消去します。固定 CID スナップショットとの切り替えでは保存済みの署名者の信頼もリセットされます。インストール済みファイルは保持されます。",
+                "구독 '%s'이(가) 이미 있습니다. 원본을 '%s'(으)로 바꿀까요?\n\n구독 주소 간 전환은 고정된 발행자(publisher) 신뢰를 유지하고 캐시된 인덱스만 비웁니다. 고정 CID 스냅샷으로(또는 스냅샷에서) 전환하면 저장된 서명자 신뢰도 초기화됩니다. 설치된 파일은 유지됩니다.");
         put("err.endpointChanged", "Kubo endpoint or PeerID changed before key export; retry to confirm.",
                 "鍵を送信する前に Kubo の接続先または PeerID が変わりました。再度確認してください。",
                 "키를 보내기 전에 Kubo 연결 대상 또는 PeerID가 바뀌었습니다. 다시 확인해 주세요.");
@@ -273,6 +281,9 @@ public final class PanelText {
         put("pub.d.ok", "CID %s", "CID %s", "CID %s");
         put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 발행됨");
         put("pub.d.warnMfs", "CID %s (MFS note: %s)", "CID %s (MFS 注意: %s)", "CID %s (MFS 주의: %s)");
+        put("pub.ipnsStale", "CID uploaded (%s), IPNS not updated: the publication changed while publishing (retry IPNS to update the pointer)",
+                "CID アップロード完了 (%s)、IPNS は未更新: 公開中に公開内容が変わりました (IPNS を再試行してポインターを更新してください)",
+                "CID 업로드 완료 (%s), IPNS 미갱신: 게시 중 게시 내용이 바뀌었습니다 (IPNS를 재시도해 포인터를 갱신하세요)");
         put("pub.partialCancelled", "CID uploaded (%s), IPNS publish cancelled",
                 "CID アップロード完了 (%s)、IPNS 公開はキャンセルされました",
                 "CID 업로드 완료 (%s), IPNS 발행이 취소되었습니다");

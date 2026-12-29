@@ -82,6 +82,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testOperatorSeederEpic);
         run("2-tier TUF-lite key delegation, isolation, profile lifecycle and hijack defense (Group 34)",
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
+        run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
+                ChickPkgTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 

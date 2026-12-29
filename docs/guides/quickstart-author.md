@@ -1,15 +1,15 @@
 # 패키지 제작자 게시 가이드 (Author Quick Guide)
 
-> **요약:** `chick-pkg`는 **2계층 키 분리**를 사용합니다. 서명용 **발행자 키**는 100% 로컬에만 남고, IPNS를 쓸 때만 별도 **팩 IPNS 키**를 Kubo에 등록합니다.
+> **요약:** `chick-pkg`는 **2계층 키 분리**를 사용합니다. 서명용 **발행자 키**는 Kubo로 전송하지 않고, IPNS를 쓸 때만 별도 **팩 IPNS 키**를 Kubo에 등록합니다.
 
 ## 1. 2계층 키 구조 한눈에 보기
 
 | 계층 | 역할 | 저장 위치 | Kubo 전송 |
 |---|---|---|---|
 | **1단계: 발행자 키 (`publisher`)** *(필수)* | `chick-pkg-sig.json` Ed25519 서명 (여러 팩 공용 가능) | `tools/chick-pkg/data/keys/` (로컬 전용) | **절대 불가 (원천 차단)** |
-| **2단계: 팩 IPNS 키 (`package`)** *(선택)* | 팩별 `ipns://k51...` 주소 포인터 (`bound_package_id` 1:1 귀속) | 로컬 + 승인 시 Kubo 가져오기 | **IPNS 체크 시에만 전송** |
+| **2단계: 팩 IPNS 키 (`package`)** *(선택)* | 팩별 `ipns://k51...` 주소 전용, 패키지 서명 불가 (`bound_package_id` 1:1 귀속) | 로컬 + 승인 시 Kubo 가져오기 | IPNS 게시 또는 명시적 가져오기 |
 
-- 키 표시명은 공백·한글 포함 자유 입력이 가능합니다(예: `My Event Team`, `내 이벤트 팩`).
+- 키 표시명은 공백·한글 포함 자유 입력이 가능합니다(예: `My Event Team`, `내 이벤트 팩`). 다른 키의 ID나 표시명과 대소문자만 다른 이름은 사용할 수 없습니다.
 - **[키 관리...]** 창에서 이름 변경, 삭제, 암호화 1줄 복구 코드(`chickpkg-key-v1:...`) 내보내기/불러오기를 할 수 있습니다. **`tools/chick-pkg/`를 삭제하기 전에 반드시 `data/keys/`나 복구 코드를 백업하세요.**
 
 ## 2. GUI 3단계 게시 절차 (`▼ 패키지 게시`)
@@ -18,7 +18,7 @@
    - 패키지 폴더 선택 → `ID` (`[a-z0-9-]`), `이름`, `버전` (`2026-12-29-r1` 형식), 제작자/이벤트 입력 → **저장**.
    - 필요하면 CLI 드라이런으로 BGA·제외 파일을 사전 점검:
      ```bash
-     java -cp tools/chick-pkg/lib/* chickpkg.Main --cli scan-local --dir <팩폴더>
+     java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli scan-local --data-dir "tools/chick-pkg/data" --dir "my-pack"
      ```
 2. **2단계 — 서명 및 게시**:
    - **발행자 키 (로컬 서명)** 선택(없으면 `[+ 새 발행자 키]`로 생성).
@@ -31,17 +31,19 @@
 
 ## 3. CLI 핵심 명령 요약
 
+게임 루트에서 실행하세요. 예시 폴더와 패키지 ID는 `my-pack`입니다. 마지막 명령의 `<CID>`는 게시 결과로 바꾸세요. 별도 데이터 폴더를 사용한다면 `--data-dir`도 맞추세요.
+
 ```bash
 # 1) 오프라인 발행자 키 / 팩 IPNS 키 생성
-chickpkg --cli key-gen --name "My Team" --scope publisher
-chickpkg --cli key-gen --name "my-pack-ipns" --scope package --bind-package my-pack
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli key-gen --data-dir "tools/chick-pkg/data" --name "My Team" --scope publisher
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli key-gen --data-dir "tools/chick-pkg/data" --name "my-pack-ipns" --scope package --bind-package my-pack
 
 # 2) CID 전용 게시 / IPNS 포함 게시
-chickpkg --cli publish --dir <팩폴더> --key "My Team"
-chickpkg --cli publish --dir <팩폴더> --key "My Team" --ipns --ipns-key "my-pack-ipns"
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish --data-dir "tools/chick-pkg/data" --dir "my-pack" --key "My Team"
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish --data-dir "tools/chick-pkg/data" --dir "my-pack" --key "My Team" --ipns --ipns-key "my-pack-ipns"
 
 # 3) IPNS만 재시도 (팩 IPNS 키 전용)
-chickpkg --cli publish-ipns-only --id my-pack --cid <CID> --ipns-key "my-pack-ipns"
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish-ipns-only --data-dir "tools/chick-pkg/data" --id my-pack --cid "<CID>" --ipns-key "my-pack-ipns"
 ```
 
-> 상세 서명 형식(`chick-pkg-sig-v3`)·서브패키지·원격 보안 게이트는 [게시·서명 상세 가이드](../publishing.md)와 [Spec 02](https://github.com/N-ISOGE/chick-pkg/tree/main/specs/02-signing-and-trust-spec.md)를 참고하세요.
+> 상세 서명 형식(`chick-pkg-sig-v3`)·서브패키지·원격 보안 게이트는 [게시·서명 상세 가이드](../publishing.md)와 [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md)를 참고하세요.

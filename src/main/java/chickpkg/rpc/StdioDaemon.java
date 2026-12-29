@@ -26,6 +26,7 @@ public final class StdioDaemon {
     public static final int MAX_LINE_BYTES = 1 << 20;      // 1 MiB
     public static final int MAX_LIBRARY_FILES = 10_000;
     public static final long PROGRESS_INTERVAL_MS = 100L;
+    public static final long SHUTDOWN_BUDGET_MS = 5_000L;
 
     public static final int ERR_METHOD_NOT_FOUND = -32601;
     public static final int ERR_INVALID_PARAMS = -32602;
@@ -58,6 +59,9 @@ public final class StdioDaemon {
     private final Map<Object, KuboClient.CancellationToken> activeDownloads = new ConcurrentHashMap<>();
     private final Map<String, KuboClient.CancellationToken> jobs = new ConcurrentHashMap<>();
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final AtomicLong shutdownDeadlineNanos = new AtomicLong();
+    // Control requests still owed a response, keyed by their identity-compared completion flag.
+    private final Map<AtomicBoolean, Object> pendingControls = new ConcurrentHashMap<>();
     private volatile boolean libraryAddedSupported;
 
     public StdioDaemon(
@@ -83,25 +87,65 @@ public final class StdioDaemon {
     public void run() throws IOException {
         try {
             String line;
-            while (!shuttingDown.get() && (line = in.readLine()) != null) {
+            while (!shuttingDown.get() && (line = readBoundedLine(in, MAX_LINE_BYTES)) != null) {
                 if (line.isBlank()) continue;
                 handleLine(line);
             }
         } finally {
             controls.shutdown();
             try {
-                controls.awaitTermination(9500, TimeUnit.MILLISECONDS);
+                // Shares the single shutdown budget already partly spent on the workers.
+                controls.awaitTermination(remainingShutdownMs(Long.MAX_VALUE), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
                 controls.shutdownNow();
                 deadlines.shutdownNow();
+                // The budget ran out before the per-request deadline: still answer each request exactly once.
+                for (var done : List.copyOf(pendingControls.keySet())) {
+                    Object pendingId = pendingControls.get(done);
+                    if (pendingId != null && finishControl(done))
+                        sendError(pendingId, ERR_NETWORK, "Control request timed out", null);
+                }
                 cancelAllActive();
                 cancelAllJobs();
                 downloadWorker.shutdownNow();
                 maintenanceWorker.shutdownNow();
             }
         }
+    }
+
+    /**
+     * Reads one LF-terminated line (CR before LF stripped) of at most {@code maxChars} characters.
+     * An oversized line is discarded through its terminating newline, logged, and reported as blank
+     * so the caller skips it without a response. Returns null at end of stream.
+     */
+    private static String readBoundedLine(Reader reader, int maxChars) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        boolean oversized = false;
+        long discarded = 0;
+        int c;
+        while ((c = reader.read()) != -1) {
+            if (c == '\n') break;
+            if (oversized) {
+                discarded++;
+            } else if (sb.length() >= maxChars) {
+                oversized = true;
+                discarded = sb.length() + 1L;
+                sb.setLength(0);
+                sb.trimToSize();
+            } else {
+                sb.append((char) c);
+            }
+        }
+        if (oversized) {
+            DebugLog.log("rpc.line.oversized", "discardedChars=" + discarded + " limit=" + maxChars);
+            return "";
+        }
+        if (c == -1 && sb.length() == 0) return null;
+        int len = sb.length();
+        if (len > 0 && sb.charAt(len - 1) == '\r') sb.setLength(len - 1);
+        return sb.toString();
     }
 
     private void handleLine(String line) {
@@ -299,22 +343,30 @@ public final class StdioDaemon {
         }
     }
 
+    /** Claims the single response slot of a control request. */
+    private boolean finishControl(AtomicBoolean done) {
+        if (!done.compareAndSet(false, true)) return false;
+        pendingControls.remove(done);
+        return true;
+    }
+
     private void runControl(Object id, Callable<Object> op) {
         AtomicBoolean done = new AtomicBoolean();
+        pendingControls.put(done, id);
         Future<?> task = controls.submit(() -> {
             try {
                 Object result = op.call();
-                if (done.compareAndSet(false, true) && !trySendResult(id, result))
+                if (finishControl(done) && !trySendResult(id, result))
                     sendError(id, ERR_PLACEMENT, "Control response too large", null);
             } catch (Exception e) {
-                if (done.compareAndSet(false, true)) {
+                if (finishControl(done)) {
                     int code = e instanceof PackageService.PolicyRefusedException ? ERR_POLICY_REFUSED : ERR_NETWORK;
                     sendError(id, code, e.getMessage(), null);
                 }
             }
         });
         deadlines.schedule(() -> {
-            if (done.compareAndSet(false, true)) {
+            if (finishControl(done)) {
                 task.cancel(false);
                 sendError(id, ERR_NETWORK, "Control request timed out", null);
             }
@@ -361,10 +413,14 @@ public final class StdioDaemon {
         trySendNotification("chickpkg/jobStatus", fallback);
     }
 
+    /**
+     * Non-blocking and read-only apart from the pending-added drain: never runs journal recovery.
+     * A notification (no id) applies capabilities but receives no response.
+     */
     private void handleInitialize(Object id, Map<String, Object> params) {
         Long proto = JsonCodec.asLong(params, "protocolVersion");
         if (proto != null && proto.intValue() != 1) {
-            sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
+            if (id != null) sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
             return;
         }
         Map<String, Object> caps = JsonCodec.asObject(params, "capabilities");
@@ -397,18 +453,22 @@ public final class StdioDaemon {
             logOut.println("WARNING: failed to inspect config during initialize: " + e.getMessage());
         }
 
+        boolean recoveryPending = ChickPkgConfig.hasPendingJournal(dataDir);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("maxConcurrent", 1);
         if (resolvedIpfsRoot != null) {
             result.put("ipfsRoot", resolvedIpfsRoot.toString());
             result.put("ipfsRootCovered", ipfsRootCovered);
         }
+        result.put("recoveryPending", recoveryPending);
         DebugLog.log("rpc.initialize", "bmsRoots=" + (JsonCodec.asList(params, "bmsRoots") == null ? 0 : JsonCodec.asList(params, "bmsRoots").size())
-                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
-        sendResult(id, result);
+                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported
+                + " recoveryPending=" + recoveryPending + " notification=" + (id == null));
+        if (id != null) sendResult(id, result);
 
-        // Flush any charts synced via launcher CLI since last session
-        if (libraryAddedSupported) {
+        // Flush any charts synced via launcher CLI since last session. Deferred while a journal is pending:
+        // the queued paths may belong to a transaction that recovery is about to roll back.
+        if (libraryAddedSupported && !recoveryPending) {
             try {
                 List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
                 if (!pending.isEmpty()) emitLibraryAdded(pending);
@@ -529,16 +589,17 @@ public final class StdioDaemon {
     private void handleShutdown(Object id) {
         DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
         shuttingDown.set(true);
+        remainingShutdownMs(0L); // starts the shared shutdown clock
         downloadWorker.shutdown();
         maintenanceWorker.shutdown();
         try {
-            if (!awaitWorkers(250)) {
+            if (!awaitWorkers(remainingShutdownMs(250))) {
                 cancelAllActive();
-                if (!awaitWorkers(1750)) {
+                if (!awaitWorkers(remainingShutdownMs(1750))) {
                     cancelAllJobs();
                     downloadWorker.shutdownNow();
                     maintenanceWorker.shutdownNow();
-                    awaitWorkers(1500);
+                    awaitWorkers(remainingShutdownMs(1500));
                 }
             }
         } catch (InterruptedException e) {
@@ -551,6 +612,17 @@ public final class StdioDaemon {
         if (id != null) {
             sendResult(id, Map.of());
         }
+    }
+
+    /**
+     * Milliseconds left in the single {@link #SHUTDOWN_BUDGET_MS} budget shared by the workers and the
+     * control pool, capped at {@code capMs}. The clock starts on the first call.
+     */
+    private long remainingShutdownMs(long capMs) {
+        shutdownDeadlineNanos.compareAndSet(0L,
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_BUDGET_MS));
+        long left = TimeUnit.NANOSECONDS.toMillis(shutdownDeadlineNanos.get() - System.nanoTime());
+        return Math.max(0L, Math.min(capMs, left));
     }
 
     /** Waits for both workers within one shared budget. */

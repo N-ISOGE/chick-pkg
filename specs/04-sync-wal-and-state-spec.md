@@ -173,7 +173,7 @@ stateDiagram-v2
    - copy the target to `rollback/<path>`;
    - for `BACKUP_ORIG_AND_UPDATE`, also copy it to its reserved `.orig` slot (§1.6). These user-facing `.orig` copies are not journaled.
    Then write the journal at `BACKUP_OLD` with `backups` and `createdTargets`.
-3. **`MOVED_NEW`.** Write the journal at `MOVED_NEW` **before** the first move. Move each payload file to its target, delete each `DELETE_MANAGED` target, rebuild the record (`lifecycle = RECOVERY_PENDING`, `lastCid`, `includeBga`, `tracksExclusions = true`, `lastSyncEpochMs`, `files`, `chartHashIndex`), reconcile Kubo pins and MFS (§4.4), set `installRoot = ipfsRoot`, and save `state.json`.
+3. **`MOVED_NEW`.** Write the journal at `MOVED_NEW` **before** the first move. Move each payload file to its target, delete each `DELETE_MANAGED` target, rebuild the record (`lifecycle = RECOVERY_PENDING`, `lastCid`, `includeBga`, `tracksExclusions = true`, `lastSyncEpochMs`, `files`, `chartHashIndex`), apply the configured Kubo pin and MFS changes (§4.4), set `installRoot = ipfsRoot`, and save `state.json`.
 4. **`COMMITTED`.** Write the journal at `COMMITTED`, save the record as `CLEANUP_PENDING`, delete the staging tree, save the record as `INSTALLED`, then delete the journal.
 
 **`PARTIAL_APPLY`.** A subset of a generation, such as one song unit installed by `download` (Spec 03 §2.5.2 step 3), uses the same stages with a subset manifest and differs only in the commit rebuild of step 3. The stat cache of the package is invalidated first.
@@ -189,6 +189,8 @@ A later full `sync` of the same package computes the plan against the recorded f
 Cancellation is cooperative and is checked at selected boundaries (file operations and stage transitions up to `COMMITTED`). A cancellation arriving after the last applicable checkpoint may still permit commitment and success.
 
 ### 2.3 Recovery
+
+**Read-only startup.** Opening the GUI or handling `initialize` MUST NOT replay the journal. `handleInitialize` reports `recoveryPending` and defers the pending `library/added` drain while `tx.journal` exists. The GUI displays a recovery banner. Use `--cli recover` for explicit local recovery under `L0` without starting a transfer. A corrupt journal requires the separate quarantine procedure below.
 
 Recovery MUST run before every sync and at the start of every apply. On-demand downloads recover offline before lookup and again after opening Kubo when a remote hint is needed. Subscription sync attempts immediate recovery after an apply failure; an on-demand apply failure may leave the journal for the next recovery. Staging-verifier failures explicitly attempt cleanup (§2.2 step 1).
 
@@ -207,11 +209,13 @@ Recovery MUST run before every sync and at the start of every apply. On-demand d
    6. Delete the staging tree, then the journal.
 8. If any step fails, the journal MUST be retained so recovery can be retried.
 
-Rollback restores journaled backup targets and removes journaled newly created download targets, and restores the record. User-facing `.orig` copies and newly created package directories are not journaled for removal and may remain after rollback. Pins, MFS links, and `kuboPeers` are left intact; the next sync or reconcile resolves them.
+Rollback restores journaled backup targets and removes journaled newly created download targets, and restores the record. User-facing `.orig` copies and newly created package directories are not journaled for removal and may remain after rollback.
 
-**Lifecycle overlay.** Whenever `state.json` is loaded and a journal exists, the journal's `packageId` record MUST be presented as `CLEANUP_PENDING` (stage `COMMITTED` or `ROLLED_BACK`) or `RECOVERY_PENDING` (other stages), creating a placeholder record if needed. This read path applies the same validation as recovery step 2 (one shared parser) and fails closed on a journal that does not pass it. The overlay MUST NOT be persisted by read-only operations (§5.1).
+**Remote effects before commit.** Pin and MFS calls run during `MOVED_NEW`, before saving the updated state and writing `COMMITTED`. A failure can leave only some remote changes applied, or leave the peer record out of step with Kubo. Local rollback preserves `kuboPeers` and cannot undo those remote calls. `reconcile` audits the recorded ownership and reports observable drift without modifying pins or MFS. Inspect the node for unrecorded effects. A subsequent sync can reapply policy, and foreign MFS entries require an operator decision.
 
-**Corrupt-journal quarantine.** A journal that fails the validation above blocks every sync, recovery and state load, and nothing deletes it automatically. The operator command `--cli journal-quarantine` (Spec 03 §5.3) is the only recovery path. Under `L0` (§2.6) it re-reads `tx.journal` and MUST move it, with an atomic rename, to the first free name `tx.journal.corrupt-<epochMs>` **only if** reading it as UTF-8 text or the validation of step 2 fails. It MUST refuse a valid journal (`Refusing to quarantine valid tx.journal`) and a missing, non-regular or symlinked one, and an I/O error while reading it is not evidence of corruption and is raised unchanged. Quarantine changes no record, file, pin or staging tree; the next sync recomputes its plan.
+**Lifecycle overlay.** When `State.load` reads `state.json` and a journal exists, the journal's `packageId` record MUST be presented as `CLEANUP_PENDING` (stage `COMMITTED` or `ROLLED_BACK`) or `RECOVERY_PENDING` (other stages), creating a placeholder record if needed. This read path applies the same validation as recovery step 2 (one shared parser) and fails closed on a journal that does not pass it. The overlay MUST NOT be persisted by read-only operations (§5.1).
+
+**Corrupt-journal quarantine.** A journal that fails the validation above blocks every sync, recovery and overlay-aware state load, and nothing deletes it automatically. The operator command `--cli journal-quarantine` (Spec 03 §5.3) is the only recovery path. Under `L0` (§2.6) it re-reads `tx.journal` and MUST move it, by rename, to the first free name `tx.journal.corrupt-<epochMs>` **only if** reading it as UTF-8 text or the validation of step 2 fails. It MUST refuse a valid journal (`Refusing to quarantine valid tx.journal`) and a missing, non-regular or symlinked one, and an I/O error while reading it is not evidence of corruption and is raised unchanged. Quarantine changes no record, file, pin or staging tree; the next sync recomputes its plan.
 
 ### 2.4 Junction-Safe Tree Deletion
 
@@ -361,6 +365,8 @@ mode = "full_install"                    # full_install | index_only
 6. Each subscription MUST have a non-blank `id` and `source`. `id` values MUST be unique and `name` values (default: `id`) MUST be unique case-insensitively and valid package names (Spec 01). `enabled` defaults to `true`. `source_kind` MUST be `snapshot` or `subscription`, and `mode` MUST be `full_install` or `index_only`. Any other value, or a non-string, fails with `Invalid source_kind or mode for <id>`. A missing `source_kind` is inferred from `source` (a literal CID is `snapshot`, every other address is `subscription`), and a missing `mode` is `full_install`. Subscription `id` values are unique case-insensitively. `config-get` always emits both fields, and `config-set` writes them with the other managed keys (Spec 03 §5.4).
 
 **Layout-preserving writes.** All writes go through the managed-section merge of Spec 03 §5.4, serialized with TomlJ `Keep.LAYOUT` semantics: comments, blank lines, key order, unknown keys and tables, and the file's line-separator style (CRLF iff the existing file contains CRLF) MUST be preserved. The output MUST be re-parsed and decoded to verify equality with the requested configuration before an atomic durable write.
+
+**Saving during recovery.** Under `L0`, `saveLocked` validates any active `tx.journal` before writing configuration and MUST reject a changed `ipfs_root` while the journal exists. Recover the transaction at its original root or quarantine a corrupt journal first. For an allowed edit, write `config.toml` and refresh subscription lifecycles from the raw `State.loadSnapshot` result. Never persist the journal view's synthetic records or `RECOVERY_PENDING` / `CLEANUP_PENDING` overlays. The configuration and state replacements are separate writes.
 
 *Legacy:* when `config.toml` is absent, a pre-TOML `config.json` is read (never written) as a fallback.
 
@@ -521,7 +527,7 @@ Reconciliation is **read-only with respect to files, pins, and MFS**. It reports
 
 ### 5.2 Algorithm
 
-1. In a short `L0` section, load config and state (with the journal overlay) as a snapshot, then release `L0`. Steps 2 to 5 run on that snapshot **without holding any lock** (§2.6 item 3), so a slow or unreachable Kubo node never blocks a `download`, a sync or a publication.
+1. In a short `L0` section, load config and state (with the journal overlay) as a snapshot, then release `L0`. Steps 2 to 5 run on that snapshot **without holding any lock** (§2.6 item 3). The snapshot and merge still contend for `L0`.
 2. Health check → `ONLINE` / `DEGRADED` / `KUBO_OFFLINE`. When reachable: read the PeerID and `key/list` (either failing degrades the node). Inspect public profiles (`listProfiles`, reading `.meta.json` only): check Kubo key drift ONLY for Tier 2 **`package`** keys (`profile.kuboKeyName()` against `profile.ipnsId()`). Offline Tier 1 `publisher` keys are never expected in Kubo and MUST NOT raise `DRIFT_KEY` or `KEY_MISMATCH`. For each `package` key, a missing Kubo key is `DRIFT_KEY` and a different key `Id` is `KEY_MISMATCH` (top-level `keyDrifts`/`keyDetails`).
 3. `peerChanged` = current and previous `lastActivePeerId` are both known and differ. The peer plane audited is the current peer when reachable, else the last active peer.
 4. **Per package** (optionally one `id`):

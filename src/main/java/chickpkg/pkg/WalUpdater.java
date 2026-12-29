@@ -117,7 +117,8 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
+            // Snapshot only: the journal overlay must not be persisted into state.json.
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
             if (rec != null) {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
@@ -159,16 +160,24 @@ public final class WalUpdater {
         for (Path target : createdTargets) {
             ChickPkgConfig.deleteWithBackoff(target);
         }
+        int skippedIdentical = 0;
         for (var restore : restores.entrySet()) {
             Path target = restore.getKey();
+            Path backup = restore.getValue();
+            // An untouched target may be held open by the game; rewriting identical bytes would abort recovery.
+            if (sameContent(target, backup)) {
+                skippedIdentical++;
+                continue;
+            }
             Files.createDirectories(target.getParent());
             // Retain the source in case a later restore fails and recovery is retried.
-            ChickPkgConfig.copyWithBackoff(restore.getValue(), target);
+            ChickPkgConfig.copyWithBackoff(backup, target);
         }
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            // Snapshot only: the journal overlay must not be persisted into state.json.
+            ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);
@@ -190,6 +199,7 @@ public final class WalUpdater {
         ChickPkgConfig.deleteWithBackoff(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
                 + " backups=" + restores.size()
+                + " skippedIdentical=" + skippedIdentical
                 + " createdRemoved=" + createdTargets.size()
                 + " action=rolled_back");
         return true;
@@ -499,19 +509,27 @@ public final class WalUpdater {
                     desired.add(targetCid + "/" + path);
             }
         }
-        if (partial) {
-            if (seeding == ChickPkgConfig.Seeding.full_pack) {
-                String warning = "Partial install skipped full_pack seeding and MFS";
-                warnings.add(warning);
-                DebugLog.log("sync.partial", warning);
-            } else if (!desired.isEmpty()) {
-                PinOwnership.addPartialPins(kubo, state, record, desired, cancel, warnings);
+        // Pins are reconciled while the journal is still MOVED_NEW and before state.json is written, so a
+        // failure here leaves state.json untouched and the next recovery rolls the files back.
+        try {
+            if (partial) {
+                if (seeding == ChickPkgConfig.Seeding.full_pack) {
+                    String warning = "Partial install skipped full_pack seeding and MFS";
+                    warnings.add(warning);
+                    DebugLog.log("sync.partial", warning);
+                } else if (!desired.isEmpty()) {
+                    PinOwnership.addPartialPins(kubo, state, record, desired, cancel, warnings);
+                }
+            } else {
+                if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
+                    warnings.add("full_pack pins all content including excluded BGA.");
+                PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid,
+                        desired, cancel, warnings);
             }
-        } else {
-            if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
-                warnings.add("full_pack pins all content including excluded BGA.");
-            PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid,
-                    desired, cancel, warnings);
+        } catch (IOException | RuntimeException e) {
+            DebugLog.log("sync.apply", "pkg=" + record.id + " stage=MOVED_NEW pins=failed journal=retained err="
+                    + e.getClass().getSimpleName());
+            throw e;
         }
         record.installRoot = ipfsRoot.toString();
         state.packages.put(record.id, record);
@@ -555,6 +573,17 @@ public final class WalUpdater {
         j.put("createdTargets", createdRels);
         j.put("prevRecord", prevRecordSnapshot);
         ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
+    }
+
+    private static boolean sameContent(Path target, Path backup) {
+        try {
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return false;
+            if (Files.size(target) != Files.size(backup)) return false;
+            return ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(ThreeWayDiff.sha256OfFile(backup));
+        } catch (IOException e) {
+            // Unreadable target: fall back to restoring from the backup.
+            return false;
+        }
     }
 
     private static void checkCancelled(KuboClient.CancellationToken cancel) throws KuboClient.CancelledException {

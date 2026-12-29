@@ -117,6 +117,125 @@ public final class PackageService {
         }
     }
 
+    record SourceTrust(String sourceKind, String expectedDelegatedIpns, String trustedSigner) {
+        boolean requiresSignature() {
+            return !expectedDelegatedIpns.isEmpty() || !trustedSigner.isBlank();
+        }
+    }
+
+    private static String delegation(KuboClient.ParsedAddress address) throws IOException {
+        if (!"ipns".equals(address.kind()) || !address.target().regionMatches(true, 0, "k51", 0, 3)) return "";
+        return PackageSigner.validateDelegatedIpns(address.target(), null);
+    }
+
+    /** Only the installed generation (including the address of a pre-migration record) defines this constraint. */
+    static String storedDelegation(ChickPkgConfig.State.PackageRecord rec) throws IOException {
+        if (!rec.delegatedIpns.isEmpty()) {
+            if (!rec.sourceKind.isBlank() && !"IPNS".equals(rec.sourceKind))
+                throw new IOException("Delegated IPNS conflicts with stored source kind");
+            if (rec.trustedIpnsId.isBlank()) throw new IOException("Missing trusted publisher for IPNS generation");
+            return PackageSigner.validateDelegatedIpns(rec.delegatedIpns, rec.trustedIpnsId);
+        }
+        if ("CID".equals(rec.sourceKind) || "DNSLINK".equals(rec.sourceKind)) return "";
+        if (rec.sourceKind.isBlank())
+            return rec.address == null || rec.address.isBlank() ? "" : delegation(KuboClient.parseAddress(rec.address));
+        if ("IPNS".equals(rec.sourceKind)) {
+            var address = KuboClient.parseAddress(rec.address);
+            if ("ipns".equals(address.kind()) && delegation(address).isEmpty()) return "";
+        }
+        throw new IOException("Missing or inconsistent stored IPNS delegation");
+    }
+
+    /** A new CID gets its own folder, but a package pointer retains its publisher and rollback floor. */
+    static SourceTrust sourceTrust(KuboClient.ParsedAddress parsed, ChickPkgConfig.State state,
+            ChickPkgConfig.State.PackageRecord candidate) throws IOException {
+        String pointer = delegation(parsed);
+        if (!pointer.isEmpty()) {
+            for (var prior : state.packages.values()) {
+                if (prior.trustedIpnsId.isBlank()) continue;
+                if (!pointer.equals(prior.delegatedIpns)) {
+                    if (prior.address == null || !prior.address.contains(pointer)
+                            || !parsed.equals(KuboClient.parseAddress(prior.address))) continue;
+                    if (!pointer.equals(storedDelegation(prior)))
+                        throw new IOException("Conflicting stored IPNS delegation");
+                }
+                if (!candidate.trustedIpnsId.isBlank() && !candidate.trustedIpnsId.equals(prior.trustedIpnsId))
+                    throw new IOException("Conflicting trusted publishers for IPNS address");
+                candidate.trustedIpnsId = prior.trustedIpnsId;
+                if (!prior.authenticatedPackageId.isBlank()) {
+                    if (!candidate.authenticatedPackageId.isBlank()
+                            && !candidate.authenticatedPackageId.equals(prior.authenticatedPackageId))
+                        throw new IOException("Conflicting authenticated package IDs for IPNS address");
+                    candidate.authenticatedPackageId = prior.authenticatedPackageId;
+                }
+                if (prior.signedAtEpochMs > candidate.signedAtEpochMs) {
+                    candidate.signedAtEpochMs = prior.signedAtEpochMs;
+                    candidate.signedFilesDigest = prior.signedFilesDigest;
+                }
+            }
+        }
+        candidate.sourceKind = parsed.kind().toUpperCase(Locale.ROOT);
+        candidate.delegatedIpns = pointer;
+        return new SourceTrust(candidate.sourceKind, pointer, candidate.trustedIpnsId);
+    }
+
+    /** Inspect a remote generation entirely in memory. No installation, cache writes, pins or TOFU commit. */
+    public Map<String, Object> inspectRemote(String address) throws IOException {
+        var parsed = KuboClient.parseAddress(address);
+        var candidate = new ChickPkgConfig.State.PackageRecord();
+        var trust = sourceTrust(parsed, ChickPkgConfig.State.loadSnapshot(dataDir), candidate);
+        try (var kubo = openKubo()) {
+            String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
+            var metadata = metadataNames(kubo.listDir(cid, false));
+            boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
+            var warnings = new ArrayList<String>();
+            var report = new LinkedHashMap<String, Object>();
+            report.put("address", address);
+            report.put("sourceKind", trust.sourceKind());
+            report.put("resolvedCid", cid);
+            report.put("signed", signed);
+            String error = "";
+            String publisher = "", delegated = "";
+            ChickPkgManifest manifest = null;
+            try {
+                var remote = readGeneration(kubo, cid, "unidentified", "unidentified", null, metadata);
+                manifest = remote.manifest();
+                if (signed) {
+                    var envelope = remote.envelope();
+                    publisher = envelope.ipnsId();
+                    delegated = envelope.delegatedIpns();
+                    remote.verifySigned(envelope, candidate, trust);
+                    if (trust.trustedSigner().isBlank())
+                        warnings.add("Compare the publisher ID with an independent source before trusting it.");
+                } else {
+                    warnings.add("Unsigned package");
+                    if (trust.requiresSignature() || remote.index() != null && !"CID".equals(trust.sourceKind()))
+                        error = "Missing signature for trusted package";
+                }
+            } catch (IOException | IllegalArgumentException invalid) {
+                error = Objects.toString(invalid.getMessage(), "");
+                if (error.isEmpty()) error = "Invalid package metadata";
+            }
+            if (manifest != null) warnings.addAll(manifest.cp932Warnings.stream().limit(20)
+                    .map(path -> "Non-CP932 path: " + path).toList());
+            var charts = manifest == null ? List.<ChickPkgManifest.ChartEntry>of() : manifest.charts;
+            if (charts.size() > 200) warnings.add("Showing the first 200 charts");
+            report.put("ok", error.isEmpty());
+            report.put("signatureValid", signed && error.isEmpty());
+            report.put("signatureError", error);
+            report.put("publisherIpnsId", publisher);
+            report.put("delegatedIpns", delegated);
+            report.put("packageId", manifest == null ? "" : manifest.id);
+            report.put("packageName", manifest == null ? "" : manifest.name);
+            report.put("version", manifest == null ? "" : manifest.version);
+            report.put("fileCount", manifest == null ? 0 : manifest.files.size());
+            report.put("chartCount", charts.size());
+            report.put("charts", charts.stream().limit(200).map(c -> Map.of("path", c.path())).toList());
+            report.put("warnings", warnings);
+            return report;
+        }
+    }
+
     public List<SyncSummary> syncSubscriptions(
             String targetIdOrNull,
             KuboClient.CancellationToken cancel,
@@ -177,18 +296,18 @@ public final class PackageService {
         var parsed = KuboClient.parseAddress(sub.source());
         boolean snapshot = sub.sourceKind() == SourceKind.snapshot;
         if (snapshot != "cid".equals(parsed.kind())) throw new IOException("Source kind does not match address");
-        if (rec.address != null && !rec.address.isBlank() && !rec.resolvedCid.isBlank()
-                && ChickPkgConfig.Subscription.inferKind(rec.address) != sub.sourceKind()) {
-            if (parsed.target().startsWith("k51") && !rec.trustedIpnsId.isBlank()
-                    && !parsed.target().equals(rec.trustedIpnsId))
-                throw new IOException("Signer key changed from previously trusted IPNS ID");
-            throw new IOException("Source kind changed; use explicit source conversion");
-        }
+        boolean kindChanged = rec.address != null && !rec.address.isBlank() && !rec.resolvedCid.isBlank()
+                && ChickPkgConfig.Subscription.inferKind(rec.address) != sub.sourceKind();
+        if (snapshot && kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
+        if (snapshot && !parsed.target().equals(rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid))
+            clearTrust(rec);
+        var trust = sourceTrust(parsed, state, rec);
         if (cancel != null) cancel.throwIfCancelled();
         String resolvedCid;
         try {
             resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target());
         } catch (IOException e) {
+            if (kindChanged) throw e;
             return offlineFallback(state, rec, e);
         }
 
@@ -196,7 +315,7 @@ public final class PackageService {
         try {
             links = kubo.listDir(resolvedCid, false);
         } catch (IOException e) {
-            if (!isConnectivityFailure(e)) throw e;
+            if (kindChanged || !isConnectivityFailure(e)) throw e;
             return offlineFallback(state, rec, e);
         }
         var metadata = metadataNames(links);
@@ -204,40 +323,33 @@ public final class PackageService {
         boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
         if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
         boolean same = resolvedCid.equals(rec.lastCid) && !rec.files.isEmpty();
-        if (snapshot && !resolvedCid.equals(rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid)) {
-            // A fixed CID has no update history in common with a different snapshot.
-            clearTrust(rec);
-        }
         rec.address = sub.source();
-        boolean delegatedIpnsSub = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51");
-        String expectedDelegatedIpns = delegatedIpnsSub ? parsed.target() : null;
-        String trustedSigner = rec.trustedIpnsId;
-        if (!signed && (delegatedIpnsSub || !trustedSigner.isBlank() || (indexed && !snapshot)))
+        if (!signed && (trust.requiresSignature() || (indexed && !snapshot)))
             throw new IOException("Missing signature for trusted package");
         if (!indexed && sub.mode() == SubscriptionMode.index_only)
             throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
 
         var extraWarnings = new ArrayList<String>();
         ChickPkgManifest manifest;
-        IndexedGeneration generation = null;
-        if (indexed) {
-            try {
-                generation = readIndexed(kubo, resolvedCid, metadata, rec, trustedSigner, expectedDelegatedIpns, cancel);
-            } catch (IOException e) {
-                if (!isConnectivityFailure(e)) throw e;
-                return offlineFallback(state, rec, e);
-            }
-            manifest = generation.manifest();
-        } else if (!signed && same && (rec.includeBga || rec.tracksExclusions)) {
+        RemoteGeneration generation = null;
+        if (!indexed && !signed && same && (rec.includeBga || rec.tracksExclusions)) {
             Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
             rec.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
                     path, f.fileSize(), f.sha256(), f.category(), f.preserve())));
             manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, rec.id, rec.name, "",
                     "", List.of(), files, List.of());
         } else {
-            manifest = readManifest(kubo, resolvedCid, rec.id, rec.name, cancel, links,
-                    signed ? rec : null, trustedSigner, expectedDelegatedIpns);
+            try {
+                var remote = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
+                remote.verify(rec, trust);
+                manifest = remote.manifest();
+                if (indexed) generation = remote;
+            } catch (IOException e) {
+                if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
+                return offlineFallback(state, rec, e);
+            }
         }
+        if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
         extraWarnings.addAll(manifest.cp932Warnings.stream()
                 .map(p -> "Non-CP932 path (LR2 compatibility warning): " + p).toList());
         if (cancel != null) cancel.throwIfCancelled();
@@ -329,6 +441,7 @@ public final class PackageService {
         Set<String> names = new HashSet<>();
         for (var link : links) {
             String name = link.name();
+            if ("chick-pkg.json".equals(name) && !link.isDirectory()) names.add(name);
             if (!PathSafety.isReservedMetadataPath(name)) continue;
             if (link.isDirectory() || !names.add(name) || !(ChickPkgToml.FILE_NAME.equals(name)
                     || ChickPkgIndex.FILE_NAME.equals(name) || PackageSigner.SIG_FILE_NAME.equals(name)))
@@ -337,12 +450,47 @@ public final class PackageService {
         return names;
     }
 
-    private record IndexedGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature, String toml) {}
+    private record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
+            String toml, ChickPkgToml meta) {
+        PackageSigner.SignedEnvelope envelope() throws IOException {
+            try {
+                return PackageSigner.parseEnvelope(signature);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Malformed signature", invalid);
+            }
+        }
 
-    private IndexedGeneration readIndexed(KuboClient kubo, String cid, Set<String> metadata,
-            ChickPkgConfig.State.PackageRecord candidate, String trusted, String expectedDelegatedIpns,
-            KuboClient.CancellationToken cancel)
-            throws IOException {
+        void verify(ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust) throws IOException {
+            if (signature != null) verifySigned(envelope(), candidate, trust);
+            else if (trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
+        }
+
+        void verifySigned(PackageSigner.SignedEnvelope envelope, ChickPkgConfig.State.PackageRecord candidate,
+                SourceTrust trust) throws IOException {
+            if (!trust.trustedSigner().isBlank() && !trust.trustedSigner().equals(envelope.ipnsId()))
+                throw new IOException("Signer key changed from previously trusted IPNS ID");
+            var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version,
+                    meta == null ? null : meta.keyScope, PackageSigner.computeFilesDigest(manifest.files),
+                    meta == null ? (index == null ? List.of() : null) : meta.subpackages,
+                    trust.trustedSigner(), trust.expectedDelegatedIpns());
+            if (!result.valid()) throw new IOException("Signature verification failed: " + result.reason());
+            if (!candidate.authenticatedPackageId.isBlank() && !candidate.authenticatedPackageId.equals(envelope.id()))
+                throw new IOException("Signed package ID differs from previously authenticated package ID");
+            if (candidate.signedAtEpochMs > 0 && envelope.signedAtEpochMs() < candidate.signedAtEpochMs)
+                throw new IOException("Signed package rollback rejected: signed_at older than installed version");
+            if (candidate.signedAtEpochMs == envelope.signedAtEpochMs()
+                    && !envelope.filesDigest().equals(candidate.signedFilesDigest))
+                throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
+            candidate.signedFilesDigest = envelope.filesDigest();
+            candidate.trustedIpnsId = result.ipnsId();
+            candidate.keyScope = result.keyScope().wireValue();
+            candidate.signedAtEpochMs = envelope.signedAtEpochMs();
+            candidate.authenticatedPackageId = envelope.id();
+        }
+    }
+
+    private RemoteGeneration readIndexed(KuboClient kubo, String cid, Set<String> metadata,
+            String signature, KuboClient.CancellationToken cancel) throws IOException {
         var index = ChickPkgIndex.parse(kubo.catString(cid + "/" + ChickPkgIndex.FILE_NAME,
                 KuboClient.MAX_MANIFEST_BYTES, cancel));
         if (index.files().size() > limits.maxEntries()) throw new IOException("Index exceeds entry limit");
@@ -373,16 +521,10 @@ public final class PackageService {
                 c.path(), c.md5(), c.sha256(), c.orgMd5(), null)).toList();
         var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(),
                 meta == null ? index.id() : meta.name, index.version(), "", charts, files, warnings);
-        String signature = null;
-        if (metadata.contains(PackageSigner.SIG_FILE_NAME)) {
-            signature = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
-            verifySigned(signature, manifest, meta == null ? null : meta.keyScope,
-                    meta == null ? null : meta.subpackages, candidate, trusted, expectedDelegatedIpns);
-        }
-        return new IndexedGeneration(index, manifest, signature, toml);
+        return new RemoteGeneration(index, manifest, signature, toml, meta);
     }
 
-    private void saveGeneration(ChickPkgConfig.State.PackageRecord rec, IndexedGeneration generation) throws IOException {
+    private void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
         var stored = new PackageIndexStore.StoredIndex(rec.id, rec.resolvedCid, rec.resolvedAtEpochMs,
                 generation.signature() != null, false, rec.trustedIpnsId, rec.signedAtEpochMs,
                 rec.signedFilesDigest, generation.index());
@@ -424,22 +566,22 @@ public final class PackageService {
             var state = ChickPkgConfig.State.load(dataDir);
             var rec = state.packages.get(id);
             var oldAddress = KuboClient.parseAddress(old.source());
-            String previous = rec == null ? "" : rec.trustedIpnsId;
-            if (previous.isBlank() && oldAddress.target().startsWith("k51")) previous = oldAddress.target();
-            String next = parsed.target().startsWith("k51") ? parsed.target() : "";
-            boolean changed = !oldAddress.equals(parsed);
-            // DNSLink and CIDs do not identify a key. Never infer a matching signer from the address.
-            boolean reset = old.sourceKind() != newKind || changed && (next.isBlank() || !next.equals(previous));
-            if (reset && !confirmSignerChange)
-                throw new IOException("Source kind or signer change requires confirmation");
+            delegation(parsed); // Reject malformed package pointers before changing state.
+            boolean changed = old.sourceKind() != newKind || !oldAddress.equals(parsed);
+            boolean resetTrust = old.sourceKind() == SourceKind.snapshot || newKind == SourceKind.snapshot;
+            if (changed && !confirmSignerChange)
+                throw new IOException(resetTrust ? "Snapshot source change requires confirmation"
+                        : "Package pointer change requires confirmation; the trusted publisher will be retained");
 
             var replacement = new ChickPkgConfig.Subscription(id, old.name(), newSource.trim(),
                     old.enabled(), newKind, newMode);
             cfg.subscriptions.set(cfg.subscriptions.indexOf(old), replacement);
-            if (reset) {
+            if (changed) {
                 PackageIndexStore.deletePackageArtifacts(dataDir, id);
                 if (rec != null) {
-                    clearTrust(rec);
+                    if (resetTrust) clearTrust(rec);
+                    rec.delegatedIpns = "";
+                    rec.sourceKind = "";
                     rec.address = newSource.trim();
                     rec.resolvedCid = "";
                     rec.resolvedAtEpochMs = 0;
@@ -449,7 +591,7 @@ public final class PackageService {
                     state.save(dataDir);
                 }
             }
-            // Publish the new source only after the previous generation and trust have been cleared.
+            // A mutable pointer change never authorizes a new publisher.
             cfg.saveLocked(dataDir);
         }
     }
@@ -473,6 +615,8 @@ public final class PackageService {
     /** Verify the local generation first, then read installed bytes without consulting the stat cache or Kubo. */
     public OfflineVerifyResult verifyOffline(String id, OfflineVerifyMode mode) throws IOException {
         Objects.requireNonNull(mode, "mode");
+        if (Files.notExists(dataDir.resolve("state.json"), LinkOption.NOFOLLOW_LINKS))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             var cfg = config();
             var rec = ChickPkgConfig.State.load(dataDir).packages.get(id);
@@ -486,23 +630,16 @@ public final class PackageService {
                 if (!stored.signedFilesDigest().equals(signature.filesDigest()))
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
                 index = stored.index();
-                String expectedDelegatedIpns = null;
-                var sub = cfg.subscriptions.stream().filter(s -> s.id().equals(id)).findFirst().orElse(null);
-                if (sub != null) {
-                    var parsed = KuboClient.parseAddress(sub.source());
-                    if ("ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")) {
-                        expectedDelegatedIpns = parsed.target();
-                    }
-                }
+                if (rec == null || !rec.resolvedCid.isBlank() && !stored.rootCid().equals(rec.resolvedCid))
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
+                String expectedDelegatedIpns = storedDelegation(rec);
                 var result = PackageSigner.verifyEnvelope(signature, index.id(), index.version(), null,
                         PackageSigner.computeFilesDigest(index.toManifestFiles()), null,
-                        stored.signerIpnsId(), expectedDelegatedIpns);
+                        rec.trustedIpnsId, expectedDelegatedIpns);
                 if (!result.valid()) return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, result.reason());
                 if (stored.signedAtEpochMs() != signature.signedAtEpochMs()
                         || !stored.signerIpnsId().equals(signature.ipnsId()))
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Signer metadata mismatch");
-                if (rec == null || !rec.resolvedCid.isBlank() && !stored.rootCid().equals(rec.resolvedCid))
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
                 if (!rec.trustedIpnsId.isBlank() && !rec.trustedIpnsId.equals(signature.ipnsId())
                         || !rec.authenticatedPackageId.isBlank() && !rec.authenticatedPackageId.equals(index.id())
                         || rec.signedAtEpochMs > signature.signedAtEpochMs()
@@ -1214,7 +1351,12 @@ public final class PackageService {
                 }
                 if (remote != null) {
                     for (var profile : ChickPkgKeyStore.listProfiles(dataDir)) {
-                        if (profile.isPackageKey()) {
+                        if (profile.isPackageKey() && (remote.containsKey(profile.kuboKeyName())
+                                || profile.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
+                                || profile.syncState() == PublisherProfileMeta.SyncState.DRIFT
+                                || state.published.values().stream().anyMatch(p ->
+                                        profile.ipnsId().equals(p.lastPublishedIpnsId)
+                                        || p.ipnsPublished && profile.ipnsId().equals(p.ipnsId)))) {
                             keys.checkKey(remote, profile.kuboKeyName(), profile.ipnsId());
                         }
                     }
@@ -1254,8 +1396,9 @@ public final class PackageService {
                 }
                 if (reachable) {
                     audit.checkNode(kubo, pins, changed, token);
-                    if (!pub.ipnsId.isBlank()) {
-                        audit.checkKey(remote, pub.ipnsKeyName, pub.ipnsId);
+                    if (!pub.ipnsId.isBlank() && (pub.ipnsPublished || pub.ipnsId.equals(pub.lastPublishedIpnsId)
+                            || remote != null && remote.containsKey(pub.ipnsKeyName))) {
+                        audit.checkKey(remote, pub.ipnsKeyName.isBlank() ? pub.keyName : pub.ipnsKeyName, pub.ipnsId);
                     }
                 }
                 totalPinsChecked += audit.pinsChecked;
@@ -1325,20 +1468,33 @@ public final class PackageService {
                 .downloadByRequest(sha256, md5, ipfsHint, appendIpfsHint, parentMd5, cancel, progress);
     }
 
-    ChickPkgManifest readManifest(KuboClient kubo, String rootCid, String fallbackId, String fallbackName,
-            KuboClient.CancellationToken cancel, List<KuboClient.LsLink> topLinks,
-            ChickPkgConfig.State.PackageRecord signedRecord, String trusted) throws IOException {
-        return readManifest(kubo, rootCid, fallbackId, fallbackName, cancel, topLinks, signedRecord, trusted, null);
+    ChickPkgManifest verifiedManifest(KuboClient kubo, String cid, String fallbackId,
+            KuboClient.CancellationToken cancel, List<KuboClient.LsLink> links,
+            ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust)
+            throws IOException {
+        var remote = readGeneration(kubo, cid, fallbackId, fallbackId, cancel, metadataNames(links));
+        if (!trust.expectedDelegatedIpns().isEmpty()) {
+            // An existing subscription can also pin this package by its authenticated ID (e.g. DNSLink).
+            for (var prior : state.packages.values()) {
+                if (prior.trustedIpnsId.isBlank() || !remote.manifest().id.equals(prior.authenticatedPackageId))
+                    continue;
+                if (!trust.trustedSigner().isBlank() && !trust.trustedSigner().equals(prior.trustedIpnsId))
+                    throw new IOException("Conflicting trusted publishers for package ID");
+                trust = new SourceTrust(trust.sourceKind(), trust.expectedDelegatedIpns(), prior.trustedIpnsId);
+            }
+        }
+        remote.verify(candidate, trust);
+        return remote.manifest();
     }
 
-    ChickPkgManifest readManifest(KuboClient kubo, String rootCid, String fallbackId, String fallbackName,
-            KuboClient.CancellationToken cancel, List<KuboClient.LsLink> topLinks,
-            ChickPkgConfig.State.PackageRecord signedRecord, String trusted, String expectedDelegatedIpns)
-            throws IOException {
-        var metadata = metadataNames(topLinks);
+    private RemoteGeneration readGeneration(KuboClient kubo, String rootCid, String fallbackId,
+            String fallbackName, KuboClient.CancellationToken cancel, Set<String> metadata) throws IOException {
+        String signature = metadata.contains(PackageSigner.SIG_FILE_NAME)
+                ? kubo.catString(rootCid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel)
+                : null;
         if (metadata.contains(ChickPkgIndex.FILE_NAME))
-            return readIndexed(kubo, rootCid, metadata, signedRecord, trusted, expectedDelegatedIpns, cancel).manifest();
-        if (topLinks.stream().anyMatch(l -> ChickPkgToml.FILE_NAME.equals(l.name()) && !l.isDirectory())) {
+            return readIndexed(kubo, rootCid, metadata, signature, cancel);
+        if (metadata.contains(ChickPkgToml.FILE_NAME)) {
             var meta = ChickPkgToml.parse(kubo.catString(rootCid + "/" + ChickPkgToml.FILE_NAME,
                     KuboClient.MAX_MANIFEST_BYTES, cancel));
             Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
@@ -1352,7 +1508,7 @@ public final class PackageService {
                 return bytes;
             });
             var files = new LinkedHashMap<>(result.files());
-            if (signedRecord != null) {
+            if (signature != null) {
                 // Remote classification has no local file sizes or hashes. Stream even policy-excluded files.
                 long budget = Math.min(limits.maxTotalExtractBytes(), limits.maxPackageDownloadBytes());
                 for (var entry : files.entrySet()) {
@@ -1364,24 +1520,15 @@ public final class PackageService {
             }
             var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, meta.id, meta.name, meta.version,
                     "", List.of(), files, result.cp932Warnings());
-            if (signedRecord != null) {
-                verifyRemote(kubo, rootCid, manifest, meta.keyScope, meta.subpackages, signedRecord,
-                        trusted, expectedDelegatedIpns, cancel);
-            }
-            return manifest;
+            return new RemoteGeneration(null, manifest, signature, null, meta);
         }
-        boolean hasManifest = topLinks.stream().anyMatch(l -> "chick-pkg.json".equals(l.name()) && !l.isDirectory());
-        if (hasManifest) {
+        if (metadata.contains("chick-pkg.json")) {
             String raw = kubo.catString(rootCid + "/chick-pkg.json", KuboClient.MAX_MANIFEST_BYTES, cancel);
             var manifest = ChickPkgManifest.parse(raw, limits);
-            if (signedRecord != null) {
-                verifyRemote(kubo, rootCid, manifest, null, List.of(), signedRecord,
-                        trusted, expectedDelegatedIpns, cancel);
-            }
-            return manifest;
+            return new RemoteGeneration(null, manifest, signature, null, null);
         }
 
-        if (signedRecord != null) throw new IOException("Signed package requires a manifest");
+        if (signature != null) throw new IOException("Signed package requires a manifest");
         // Legacy CID without chick-pkg.json: traverse with resolve-type=true
         Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
         List<String> cp932Warnings = new ArrayList<>();
@@ -1390,7 +1537,7 @@ public final class PackageService {
             throw new IOException("No files found in IPFS CID: " + rootCid);
         }
         PathSafety.checkCaseCollisions(files.keySet());
-        return new ChickPkgManifest(
+        var manifest = new ChickPkgManifest(
                 ChickPkgManifest.SCHEMA_VERSION,
                 PathSafety.validatePackageName(fallbackId),
                 PathSafety.validatePackageName(fallbackName),
@@ -1400,45 +1547,7 @@ public final class PackageService {
                 files,
                 cp932Warnings
         );
-    }
-
-    private static void verifyRemote(KuboClient kubo, String cid, ChickPkgManifest manifest,
-            ChickPkgToml.KeyScope scope, List<ChickPkgToml.SubpackageRef> children,
-            ChickPkgConfig.State.PackageRecord candidate,
-            String trusted, String expectedDelegatedIpns, KuboClient.CancellationToken cancel) throws IOException {
-        var json = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
-        verifySigned(json, manifest, scope, children, candidate, trusted, expectedDelegatedIpns);
-    }
-
-    private static void verifySigned(String json, ChickPkgManifest manifest, ChickPkgToml.KeyScope scope,
-            List<ChickPkgToml.SubpackageRef> children, ChickPkgConfig.State.PackageRecord candidate,
-            String trusted, String expectedDelegatedIpns) throws IOException {
-        if (!candidate.trustedIpnsId.isBlank() && trusted != null && trusted.startsWith("k51")
-                && !candidate.trustedIpnsId.equals(trusted))
-            throw new IOException("Signer key changed from previously trusted IPNS ID");
-        try {
-            var envelope = PackageSigner.parseEnvelope(json);
-            if (!candidate.trustedIpnsId.isBlank() && !candidate.trustedIpnsId.equals(envelope.ipnsId())) {
-                throw new IOException("Signer key changed from previously trusted IPNS ID");
-            }
-            var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version, scope,
-                    PackageSigner.computeFilesDigest(manifest.files), children, trusted, expectedDelegatedIpns);
-            if (!result.valid()) throw new IOException("Signature verification failed: " + result.reason());
-            if (!candidate.authenticatedPackageId.isBlank() && !candidate.authenticatedPackageId.equals(envelope.id()))
-                throw new IOException("Signed package ID differs from previously authenticated package ID");
-            if (candidate.signedAtEpochMs > 0 && envelope.signedAtEpochMs() < candidate.signedAtEpochMs)
-                throw new IOException("Signed package rollback rejected: signed_at older than installed version");
-            if (candidate.signedAtEpochMs == envelope.signedAtEpochMs()
-                    && !envelope.filesDigest().equals(candidate.signedFilesDigest))
-                throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
-            candidate.signedFilesDigest = envelope.filesDigest();
-            candidate.trustedIpnsId = result.ipnsId();
-            candidate.keyScope = result.keyScope().wireValue();
-            candidate.signedAtEpochMs = envelope.signedAtEpochMs();
-            candidate.authenticatedPackageId = envelope.id();
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Malformed signature", e);
-        }
+        return new RemoteGeneration(null, manifest, null, null, null);
     }
 
     void walkLsTree(

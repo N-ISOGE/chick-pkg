@@ -1,12 +1,12 @@
 # chick-pkg Quick Guides (사람용 압축 가이드)
 
-> 250 KB 분량의 상세 기술 문서·RFC-2119 규격서를 다 읽지 않아도, 역할별로 3분 안에 핵심 절차만 확인할 수 있도록 압축한 가이드 모음입니다.
+> 역할별로 처음 할 일과 문제가 생겼을 때 확인할 항목을 정리했습니다. CLI 예시는 게임 루트에서 실행하며 기본 플러그인 데이터 폴더를 명시합니다.
 
 ## 역할별 바로가기
 
 | 대상 | 가이드 | 핵심 내용 |
 |---|---|---|
-| **플레이어 (Player)** | [플레이어 빠른 시작](quickstart-player.md) | 설치, Kubo 연결, 구독(`full_install` vs `index_only`), BGA/시딩 선택, 제거·오프라인 검증 |
+| **플레이어 (Player)** | [플레이어 빠른 시작](quickstart-player.md) | 설치, Kubo 연결, 공식 주소·발행자 대조와 설치 전 미리보기, 구독(`full_install` vs `index_only`), BGA/시딩 선택, 제거·오프라인 검증 |
 | **패키지 제작자 (Author)** | [제작자 게시 가이드](quickstart-author.md) | `chick-pkg.toml` 작성, 1단계 로컬 발행자 키 + `키 관리...`/복구 코드, CID 게시 vs 2단계 IPNS 위임 |
 | **운영자·시더 (Operator)** | [운영자·시더 복구 치트시트](quickstart-operator.md) | 드리프트(`DRIFT_PIN`/`DRIFT_MFS`/`IPNS_PENDING`) 대처 표, `--keep-pins`·`mfs-detach`·`journal-quarantine`, `debug.log` |
 

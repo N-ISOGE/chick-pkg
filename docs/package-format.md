@@ -4,7 +4,7 @@ A `chick-pkg` package is a **folder** defined by two boundaries:
 - **Upper boundary:** the folder containing `./chick-pkg.toml` is the package root.
 - **Leaf boundary:** chart files (`.bms`, `.bme`, `.bml`, `.pms`, `.bmson`) at any nesting depth define chart nodes.
 
-Authors write ~7 lines of metadata once; chart discovery, video-only BGA classification, ignore filtering, and hash indexing are performed automatically.
+Authors write ~7 lines of metadata once; chart discovery, video BGA detection with optional author overrides, ignore filtering, and hash indexing are performed automatically.
 
 ---
 
@@ -26,7 +26,7 @@ Every field is type-checked strictly: a value of the wrong TOML type (for exampl
 
 ```toml
 absorb_nested = false             # true = absorb subfolders that have their own chick-pkg.toml
-key_scope = "publisher"           # exactly "publisher" or "package"; omit to inherit the signing key's scope
+key_scope = "publisher"           # optional for signing. A package key can only maintain the IPNS pointer.
 
 [bga]
 include = ["bonus/movie/*.png"]   # force extra files to be treated as BGA
@@ -50,6 +50,8 @@ cid = "bafy..."                   # fixed snapshot (covered by parent signature)
 id = "live-pack"
 ipns = "k51..."                   # dynamic tracking (or public_key = "...")
 ```
+
+Only a `publisher` key can sign a package. The parser recognizes `key_scope = "package"`, but signing rejects it. To delegate an IPNS pointer, use `--ipns-key` with a separate `package` key.
 
 Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
 
@@ -115,7 +117,7 @@ Default built-in ignores always skip dot-directories (`.git/`, etc.), the root `
 | Layer | Owner | Rule |
 | --- | --- | --- |
 | Level 0 (automatic) | Plugin / packer | Only **video** extensions count as BGA (`.mp4`, `.m4v`, `.wmv`, `.webm`, `.mpg`, `.mpeg`, `.m1v`, `.m2v`, `.avi`). Same-stem multi-format videos in one song folder (e.g. `BGA.mp4` + `BGA.mpg`) are grouped together. Static `#BMPxx` images and `#STAGEFILE` / `#BANNER` / `#BACKBMP` (including inside `#RANDOM` branches) remain normal files. |
-| Level 1 (exceptions) | Author | `[bga].include` / `[bga].exclude` globs. |
+| Level 1 (exceptions) | Author | `[bga].include` can mark non-video files such as PNGs as BGA. `[bga].exclude` wins if both match. Chart files retain their chart category. |
 | Level 2 (index) | Machine-generated | Per-file role (`bga`, `chart`, `audio`, `other`) and SHA-256 (do not hand-edit). |
 
 ---
@@ -189,6 +191,6 @@ The index itself and `chick-pkg-sig.json` are excluded from `files_digest`, so a
 - Max single file size: **4 GiB**
 - Max file entries: **100,000**
 
-Updates use 3-way SHA-256 diffing (`MANAGED`, `MODIFIED_BY_USER` → `.orig` backup/preserve, `USER_DELETED`, `UNTRACKED`) and same-volume 4-stage atomic WAL (`tx.journal` v3: `STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED`).
+Updates use 3-way SHA-256 diffing (`MANAGED`, `MODIFIED_BY_USER` → `.orig` backup/preserve, `USER_DELETED`, `UNTRACKED`) and a same-volume, four-stage local recovery journal (`tx.journal` v3: `STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED`). File moves are separate. Recovery restores local state, while remote pin and MFS changes may require operator action.
 
 See also: [Overview & Setup](README.md), [Publishing Guide](publishing.md), [Protocol & CLI](protocol.md), [Architecture & UML](architecture-uml.md).
