@@ -25,6 +25,8 @@ public final class StdioDaemon {
     public static final int MAX_LINE_BYTES = 1 << 20;      // 1 MiB
     public static final int MAX_LIBRARY_FILES = 10_000;
     public static final long PROGRESS_INTERVAL_MS = 100L;
+    private static final long SHUTDOWN_BUDGET_MS = 4500L;
+    private static final long SHUTDOWN_DRAIN_MS = 1000L;
 
     public static final int ERR_METHOD_NOT_FOUND = -32601;
     public static final int ERR_INVALID_PARAMS = -32602;
@@ -36,7 +38,7 @@ public final class StdioDaemon {
 
     private final Path dataDir;
     private final Path gameBaseDir;
-    private final BufferedReader in;
+    private final BufferedInputStream in;
     private final OutputStream protocolOut;
     private final PrintStream logOut;
     private final PackageService service;
@@ -51,6 +53,8 @@ public final class StdioDaemon {
     private final Map<String, KuboClient.CancellationToken> jobs = new ConcurrentHashMap<>();
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private volatile boolean libraryAddedSupported;
+    private boolean hasShutdownDeadline;
+    private long shutdownDeadlineNanos;
 
     public StdioDaemon(
             Path dataDir,
@@ -61,7 +65,7 @@ public final class StdioDaemon {
     ) {
         this.dataDir = dataDir;
         this.gameBaseDir = gameBaseDir;
-        this.in = new BufferedReader(new InputStreamReader(stdin, StandardCharsets.UTF_8));
+        this.in = new BufferedInputStream(stdin);
         this.protocolOut = stdout;
         this.logOut = stderr;
         this.service = new PackageService(dataDir, gameBaseDir);
@@ -75,14 +79,22 @@ public final class StdioDaemon {
     public void run() throws IOException {
         try {
             String line;
-            while (!shuttingDown.get() && (line = in.readLine()) != null) {
+            while (!shuttingDown.get() && (line = readBoundedLine()) != null) {
                 if (line.isBlank()) continue;
                 handleLine(line);
             }
         } finally {
+            long deadlineNanos = ensureShutdownDeadline();
+            shuttingDown.set(true);
+            if (!downloadWorker.isShutdown()) {
+                shutdownDownloadWorker(deadlineNanos);
+            }
             controls.shutdown();
             try {
-                controls.awaitTermination(9500, TimeUnit.MILLISECONDS);
+                long remainingMs = remainingMillis(deadlineNanos);
+                if (remainingMs > 0L) {
+                    controls.awaitTermination(remainingMs, TimeUnit.MILLISECONDS);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
@@ -92,6 +104,53 @@ public final class StdioDaemon {
                 downloadWorker.shutdownNow();
             }
         }
+    }
+
+    private String readBoundedLine() throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
+        while (!shuttingDown.get()) {
+            buf.reset();
+            boolean oversized = false;
+            boolean sawAnyByte = false;
+            boolean sawNewline = false;
+            int b;
+            while ((b = in.read()) != -1) {
+                sawAnyByte = true;
+                if (b == '\n') {
+                    sawNewline = true;
+                    break;
+                }
+                if (!oversized) {
+                    int size = buf.size();
+                    if (size < MAX_LINE_BYTES || (size == MAX_LINE_BYTES && b == '\r')) {
+                        buf.write(b);
+                    } else {
+                        oversized = true;
+                        buf.reset();
+                    }
+                }
+            }
+            if (!sawAnyByte) {
+                return null;
+            }
+            if (!oversized) {
+                byte[] raw = buf.toByteArray();
+                int len = raw.length;
+                if (sawNewline && len > 0 && raw[len - 1] == '\r') {
+                    len--;
+                }
+                if (len > MAX_LINE_BYTES) {
+                    oversized = true;
+                } else {
+                    return new String(raw, 0, len, StandardCharsets.UTF_8);
+                }
+            }
+            logOut.println("ERROR: Ignored inbound JSON-RPC line exceeding " + MAX_LINE_BYTES + " bytes");
+            if (!sawNewline) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private void handleLine(String line) {
@@ -441,25 +500,46 @@ public final class StdioDaemon {
 
     private void handleShutdown(Object id) {
         DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
+        long deadlineNanos = ensureShutdownDeadline();
         shuttingDown.set(true);
+        shutdownDownloadWorker(deadlineNanos);
+        if (id != null) {
+            sendResult(id, Map.of());
+        }
+    }
+
+    private long ensureShutdownDeadline() {
+        if (!hasShutdownDeadline) {
+            shutdownDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_BUDGET_MS);
+            hasShutdownDeadline = true;
+        }
+        return shutdownDeadlineNanos;
+    }
+
+    private static long remainingMillis(long deadlineNanos) {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        return remainingNanos <= 0L ? 0L : TimeUnit.NANOSECONDS.toMillis(remainingNanos);
+    }
+
+    private void shutdownDownloadWorker(long deadlineNanos) {
         downloadWorker.shutdown();
         try {
-            if (!downloadWorker.awaitTermination(250, TimeUnit.MILLISECONDS)) {
+            long drainMs = Math.min(SHUTDOWN_DRAIN_MS, remainingMillis(deadlineNanos));
+            if (drainMs == 0L || !downloadWorker.awaitTermination(drainMs, TimeUnit.MILLISECONDS)) {
                 cancelAllActive();
-                if (!downloadWorker.awaitTermination(1750, TimeUnit.MILLISECONDS)) {
-                    cancelAllJobs();
+                long cancelWaitMs = Math.min(1500L, remainingMillis(deadlineNanos));
+                if (cancelWaitMs == 0L || !downloadWorker.awaitTermination(cancelWaitMs, TimeUnit.MILLISECONDS)) {
                     downloadWorker.shutdownNow();
-                    downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
+                    long forceWaitMs = Math.min(500L, remainingMillis(deadlineNanos));
+                    if (forceWaitMs > 0L) {
+                        downloadWorker.awaitTermination(forceWaitMs, TimeUnit.MILLISECONDS);
+                    }
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             cancelAllActive();
-            cancelAllJobs();
             downloadWorker.shutdownNow();
-        }
-        if (id != null) {
-            sendResult(id, Map.of());
         }
     }
 
@@ -467,9 +547,6 @@ public final class StdioDaemon {
         for (KuboClient.CancellationToken t : activeDownloads.values()) {
             t.cancel();
         }
-    }
-
-    private void cancelAllJobs() {
         for (KuboClient.CancellationToken t : jobs.values()) {
             t.cancel();
         }

@@ -51,6 +51,7 @@ public final class ChickPkgTestSuite {
         run("Signed sync, failed jobs and trust continuity", ChickPkgTestSuite::testSignedSync);
         run("Remote TOML, reload, seeding, BGA states and controls", ChickPkgTestSuite::testPolicies);
         run("Control timeout and independent async acceptance", ChickPkgTestSuite::testControlDeadline);
+        run("StdioDaemon unified shutdown deadline, async job cancellation and 1 MiB inbound line cap", ChickPkgTestSuite::testShutdownDeadlineAndLineCap);
         run("JsonCodec strict parse & serialize", ChickPkgTestSuite::testJsonCodec);
         run("PathSafety traversal, reserved names, collisions, CP932", ChickPkgTestSuite::testPathSafety);
         run("KuboClient POST-only, Bearer, ls flags, watchdog, pin fallback", ChickPkgTestSuite::testKuboClient);
@@ -970,17 +971,36 @@ public final class ChickPkgTestSuite {
             var cfg = new ChickPkgConfig();
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
             cfg.save(data);
+            var out = new ByteArrayOutputStream();
+            var pipeWrite = new PipedOutputStream();
+            var pipeRead = new PipedInputStream(pipeWrite);
+            var daemon = new StdioDaemon(data, data, pipeRead, out, System.err);
+            Thread runner = new Thread(() -> {
+                try { daemon.run(); } catch (IOException ignored) {}
+            });
+            long start = System.nanoTime();
+            runner.start();
             String input = """
                     {"id":1,"method":"ipfs.healthCheck"}
                     {"id":2,"method":"pack.syncNow"}
-                    {"id":3,"method":"shutdown"}
                     """;
-            var out = new ByteArrayOutputStream();
-            long start = System.nanoTime();
-            new StdioDaemon(data, data, new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)),
-                    out, System.err).run();
+            pipeWrite.write(input.getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(11);
+            while (System.nanoTime() < waitDeadline) {
+                String current = out.toString(StandardCharsets.UTF_8);
+                if (current.lines().anyMatch(l -> !l.isBlank() && Long.valueOf(1).equals(JsonCodec.parseObject(l).get("id")))) {
+                    break;
+                }
+                Thread.sleep(25);
+            }
             check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10), "timeout budget");
-            var lines = out.toString(StandardCharsets.UTF_8).lines().map(JsonCodec::parseObject).toList();
+            pipeWrite.write("{\"id\":3,\"method\":\"shutdown\"}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            pipeWrite.close();
+            runner.join(6000);
+            check(!runner.isAlive(), "daemon exited cleanly after timeout");
+            var lines = out.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).map(JsonCodec::parseObject).toList();
             check(Long.valueOf(2).equals(lines.get(0).get("id"))
                     && Boolean.TRUE.equals(JsonCodec.asObject(lines.get(0), "result").get("accepted")), "immediate acceptance");
             var health = lines.stream().filter(m -> Long.valueOf(1).equals(m.get("id"))).toList();
@@ -989,6 +1009,177 @@ public final class ChickPkgTestSuite {
             release.countDown();
             server.stop(0);
             WalUpdater.deleteTree(data);
+        }
+    }
+
+    private static void testShutdownDeadlineAndLineCap() throws Exception {
+        Path root = Files.createTempDirectory("shutdown-cap");
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path game = Files.createDirectories(root.resolve("game"));
+        var release = new CountDownLatch(1);
+        var healthStarted = new CountDownLatch(1);
+        var syncStarted = new java.util.concurrent.atomic.AtomicReference<>(new CountDownLatch(1));
+        ExecutorService serverPool = Executors.newCachedThreadPool();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverPool);
+        server.createContext("/api/v0/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            if ("/api/v0/version".equals(path)) {
+                healthStarted.countDown();
+            } else {
+                syncStarted.get().countDown();
+            }
+            try {
+                release.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ex.close();
+            }
+        });
+        server.start();
+        try {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID, true));
+            cfg.save(data);
+
+            // 1. Stalled ipfs.healthCheck + stalled async pack.syncNow on shutdown must cancel job and exit < 5s
+            var out = new ByteArrayOutputStream();
+            var pipeWrite = new PipedOutputStream();
+            var pipeRead = new PipedInputStream(pipeWrite);
+            var daemon = new StdioDaemon(data, game, pipeRead, out, System.err);
+            Thread runner = new Thread(() -> {
+                try { daemon.run(); } catch (IOException ignored) {}
+            });
+            runner.start();
+            pipeWrite.write("""
+                    {"id":1,"method":"ipfs.healthCheck"}
+                    {"id":2,"method":"pack.syncNow","params":{"id":"sub"}}
+                    """.getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            check(healthStarted.await(5, TimeUnit.SECONDS), "stalled healthCheck started");
+            check(syncStarted.get().await(5, TimeUnit.SECONDS), "stalled pack.syncNow started");
+
+            long shutdownStart = System.nanoTime();
+            pipeWrite.write("{\"id\":3,\"method\":\"shutdown\"}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            pipeWrite.close();
+            runner.join(6000);
+            long shutdownMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - shutdownStart);
+            check(!runner.isAlive(), "daemon exited after shutdown");
+            check(shutdownMs < 5000L, "shutdown exceeded 5s budget: " + shutdownMs + " ms");
+
+            var msgs = out.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).map(JsonCodec::parseObject).toList();
+            String jobId = null;
+            boolean cancelledStatus = false;
+            boolean shutdownResult = false;
+            for (var m : msgs) {
+                if (Long.valueOf(2).equals(m.get("id"))) {
+                    var res = JsonCodec.asObject(m, "result");
+                    check(res != null && Boolean.TRUE.equals(res.get("accepted")), "syncNow accepted: " + m);
+                    jobId = JsonCodec.asString(res, "jobId");
+                } else if (Long.valueOf(3).equals(m.get("id"))) {
+                    shutdownResult = JsonCodec.asObject(m, "result") != null;
+                } else if ("chickpkg/jobStatus".equals(m.get("method"))) {
+                    var p = JsonCodec.asObject(m, "params");
+                    if (p != null && Objects.equals(jobId, p.get("jobId")) && "CANCELLED".equals(p.get("jobState"))) {
+                        cancelledStatus = true;
+                    }
+                }
+            }
+            check(jobId != null && cancelledStatus, "async pack.syncNow job cancelled on shutdown: " + msgs);
+            check(shutdownResult, "shutdown returned {} result: " + msgs);
+
+            // 2. Stalled async pack.syncNow on stdin EOF (no shutdown message) also cancels job and exits < 5s
+            syncStarted.set(new CountDownLatch(1));
+            var eofOut = new ByteArrayOutputStream();
+            var eofWrite = new PipedOutputStream();
+            var eofRead = new PipedInputStream(eofWrite);
+            var eofDaemon = new StdioDaemon(data, game, eofRead, eofOut, System.err);
+            Thread eofRunner = new Thread(() -> {
+                try { eofDaemon.run(); } catch (IOException ignored) {}
+            });
+            eofRunner.start();
+            eofWrite.write("{\"id\":10,\"method\":\"pack.syncNow\",\"params\":{\"id\":\"sub\"}}\n".getBytes(StandardCharsets.UTF_8));
+            eofWrite.flush();
+            check(syncStarted.get().await(5, TimeUnit.SECONDS), "stalled pack.syncNow started for EOF test");
+            long eofStart = System.nanoTime();
+            eofWrite.close();
+            eofRunner.join(5000);
+            long eofMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - eofStart);
+            check(!eofRunner.isAlive() && eofMs < 5000L, "stdin EOF exited within 5s: " + eofMs + " ms");
+            check(eofOut.toString(StandardCharsets.UTF_8).contains("\"jobState\":\"CANCELLED\""),
+                    "stdin EOF cancelled async job: " + eofOut.toString(StandardCharsets.UTF_8));
+
+            // 3a. Oversized ASCII line (> 1 MiB) followed by CRLF shutdown
+            ByteArrayOutputStream oversizedInput = new ByteArrayOutputStream();
+            oversizedInput.write("{\"id\":99,\"pad\":\"".getBytes(StandardCharsets.UTF_8));
+            byte[] chunk = new byte[8192];
+            Arrays.fill(chunk, (byte) 'a');
+            for (int written = 0; written < StdioDaemon.MAX_LINE_BYTES + 1024; written += chunk.length) {
+                oversizedInput.write(chunk);
+            }
+            oversizedInput.write("\"}\n{\"id\":1,\"method\":\"shutdown\"}\r\n".getBytes(StandardCharsets.UTF_8));
+            var capOut = new ByteArrayOutputStream();
+            var capErr = new ByteArrayOutputStream();
+            new StdioDaemon(data, game, new ByteArrayInputStream(oversizedInput.toByteArray()),
+                    capOut, new PrintStream(capErr, true, StandardCharsets.UTF_8)).run();
+            check(capErr.toString(StandardCharsets.UTF_8).contains("ERROR:"), "oversized ASCII line logged error to stderr");
+            var capLines = capOut.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).map(JsonCodec::parseObject).toList();
+            check(capLines.size() == 1 && Long.valueOf(1).equals(capLines.get(0).get("id"))
+                    && JsonCodec.asObject(capLines.get(0), "result") != null, "shutdown handled cleanly after oversized line");
+
+            // 3b. Multi-byte UTF-8 line (< 1 MiB chars, > 1 MiB UTF-8 bytes) followed by shutdown
+            ByteArrayOutputStream utf8Input = new ByteArrayOutputStream();
+            byte[] hangul = "가".repeat(4000).getBytes(StandardCharsets.UTF_8); // 12,000 UTF-8 bytes per chunk
+            for (int i = 0; i < 100; i++) { // 400,000 chars, 1,200,000 UTF-8 bytes > MAX_LINE_BYTES
+                utf8Input.write(hangul);
+            }
+            utf8Input.write("\n{\"id\":2,\"method\":\"shutdown\"}\n".getBytes(StandardCharsets.UTF_8));
+            var utf8Out = new ByteArrayOutputStream();
+            var utf8Err = new ByteArrayOutputStream();
+            new StdioDaemon(data, game, new ByteArrayInputStream(utf8Input.toByteArray()),
+                    utf8Out, new PrintStream(utf8Err, true, StandardCharsets.UTF_8)).run();
+            check(utf8Err.toString(StandardCharsets.UTF_8).contains("ERROR:"), "oversized UTF-8 line logged error");
+            var utf8Lines = utf8Out.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).map(JsonCodec::parseObject).toList();
+            check(utf8Lines.size() == 1 && Long.valueOf(2).equals(utf8Lines.get(0).get("id")), "shutdown handled after UTF-8 oversized line");
+
+            // 3c. Oversized final line at EOF with no trailing newline
+            byte[] eofOversized = new byte[StdioDaemon.MAX_LINE_BYTES + 128];
+            Arrays.fill(eofOversized, (byte) 'x');
+            var eofCapOut = new ByteArrayOutputStream();
+            var eofCapErr = new ByteArrayOutputStream();
+            new StdioDaemon(data, game, new ByteArrayInputStream(eofOversized),
+                    eofCapOut, new PrintStream(eofCapErr, true, StandardCharsets.UTF_8)).run();
+            check(eofCapErr.toString(StandardCharsets.UTF_8).contains("ERROR:"), "oversized EOF line logged error");
+            check(eofCapOut.size() == 0, "no output for oversized EOF line");
+
+            // 3d. Exact MAX_LINE_BYTES valid JSON-RPC line with CRLF is accepted
+            String prefix = "{\"id\":3,\"method\":\"unknown/op\"";
+            String suffix = "}";
+            int padLen = StdioDaemon.MAX_LINE_BYTES - prefix.length() - suffix.length();
+            ByteArrayOutputStream exactInput = new ByteArrayOutputStream();
+            exactInput.write(prefix.getBytes(StandardCharsets.UTF_8));
+            byte[] spaces = new byte[padLen];
+            Arrays.fill(spaces, (byte) ' ');
+            exactInput.write(spaces);
+            exactInput.write(suffix.getBytes(StandardCharsets.UTF_8));
+            exactInput.write("\r\n{\"id\":4,\"method\":\"shutdown\"}\n".getBytes(StandardCharsets.UTF_8));
+            var exactOut = new ByteArrayOutputStream();
+            var exactErr = new ByteArrayOutputStream();
+            new StdioDaemon(data, game, new ByteArrayInputStream(exactInput.toByteArray()),
+                    exactOut, new PrintStream(exactErr, true, StandardCharsets.UTF_8)).run();
+            check(exactErr.toString(StandardCharsets.UTF_8).isEmpty(), "exact MAX_LINE_BYTES CRLF produced no stderr error");
+            var exactLines = exactOut.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).map(JsonCodec::parseObject).toList();
+            check(exactLines.size() == 2
+                    && Long.valueOf(-32601).equals(JsonCodec.asLong(JsonCodec.asObject(exactLines.get(0), "error"), "code"))
+                    && Long.valueOf(4).equals(exactLines.get(1).get("id")), "exact MAX_LINE_BYTES CRLF handled cleanly");
+        } finally {
+            release.countDown();
+            server.stop(0);
+            serverPool.shutdownNow();
+            WalUpdater.deleteTree(root);
         }
     }
 
