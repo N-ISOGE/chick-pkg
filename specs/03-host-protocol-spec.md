@@ -1,0 +1,518 @@
+# Spec 03 — Host Protocol, Launch Modes & Legacy IPFS Interoperability
+
+| Field | Value |
+| --- | --- |
+| Spec ID | `CHICKPKG-SPEC-03` |
+| Status | Draft / Implemented in v0.1.0 |
+| Schema/Protocol Versions | Host protocol `1` · `tool.json` `manifestVersion` `1` · capabilities `song.download` `[1]`, `library.notify` `[1]` |
+| Reference Implementation | `tool.json`, `chickpkg.Main`, `chickpkg.rpc.StdioDaemon`, `chickpkg.pkg.ChartDownloadService`, `chickpkg.pkg.ChickPkgConfig`, `chickpkg.json.JsonCodec` |
+
+Conformance language, classes, and versioning rules are defined in the [suite index](./README.md). This spec defines the contract between a **Host** (a rhythm-game launcher or orchestrator) and a **Tool** (`chick-pkg` or a compatible reimplementation). Persistent state, the transaction journal, and Kubo transport are defined in [Spec 04](./04-sync-wal-and-state-spec.md); package and signature formats in [Spec 01](./01-package-format-spec.md) and [Spec 02](./02-signing-and-trust-spec.md).
+
+---
+
+## 1. Process-Isolated External Tool Architecture
+
+### 1.1 Isolation Principles
+
+1. The Tool MUST run as a separate OS process. The Host MUST NOT load Tool classes into its own runtime, and the Tool MUST NOT depend on any Host class, interface, or package. The reference distribution enforces zero `bms/player/beatoraja/` entries in every bundled JAR.
+2. All Host ↔ Tool interaction MUST occur through (a) process launch per `tool.json`, (b) the `--stdio` protocol (§2), and (c) absolute file paths the Tool returns. No additional HTTP server, socket, or IPC channel is defined.
+3. The `tool.json` manifest MUST declare only the `"rpc"` and `"gui"` launch blocks. It MUST NOT declare an in-process `"panel"` or any Host-class contract.
+
+### 1.2 `tool.json` Manifest
+
+The reference manifest is normative for field names and values:
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "chick-pkg",
+  "name": "chick-pkg",
+  "version": "0.1.0",
+  "lifecycle": "persistent",
+  "capabilities": {
+    "song.download": [1],
+    "library.notify": [1]
+  },
+  "rpc": {
+    "protocol": [1],
+    "command": {
+      "windows": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--stdio"],
+      "macos":   ["${java}", "-cp", "lib/*", "chickpkg.Main", "--stdio"],
+      "linux":   ["${java}", "-cp", "lib/*", "chickpkg.Main", "--stdio"]
+    }
+  },
+  "gui": {
+    "windows": ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"],
+    "macos":   ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"],
+    "linux":   ["${java}", "-cp", "lib/*", "chickpkg.Main", "--gui"]
+  }
+}
+```
+
+| Field | Requirement |
+| --- | --- |
+| `capabilities["song.download"]` | Lists supported versions of the `download` method (§2.5). |
+| `capabilities["library.notify"]` | Lists supported versions of the `library/added` notification (§2.8). |
+| `lifecycle: "persistent"` | The Host SHOULD keep one `--stdio` process alive for the session rather than spawning per request. |
+| `rpc.command.<os>` / `gui.<os>` | argv arrays. The Host MUST substitute `${java}` with the path of its own Java runtime executable and MUST pass the remaining elements verbatim (no shell interpretation). |
+
+### 1.3 Distribution Layout and Classpath
+
+```text
+tools/chick-pkg/
+├── tool.json
+├── lib/
+│   ├── chick-pkg.jar        (Main-Class: chickpkg.Main; Class-Path: gson-2.15.0.jar tomlj-2.2.0.jar)
+│   ├── gson-2.15.0.jar
+│   └── tomlj-2.2.0.jar
+└── licenses/THIRD_PARTY_NOTICES.md
+```
+
+1. The Host MUST launch the Tool with the working directory set to the directory containing `tool.json`, so that the relative classpath wildcard `lib/*` resolves.
+2. The `lib/` directory MUST contain exactly the three JARs above; the reference build rejects any other `.jar` in the distribution and verifies the two third-party JARs by pinned SHA-256 (see [suite index §5](./README.md#5-external-dependency--codec-isolation)).
+3. The `Class-Path` manifest attribute makes `java -jar lib/chick-pkg.jar …` equivalent to the `-cp lib/*` form.
+
+### 1.4 Directory Resolution
+
+The Tool resolves two directories at startup.
+
+**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `chick-pkg.lock`, `pending-added.jsonl`, and `debug.log`. Precedence, first match wins:
+
+1. `--data-dir <dir>` command-line option.
+2. `CHICK_PKG_HOME` environment variable (non-blank).
+3. `chickpkg.home` Java system property (non-blank).
+4. `<cwd>/data` when `<cwd>` is a **tool bundle directory**: its final path segment is exactly `chick-pkg`, its parent's final segment is exactly `tools`, and a grandparent exists.
+5. `<user.home>/.chick-pkg`.
+
+All results are made absolute and normalized. `--gui`, `--stdio`, and `--cli` launched from the same bundle therefore share one `dataDir`, serialized by `chick-pkg.lock` (Spec 04 §2.6).
+
+**Game base directory (`gameBaseDir`)** — `--game-dir <dir>` if given; otherwise `<cwd>/../..` when `<cwd>` is a tool bundle directory; otherwise `<cwd>`.
+
+**Placement root (`ipfsRoot`)** — `policy.ipfs_root` from `config.toml` (default `"ipfs"`). An absolute value is used as-is; a relative value is resolved against `gameBaseDir`.
+
+### 1.5 Launch Mode Selection
+
+`chickpkg.Main` accepts exactly one mode. If several are given, precedence is `--stdio` > `--gui` > `--cli <command>`. With no mode, usage text is written to stderr and the process exits with status `2`.
+
+Immediately at startup, before argument parsing, the Tool MUST redirect its language-level standard output (e.g. `System.out`) to stderr and retain a private handle to the real stdout. Only protocol frames (§2) or the single CLI result object (§5) may ever be written to the real stdout.
+
+---
+
+## 2. `--stdio` Wire Specification (Protocol v1)
+
+### 2.1 Framing
+
+1. **Transport:** the Tool's stdin (Host → Tool) and stdout (Tool → Host), UTF-8 without BOM.
+2. **Framing:** newline-delimited JSON (NDJSON). Each frame is one complete JSON-RPC 2.0 object serialized on a single line and terminated by exactly one `\n` (U+000A). Serialized frames contain no raw newline characters.
+3. **JSON profile:** strict RFC 8259 as defined in [suite index §5](./README.md#5-external-dependency--codec-isolation): duplicate keys rejected, nesting depth ≤ 64, no trailing content, non-finite numbers rejected. HTML escaping is disabled on output.
+4. **Output frame cap:** every Tool → Host line, including its terminating `\n`, MUST be at most **1 MiB (1,048,576 bytes)** of UTF-8. The Tool MUST NOT emit a larger line and MUST degrade oversized results as specified in §2.5.5, §2.7, and §2.9. If the resulting envelope still exceeds the cap (for example, because the request `id` itself is oversized), the Tool logs the refusal to stderr and emits no response; see item 7.
+5. **Diagnostics:** all logs, warnings, and stack traces MUST go to stderr (and optionally the diagnostic log, Spec 04 §5.4). The Host SHOULD drain stderr continuously to avoid pipe back-pressure.
+6. **Input handling:** blank lines are ignored. A line that is not a valid JSON object is logged to stderr and discarded; the Tool does **not** emit `-32700`/`-32600` responses, so Hosts MUST NOT depend on receiving them. An object without a string `method` is ignored. The `jsonrpc` member is not validated on input; Hosts MUST nevertheless send `"jsonrpc": "2.0"`.
+7. **Output encoding of `id`:** the Tool echoes `id` exactly as parsed. Integer ids round-trip as integers and string ids as strings; Hosts SHOULD use one id type consistently because cancellation matches ids by type and value (§2.6). Hosts MUST use ids small enough for every response envelope to fit within the 1 MiB frame cap; the Tool emits no response for a request whose envelope cannot fit even after the degradation steps of §2.5.5 and §3.2.
+8. **Output failure:** if writing to stdout fails, the Tool MUST stop reading further requests and begin shutdown.
+
+### 2.2 Concurrency Model
+
+| Lane | Methods | Execution |
+| --- | --- | --- |
+| Reader | all | Parses and dispatches lines in order. Never blocks on network work, except `shutdown` (§2.7). |
+| Worker (single thread, FIFO) | `download`, async control jobs (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin`) | Exactly one unit of work at a time. |
+| Control pool (2 threads) | `ipfs.healthCheck`, `ipfs.pinControl` `list`/`unpin` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. |
+
+The Tool advertises `maxConcurrent: 1` in `initialize`. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order. Cross-process mutation (GUI, CLI, daemon) is serialized by the non-blocking data lock; a request that finds the lock held fails immediately rather than waiting (Spec 04 §2.6). The data lock serializes persistent-state read-modify-write sections only; publication performs signing, upload, and IPNS network operations outside those sections and acquires the lock separately when recording their results.
+
+### 2.3 Method Summary
+
+| Method | Kind | Direction | Section |
+| --- | --- | --- | --- |
+| `initialize` | request | Host → Tool | §2.4 |
+| `download` | request | Host → Tool | §2.5 |
+| `download/progress` | notification | Tool → Host | §2.5.4 |
+| `$/cancelRequest` | notification | Host → Tool | §2.6 |
+| `shutdown` | request | Host → Tool | §2.7 |
+| `library/added` | notification | Tool → Host | §2.8 |
+| `ipfs.healthCheck`, `pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` | request | Host → Tool | §2.9 |
+| `chickpkg/jobStatus` | notification | Tool → Host | §2.9.3 |
+
+Any other method: requests receive `-32601` `Method not found: <method>`; notifications are ignored.
+
+### 2.4 `initialize`
+
+The Host MUST send `initialize` as the first request.
+
+**Params**
+
+| Field | Type | Req. | Semantics |
+| --- | --- | --- | --- |
+| `protocolVersion` | integer | SHOULD | Hosts MUST send integer `1`. The reference daemon treats an absent or non-integral value as unspecified (§2.4 behavior 1). |
+| `bmsRoots` | string[] | SHOULD | Song-library root directories the Host scans. Non-string and blank entries are ignored. Relative entries are resolved against the Tool's working directory. |
+| `capabilities.libraryAdded` | boolean | MAY | `true` opts in to `library/added` (§2.8). Any other value or absence disables it for the session. |
+
+**Behavior**
+
+1. Hosts MUST send integer `1`. The reference daemon treats an absent or non-integral `protocolVersion` (string, fraction) as unspecified. For a parsed signed 64-bit integer it compares the low 32 bits against `1`; any other result is answered `-32602` `Unsupported protocolVersion: <n>`, after which the Host SHOULD disable the Tool for the session without restart loops. Consequently `4294967297` is also accepted by the reference daemon; Hosts MUST NOT rely on this. The exact-integer version gate of the [suite index §4.2](./README.md#42-fail-closed-version-gates) does not apply to this handshake.
+2. The Tool computes `ipfsRootCovered`: `true` iff some normalized absolute `bmsRoots` entry equals `ipfsRoot` or is a path-component ancestor of it (component-wise prefix, not string prefix). If not covered, the Tool MUST log a warning to stderr; downloads still proceed, but the Host will not index returned paths unless it scans `ipfsRoot`.
+3. An `IOException` during configuration inspection MUST NOT fail `initialize`; it is logged to stderr and `ipfsRoot`/`ipfsRootCovered` are omitted from the result. Unchecked failures (for example, invalid path construction or malformed legacy JSON) are not covered by this handler.
+
+**Result**
+
+```json
+{"maxConcurrent": 1, "ipfsRoot": "/abs/game/ipfs", "ipfsRootCovered": true}
+```
+
+**Post-response outbox flush.** After sending the result, if `libraryAdded` was negotiated, the Tool MUST attempt to drain the pending outbox (`<dataDir>/pending-added.jsonl`) and emit its paths as `library/added` (§2.8). A lock or I/O failure may defer delivery.
+
+### 2.5 `download` (`song.download` v1)
+
+Requests that the Tool make a chart identified by hash available on disk.
+
+#### 2.5.1 Params
+
+| Field | Type | Req. | Semantics |
+| --- | --- | --- | --- |
+| `sha256` | string (hex) | one of | Requested chart SHA-256. Case-insensitive. |
+| `md5` | string (hex) | one of | Requested chart MD5 (legacy lookup key only). Case-insensitive. |
+| `hints.ipfs` | string | MAY | Package source: CID, `ipfs://<cid>`, `/ipfs/<cid>`, `ipns://<name>`, `/ipns/<name>`, `k51…`/`k2k4…` IPNS key, `_dnslink.<domain>`, or bare `<domain>` (DNSLink). Normalization rules are given in §2.5.2 step 4.1. |
+| `hints.appendIpfs` | string | MAY | Diff payload source (same address forms). |
+| `hints.parentMd5` | string[] | MAY | MD5s of base charts identifying the folder an `appendIpfs` diff extends. Non-string and blank entries are ignored. Order is significant (first local match wins). |
+| `hints.url` | string | MAY | HTTP fallback location; echoed as `error.data.fallbackUrl` (§3.2). Never fetched by the Tool. |
+
+At least one of `sha256` / `md5` MUST be non-blank; otherwise the Tool MUST respond `-32602` `sha256 or md5 is required`. A `download` without `id` is ignored.
+
+**Hash matching.** A file matches iff it is a regular file of at most **16 MiB** and: if `sha256` is non-blank, its SHA-256 equals `sha256` (case-insensitive) — `md5` is then not consulted; otherwise its MD5 equals `md5`.
+
+**Chart paths.** A file is a chart iff its name ends (case-insensitively) with `.bms`, `.bme`, `.bml`, `.pms`, or `.bmson`.
+
+#### 2.5.2 Resolution Algorithm
+
+```mermaid
+flowchart TD
+    A[download request] --> B{sha256 or md5 present?}
+    B -- no --> E1[-32602]
+    B -- yes --> C[Acquire data lock<br/>offline WAL recovery]
+    C --> D{Local chartHashIndex hit<br/>and file re-verified?}
+    D -- yes --> R1[result files: hit path<br/>zero Kubo RPC]
+    D -- no --> F{hints.ipfs or hints.appendIpfs?}
+    F -- no --> E2[-32001 zero Kubo RPC]
+    F -- yes --> G[Open Kubo, WAL recovery]
+    G --> H{hints.ipfs?}
+    H -- yes --> I[Resolve, verify signature,<br/>3-way diff, WAL apply<br/>verify staged hash only without append]
+    H -- no --> J
+    I --> J{hints.appendIpfs?}
+    J -- no --> M
+    J -- yes --> K[Locate base folder<br/>package dir or parentMd5]
+    K -- none --> E3[-32002]
+    K --> L[Stage diff, verify hash,<br/>commit with .orig backups]
+    L --> M{Any committed chart matches?}
+    M -- no --> E4[-32001]
+    M -- yes --> R2[result files]
+```
+
+1. **Lock and recover.** The Tool MUST acquire the data lock, reject a symlinked or reparse-point `ipfsRoot`, create it if absent, and run journal recovery without contacting Kubo (Spec 04 §2).
+2. **Local index first.** For each package record, look up `chartHashIndex["sha256:" + lower(sha256)]`; consult `chartHashIndex["md5:" + lower(md5)]` only if the SHA-256 lookup returned no relative path. If the selected file exists under `<ipfsRoot>/<record.name>/` and re-verifies (§2.5.1), respond immediately with that path. If the selected path fails re-verification, continue with the next record; MD5 is not retried after a stale SHA-256 index hit, and a non-blank `sha256` always controls verification. No Kubo RPC is made.
+3. **Fast not-found.** If neither `hints.ipfs` nor `hints.appendIpfs` is non-blank, respond `-32001` `No IPFS hint or subscribed package match for requested chart`. No Kubo RPC is made, and the Tool MUST NOT even open a Kubo connection.
+4. **Package hint (`hints.ipfs`).**
+   1. Resolve the address; non-CID forms go through `name/resolve` (Spec 04 §4). Addresses are trimmed. `ipfs://` and `ipns://` are recognized case-insensitively and any suffix beginning with `/`, `?`, or `#` is stripped. Embedded `/ipfs/` and `/ipns/` path components are recognized. A leading `_dnslink.` is stripped before name resolution. A `name/resolve` response is accepted when its `Path` parses as a CID.
+   2. The on-demand package id and folder name MUST be `cid-` + the first 16 characters of the resolved CID. Remote metadata (`chick-pkg.toml` `name`, manifest `name`) MUST NOT select the folder, preventing a remote package from hijacking an existing folder.
+   3. The record's `origin` is `ON_DEMAND` unless an existing record already carries an origin.
+   4. If the address is an IPNS key beginning `k51`, that key becomes the trusted signer. A trusted package without `chick-pkg.sig.json` (matched case-insensitively at the root) MUST be refused.
+   5. Read metadata in this order: `chick-pkg.toml` (Spec 01), else `chick-pkg.json`, else a plain legacy tree (§4). A signed package MUST have one of the two manifests; signatures are verified per Spec 02.
+   6. Compute the 3-way plan and apply it through the WAL (Spec 04 §1–§2). When `hints.appendIpfs` is absent, the apply MUST run with the staging verifier of §3.3.
+5. **Diff hint (`hints.appendIpfs`).** Processed after step 4 per §4.3.
+6. **Final match.** Collect charts as follows: a local index hit returns only the matched path; a base-package download collects charts from the package tree; an append-only request collects only the charts committed from the diff; a combined request unions the base and diff chart lists. Deduplicate, and prioritize matching paths before the 10,000-entry cap of §2.5.3. If none match, respond `-32001` `Downloaded IPFS content did not contain requested chart hash`.
+7. **Recovery on failure.** On-demand downloads run journal recovery offline before the local lookup and again after opening Kubo when a remote hint is needed. An on-demand apply failure may leave the journal for the next recovery; staging-verifier failures explicitly attempt cleanup (Spec 04 §2.3).
+
+#### 2.5.3 Result
+
+```json
+{"files": ["/abs/game/ipfs/cid-bafybeigdyrzt5sf/song/hyper.bms", "..."]}
+```
+
+1. `files` MUST be absolute normalized paths. Matching charts MUST come first, followed by the other charts collected per §2.5.2 step 6, deduplicated, capped at **10,000** entries.
+2. Returned paths remain owned by the Tool under `ipfsRoot`. The Host MAY read and index them; it MUST NOT move, rename, or delete them. The Host SHOULD independently re-verify the chart hash before updating its song database.
+
+#### 2.5.4 `download/progress`
+
+```json
+{"jsonrpc":"2.0","method":"download/progress","params":{"id":7,"receivedBytes":1048576,"message":"Downloading from IPFS"}}
+```
+
+`params.id` echoes the request id. `receivedBytes` is the byte count of the current transfer (cumulative across files during a package apply; per file while staging an append diff). Notifications for one request MUST be spaced at least **100 ms** apart; none is guaranteed.
+
+#### 2.5.5 Oversized Results
+
+If the full `files` result would exceed the frame cap, the Tool MUST retry with only the matching charts; if that still exceeds the cap, it MUST respond `-32004` `Download response exceeded 1 MiB protocol frame limit` (with `fallbackUrl` per §3.2). If that error envelope also exceeds the cap, §2.1 item 7 applies.
+
+### 2.6 `$/cancelRequest`
+
+```json
+{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":7}}
+```
+
+1. Notification; never answered.
+2. The Tool looks up `params.id` among in-flight `download` request ids (same JSON type and value), then, if `params.id` is a string, among async control `jobId`s (§2.9.2).
+3. A `download` whose cancellation is observed as a cancellation exception MUST be answered `-32800` `Download cancelled` without `fallbackUrl`. A job whose cancellation or interruption is observed emits `chickpkg/jobStatus` with `jobState: "CANCELLED"`.
+4. Cancellation is cooperative and checked only at selected boundaries: work already committed by the WAL remains committed; a cancellation observed before `COMMITTED` leads to rollback (Spec 04 §2). A cancellation arriving after the last applicable checkpoint may still permit commitment and a success response. Cancelling an unknown or completed id is a no-op. Queued tasks that are interrupted or discarded during a forced shutdown are not guaranteed a terminal response.
+
+### 2.7 `shutdown` (Two-Phase)
+
+`shutdown` is processed on the reader lane. The Tool MUST stop accepting new lines and then:
+
+| Phase | Budget | Action |
+| --- | --- | --- |
+| 1. Graceful drain | 250 ms | Stop accepting worker tasks; wait for the worker to become idle. |
+| 2. Cancel downloads | 1,750 ms | Cancel all in-flight `download` tokens; wait again. |
+| 3. Cancel jobs | 1,500 ms | Cancel all async job tokens, interrupt the worker; wait again. |
+
+Each wait is entered only if the worker is still busy; the three conditional waits total at most 3,500 ms. The Tool then responds `{}` (if the request had an `id`). After the shutdown response, the common termination path additionally waits up to 9,500 ms for the control pool before forcing executor shutdown, then exits. The worst-case drain before the response is 3.5 s; the Host SHOULD allow at least 5 s before forcibly terminating the process, and MAY allow longer when a clean executor shutdown matters.
+
+**stdin EOF** (without `shutdown`): the Tool MUST stop reading, wait up to 9.5 s for in-flight synchronous control calls, then cancel in-flight downloads and interrupt the worker. Interrupted transactions are recovered by the WAL on next start.
+
+### 2.8 `library/added` (`library.notify` v1)
+
+```json
+{"jsonrpc":"2.0","method":"library/added","params":{"files":["/abs/path/a.bms","/abs/path/b.bme"]}}
+```
+
+1. Emitted only when the Host set `capabilities.libraryAdded: true`.
+2. **Outbox.** Subscription syncs performed by any mode (`--cli sync`, GUI, `pack.syncNow`) append the accumulated newly added or updated chart paths, one absolute path per line, to `<dataDir>/pending-added.jsonl` under the data lock, after the entire selected sync loop completes successfully. Despite its extension the outbox is plain newline-delimited text. A lock or I/O failure may defer delivery.
+3. **Delivery.** The outbox is drained (read and deleted under the data lock) only by a successful `initialize` that negotiated `libraryAdded`, including a later `initialize` within the same process. Paths added by `pack.syncNow` during a session are therefore delivered at a subsequent successful `initialize`, which may be the next session's. Delivery is at-most-once.
+4. **Chunking.** Paths are split across as many notifications as needed so that each line holds at most **10,000** paths and at most **1 MiB** including `\n`. A single path whose own frame would exceed 1 MiB is dropped.
+5. `download` results are delivered in the `download` response, not via `library/added`.
+
+### 2.9 Control Extensions
+
+#### 2.9.1 Methods
+
+| Method | Params | Mode | Result |
+| --- | --- | --- | --- |
+| `ipfs.healthCheck` | — | sync | `{"healthy": bool, "version": str, "endpoint": str, "nodeState": "ONLINE"\|"DEGRADED"\|"OFFLINE"}` |
+| `pack.syncNow` | `id` or `subscriptionId` (optional) | async | job result `{"packages": n, "warnings": [≤20 strings]}` |
+| `pack.reconcile` | `id`/`subscriptionId` (optional), `verifyHashes` (boolean, optional) | async | job result = `ReconcileReport` (Spec 04 §5) |
+| `ipfs.pinControl` | `action: "list"`, optional `cid` | sync | Kubo `pin/ls?type=all` object plus `seedingStates` (`recursive` → `PINNED_FULL`, `direct` → `PINNED_INSTALLED`) and, if `cid` given, `seedingState` (default `UNPINNED`) |
+| `ipfs.pinControl` | `action: "unpin"`, `id`/`subscriptionId`, optional `scope` | sync | `{"ok", "id", "seedingState": "UNPINNED"\|"DRIFT_MFS", "pinsRemoved", "mfsRemoved", "mfsDriftBlocked", "warning"}` |
+| `ipfs.pinControl` | `action: "pin"`, `cid` | async | job result `{"ok": true, "cid", "seedingState": "PINNED_FULL"}` |
+| `ipfs.pinControl` | `action: "unpin"`, `cid` (no `id`) | sync | `{"ok": true, "cid", "seedingState": "UNPINNED"}` |
+
+Rules:
+
+1. The selected target is `id` when it is a string, otherwise `subscriptionId`. For `pack.syncNow`/`pack.reconcile`, the Tool MUST respond `-32602` `Invalid subscription id` when a target key is explicitly supplied and the selected value is null or blank. Omitting both keys targets all enabled subscriptions (sync) or all records (reconcile).
+2. `scope` applies only to ID-based unpin and is ignored elsewhere. It is case-insensitive: `both` (default when absent or `null`), `subscription_only`/`subscription`, `published_only`/`published`. Any other value, or a non-string, MUST yield `-32602`. Scoped unpin semantics are defined in Spec 04 §4.6.
+3. For `ipfs.pinControl`: `list` uses an optional string `cid` without CID validation. `unpin` uses a non-blank selected ID (rule 1) in preference to any `cid`, and that ID enables `scope` parsing; otherwise a valid raw `cid` may be used. `pin` requires a valid `cid`. A `cid` used for `pin` or raw `unpin` MUST match the CID grammar of Spec 04 §4.1. Anything else MUST yield `-32602` `Expected list, pin or unpin with a valid target`.
+4. Raw `cid` unpin MUST be refused with `-32002` when ownership protection applies (Spec 04 §4.5). With a known PeerID the check covers that peer's ownership records, all `legacyUnattributed` records, and all publication CIDs; with an unknown PeerID it additionally checks package mirrors and every peer. Ownership recorded solely against another known peer does not block raw unpin on the current peer. It waits at most 2 s for the data lock. A raw `pin` is not recorded as owned by any package.
+
+#### 2.9.2 Async Acceptance
+
+Async methods MUST respond immediately:
+
+```json
+{"accepted": true, "jobId": "6f1c…", "jobState": "ACCEPTED"}
+```
+
+`jobId` is a UUID string, cancellable via `$/cancelRequest` (§2.6).
+
+#### 2.9.3 `chickpkg/jobStatus`
+
+```json
+{"jsonrpc":"2.0","method":"chickpkg/jobStatus","params":{"jobId":"6f1c…","status":"completed","jobState":"SUCCEEDED","result":{"packages":1,"warnings":[]}}}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACCEPTED: response
+    ACCEPTED --> RUNNING: status "running"
+    RUNNING --> SUCCEEDED: status "completed" + result
+    RUNNING --> FAILED: status "failed" + error
+    RUNNING --> CANCELLED: status "cancelled" + error
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+```
+
+| `params` field | Semantics |
+| --- | --- |
+| `jobId` | From the acceptance response. |
+| `status` | `running`, `completed`, `failed`, `cancelled`. |
+| `jobState` | `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED` (`ACCEPTED` appears only in the acceptance response). |
+| `result` | Present only on `SUCCEEDED`. |
+| `error` | Present on `FAILED`/`CANCELLED`; sanitized message (§3.1). |
+| `truncated` | `true` when `result` was dropped because the frame would exceed 1 MiB. |
+
+A job is `CANCELLED` when it ended by cancellation or interruption; any other exception yields `FAILED`.
+
+#### 2.9.4 Control Deadline Budget
+
+Synchronous control calls MUST be answered within **9 seconds** of dispatch. On expiry the Tool MUST respond `-32003` `Control request timed out`; a late completion MUST NOT produce a second response. The daemon schedules the timeout response after nine seconds and suppresses subsequent responses using an atomic completion flag. It calls `Future.cancel(false)`, so a running operation is not guaranteed to stop and may continue to mutate pins or state after the timeout response. Kubo control requests within that budget use a 10-second HTTP timeout and a 3-second connect timeout (Spec 04 §4.1). A synchronous result exceeding the frame cap MUST be answered `-32004` `Control response too large`.
+
+---
+
+## 3. Error Contract and Zero-Trace Verification
+
+### 3.1 Error Object
+
+```json
+{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"…","data":{"fallbackUrl":"https://example.org/song.zip"}}}
+```
+
+`message` MUST be sanitized: ASCII control characters (U+0000–U+001F and U+007F) replaced by spaces, trimmed, truncated to **200** characters; a missing message becomes `"Error"`. Messages are informative and MUST NOT be parsed.
+
+### 3.2 Error Codes
+
+| Code | Name | Raised for | `fallbackUrl` |
+| --- | --- | --- | --- |
+| `-32601` | Method not found | Unknown request method. | no |
+| `-32602` | Invalid params | Unsupported `protocolVersion`; `download` without hashes; invalid subscription id; invalid `scope`; invalid `pinControl` target. | no |
+| `-32001` | Not found | No local match and no hint; downloaded or staged content lacks the requested hash. | download only |
+| `-32002` | Policy refused | `appendIpfs` without a resolvable base folder; refusing to overwrite a base-folder file when `.orig` backups are disabled or the target is not a regular file; raw unpin of an owned CID. | download only |
+| `-32003` | Kubo / network | Transport-level Kubo failure (socket, DNS, HTTP timeout, protocol, TLS, stalled stream, Kubo HTTP error); control deadline expiry; any other synchronous control failure. | download only |
+| `-32004` | Placement / validation | Any other `download` failure: path safety, manifest or signature validation, size limits, data-lock contention, filesystem errors, internal errors, oversized responses. | download only |
+| `-32800` | Cancelled | Request cancelled via `$/cancelRequest` or shutdown. | **never** |
+
+1. **Fallback chaining.** For `download` errors `-32001`…`-32004`, the Tool MUST include `error.data.fallbackUrl` iff `hints.url` begins with `http://` or `https://` (case-sensitive). Hosts and orchestrators SHOULD treat such errors as "continue the fallback chain" and `-32800` as "stop the chain". If an error frame with `data` would exceed the frame cap, the Tool MUST resend it without `data`; if the envelope still exceeds the cap (for example, because of an oversized request id), §2.1 item 7 applies and no response is emitted.
+2. **Additive stability.** Codes and their meanings MUST NOT change within protocol v1. New conditions MUST map onto an existing code or a newly reserved code; Hosts MUST treat unknown negative codes as non-retryable failures.
+3. `-32700` and `-32600` are never emitted (§2.1).
+4. The `-32003`/`-32004` split for `download` is a retry hint derived from the failure cause chain (exception type, then message keywords). Hosts MUST NOT depend on it for anything stronger than retry policy.
+
+### 3.3 Pre-Commit Zero-Trace Hash Verification
+
+For a standalone `hints.ipfs` download, the Tool MUST verify that the requested chart hash is satisfiable **before** committing anything. The `StagingVerifier` runs after every planned file is fetched into `<ipfsRoot>/.staging-<name>/payload/` and before stage `BACKUP_OLD` (Spec 04 §2.2):
+
+1. Candidates are all chart files in the staged payload plus existing chart files in the target folder whose relative paths (case-insensitive) are neither downloaded nor deleted by the plan.
+2. If any candidate matches (§2.5.1), the apply proceeds.
+3. Otherwise the Tool MUST delete the staging tree and `tx.journal` and respond `-32001`. The target folder, `state.json`, Kubo pins, and MFS MUST be left exactly as before the request ("zero trace").
+
+For `hints.appendIpfs`, the staged diff payload MUST be verified (§4.3 step 4) before the base folder is touched, with the same zero-trace guarantee for the diff.
+
+*Implementation note:* when a single request carries **both** `hints.ipfs` and `hints.appendIpfs`, the package apply runs without the staging verifier (the requested chart may live in the diff), so the package may be committed even if the request ultimately fails with `-32001`.
+
+---
+
+## 4. Legacy Difficulty-Table IPFS Interoperability
+
+Historic difficulty tables carry per-chart fields that Hosts map onto `download` hints: `ipfs` → `hints.ipfs`, `ipfs_diff` → `hints.appendIpfs`, `org_md5` → `hints.parentMd5`, and an HTTP mirror → `hints.url`. A conforming Tool MUST resolve them as follows.
+
+### 4.1 Node Policy
+
+1. All IPFS access MUST go through the configured Kubo RPC endpoint (Spec 04 §4). Public-gateway RPC MUST NOT be used.
+2. `policy.gateway_fallback` is reserved and currently has no effect. HTTP fallback is delegated to the Host through `error.data.fallbackUrl`; the Tool never fetches `hints.url`.
+
+### 4.2 Plain Legacy Trees (`hints.ipfs` without manifest)
+
+1. Enumerated with `ls` using `resolve-type=true`. An entry whose type is still unspecified is treated as a directory iff listing it returns links.
+2. Each relative path is normalized and validated (Spec 01 path rules), the tree is rejected on case-insensitive collisions, and the entry count limit applies.
+3. Files are classified `CHART` (chart extension, §2.5.1) or `OTHER`. No video-BGA classification is applied to manifest-less trees. Non-CP932-encodable paths produce a warning, not a failure.
+4. Sizes and SHA-256 are recorded from the actual streamed bytes; when no size is known, `files/stat` supplies an expected size for truncation detection. A failed stat leaves the expected size unspecified.
+5. Unsigned plain trees are accepted only when no trusted signer is bound (§2.5.2 step 4.4).
+
+### 4.3 Append Diffs (`hints.appendIpfs`)
+
+1. **Base folder.** The package folder from `hints.ipfs` in the same request; otherwise the parent directory of the first locally indexed chart (in `hints.parentMd5` order) whose MD5 matches. If none exists, the Tool MUST respond `-32002` `Diff package requires base song folder (org_md5 not found locally)`. Symlinked or reparse-point base folders MUST be rejected.
+2. **Staging.** Payload is staged under `<ipfsRoot>/.staging-diff-<first 16 chars of CID>/`, which is deleted on entry and on every exit path.
+3. **Single-file payload** (`ls` returns no links): streamed with a **16 MiB** cap and named `<first 20 chars of CID><ext>`. The extension MUST be `.bmson` iff, after skipping an optional UTF-8 BOM (`EF BB BF`) and ASCII whitespace (space, tab, CR, LF) within the first 64 bytes, the first byte is `{`; otherwise `.bms`. As for directory payloads (item 4), the staged chart MUST match the requested hash, else `-32001` with zero trace.
+4. **Directory payload:** every file is staged under the per-file and cumulative package limits with case-collision rejection. Entries use `files/stat` size verification when `files/stat` supplies a nonnegative size; a failed stat leaves the expected size unspecified. Then at least one staged **chart** MUST match the requested hash, else `-32001` with zero trace.
+5. **Commit.** For each staged file, the target is resolved with containment checks inside the base folder:
+   - Absent target: created (with any missing parent directories).
+   - Existing target: if `policy.preserve_orig` is `false` or the target is not a regular file, the whole commit MUST be refused with `-32002` before any move. Otherwise the existing file is moved to the first free name among `<file>.orig`, `<file>.orig.1` … `<file>.orig.999`.
+   - A backup name that collides with another staged target or a directory being created MUST abort the commit.
+   - On any commit failure, the Tool attempts to undo completed moves and created directories in reverse order; undo failures are attached as suppressed exceptions and do not replace the original failure.
+6. **Indexing.** Committed charts inside a recorded package folder are added to that package's `chartHashIndex` as `sha256:<hex>` and `md5:<hex>` entries, and `state.json` is saved.
+
+*Implementation note:* append commits are guarded by an in-process undo log, not by `tx.journal`; a process crash mid-commit can leave a partially placed diff with its `.orig` backups.
+
+### 4.4 Seeding of On-Demand Content
+
+On-demand packages follow `policy.seeding` (Spec 04 §4.4): `none` pins nothing; `installed_only` pins installed files and the root without MFS; `full_pack` pins the root and links `/chick-pkg/ondemand/<id>`. Append diffs are not pinned.
+
+---
+
+## 5. `--cli` One-Shot Mode and `--gui` Mode
+
+### 5.1 Invocation
+
+```text
+java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--game-dir <dir>]
+```
+
+| Option | Type | Used by |
+| --- | --- | --- |
+| `--id <id>` | value | `sync`, `reconcile`, `unpin` |
+| `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
+| `--name <name>` | value | `key-gen`, `key-import-kubo` |
+| `--key <name>` | value | `sign`, `publish` |
+| `--scope <scope>` | value | `key-gen` (`publisher`\|`package`), `unpin` (`both`\|`subscription_only`\|`published_only`; also `subscription` and `published`, case-insensitive after trimming; a blank scope defaults to `both`) |
+| `--trusted <key\|k51…>` | value | `verify-sig` |
+| `--lifetime <dur>` | value | `publish` (IPNS record lifetime, e.g. `8760h`) |
+| `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `peer-ack` |
+| `--ipns`, `--no-mfs`, `--verify-hashes` | flag | `publish`, `publish`, `reconcile` |
+
+At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, or a missing command-specific required option, reports the same error object and exits `1`.
+
+### 5.2 Output Contract
+
+1. Every `--cli` invocation that gets past argument parsing MUST write **exactly one** JSON object followed by `\n` to stdout, and nothing else. Progress and diagnostics go to stderr.
+2. Success: `{"ok": true, …}`, exit `0`.
+3. Failure: `{"ok": false, "error": "<message>"}`, exit `1`.
+4. `verify-sig` reports an invalid signature as a normal object with `"ok": false, "valid": false` and exits `1`.
+5. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
+6. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
+
+### 5.3 Commands
+
+| Command | stdin | Result keys (besides `ok`) |
+| --- | --- | --- |
+| `version-check` | — | `version`, `commit`, `endpoint` |
+| `status` | — | `subscriptions[]`: `id`, `name`, `address`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
+| `sync [--id]` | — | `results[]`: `id`, `name`, `resolvedCid`, `upToDate`, `downloadedFiles`, `deletedFiles`, `origBackups`, `addedCharts[]`, `warnings[]` |
+| `reconcile [--id] [--verify-hashes]` | — | `ReconcileReport` fields (Spec 04 §5) |
+| `peer-ack [--confirm-peer]` | — | `peerId` |
+| `unpin --id [--scope]` | — | `id`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `warning` |
+| `config-get` | — | `kubo`, `policy`, `subscriptions[]` (§5.4) |
+| `config-set` | JSON | — |
+| `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
+| `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`) |
+| `meta-save --dir` | JSON | `path` |
+| `key-gen --name [--scope]` | — | public key record: `name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms` |
+| `key-list` | — | `keys[]` (public key records) |
+| `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public key record |
+| `sign --dir --key` | — | signature envelope fields, `authoring_state: "PUBLISHED"` |
+| `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` |
+| `publish --dir --key [--no-mfs] [--ipns] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3) |
+
+`meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a string `event`, and a boolean `preserve_stagefile`.
+
+### 5.4 `config-get` / `config-set`
+
+`config-get` emits the effective configuration in the same shape `config-set` consumes:
+
+```json
+{"ok":true,
+ "kubo":{"rpc_url":"","auth_token_env":"CHICK_PKG_KUBO_TOKEN"},
+ "policy":{"gateway_fallback":false,"debug_log":false,"seeding":"none","include_bga":true,"preserve_orig":true,"ipfs_root":"ipfs"},
+ "subscriptions":[{"id":"sample-pack","name":"Sample Pack","source":"_dnslink.pack.example.org","enabled":true,
+                   "lifecycle":"INSTALLED","seeding_state":"UNPINNED","last_cid":"bafy…","pinned_cid":""}]}
+```
+
+`rpc_url` is `""` when the endpoint is auto-discovered. `auth_token_env` defaults to `""` (no environment-based authentication); `CHICK_PKG_KUBO_TOKEN` above is an example configuration. When a non-blank variable name is configured, opening Kubo fails if the variable's value is absent or blank.
+
+`config-set` reads one JSON object from stdin and MUST:
+
+1. Require all three keys `kubo`, `policy`, `subscriptions`, else fail `Missing configuration sections`. Other top-level keys are ignored.
+2. Validate with exact types (strings and booleans; no coercion) and Spec 04 §3.5 rules. Status-only subscription keys (`lifecycle`, `seeding_state`, `last_cid`, `pinned_cid`) and unknown keys are ignored, so `config-get` output round-trips.
+3. Under the data lock, **merge** only the managed sections into the existing `config.toml`:
+   - `[kubo]` and `[policy]`: each managed key is written only if its value changed; unknown keys and comments in these tables are kept. A non-table value at `kubo`/`policy` is replaced by a table.
+   - `[[subscriptions]]`: rows are matched by `id`; rows with unrequested ids are removed, surviving rows are updated key-by-key in place, new rows are appended, and row order follows the request. An empty list removes the array.
+   - All other tables, keys, comments, blank lines, and ordering are preserved; the line separator is CRLF iff the existing file contains CRLF, else LF.
+4. Re-parse the generated document and refuse to write unless it parses and decodes to exactly the requested configuration.
+5. Write atomically and durably (Spec 04 §2.5), then refresh subscription lifecycles in `state.json`.
+
+A `config.toml` with TOML syntax errors MUST be refused without being rewritten.
+
+### 5.5 `--gui` Zero-RPC-On-Open Contract
+
+The `"gui"` command launches a standalone window process sharing the same `dataDir` resolution (§1.4).
+
+1. Opening the window performs local-only inspection: configuration, legacy configuration fallback, endpoint discovery files, `state.json`, the journal overlay, the keystore, and installed-directory checks. It MUST NOT issue any Kubo RPC or network request. The node badge starts as `UNCHECKED`.
+2. Kubo is contacted only on explicit user actions (check node, sync, unpin, publish, key export, and subscription removal, which may contact Kubo to release ownership). Changing `rpc_url`, `seeding`, or `include_bga` resets the badge to `UNCHECKED`.
+3. Policy edits are saved immediately. The Kubo RPC URL and token environment-variable name are persisted only after an explicit check reaches the configured node, so an unreachable or invalid endpoint never overwrites a working configuration.
+4. The GUI process holds no protocol channel to the Host; closing it MUST NOT affect a running `--stdio` process other than through shared, lock-serialized files.
