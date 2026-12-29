@@ -69,6 +69,7 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Legacy v1 pin binding on reconcile, sync, unpin, and shared-CID protection (Group 31)", ChickPkgTestSuite::testLegacyV1PinBinding);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -3390,6 +3391,290 @@ public final class ChickPkgTestSuite {
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
         } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testLegacyV1PinBinding() throws Exception {
+        String cidFull = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String cidInst = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+        String cidDrift = "bafybeibml5uieyxa5tufngvg7fgwbkwvlsuntwbxgtskoqynbt7wlchmfm";
+        String cidOld = "bafybeic56z3yivozuo4y2x7m2l6l2g2c3r5r3p5v7y2k5y7n2h3m4q5r6a";
+        String cidNew = "bafybeid56z3yivozuo4y2x7m2l6l2g2c3r5r3p5v7y2k5y7n2h3m4q5r6b";
+        String cidShared = "bafybeie56z3yivozuo4y2x7m2l6l2g2c3r5r3p5v7y2k5y7n2h3m4q5r6c";
+
+        var pins = new ConcurrentHashMap<String, String>();
+        var mfs = new ConcurrentHashMap<String, String>();
+        var info = new ConcurrentHashMap<String, String>();
+        var removedPins = new CopyOnWriteArrayList<String>();
+        var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Updated");
+        var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", cidNew)).toList();
+
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/v0/", ex -> {
+            var q = parseQuery(ex.getRequestURI().getRawQuery());
+            String arg = first(q, "arg");
+            String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+            switch (op) {
+                case "id" -> {
+                    String peer = info.getOrDefault("peer", "");
+                    if (peer.isBlank()) sendText(ex, 404, "not implemented");
+                    else sendText(ex, 200, JsonCodec.stringify(Map.of("ID", peer)));
+                }
+                case "version" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Version", "test")));
+                case "diag/healthy" -> sendText(ex, 200, "ok");
+                case "key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", List.of())));
+                case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                case "cat" -> sendText(ex, 200, content.get(arg.substring(cidNew.length() + 1)));
+                case "pin/add" -> {
+                    pins.put(arg, first(q, "recursive"));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
+                }
+                case "pin/rm" -> {
+                    removedPins.add(arg);
+                    pins.remove(arg);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
+                }
+                case "pin/ls" -> {
+                    List<String> args = q.getOrDefault("arg", List.of());
+                    Map<String, Object> keys = new LinkedHashMap<>();
+                    String type = first(q, "type");
+                    for (String a : args) {
+                        if (pins.containsKey(a) && ("all".equals(type) || "true".equals(pins.get(a)))) {
+                            keys.put(a, Map.of("Type", "true".equals(pins.get(a)) ? "recursive" : "direct"));
+                        }
+                    }
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", keys)));
+                }
+                case "files/stat" -> {
+                    if (mfs.containsKey(arg)) sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", mfs.get(arg))));
+                    else sendText(ex, 500, "file does not exist");
+                }
+                case "files/mkdir" -> sendText(ex, 200, "{}");
+                case "files/cp" -> {
+                    mfs.put(q.get("arg").get(1), arg.substring("/ipfs/".length()));
+                    sendText(ex, 200, "{}");
+                }
+                case "files/rm" -> {
+                    mfs.remove(arg);
+                    sendText(ex, 200, "{}");
+                }
+                default -> sendText(ex, 404, "");
+            }
+        });
+        server.start();
+        Path root = Files.createTempDirectory("legacy-v1-binding");
+        String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        try {
+            // 1. Reconcile binding for pinned full_pack and installed_only v1 packages
+            Path data1 = Files.createDirectories(root.resolve("case1-data"));
+            Path game1 = Files.createDirectories(root.resolve("case1-game"));
+            var cfg1 = new ChickPkgConfig();
+            cfg1.kuboEndpoint = endpoint;
+            cfg1.save(data1);
+            String v1PinnedJson = JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of(
+                            "pkg-full", Map.of("name", "FullPack", "lastCid", cidFull, "pinnedCid", cidFull),
+                            "pkg-inst", Map.of("name", "InstPack", "lastCid", cidInst, "pinnedCid", cidInst,
+                                    "directPins", List.of(cidInst, cidInst + "/song.bms"))
+                    )
+            ));
+            Files.writeString(data1.resolve("state.json"), v1PinnedJson);
+            var readOnly = ChickPkgConfig.State.load(data1);
+            check(readOnly.loadedSchemaVersion == 1 && readOnly.legacyUnattributed.size() == 2
+                    && Files.notExists(data1.resolve("state.json.v1.bak")), "State.load stays read-only");
+            info.put("peer", "peerA");
+            pins.clear();
+            pins.put(cidFull, "true");
+            pins.put(cidInst, "false");
+            pins.put(cidInst + "/song.bms", "true");
+            var svc1 = new PackageService(data1, game1);
+            var rep1 = svc1.reconcile(null, false, null);
+            check(!rep1.hasLegacyUnattributed(), "reconcile clears legacy banner when pins bind");
+            var fullEntry = rep1.packages().stream().filter(p -> "pkg-full".equals(p.id())).findFirst().orElseThrow();
+            var instEntry = rep1.packages().stream().filter(p -> "pkg-inst".equals(p.id())).findFirst().orElseThrow();
+            check("PINNED_FULL".equals(fullEntry.seedingState()) && fullEntry.drifts().isEmpty(),
+                    "full_pack bound without drift: " + fullEntry);
+            check("PINNED_INSTALLED".equals(instEntry.seedingState()) && instEntry.drifts().isEmpty(),
+                    "installed_only bound without drift: " + instEntry);
+            var saved1 = ChickPkgConfig.State.load(data1);
+            check(saved1.loadedSchemaVersion == 2 && saved1.legacyUnattributed.isEmpty()
+                    && Files.exists(data1.resolve("state.json.v1.bak"))
+                    && cidFull.equals(saved1.kuboPeers.get("peerA").packages.get("pkg-full").pinnedCid)
+                    && saved1.kuboPeers.get("peerA").packages.get("pkg-inst").directPins.contains(cidInst + "/song.bms"),
+                    "bound pins persisted to kuboPeers and v1 backup retained");
+
+            // 2. Single-node reconcile where v1 pin was removed externally -> binds and reports DRIFT_PIN
+            Path data2 = Files.createDirectories(root.resolve("case2-data"));
+            Path game2 = Files.createDirectories(root.resolve("case2-game"));
+            var cfg2 = new ChickPkgConfig();
+            cfg2.kuboEndpoint = endpoint;
+            cfg2.save(data2);
+            Files.writeString(data2.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("pkg-drift", Map.of("name", "DriftPack", "lastCid", cidDrift, "pinnedCid", cidDrift))
+            )));
+            pins.clear();
+            info.put("peer", "peerA");
+            var rep2 = new PackageService(data2, game2).reconcile(null, false, null);
+            check(!rep2.hasLegacyUnattributed()
+                    && rep2.packages().get(0).drifts().contains(PackageService.DriftKind.DRIFT_PIN),
+                    "single-node missing pin binds and reports DRIFT_PIN: " + rep2);
+            var saved2 = ChickPkgConfig.State.load(data2);
+            check(saved2.legacyUnattributed.isEmpty()
+                    && cidDrift.equals(saved2.kuboPeers.get("peerA").packages.get("pkg-drift").pinnedCid),
+                    "single-node drift cleared legacyUnattributed");
+
+            // 3. Multi-peer preservation: secondary peer leaves unpinned legacy in legacyUnattributed; primary claims it
+            Path data3 = Files.createDirectories(root.resolve("case3-data"));
+            Path game3 = Files.createDirectories(root.resolve("case3-game"));
+            var cfg3 = new ChickPkgConfig();
+            cfg3.kuboEndpoint = endpoint;
+            cfg3.save(data3);
+            var st3 = new ChickPkgConfig.State();
+            var rec3 = new ChickPkgConfig.State.PackageRecord();
+            rec3.id = "pkg-multi";
+            rec3.name = "MultiPack";
+            rec3.lastCid = cidFull;
+            st3.packages.put(rec3.id, rec3);
+            st3.legacyUnattributed.put(rec3.id, new ChickPkgConfig.State.LegacyPinRecord(cidFull, List.of()));
+            var existingOther = new ChickPkgConfig.State.PeerPinRecord();
+            existingOther.pinnedCid = cidInst;
+            st3.peerState("peerPrimary").packages.put("other-pkg", existingOther);
+            st3.save(data3);
+            pins.clear();
+            info.put("peer", "peerSecondary");
+            var svc3 = new PackageService(data3, game3);
+            var rep3Sec = svc3.reconcile(null, false, null);
+            check(rep3Sec.hasLegacyUnattributed() && "UNPINNED".equals(rep3Sec.packages().get(0).seedingState()),
+                    "secondary peer preserves legacyUnattributed: " + rep3Sec);
+            var afterSec = ChickPkgConfig.State.load(data3);
+            check(afterSec.legacyUnattributed.containsKey("pkg-multi")
+                    && (!afterSec.kuboPeers.containsKey("peerSecondary")
+                            || !afterSec.kuboPeers.get("peerSecondary").packages.containsKey("pkg-multi")),
+                    "secondary peer did not claim legacy pin");
+            pins.put(cidFull, "true");
+            info.put("peer", "peerPrimary");
+            var rep3Pri = svc3.reconcile(null, false, null);
+            check(!rep3Pri.hasLegacyUnattributed() && "PINNED_FULL".equals(rep3Pri.packages().get(0).seedingState())
+                    && !rep3Pri.packages().get(0).drifts().contains(PackageService.DriftKind.DRIFT_PIN),
+                    "primary peer claims confirmed legacy pin: " + rep3Pri);
+            check(ChickPkgConfig.State.load(data3).legacyUnattributed.isEmpty(), "legacy cleared after primary claim");
+
+            // 4. Blank peerId does not mutate legacyUnattributed on reconcile or unpinTarget
+            Path data4 = Files.createDirectories(root.resolve("case4-data"));
+            Path game4 = Files.createDirectories(root.resolve("case4-game"));
+            var cfg4 = new ChickPkgConfig();
+            cfg4.kuboEndpoint = endpoint;
+            cfg4.save(data4);
+            Files.writeString(data4.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("pkg-blank", Map.of("name", "BlankPeer", "lastCid", cidOld, "pinnedCid", cidOld))
+            )));
+            info.put("peer", "");
+            var svc4 = new PackageService(data4, game4);
+            var rep4 = svc4.reconcile(null, false, null);
+            check(rep4.hasLegacyUnattributed() && ChickPkgConfig.State.load(data4).legacyUnattributed.containsKey("pkg-blank"),
+                    "blank peerId reconcile preserves legacyUnattributed");
+            svc4.unpinSubscription("pkg-blank");
+            check(ChickPkgConfig.State.load(data4).legacyUnattributed.containsKey("pkg-blank"),
+                    "blank peerId unpin preserves legacyUnattributed");
+
+            // 5. unpinTarget on v1 upgraded package sends pin/rm, clears legacyUnattributed, returns pinsRemoved=true
+            Path data5 = Files.createDirectories(root.resolve("case5-data"));
+            Path game5 = Files.createDirectories(root.resolve("case5-game"));
+            var cfg5 = new ChickPkgConfig();
+            cfg5.kuboEndpoint = endpoint;
+            cfg5.save(data5);
+            Files.writeString(data5.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("pkg-unpin", Map.of("name", "UnpinPack", "lastCid", cidOld, "pinnedCid", cidOld))
+            )));
+            info.put("peer", "peerA");
+            pins.clear();
+            removedPins.clear();
+            pins.put(cidOld, "true");
+            var unpinRes = new PackageService(data5, game5).unpinSubscription("pkg-unpin");
+            check(unpinRes.pinsRemoved() && removedPins.contains(cidOld) && !pins.containsKey(cidOld),
+                    "unpinTarget removed legacy pin on Kubo: " + unpinRes);
+            var saved5 = ChickPkgConfig.State.load(data5);
+            check(saved5.legacyUnattributed.isEmpty() && saved5.loadedSchemaVersion == 2,
+                    "unpinTarget cleared legacyUnattributed and saved v2 state");
+
+            // 6. Sync replacement unpins obsolete v1 CID, pins new CID under kuboPeers, clears legacyUnattributed
+            Path data6 = Files.createDirectories(root.resolve("case6-data"));
+            Path game6 = Files.createDirectories(root.resolve("case6-game"));
+            var cfg6 = new ChickPkgConfig();
+            cfg6.kuboEndpoint = endpoint;
+            cfg6.seeding = ChickPkgConfig.Seeding.full_pack;
+            cfg6.subscriptions.add(new ChickPkgConfig.Subscription("pkg-sync", "SyncPack", cidNew, true));
+            cfg6.save(data6);
+            Files.writeString(data6.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("pkg-sync", Map.of("name", "SyncPack", "lastCid", cidOld, "pinnedCid", cidOld))
+            )));
+            info.put("peer", "peerA");
+            pins.clear();
+            mfs.clear();
+            removedPins.clear();
+            pins.put(cidOld, "true");
+            new PackageService(data6, game6).syncSubscriptions("pkg-sync", null, null);
+            check(removedPins.contains(cidOld) && !pins.containsKey(cidOld) && "true".equals(pins.get(cidNew)),
+                    "sync replaced obsolete v1 pin with new pin");
+            var saved6 = ChickPkgConfig.State.load(data6);
+            check(saved6.legacyUnattributed.isEmpty()
+                    && cidNew.equals(saved6.kuboPeers.get("peerA").packages.get("pkg-sync").pinnedCid),
+                    "sync cleared legacyUnattributed and attributed new pin to kuboPeers");
+
+            // 7. Shared-CID protection across unmigrated legacyUnattributed packages
+            Path data7 = Files.createDirectories(root.resolve("case7-data"));
+            Path game7 = Files.createDirectories(root.resolve("case7-game"));
+            var cfg7 = new ChickPkgConfig();
+            cfg7.kuboEndpoint = endpoint;
+            cfg7.save(data7);
+            Files.writeString(data7.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of(
+                            "pkg-a", Map.of("name", "PackA", "lastCid", cidShared, "pinnedCid", cidShared),
+                            "pkg-b", Map.of("name", "PackB", "lastCid", cidShared, "pinnedCid", cidShared)
+                    )
+            )));
+            info.put("peer", "peerA");
+            pins.clear();
+            removedPins.clear();
+            pins.put(cidShared, "true");
+            var svc7 = new PackageService(data7, game7);
+            var unpinA = svc7.unpinSubscription("pkg-a");
+            check(unpinA.pinsRemoved() && !removedPins.contains(cidShared) && pins.containsKey(cidShared),
+                    "unpinning pkg-a protects shared CID referenced by legacy pkg-b");
+            var afterA = ChickPkgConfig.State.load(data7);
+            check(!afterA.legacyUnattributed.containsKey("pkg-a") && afterA.legacyUnattributed.containsKey("pkg-b"),
+                    "pkg-a cleared while pkg-b remains in legacyUnattributed");
+            var unpinB = svc7.unpinSubscription("pkg-b");
+            check(unpinB.pinsRemoved() && removedPins.contains(cidShared) && !pins.containsKey(cidShared),
+                    "unpinning last legacy owner pkg-b removes shared CID");
+            check(ChickPkgConfig.State.load(data7).legacyUnattributed.isEmpty(),
+                    "legacyUnattributed empty after both legacy packages unpinned");
+
+            // 8. Offline reconcile does not mutate legacyUnattributed
+            server.stop(0);
+            Path data8 = Files.createDirectories(root.resolve("case8-data"));
+            Path game8 = Files.createDirectories(root.resolve("case8-game"));
+            var cfg8 = new ChickPkgConfig();
+            cfg8.kuboEndpoint = endpoint;
+            cfg8.save(data8);
+            Files.writeString(data8.resolve("state.json"), JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("pkg-off", Map.of("name", "OffPack", "lastCid", cidOld, "pinnedCid", cidOld))
+            )));
+            var rep8 = new PackageService(data8, game8).reconcile(null, false, null);
+            check(rep8.nodeState() == PackageService.NodeReconcileState.KUBO_OFFLINE
+                    && rep8.hasLegacyUnattributed()
+                    && ChickPkgConfig.State.load(data8).legacyUnattributed.containsKey("pkg-off"),
+                    "offline reconcile preserves legacyUnattributed");
+        } finally {
+            server.stop(0);
             WalUpdater.deleteTree(root);
         }
     }

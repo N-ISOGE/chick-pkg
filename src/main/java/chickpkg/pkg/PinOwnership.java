@@ -62,6 +62,23 @@ final class PinOwnership {
         }
     }
 
+    static void mergeLegacyPins(ChickPkgConfig.State.PeerPinRecord target,
+            ChickPkgConfig.State.LegacyPinRecord legacy) {
+        if (target == null || legacy == null) return;
+        if (!legacy.pinnedCid.isBlank()) {
+            if (target.pinnedCid.isBlank()) {
+                target.pinnedCid = legacy.pinnedCid;
+            } else if (!target.pinnedCid.equals(legacy.pinnedCid) && !target.directPins.contains(legacy.pinnedCid)) {
+                target.directPins.add(legacy.pinnedCid);
+            }
+        }
+        for (String pin : legacy.directPins) {
+            if (pin != null && !pin.isBlank() && !target.directPins.contains(pin)) {
+                target.directPins.add(pin);
+            }
+        }
+    }
+
     static ChickPkgConfig.State.PeerPinRecord packagePins(ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.PackageRecord record) {
         var peer = state.peerState(peerId);
@@ -156,7 +173,14 @@ final class PinOwnership {
                         : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                 record.id);
         var pins = packagePins(state, peerId, record);
+        boolean hadLegacy = !peerId.isBlank() && state.legacyUnattributed.containsKey(record.id);
+        if (hadLegacy) {
+            mergeLegacyPins(pins, state.legacyUnattributed.get(record.id));
+        }
         replacePins(kubo, state, peerId, owner, pins, root, direct, cancel);
+        if (hadLegacy) {
+            state.legacyUnattributed.remove(record.id);
+        }
         record.pinnedCid = root;
         record.directPins = new ArrayList<>(direct);
         if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;

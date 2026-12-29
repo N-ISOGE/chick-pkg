@@ -660,8 +660,18 @@ public final class ChickPkgConfig {
         public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
-            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
-                    || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
+            if (anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
+                    || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid))) {
+                return true;
+            }
+            var peer = kuboPeers.get(peerId);
+            for (var e : legacyUnattributed.entrySet()) {
+                if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                if (peer != null && peer.packages.containsKey(e.getKey())) continue;
+                var legacy = e.getValue();
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
+            }
+            return false;
         }
 
         public boolean isCidPinnedByAny(String peerId, String cid) {
@@ -691,6 +701,11 @@ public final class ChickPkgConfig {
             for (var e : published.entrySet()) {
                 if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
                 if (cid.equals(e.getValue().cid)) return true;
+            }
+            for (var e : legacyUnattributed.entrySet()) {
+                if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                var legacy = e.getValue();
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
             }
             for (var peer : kuboPeers.values()) {
                 for (var e : peer.packages.entrySet()) {

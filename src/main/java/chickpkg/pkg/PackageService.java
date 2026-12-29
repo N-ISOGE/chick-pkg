@@ -271,6 +271,7 @@ public final class PackageService {
                 var peer = state.peerState(peerId);
                 record UnpinTargetEntry(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins) {}
                 var targets = new ArrayList<UnpinTargetEntry>();
+                boolean hadLegacy = false;
                 if (rec != null) {
                     var owner = new ChickPkgConfig.State.OwnerKey(
                             "ON_DEMAND".equals(rec.origin)
@@ -278,6 +279,10 @@ public final class PackageService {
                                     : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                             id);
                     var pins = PinOwnership.packagePins(state, peerId, rec);
+                    if (!peerId.isBlank() && state.legacyUnattributed.containsKey(id)) {
+                        PinOwnership.mergeLegacyPins(pins, state.legacyUnattributed.get(id));
+                        hadLegacy = true;
+                    }
                     targets.add(new UnpinTargetEntry(owner, pins));
                     if (!pins.pinnedCid.isBlank() || !pins.directPins.isEmpty()) {
                         rec.pinnedCid = "";
@@ -295,6 +300,9 @@ public final class PackageService {
                     var pins = entry.pins();
                     removed |= !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
                     PinOwnership.replacePins(kubo, state, peerId, entry.owner(), pins, "", Set.of(), null);
+                    if (hadLegacy && !entry.owner().isPublished()) {
+                        state.legacyUnattributed.remove(id);
+                    }
                     if (!pins.mfsPath.isBlank()) {
                         try {
                             if (PinOwnership.removeLink(kubo, state, peerId, entry.owner(), pins)) unlinked = true;
@@ -359,6 +367,7 @@ public final class PackageService {
 
             // Check whether this subscription actually has any pin/MFS state to release on Kubo.
             boolean hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
+                    || state.legacyUnattributed.containsKey(id)
                     || state.kuboPeers.values().stream().anyMatch(p -> {
                         var pr = p.packages.get(id);
                         return pr != null && !pr.isEmpty();
@@ -373,8 +382,15 @@ public final class PackageService {
                                     : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                             id);
                     var pins = PinOwnership.packagePins(state, peerId, rec);
+                    boolean hadLegacy = !peerId.isBlank() && state.legacyUnattributed.containsKey(id);
+                    if (hadLegacy) {
+                        PinOwnership.mergeLegacyPins(pins, state.legacyUnattributed.get(id));
+                    }
                     pinsRemoved = !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
                     PinOwnership.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null);
+                    if (hadLegacy) {
+                        state.legacyUnattributed.remove(id);
+                    }
                     if (!pins.mfsPath.isBlank()) {
                         if (PinOwnership.removeLink(kubo, state, peerId, owner, pins)) mfsRemoved = true;
                         else {
@@ -793,6 +809,44 @@ public final class PackageService {
                     var audit = new Audit();
                     String status = localStatus(rec, root, verifyHashes, token, audit.details);
                     var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
+                    if (reachable && !peerId.isBlank()) {
+                        var legacy = state.legacyUnattributed.get(rec.id);
+                        if (legacy != null) {
+                            var legacyTargets = new LinkedHashSet<String>(legacy.directPins);
+                            if (!legacy.pinnedCid.isBlank()) legacyTargets.add(legacy.pinnedCid);
+                            boolean anyPinned = false;
+                            boolean probeFailed = false;
+                            for (String target : legacyTargets) {
+                                token.throwIfCancelled();
+                                boolean recursive = legacy.directPins.isEmpty() || !target.equals(legacy.pinnedCid);
+                                try {
+                                    if (kubo.isPinned(target, recursive)) {
+                                        anyPinned = true;
+                                        break;
+                                    }
+                                } catch (IOException e) {
+                                    if (e instanceof KuboClient.CancelledException) throw e;
+                                    probeFailed = true;
+                                    audit.incomplete = true;
+                                    audit.details.add("Legacy pin check failed: " + e.getMessage());
+                                    break;
+                                }
+                            }
+                            if (!probeFailed) {
+                                String activePeerId = peerId;
+                                boolean hasOtherPeers = state.kuboPeers.keySet().stream()
+                                        .anyMatch(p -> !p.equals(activePeerId));
+                                if (anyPinned || !hasOtherPeers) {
+                                    var activePeer = state.peerState(peerId);
+                                    var peerPins = activePeer.packages.computeIfAbsent(rec.id, k -> new PeerPinRecord());
+                                    PinOwnership.mergeLegacyPins(peerPins, legacy);
+                                    state.legacyUnattributed.remove(rec.id);
+                                    peer = activePeer;
+                                    pins = peerPins;
+                                }
+                            }
+                        }
+                    }
                     if (peerId.isBlank() && state.kuboPeers.isEmpty())
                         pins = PinOwnership.packagePins(state, "", rec);
                     if (reachable) audit.checkNode(kubo, pins, changed, token);
@@ -828,6 +882,12 @@ public final class PackageService {
                     // Keep lifecycle overrides from the journal out of the persisted snapshot.
                     var snapshot = Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)
                             ? ChickPkgConfig.State.loadSnapshot(dataDir) : state;
+                    if (snapshot != state) {
+                        snapshot.kuboPeers.clear();
+                        snapshot.kuboPeers.putAll(state.kuboPeers);
+                        snapshot.legacyUnattributed.clear();
+                        snapshot.legacyUnattributed.putAll(state.legacyUnattributed);
+                    }
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = checkedAt;
                     snapshot.save(dataDir);
