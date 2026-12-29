@@ -324,7 +324,101 @@ public final class ChickPkgTestSuite {
             signature.put("key_algo", "unsupported");
             var unsupported = PackageSigner.verifyEnvelope(PackageSigner.parseEnvelope(JsonCodec.stringify(signature)),
                     signedChild.id(), signedChild.filesDigest(), signedChild.subpackages(), key.ipnsId());
-            check(!unsupported.valid() && unsupported.reason().contains("Unsupported key_algo"), "unsupported algorithm");
+            check(!unsupported.valid() && unsupported.reason().contains("Unsupported key_algo")
+                    && unsupported.authoringState() == PackageSigner.AuthoringState.DIRTY, "unsupported algorithm");
+            var badFormatSig = new LinkedHashMap<>(signature);
+            badFormatSig.put("key_algo", ChickPkgKeyStore.DEFAULT_KEY_ALGO);
+            badFormatSig.put("key_format", "raw-unsupported");
+            var unsupportedFmt = PackageSigner.verifyEnvelope(PackageSigner.parseEnvelope(JsonCodec.stringify(badFormatSig)),
+                    signedChild.id(), signedChild.filesDigest(), signedChild.subpackages(), key.ipnsId());
+            check(!unsupportedFmt.valid() && unsupportedFmt.reason().contains("Unsupported key_format")
+                    && unsupportedFmt.authoringState() == PackageSigner.AuthoringState.DIRTY, "unsupported key_format");
+            for (String requiredField : List.of("key_algo", "key_format")) {
+                var missingField = new LinkedHashMap<>(signature);
+                missingField.put("key_algo", ChickPkgKeyStore.DEFAULT_KEY_ALGO);
+                missingField.remove(requiredField);
+                expectIOException(requiredField, () -> PackageSigner.parseEnvelope(JsonCodec.stringify(missingField)));
+                var blankField = new LinkedHashMap<>(missingField);
+                blankField.put(requiredField, "   ");
+                expectIOException(requiredField, () -> PackageSigner.parseEnvelope(JsonCodec.stringify(blankField)));
+            }
+            Path badKeyFile = root.resolve("keys/bad.json");
+            try {
+                for (String requiredField : List.of("key_algo", "key_format")) {
+                    var missingKey = new LinkedHashMap<>(stored);
+                    missingKey.remove(requiredField);
+                    if ("key_algo".equals(requiredField)) missingKey.put("algorithm", ChickPkgKeyStore.DEFAULT_KEY_ALGO);
+                    Files.writeString(badKeyFile, JsonCodec.stringify(missingKey));
+                    expectIOException(requiredField, () -> ChickPkgKeyStore.loadKey(root, "bad"));
+                    var blankKey = new LinkedHashMap<>(stored);
+                    blankKey.put(requiredField, "   ");
+                    Files.writeString(badKeyFile, JsonCodec.stringify(blankKey));
+                    expectIOException(requiredField, () -> ChickPkgKeyStore.loadKey(root, "bad"));
+                }
+                var badAlgoKey = new LinkedHashMap<>(stored);
+                badAlgoKey.put("key_algo", "rsa");
+                Files.writeString(badKeyFile, JsonCodec.stringify(badAlgoKey));
+                expectIOException("Unsupported key_algo", () -> ChickPkgKeyStore.loadKey(root, "bad"));
+                var badFmtKey = new LinkedHashMap<>(stored);
+                badFmtKey.put("key_format", "pkcs1");
+                Files.writeString(badKeyFile, JsonCodec.stringify(badFmtKey));
+                expectIOException("Unsupported key_format", () -> ChickPkgKeyStore.loadKey(root, "bad"));
+            } finally {
+                Files.deleteIfExists(badKeyFile);
+            }
+            var badFormatRecord = new ChickPkgKeyStore.KeyRecord(
+                    key.name(), key.keyAlgo(), "pkcs1", key.keyScope(),
+                    key.publicKeyB64(), key.ipnsId(), key.privateKeyPkcs8B64(), key.createdAtEpochMs());
+            expectIOException("Unsupported signing key_format", () -> ChickPkgKeyStore.sign(badFormatRecord, new byte[]{1}));
+            check(PackageSigner.verifyLocalPackage(child, key.ipnsId()).valid(),
+                    "omitted key_scope in chick-pkg.toml still verifies");
+            Path mismatchDir = Files.createDirectory(root.resolve("scope-mismatch"));
+            Files.writeString(mismatchDir.resolve("chick-pkg.toml"), "key_scope='package'\n" + childMeta);
+            Files.writeString(mismatchDir.resolve("song.bms"), "#TITLE scope");
+            var mismatchScan = BgaClassifier.scanLocalPackage(mismatchDir);
+            String mismatchDigest = PackageSigner.computeFilesDigest(mismatchScan.files());
+            long signedAt = System.currentTimeMillis();
+            byte[] mismatchPayload = PackageSigner.canonicalSigningPayload(
+                    mismatchScan.metadata().id, mismatchScan.metadata().version,
+                    publisher.keyAlgo(), publisher.keyFormat(), ChickPkgToml.KeyScope.publisher,
+                    publisher.publicKeyB64(), publisher.ipnsId(), mismatchDigest, mismatchScan.metadata().subpackages, signedAt);
+            var mismatchEnv = new PackageSigner.SignedEnvelope(
+                    PackageSigner.SIG_SCHEMA, mismatchScan.metadata().id, mismatchScan.metadata().version,
+                    publisher.keyAlgo(), publisher.keyFormat(), ChickPkgToml.KeyScope.publisher,
+                    publisher.publicKeyB64(), publisher.ipnsId(), mismatchDigest, mismatchScan.metadata().subpackages,
+                    signedAt, Base64.getEncoder().encodeToString(ChickPkgKeyStore.sign(publisher, mismatchPayload)));
+            Files.writeString(mismatchDir.resolve(PackageSigner.SIG_FILE_NAME), JsonCodec.stringifyPretty(mismatchEnv.toMap()));
+            var localScopeMismatch = PackageSigner.verifyLocalPackage(mismatchDir, publisher.ipnsId());
+            check(!localScopeMismatch.valid() && localScopeMismatch.reason().contains("key_scope mismatch")
+                    && localScopeMismatch.authoringState() == PackageSigner.AuthoringState.DIRTY,
+                    "local key_scope mismatch rejected");
+            check(PackageSigner.evaluateAuthoringState(mismatchDir) == PackageSigner.AuthoringState.DIRTY,
+                    "local key_scope mismatch is DIRTY");
+            var remoteBodies = new ConcurrentHashMap<String, String>();
+            var remoteLinks = new CopyOnWriteArrayList<Map<String, Object>>();
+            for (String name : List.of("chick-pkg.toml", "song.bms", PackageSigner.SIG_FILE_NAME)) {
+                remoteBodies.put(ROOT_CID + "/" + name, Files.readString(mismatchDir.resolve(name)));
+                remoteLinks.add(Map.of("Name", name, "Type", 2, "Hash", ROOT_CID));
+            }
+            HttpServer scopeServer = startContentServer(remoteBodies, Map.of(ROOT_CID, remoteLinks));
+            Path remoteData = Files.createDirectory(root.resolve("remote-scope"));
+            try {
+                var remoteCfg = new ChickPkgConfig();
+                remoteCfg.kuboEndpoint = "http://127.0.0.1:" + scopeServer.getAddress().getPort();
+                remoteCfg.subscriptions.add(new ChickPkgConfig.Subscription("mismatch", "Mismatch", ROOT_CID, true));
+                remoteCfg.save(remoteData);
+                var remoteSvc = new PackageService(remoteData, remoteData);
+                expectIOException("key_scope mismatch", () -> remoteSvc.syncSubscriptions("mismatch", null, null));
+                // Removing key_scope from chick-pkg.toml (with a matching signature) verifies remotely
+                Files.writeString(mismatchDir.resolve("chick-pkg.toml"), childMeta);
+                PackageSigner.signLocalPackage(mismatchDir, publisher);
+                for (String name : List.of("chick-pkg.toml", "song.bms", PackageSigner.SIG_FILE_NAME)) {
+                    remoteBodies.put(ROOT_CID + "/" + name, Files.readString(mismatchDir.resolve(name)));
+                }
+                remoteSvc.syncSubscriptions("mismatch", null, null);
+            } finally {
+                scopeServer.stop(0);
+            }
             check(!PackageSigner.verifySubpackageChain(parent, "child", null, signedChild, null).valid(), "missing digest");
             check(parent.keyScope() == ChickPkgToml.KeyScope.publisher
                     && signedChild.keyScope() == ChickPkgToml.KeyScope.package_scope, "scopes");

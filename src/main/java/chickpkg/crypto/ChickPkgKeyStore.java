@@ -167,13 +167,22 @@ public final class ChickPkgKeyStore {
             throw new IOException("Key not found in keystore: " + cleanName);
         }
         Map<String, Object> m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
-        String algo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
-                .orElse(Optional.ofNullable(JsonCodec.asString(m, "algorithm")).orElse(DEFAULT_KEY_ALGO))
-                .trim().toLowerCase(Locale.ROOT);
+        String rawAlgo = JsonCodec.asString(m, "key_algo");
+        if (rawAlgo == null || rawAlgo.isBlank()) {
+            throw new IOException("Missing required key_algo in keystore entry: " + cleanName);
+        }
+        String algo = rawAlgo.trim().toLowerCase(Locale.ROOT);
         if (!DEFAULT_KEY_ALGO.equals(algo)) {
             throw new IOException("Unsupported key_algo '" + algo + "' in keystore entry: " + cleanName);
         }
-        String format = Optional.ofNullable(JsonCodec.asString(m, "key_format")).orElse(DEFAULT_KEY_FORMAT).trim();
+        String rawFormat = JsonCodec.asString(m, "key_format");
+        if (rawFormat == null || rawFormat.isBlank()) {
+            throw new IOException("Missing required key_format in keystore entry: " + cleanName);
+        }
+        String format = rawFormat.trim().toLowerCase(Locale.ROOT);
+        if (!DEFAULT_KEY_FORMAT.equals(format)) {
+            throw new IOException("Unsupported key_format '" + format + "' in keystore entry: " + cleanName);
+        }
         String pubB64 = JsonCodec.asString(m, "public_key");
         String privB64 = JsonCodec.asString(m, "private_key_pkcs8");
         String ipnsId = JsonCodec.asString(m, "ipns_id");
@@ -221,6 +230,9 @@ public final class ChickPkgKeyStore {
     public static byte[] sign(KeyRecord rec, byte[] message) throws IOException {
         if (!DEFAULT_KEY_ALGO.equalsIgnoreCase(rec.keyAlgo())) {
             throw new IOException("Unsupported signing key_algo: " + rec.keyAlgo());
+        }
+        if (!DEFAULT_KEY_FORMAT.equalsIgnoreCase(rec.keyFormat())) {
+            throw new IOException("Unsupported signing key_format: " + rec.keyFormat());
         }
         try {
             byte[] der = Base64.getDecoder().decode(rec.privateKeyPkcs8B64());

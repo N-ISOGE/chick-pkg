@@ -894,7 +894,7 @@ public final class PackageService {
             }
             var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, meta.id, meta.name, meta.version,
                     "", List.of(), files, result.cp932Warnings());
-            if (signedRecord != null) verifyRemote(kubo, rootCid, manifest, meta.subpackages, signedRecord, trusted, cancel);
+            if (signedRecord != null) verifyRemote(kubo, rootCid, manifest, meta.subpackages, meta.keyScope, signedRecord, trusted, cancel);
             return manifest;
         }
         boolean hasManifest = topLinks.stream().anyMatch(l -> "chick-pkg.json".equals(l.name()) && !l.isDirectory());
@@ -904,7 +904,7 @@ public final class PackageService {
             if (signedRecord != null) {
                 if (manifest.files.containsKey(PackageSigner.SIG_FILE_NAME))
                     throw new IOException("Manifest must not install its own signature as payload");
-                verifyRemote(kubo, rootCid, manifest, List.of(), signedRecord, trusted, cancel);
+                verifyRemote(kubo, rootCid, manifest, List.of(), null, signedRecord, trusted, cancel);
             }
             return manifest;
         }
@@ -931,14 +931,15 @@ public final class PackageService {
     }
 
     private static void verifyRemote(KuboClient kubo, String cid, ChickPkgManifest manifest,
-            List<ChickPkgToml.SubpackageRef> children, ChickPkgConfig.State.PackageRecord candidate,
+            List<ChickPkgToml.SubpackageRef> children, ChickPkgToml.KeyScope expectedKeyScope,
+            ChickPkgConfig.State.PackageRecord candidate,
             String trusted, KuboClient.CancellationToken cancel) throws IOException {
         if (!candidate.trustedIpnsId.isBlank() && trusted.startsWith("k51") && !candidate.trustedIpnsId.equals(trusted))
             throw new IOException("Signer key changed from previously trusted IPNS ID");
         var json = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
         try {
             var envelope = PackageSigner.parseEnvelope(json);
-            var result = PackageSigner.verifyEnvelope(envelope, manifest.id,
+            var result = PackageSigner.verifyEnvelope(envelope, manifest.id, expectedKeyScope,
                     PackageSigner.computeFilesDigest(manifest.files), children, trusted);
             if (!result.valid()) throw new IOException("Signature verification failed: " + result.reason());
             if (!envelope.version().equals(manifest.version)) throw new IOException("Signed version mismatch");

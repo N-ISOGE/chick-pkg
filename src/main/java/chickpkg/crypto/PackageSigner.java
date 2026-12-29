@@ -191,10 +191,8 @@ public final class PackageSigner {
         }
         String id = requireText(m, "id");
         String version = Optional.ofNullable(JsonCodec.asString(m, "version")).orElse("");
-        String keyAlgo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
-                .orElse(ChickPkgKeyStore.DEFAULT_KEY_ALGO).trim().toLowerCase(Locale.ROOT);
-        String keyFormat = Optional.ofNullable(JsonCodec.asString(m, "key_format"))
-                .orElse(ChickPkgKeyStore.DEFAULT_KEY_FORMAT).trim();
+        String keyAlgo = requireText(m, "key_algo").trim().toLowerCase(Locale.ROOT);
+        String keyFormat = requireText(m, "key_format").trim().toLowerCase(Locale.ROOT);
         ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(JsonCodec.asString(m, "key_scope"));
         String pubB64 = requireText(m, "public_key");
         String ipnsId = requireText(m, "ipns_id");
@@ -233,7 +231,8 @@ public final class PackageSigner {
         }
         SignedEnvelope env = parseEnvelope(Files.readString(sigFile, StandardCharsets.UTF_8));
         String currentDigest = computeFilesDigest(scanned.files());
-        return verifyEnvelope(env, scanned.metadata().id, currentDigest, scanned.metadata().subpackages, trustedKeyOrIpns);
+        return verifyEnvelope(env, scanned.metadata().id, scanned.metadata().keyScope,
+                currentDigest, scanned.metadata().subpackages, trustedKeyOrIpns);
     }
 
     /** Verifies a parsed signature envelope against expected id, files digest, subpackages, and optional trusted key. */
@@ -244,8 +243,24 @@ public final class PackageSigner {
             List<ChickPkgToml.SubpackageRef> currentSubpackages,
             String trustedKeyOrIpns
     ) throws IOException {
+        return verifyEnvelope(env, expectedId, null, currentFilesDigest, currentSubpackages, trustedKeyOrIpns);
+    }
+
+    /** Verifies a parsed signature envelope against expected id, optional key_scope, files digest, subpackages, and optional trusted key. */
+    public static VerificationResult verifyEnvelope(
+            SignedEnvelope env,
+            String expectedId,
+            ChickPkgToml.KeyScope expectedKeyScope,
+            String currentFilesDigest,
+            List<ChickPkgToml.SubpackageRef> currentSubpackages,
+            String trustedKeyOrIpns
+    ) throws IOException {
         if (!ChickPkgKeyStore.DEFAULT_KEY_ALGO.equalsIgnoreCase(env.keyAlgo())) {
             return new VerificationResult(false, "Unsupported key_algo: " + env.keyAlgo(),
+                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+        }
+        if (!ChickPkgKeyStore.DEFAULT_KEY_FORMAT.equalsIgnoreCase(env.keyFormat())) {
+            return new VerificationResult(false, "Unsupported key_format: " + env.keyFormat(),
                     env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
         }
         byte[] rawPub;
@@ -277,6 +292,11 @@ public final class PackageSigner {
         }
         if (expectedId != null && !expectedId.equals(env.id())) {
             return new VerificationResult(false, "Package id mismatch: expected " + expectedId + ", signed " + env.id(),
+                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+        }
+        if (expectedKeyScope != null && expectedKeyScope != env.keyScope()) {
+            return new VerificationResult(false,
+                    "key_scope mismatch: expected " + expectedKeyScope.wireValue() + ", signed " + env.keyScope().wireValue(),
                     env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
         }
         if (currentFilesDigest != null && !currentFilesDigest.equalsIgnoreCase(env.filesDigest())) {
