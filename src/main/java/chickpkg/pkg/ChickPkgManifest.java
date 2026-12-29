@@ -1,7 +1,7 @@
 package chickpkg.pkg;
 
 import chickpkg.ipfs.PathSafety;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 
 import java.io.IOException;
 import java.util.*;
@@ -91,22 +91,22 @@ public final class ChickPkgManifest {
     public static ChickPkgManifest parse(String jsonText, Limits limits) throws IOException {
         Map<String, Object> root;
         try {
-            root = MiniJson.parseObject(jsonText);
+            root = JsonCodec.parseObject(jsonText);
         } catch (IllegalArgumentException e) {
             throw new IOException("Malformed chick-pkg.json: " + e.getMessage(), e);
         }
-        Long sv = MiniJson.asLong(root, "schemaVersion");
-        if (sv == null || sv.intValue() != SCHEMA_VERSION) {
+        Long sv = JsonCodec.asLong(root, "schemaVersion");
+        if (sv == null || sv != (long) SCHEMA_VERSION) {
             throw new IOException("Unsupported chick-pkg.json schemaVersion: " + sv);
         }
-        String rawName = MiniJson.asString(root, "name");
-        String rawId = MiniJson.asString(root, "id");
+        String rawName = JsonCodec.asString(root, "name");
+        String rawId = JsonCodec.asString(root, "id");
         String resolvedName = PathSafety.validatePackageName(rawName != null && !rawName.isBlank() ? rawName : rawId);
         String resolvedId = rawId != null && !rawId.isBlank() ? PathSafety.validatePackageName(rawId) : resolvedName;
-        String version = Optional.ofNullable(MiniJson.asString(root, "version")).orElse("0.0.0");
-        String subscription = Optional.ofNullable(MiniJson.asString(root, "subscription")).orElse("");
+        String version = Optional.ofNullable(JsonCodec.asString(root, "version")).orElse("0.0.0");
+        String subscription = Optional.ofNullable(JsonCodec.asString(root, "subscription")).orElse("");
 
-        List<Object> rawFiles = MiniJson.asList(root, "files");
+        List<Object> rawFiles = JsonCodec.asList(root, "files");
         if (rawFiles == null) {
             throw new IOException("Missing 'files' array in chick-pkg.json");
         }
@@ -124,8 +124,8 @@ public final class ChickPkgManifest {
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> fm = (Map<String, Object>) m;
-            String relPath = PathSafety.normalizeRelativePath(MiniJson.asString(fm, "path"));
-            Long fileSizeObj = MiniJson.asLong(fm, "fileSize");
+            String relPath = PathSafety.normalizeRelativePath(JsonCodec.asString(fm, "path"));
+            Long fileSizeObj = JsonCodec.asLong(fm, "fileSize");
             long fileSize = fileSizeObj == null ? -1L : fileSizeObj;
             if (fileSize < 0) {
                 throw new IOException("Invalid or missing fileSize for " + relPath);
@@ -137,12 +137,12 @@ public final class ChickPkgManifest {
             if (totalBytes > limits.maxTotalExtractBytes()) {
                 throw new IOException("Total package size exceeds extraction limit (" + limits.maxTotalExtractBytes() + ")");
             }
-            String sha256 = normalizeHash(MiniJson.asString(fm, "sha256"), HEX_SHA256, "sha256 for " + relPath);
+            String sha256 = normalizeHash(JsonCodec.asString(fm, "sha256"), HEX_SHA256, "sha256 for " + relPath);
             if (sha256 == null) {
                 throw new IOException("Missing required sha256 for file: " + relPath);
             }
-            Category category = Category.parse(MiniJson.asString(fm, "category"));
-            boolean preserve = Boolean.TRUE.equals(MiniJson.asBoolean(fm, "preserve"));
+            Category category = Category.parse(JsonCodec.asString(fm, "category"));
+            boolean preserve = Boolean.TRUE.equals(JsonCodec.asBoolean(fm, "preserve"));
             if (files.put(relPath, new FileEntry(relPath, fileSize, sha256, category, preserve)) != null) {
                 throw new IOException("Duplicate file path in chick-pkg.json: " + relPath);
             }
@@ -154,7 +154,7 @@ public final class ChickPkgManifest {
         PathSafety.checkCaseCollisions(files.keySet());
 
         List<ChartEntry> charts = new ArrayList<>();
-        List<Object> rawCharts = MiniJson.asList(root, "charts");
+        List<Object> rawCharts = JsonCodec.asList(root, "charts");
         if (rawCharts != null) {
             for (Object item : rawCharts) {
                 if (!(item instanceof Map<?, ?> m)) {
@@ -162,14 +162,14 @@ public final class ChickPkgManifest {
                 }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> cm = (Map<String, Object>) m;
-                String relPath = PathSafety.normalizeRelativePath(MiniJson.asString(cm, "path"));
-                String md5 = normalizeHash(MiniJson.asString(cm, "md5"), HEX_MD5, "md5 for " + relPath);
-                String sha256 = normalizeHash(MiniJson.asString(cm, "sha256"), HEX_SHA256, "sha256 for " + relPath);
+                String relPath = PathSafety.normalizeRelativePath(JsonCodec.asString(cm, "path"));
+                String md5 = normalizeHash(JsonCodec.asString(cm, "md5"), HEX_MD5, "md5 for " + relPath);
+                String sha256 = normalizeHash(JsonCodec.asString(cm, "sha256"), HEX_SHA256, "sha256 for " + relPath);
                 if (md5 == null && sha256 == null) {
                     throw new IOException("Chart entry must provide md5 or sha256: " + relPath);
                 }
                 List<String> orgMd5 = parseOrgMd5(cm.get("org_md5"));
-                String orgSha256 = normalizeHash(MiniJson.asString(cm, "org_sha256"), HEX_SHA256, "org_sha256");
+                String orgSha256 = normalizeHash(JsonCodec.asString(cm, "org_sha256"), HEX_SHA256, "org_sha256");
                 charts.add(new ChartEntry(relPath, md5, sha256, orgMd5, orgSha256));
             }
         }

@@ -1,6 +1,6 @@
 package chickpkg.ipfs;
 
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.util.DebugLog;
 
 import java.io.BufferedInputStream;
@@ -298,8 +298,8 @@ public final class KuboClient implements AutoCloseable {
 
     public VersionInfo version() throws IOException {
         Map<String, Object> obj = postJson("/api/v0/version", controlTimeout);
-        String ver = MiniJson.asString(obj, "Version");
-        String commit = MiniJson.asString(obj, "Commit");
+        String ver = JsonCodec.asString(obj, "Version");
+        String commit = JsonCodec.asString(obj, "Commit");
         if (ver == null || ver.isBlank()) throw new IOException("Missing Version in /api/v0/version response");
         return new VersionInfo(ver, commit == null ? "" : commit, endpoint);
     }
@@ -326,7 +326,7 @@ public final class KuboClient implements AutoCloseable {
         String body = response.body().trim();
         boolean healthy = response.statusCode() == 200 && !body.equalsIgnoreCase("false");
         if (healthy && body.startsWith("{")) {
-            var status = MiniJson.parseObject(body);
+            var status = JsonCodec.parseObject(body);
             healthy = !Boolean.FALSE.equals(status.get("Healthy")) && !Boolean.FALSE.equals(status.get("healthy"));
         }
         return healthy;
@@ -347,7 +347,7 @@ public final class KuboClient implements AutoCloseable {
         // Never surface a server response that could echo private material.
         if (response.statusCode() != 200) throw new IOException("Key import HTTP " + response.statusCode());
         try {
-            String id = MiniJson.asString(MiniJson.parseObject(response.body()), "Id");
+            String id = JsonCodec.asString(JsonCodec.parseObject(response.body()), "Id");
             if (id != null && !id.isBlank()) return id;
         } catch (IllegalArgumentException ignored) {}
         throw new IOException("Invalid key import response");
@@ -436,10 +436,10 @@ public final class KuboClient implements AutoCloseable {
             line.reset();
             if (json.isBlank()) return;
             try {
-                var entry = MiniJson.parseObject(json);
-                String name = MiniJson.asString(entry, "Name");
+                var entry = JsonCodec.parseObject(json);
+                String name = JsonCodec.asString(entry, "Name");
                 if (name == null) throw new IOException("Missing Kubo add entry name");
-                if (name.isEmpty()) root = MiniJson.asString(entry, "Hash");
+                if (name.isEmpty()) root = JsonCodec.asString(entry, "Hash");
                 if (progress != null) progress.accept(++index, name);
             } catch (IllegalArgumentException e) {
                 throw new IOException("Invalid Kubo add response", e);
@@ -450,7 +450,7 @@ public final class KuboClient implements AutoCloseable {
     public String namePublish(String cid, String keyName, String lifetime) throws IOException {
         var result = postJson("/api/v0/name/publish?arg=" + enc("/ipfs/" + cid)
                 + "&key=" + enc(keyName) + "&lifetime=" + enc(lifetime), DEFAULT_PUBLISH_TIMEOUT);
-        String name = MiniJson.asString(result, "Name");
+        String name = JsonCodec.asString(result, "Name");
         if (name == null || name.isBlank()) throw new IOException("Missing published IPNS name");
         return name;
     }
@@ -490,7 +490,7 @@ public final class KuboClient implements AutoCloseable {
         String path = normalizeMfsPath(mfsPath, true);
         var res = sendRaw(buildPost("/api/v0/files/stat?arg=" + enc(path), controlTimeout));
         if (missingMfsEntry(res)) return Optional.empty();
-        String hash = MiniJson.asString(responseJson(res, "files/stat"), "Hash");
+        String hash = JsonCodec.asString(responseJson(res, "files/stat"), "Hash");
         if (!isValidCid(hash)) throw new IOException("Invalid CID in files/stat response");
         return Optional.of(hash);
     }
@@ -562,7 +562,7 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public Map<String, String> keyList() throws IOException {
-        var keys = MiniJson.asList(postJson("/api/v0/key/list", controlTimeout), "Keys");
+        var keys = JsonCodec.asList(postJson("/api/v0/key/list", controlTimeout), "Keys");
         Map<String, String> result = new LinkedHashMap<>();
         if (keys != null) for (Object item : keys) {
             if (!(item instanceof Map<?, ?> key) || !(key.get("Name") instanceof String name)
@@ -602,7 +602,7 @@ public final class KuboClient implements AutoCloseable {
         var res = sendRaw(buildPost("/api/v0/id", controlTimeout));
         if (res.statusCode() == 404 || res.statusCode() == 405 || res.statusCode() == 501) return Optional.empty();
         var obj = responseJson(res, "id");
-        String id = MiniJson.asString(obj, "ID");
+        String id = JsonCodec.asString(obj, "ID");
         if (id == null || id.isBlank()) throw new IOException("Missing ID in /api/v0/id response");
         return Optional.of(id);
     }
@@ -610,7 +610,7 @@ public final class KuboClient implements AutoCloseable {
     public String resolveName(String nameOrPath) throws IOException {
         String arg = nameOrPath.startsWith("/ipns/") ? nameOrPath : "/ipns/" + nameOrPath;
         Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg), DEFAULT_RESOLVE_TIMEOUT);
-        String path = MiniJson.asString(obj, "Path");
+        String path = JsonCodec.asString(obj, "Path");
         if (path == null) throw new IOException("Missing Path in /api/v0/name/resolve response");
         ParsedAddress parsed = parseAddress(path);
         if (!"cid".equals(parsed.kind())) {
@@ -631,22 +631,22 @@ public final class KuboClient implements AutoCloseable {
     public List<LsLink> listDir(String cidOrSubpath, boolean resolveType) throws IOException {
         String path = "/api/v0/ls?arg=" + enc(cidOrSubpath) + "&size=false&resolve-type=" + resolveType;
         Map<String, Object> obj = postJson(path, DEFAULT_RESOLVE_TIMEOUT);
-        List<Object> objects = MiniJson.asList(obj, "Objects");
+        List<Object> objects = JsonCodec.asList(obj, "Objects");
         if (objects == null || objects.isEmpty()) return List.of();
         List<LsLink> links = new ArrayList<>();
         for (Object item : objects) {
             if (!(item instanceof Map<?, ?> m)) continue;
             @SuppressWarnings("unchecked")
-            List<Object> rawLinks = MiniJson.asList((Map<String, Object>) m, "Links");
+            List<Object> rawLinks = JsonCodec.asList((Map<String, Object>) m, "Links");
             if (rawLinks == null) continue;
             for (Object lObj : rawLinks) {
                 if (!(lObj instanceof Map<?, ?> lm)) continue;
                 @SuppressWarnings("unchecked")
                 Map<String, Object> linkMap = (Map<String, Object>) lm;
-                String name = MiniJson.asString(linkMap, "Name");
-                String hash = MiniJson.asString(linkMap, "Hash");
-                Long type = MiniJson.asLong(linkMap, "Type");
-                Long size = MiniJson.asLong(linkMap, "Size");
+                String name = JsonCodec.asString(linkMap, "Name");
+                String hash = JsonCodec.asString(linkMap, "Hash");
+                Long type = JsonCodec.asLong(linkMap, "Type");
+                Long size = JsonCodec.asLong(linkMap, "Size");
                 if (name != null && hash != null) {
                     links.add(new LsLink(name, hash, type == null ? 0 : type.intValue(), size == null ? -1 : size));
                 }
@@ -663,7 +663,7 @@ public final class KuboClient implements AutoCloseable {
         try {
             String arg = cidPath.startsWith("/ipfs/") ? cidPath : "/ipfs/" + cidPath;
             Map<String, Object> obj = postJson("/api/v0/files/stat?arg=" + enc(arg), controlTimeout);
-            Long size = MiniJson.asLong(obj, "Size");
+            Long size = JsonCodec.asLong(obj, "Size");
             return size == null ? -1L : size;
         } catch (IOException ignored) {
             return -1L;
@@ -781,7 +781,7 @@ public final class KuboClient implements AutoCloseable {
             HttpResponse<String> res = sendRaw(buildPost(query.toString(), controlTimeout));
             if (res.statusCode() == 200) {
                 Map<String, Object> obj = responseJson(res, "pin/ls");
-                Map<String, Object> keys = MiniJson.asObject(obj, "Keys");
+                Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
                 if (keys != null && !keys.isEmpty()) {
                     continue;
                 }
@@ -829,7 +829,7 @@ public final class KuboClient implements AutoCloseable {
             return Map.of();
         }
         Map<String, Object> obj = responseJson(res, "pin/ls");
-        Map<String, Object> keys = MiniJson.asObject(obj, "Keys");
+        Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
         return keys == null ? Map.of() : keys;
     }
 
@@ -854,7 +854,7 @@ public final class KuboClient implements AutoCloseable {
             return isValidCid(cidOrPath) ? List.of(cidOrPath) : List.of();
         }
         Map<String, Object> obj = responseJson(res, "pin/add");
-        List<Object> rawPins = MiniJson.asList(obj, "Pins");
+        List<Object> rawPins = JsonCodec.asList(obj, "Pins");
         List<String> resolved = new ArrayList<>();
         if (rawPins != null) {
             for (Object item : rawPins) {
@@ -936,7 +936,7 @@ public final class KuboClient implements AutoCloseable {
             throw new KuboHttpException("Kubo HTTP " + res.statusCode() + " at " + pathAndQuery + ": " + truncate(res.body()));
         }
         try {
-            return MiniJson.parseObject(res.body());
+            return JsonCodec.parseObject(res.body());
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid JSON at " + pathAndQuery, e);
         }

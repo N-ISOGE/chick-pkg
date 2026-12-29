@@ -1,7 +1,7 @@
 package chickpkg.crypto;
 
 import chickpkg.ipfs.PathSafety;
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.util.AtomicFiles;
 
@@ -124,7 +124,7 @@ public final class ChickPkgKeyStore {
             stored.put("private_key_pkcs8", privB64);
             stored.put("created_at_epoch_ms", now);
 
-            writeNewKeyAtomically(file, MiniJson.stringifyPretty(stored));
+            writeNewKeyAtomically(file, JsonCodec.stringifyPretty(stored));
             return new KeyRecord(cleanName, DEFAULT_KEY_ALGO, DEFAULT_KEY_FORMAT, effectiveScope, pubB64, ipnsId, privB64, now);
         } catch (IOException e) {
             throw e;
@@ -166,19 +166,19 @@ public final class ChickPkgKeyStore {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Key not found in keystore: " + cleanName);
         }
-        Map<String, Object> m = MiniJson.parseObject(Files.readString(file, StandardCharsets.UTF_8));
-        String algo = Optional.ofNullable(MiniJson.asString(m, "key_algo"))
-                .orElse(Optional.ofNullable(MiniJson.asString(m, "algorithm")).orElse(DEFAULT_KEY_ALGO))
+        Map<String, Object> m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+        String algo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
+                .orElse(Optional.ofNullable(JsonCodec.asString(m, "algorithm")).orElse(DEFAULT_KEY_ALGO))
                 .trim().toLowerCase(Locale.ROOT);
         if (!DEFAULT_KEY_ALGO.equals(algo)) {
             throw new IOException("Unsupported key_algo '" + algo + "' in keystore entry: " + cleanName);
         }
-        String format = Optional.ofNullable(MiniJson.asString(m, "key_format")).orElse(DEFAULT_KEY_FORMAT).trim();
-        String pubB64 = MiniJson.asString(m, "public_key");
-        String privB64 = MiniJson.asString(m, "private_key_pkcs8");
-        String ipnsId = MiniJson.asString(m, "ipns_id");
-        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(MiniJson.asString(m, "key_scope"));
-        Long created = MiniJson.asLong(m, "created_at_epoch_ms");
+        String format = Optional.ofNullable(JsonCodec.asString(m, "key_format")).orElse(DEFAULT_KEY_FORMAT).trim();
+        String pubB64 = JsonCodec.asString(m, "public_key");
+        String privB64 = JsonCodec.asString(m, "private_key_pkcs8");
+        String ipnsId = JsonCodec.asString(m, "ipns_id");
+        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(JsonCodec.asString(m, "key_scope"));
+        Long created = JsonCodec.asLong(m, "created_at_epoch_ms");
         if (pubB64 == null || privB64 == null || ipnsId == null) {
             throw new IOException("Corrupt keystore entry: " + cleanName);
         }

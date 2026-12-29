@@ -2,7 +2,7 @@ package chickpkg.pkg;
 
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
-import chickpkg.toml.MiniToml;
+import chickpkg.toml.TomlCodec;
 
 import java.io.IOException;
 import java.util.*;
@@ -126,52 +126,52 @@ public final class ChickPkgToml {
     }
 
     public static ChickPkgToml parse(String tomlText) throws IOException {
-        Map<String, Object> root = MiniToml.parse(tomlText);
-        Long schema = MiniToml.asLong(root, "schema");
-        if (schema == null || schema.intValue() != SCHEMA_VERSION) {
+        Map<String, Object> root = TomlCodec.parse(tomlText);
+        Long schema = TomlCodec.asLong(root, "schema");
+        if (schema == null || schema != (long) SCHEMA_VERSION) {
             throw new IOException("Unsupported chick-pkg.toml schema: " + schema);
         }
-        String id = MiniToml.asString(root, "id");
+        String id = TomlCodec.asString(root, "id");
         if (id == null || !ID_PATTERN.matcher(id).matches()) {
             throw new IOException("Invalid chick-pkg.toml id (expected lowercase [a-z0-9-]): " + id);
         }
-        String rawName = MiniToml.asString(root, "name");
+        String rawName = TomlCodec.asString(root, "name");
         String name = PathSafety.validatePackageName(rawName == null || rawName.isBlank() ? id : rawName);
 
-        String version = Optional.ofNullable(MiniToml.asString(root, "version")).orElse("").trim();
+        String version = Optional.ofNullable(TomlCodec.asString(root, "version")).orElse("").trim();
         if (!version.isEmpty() && !VERSION_PATTERN.matcher(version).matches()) {
             throw new IOException("Invalid chick-pkg.toml version (expected <year>-<month>-<day>-<tag> or <year>-<month>-<day>): " + version);
         }
 
-        Map<String, Object> meta = MiniToml.asTable(root, "meta");
-        List<String> authors = !MiniToml.asStringList(root, "authors").isEmpty()
-                ? MiniToml.asStringList(root, "authors")
-                : MiniToml.asStringList(meta, "authors");
-        String event = Optional.ofNullable(MiniToml.asString(root, "event"))
-                .orElse(Optional.ofNullable(MiniToml.asString(meta, "event")).orElse(""));
+        Map<String, Object> meta = TomlCodec.asTable(root, "meta");
+        List<String> authors = !TomlCodec.asStringList(root, "authors").isEmpty()
+                ? TomlCodec.asStringList(root, "authors")
+                : TomlCodec.asStringList(meta, "authors");
+        String event = Optional.ofNullable(TomlCodec.asString(root, "event"))
+                .orElse(Optional.ofNullable(TomlCodec.asString(meta, "event")).orElse(""));
 
-        Boolean presStage = MiniToml.asBoolean(root, "preserve_stagefile");
+        Boolean presStage = TomlCodec.asBoolean(root, "preserve_stagefile");
         boolean preserveStagefile = presStage == null || presStage;
 
-        Boolean absorb = MiniToml.asBoolean(root, "absorb_nested");
+        Boolean absorb = TomlCodec.asBoolean(root, "absorb_nested");
         boolean absorbNested = Boolean.TRUE.equals(absorb);
 
-        KeyScope keyScope = KeyScope.parseOptional(MiniToml.asString(root, "key_scope"));
+        KeyScope keyScope = KeyScope.parseOptional(TomlCodec.asString(root, "key_scope"));
 
-        Map<String, Object> bga = MiniToml.asTable(root, "bga");
-        List<String> bgaInclude = MiniToml.asStringList(bga, "include");
-        List<String> bgaExclude = MiniToml.asStringList(bga, "exclude");
+        Map<String, Object> bga = TomlCodec.asTable(root, "bga");
+        List<String> bgaInclude = TomlCodec.asStringList(bga, "include");
+        List<String> bgaExclude = TomlCodec.asStringList(bga, "exclude");
 
-        Map<String, Object> preserve = MiniToml.asTable(root, "preserve");
-        List<String> preservePaths = MiniToml.asStringList(preserve, "paths");
+        Map<String, Object> preserve = TomlCodec.asTable(root, "preserve");
+        List<String> preservePaths = TomlCodec.asStringList(preserve, "paths");
 
-        Map<String, Object> sabun = MiniToml.asTable(root, "sabun");
-        List<String> orgMd5 = MiniToml.asStringList(sabun, "org_md5");
+        Map<String, Object> sabun = TomlCodec.asTable(root, "sabun");
+        List<String> orgMd5 = TomlCodec.asStringList(sabun, "org_md5");
 
-        Map<String, Object> ignore = MiniToml.asTable(root, "ignore");
-        List<String> ignorePatterns = !MiniToml.asStringList(ignore, "patterns").isEmpty()
-                ? MiniToml.asStringList(ignore, "patterns")
-                : MiniToml.asStringList(ignore, "paths");
+        Map<String, Object> ignore = TomlCodec.asTable(root, "ignore");
+        List<String> ignorePatterns = !TomlCodec.asStringList(ignore, "patterns").isEmpty()
+                ? TomlCodec.asStringList(ignore, "patterns")
+                : TomlCodec.asStringList(ignore, "paths");
 
         List<SubpackageRef> subpackages = new ArrayList<>();
         Object rawSubs = root.get("subpackages");
@@ -184,15 +184,15 @@ public final class ChickPkgToml {
                 }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) m;
-                String subId = Optional.ofNullable(MiniToml.asString(sm, "id")).orElse("").trim();
+                String subId = Optional.ofNullable(TomlCodec.asString(sm, "id")).orElse("").trim();
                 if (!ID_PATTERN.matcher(subId).matches()) {
                     throw new IOException("Invalid subpackage id: " + subId);
                 }
-                String rawPath = Optional.ofNullable(MiniToml.asString(sm, "path")).orElse(subId).trim();
+                String rawPath = Optional.ofNullable(TomlCodec.asString(sm, "path")).orElse(subId).trim();
                 String subPath = PathSafety.normalizeRelativePath(rawPath);
-                String subCid = Optional.ofNullable(MiniToml.asString(sm, "cid")).orElse("").trim();
-                String subIpns = Optional.ofNullable(MiniToml.asString(sm, "ipns")).orElse("").trim();
-                String subPub = Optional.ofNullable(MiniToml.asString(sm, "public_key")).orElse("").trim();
+                String subCid = Optional.ofNullable(TomlCodec.asString(sm, "cid")).orElse("").trim();
+                String subIpns = Optional.ofNullable(TomlCodec.asString(sm, "ipns")).orElse("").trim();
+                String subPub = Optional.ofNullable(TomlCodec.asString(sm, "public_key")).orElse("").trim();
                 if (!subCid.isEmpty() && (!subIpns.isEmpty() || !subPub.isEmpty())) {
                     throw new IOException("Subpackage '" + subId + "' must specify either fixed cid or dynamic ipns/public_key, not both");
                 }

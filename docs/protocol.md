@@ -142,7 +142,7 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
 | `--cli unpin --id <id> [--scope both\|subscription_only\|published_only]` | Removes pins and CID-verified MFS entry for the target package within the requested scope. |
-| `--cli config-get` / `--cli config-set` | Exports or atomically writes `config.toml` via JSON stdin (`kubo`, `policy`, `subscriptions`). |
+| `--cli config-get` / `--cli config-set` | Exports or atomically writes `config.toml` via JSON stdin (`kubo`, `policy`, `subscriptions`); `config-set` updates only these managed sections and, via TomlJ, preserves existing on-disk comments, blank lines, and unknown keys/tables in `config.toml`. |
 | `--cli scan-local --dir <path>` | Dry-runs local package classification (`chick-pkg.toml`, leaf charts, video BGA, ignores). |
 | `--cli meta-get --dir <path>` / `--cli meta-save --dir <path>` | Reads (or suggests) and atomically writes `chick-pkg.toml` metadata via JSON stdin. |
 | `--cli key-gen --name <name> [--scope publisher\|package]` | Generates an Ed25519 key in `<dataDir>/keys/`. |

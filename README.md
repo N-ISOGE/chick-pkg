@@ -2,7 +2,7 @@
 
 Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https://github.com/exch-bms2/beatoraja) 0.9.0+.
 
-`chick-pkg` follows beatoraja's process-isolated external tool architecture — **pure Java 17**, **zero external runtime dependencies**, and **zero host Java class contracts** (`verifyJarExcludesHostApi`). It runs out of the box on stock beatoraja 0.9.0 with no host modifications.
+`chick-pkg` follows beatoraja's process-isolated external tool architecture — **Java 17** with only **two bundled runtime libraries** — `Gson 2.15.0` (Apache-2.0) and `TomlJ 2.2.0` (Apache-2.0, bundles the BSD-3-Clause ANTLR 4 runtime) — **zero transitive runtime JARs**, and **zero host Java class contracts** (`verifyJarExcludesHostApi`). It runs out of the box on stock beatoraja 0.9.0 with no host modifications.
 
 ## Highlights
 
@@ -35,7 +35,12 @@ Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg
   ipfs/<package-name>/        # Installed BMS packages
   tools/chick-pkg/
     tool.json                 # "gui" + "rpc" declarations
-    lib/chick-pkg.jar         # Pure Java 17 + host JavaFX 17 (0 host classes)
+    lib/
+      chick-pkg.jar           # Java 17 + host JavaFX 17 (0 host classes)
+      gson-2.15.0.jar         # Strict JSON codec (Apache-2.0)
+      tomlj-2.2.0.jar         # TOML v1.0 codec (Apache-2.0; shades BSD-3-Clause ANTLR 4 runtime)
+    licenses/
+      THIRD_PARTY_NOTICES.md  # Gson / TomlJ / ANTLR license notices
     docs/                     # Bundled documentation
     data/                     # Portable config.toml, state.json, tx.journal, keys/, debug.log (opt-in)
 ```
@@ -61,5 +66,5 @@ Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `j
 ./gradlew --no-daemon check distZip
 ```
 
-- Runs all **29 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), and host-API exclusion checks (`verifyJarExcludesHostApi`).
+- Runs all **30 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
 - Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.

@@ -1,6 +1,6 @@
 package chickpkg.crypto;
 
-import chickpkg.json.MiniJson;
+import chickpkg.json.JsonCodec;
 import chickpkg.pkg.BgaClassifier;
 import chickpkg.pkg.ChickPkgManifest;
 import chickpkg.pkg.ChickPkgToml;
@@ -179,41 +179,41 @@ public final class PackageSigner {
                 key.publicKeyB64(), key.ipnsId(), filesDigest, meta.subpackages,
                 now, Base64.getEncoder().encodeToString(sigBytes));
         AtomicFiles.writeAtomicDurable(packageDir.toAbsolutePath().normalize().resolve(SIG_FILE_NAME),
-                MiniJson.stringifyPretty(env.toMap()));
+                JsonCodec.stringifyPretty(env.toMap()));
         return env;
     }
 
     public static SignedEnvelope parseEnvelope(String jsonText) throws IOException {
-        Map<String, Object> m = MiniJson.parseObject(jsonText);
-        Long schema = MiniJson.asLong(m, "schema");
-        if (schema == null || schema.intValue() != SIG_SCHEMA) {
+        Map<String, Object> m = JsonCodec.parseObject(jsonText);
+        Long schema = JsonCodec.asLong(m, "schema");
+        if (schema == null || schema != (long) SIG_SCHEMA) {
             throw new IOException("Unsupported signature schema: " + schema);
         }
         String id = requireText(m, "id");
-        String version = Optional.ofNullable(MiniJson.asString(m, "version")).orElse("");
-        String keyAlgo = Optional.ofNullable(MiniJson.asString(m, "key_algo"))
+        String version = Optional.ofNullable(JsonCodec.asString(m, "version")).orElse("");
+        String keyAlgo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
                 .orElse(ChickPkgKeyStore.DEFAULT_KEY_ALGO).trim().toLowerCase(Locale.ROOT);
-        String keyFormat = Optional.ofNullable(MiniJson.asString(m, "key_format"))
+        String keyFormat = Optional.ofNullable(JsonCodec.asString(m, "key_format"))
                 .orElse(ChickPkgKeyStore.DEFAULT_KEY_FORMAT).trim();
-        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(MiniJson.asString(m, "key_scope"));
+        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(JsonCodec.asString(m, "key_scope"));
         String pubB64 = requireText(m, "public_key");
         String ipnsId = requireText(m, "ipns_id");
         String filesDigest = requireText(m, "files_digest");
-        Long signedAt = MiniJson.asLong(m, "signed_at_epoch_ms");
+        Long signedAt = JsonCodec.asLong(m, "signed_at_epoch_ms");
         String sigB64 = requireText(m, "signature");
         List<ChickPkgToml.SubpackageRef> subs = new ArrayList<>();
-        List<Object> rawSubs = MiniJson.asList(m, "subpackages");
+        List<Object> rawSubs = JsonCodec.asList(m, "subpackages");
         if (rawSubs != null) {
             for (Object item : rawSubs) {
                 if (!(item instanceof Map<?, ?> raw)) continue;
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) raw;
                 subs.add(new ChickPkgToml.SubpackageRef(
-                        Optional.ofNullable(MiniJson.asString(sm, "id")).orElse(""),
-                        Optional.ofNullable(MiniJson.asString(sm, "path")).orElse(""),
-                        Optional.ofNullable(MiniJson.asString(sm, "cid")).orElse(""),
-                        Optional.ofNullable(MiniJson.asString(sm, "ipns")).orElse(""),
-                        Optional.ofNullable(MiniJson.asString(sm, "public_key")).orElse("")
+                        Optional.ofNullable(JsonCodec.asString(sm, "id")).orElse(""),
+                        Optional.ofNullable(JsonCodec.asString(sm, "path")).orElse(""),
+                        Optional.ofNullable(JsonCodec.asString(sm, "cid")).orElse(""),
+                        Optional.ofNullable(JsonCodec.asString(sm, "ipns")).orElse(""),
+                        Optional.ofNullable(JsonCodec.asString(sm, "public_key")).orElse("")
                 ));
             }
         }
@@ -368,7 +368,7 @@ public final class PackageSigner {
     }
 
     private static String requireText(Map<String, Object> m, String key) throws IOException {
-        String v = MiniJson.asString(m, key);
+        String v = JsonCodec.asString(m, key);
         if (v == null || v.isBlank()) throw new IOException("Missing required signature field: " + key);
         return v;
     }

@@ -4,10 +4,11 @@ import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
-import chickpkg.toml.MiniToml;
+import chickpkg.toml.TomlCodec;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -102,25 +103,32 @@ public final class PackagePublisher {
         if (id == null || id.isBlank() || name == null || name.isBlank() || version == null || version.isBlank())
             throw new IOException("Package ID, name and version are required");
         Path target = PathSafety.resolveContained(packageDir, ChickPkgToml.FILE_NAME);
-        Map<String, Object> fields = Files.exists(target)
-                ? MiniToml.parse(Files.readString(target)) : new LinkedHashMap<>();
-        if (fields.containsKey("schema") && !Long.valueOf(ChickPkgToml.SCHEMA_VERSION).equals(fields.get("schema")))
-            throw new IOException("Unsupported package schema");
-        fields.put("schema", ChickPkgToml.SCHEMA_VERSION);
-        fields.put("id", id);
-        fields.put("name", name.trim());
-        fields.put("version", version.trim());
-        if (fields.get("meta") instanceof Map<?, ?> meta) {
-            meta.remove("authors");
-            meta.remove("event");
+        String existing = Files.exists(target) ? Files.readString(target, StandardCharsets.UTF_8) : null;
+        if (existing != null) {
+            Map<String, Object> existingMap = TomlCodec.parse(existing);
+            if (existingMap.containsKey("schema")
+                    && !Long.valueOf(ChickPkgToml.SCHEMA_VERSION).equals(existingMap.get("schema"))) {
+                throw new IOException("Unsupported package schema");
+            }
         }
-        fields.put("authors", authors == null ? List.of() : authors);
-        fields.put("event", Objects.requireNonNullElse(event, ""));
-        fields.put("preserve_stagefile", preserveStagefile);
-        String text = MiniToml.stringify(fields);
-        ChickPkgToml.parse(text);
+        Map<String, Object> updates = new LinkedHashMap<>();
+        updates.put("schema", ChickPkgToml.SCHEMA_VERSION);
+        updates.put("id", id);
+        updates.put("name", name.trim());
+        updates.put("version", version.trim());
+        updates.put("authors", authors == null ? List.of() : authors);
+        updates.put("event", Objects.requireNonNullElse(event, ""));
+        updates.put("preserve_stagefile", preserveStagefile);
+        String text = TomlCodec.updateTable(existing, updates,
+                List.of(List.of("meta", "authors"), List.of("meta", "event")));
+        ChickPkgToml parsed = ChickPkgToml.parse(text);
+        if (!parsed.id.equals(id) || !parsed.name.equals(updates.get("name"))
+                || !parsed.version.equals(updates.get("version")) || !parsed.authors.equals(updates.get("authors"))
+                || !parsed.event.equals(updates.get("event")) || parsed.preserveStagefile != preserveStagefile) {
+            throw new IOException("Generated chick-pkg.toml does not match requested metadata");
+        }
         ChickPkgConfig.writeAtomicDurable(target, text);
-        ChickPkgToml.parse(Files.readString(target));
+        ChickPkgToml.parse(Files.readString(target, StandardCharsets.UTF_8));
         return target;
     }
 
