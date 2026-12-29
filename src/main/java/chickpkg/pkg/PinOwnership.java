@@ -89,6 +89,24 @@ final class PinOwnership {
         if (KuboClient.isValidCid(path)) resolved.putIfAbsent(path, path);
     }
 
+    static boolean isRecursivePin(String path, String root, Collection<String> directPins) {
+        if (directPins == null || directPins.isEmpty()) return true;
+        if (Objects.equals(path, root)) return false;
+        String prefix = path + "/";
+        for (String entry : directPins) {
+            if (entry.startsWith(prefix)) return false;
+        }
+        return true;
+    }
+
+    private static int pathDepth(String path) {
+        int depth = 0;
+        for (int i = 0; i < path.length(); i++) {
+            if (path.charAt(i) == '/') depth++;
+        }
+        return depth;
+    }
+
     /**
      * A lazy install adds only its own song files. It never replaces the root, other generations or MFS.
      * Without a peer ID the pins could not be attributed, so none are added and the verified install stands.
@@ -112,9 +130,9 @@ final class PinOwnership {
         }
         var pins = packagePins(state, peerId, record);
         var direct = new LinkedHashSet<>(pins.directPins);
+        direct.addAll(paths);
         for (String path : paths) {
-            addInstalledPin(kubo, path, true, pins.resolvedPins, cancel);
-            direct.add(path);
+            addInstalledPin(kubo, path, isRecursivePin(path, pins.pinnedCid, direct), pins.resolvedPins, cancel);
         }
         pins.directPins = new ArrayList<>(direct);
         record.directPins = new ArrayList<>(direct);
@@ -142,7 +160,7 @@ final class PinOwnership {
         for (String path : direct) {
             if (path.equals(root)) continue;
             if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
-            addInstalledPin(kubo, path, true, nextResolved, cancel);
+            addInstalledPin(kubo, path, isRecursivePin(path, root, direct), nextResolved, cancel);
         }
         boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
         boolean sharedRoot = downgrade && state.isCidPinnedByOther(peerId, owner, root);
@@ -157,7 +175,7 @@ final class PinOwnership {
                 List<String> added = kubo.pinAddResolved(root, true, cancel);
                 if (!added.isEmpty()) nextResolved.put(root, added.get(0));
             } else {
-                addInstalledPin(kubo, root, false, nextResolved, cancel);
+                addInstalledPin(kubo, root, isRecursivePin(root, root, direct), nextResolved, cancel);
             }
         }
         if (!root.isBlank() && KuboClient.isValidCid(root)) {
@@ -166,7 +184,9 @@ final class PinOwnership {
         Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());
         obsolete.remove(root);
         obsolete.removeAll(direct);
-        for (String path : obsolete) {
+        List<String> obsoleteOrdered = new ArrayList<>(obsolete);
+        obsoleteOrdered.sort(Comparator.comparingInt(PinOwnership::pathDepth).reversed());
+        for (String path : obsoleteOrdered) {
             if (cancel != null) cancel.throwIfCancelled();
             String resolved = prevResolved.get(path);
             boolean protectedByNewOrOther = state.isCidPinnedByOther(peerId, owner, path)
@@ -177,7 +197,7 @@ final class PinOwnership {
                 if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(path, true);
                 else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(path, false);
                 else if (actual == KuboClient.PinKind.UNKNOWN) {
-                    kubo.pinRemove(path, !path.equals(old) || !pins.directPins.contains(old));
+                    kubo.pinRemove(path, isRecursivePin(path, old, pins.directPins));
                 }
             }
         }

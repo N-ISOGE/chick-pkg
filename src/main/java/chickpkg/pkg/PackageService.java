@@ -1241,7 +1241,7 @@ public final class PackageService {
             List<String> recursiveTargets = new ArrayList<>();
             List<String> anyTargets = new ArrayList<>();
             for (String path : targets) {
-                boolean recursive = !path.equals(pins.pinnedCid) || !pins.directPins.contains(path);
+                boolean recursive = PinOwnership.isRecursivePin(path, pins.pinnedCid, pins.directPins);
                 if (recursive) recursiveTargets.add(path);
                 else anyTargets.add(path);
             }

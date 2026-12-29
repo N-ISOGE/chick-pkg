@@ -84,6 +84,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
                 ChickPkgTest::runAll);
+        run("Nested installed_only intermediate directory direct-pins, post-GC reconcile, and deepest-first unpin (Group 36)",
+                ChickPkgTestSuite::testInstalledOnlyIntermediateSubdirPins);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1648,6 +1650,157 @@ public final class ChickPkgTestSuite {
             if (line.startsWith(key + "=")) return Long.parseLong(line.substring(key.length() + 1));
         }
         throw new AssertionError("Missing " + key + " in " + marker);
+    }
+
+    private static void testInstalledOnlyIntermediateSubdirPins() throws Exception {
+        Path root = Files.createTempDirectory("installed-only-subdirs");
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path keyHome = Files.createDirectories(root.resolve("keys"));
+        try {
+            var signer = ChickPkgKeyStore.generateKey(keyHome, "subdir-seed", ChickPkgToml.KeyScope.publisher);
+            var snapshot = ChickPkgConfig.SourceKind.snapshot;
+            var fullInstall = ChickPkgConfig.SubscriptionMode.full_install;
+            var indexOnly = ChickPkgConfig.SubscriptionMode.index_only;
+            try (var kubo = new OpKubo()) {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = kubo.endpoint();
+                cfg.seeding = ChickPkgConfig.Seeding.installed_only;
+                cfg.includeBga = false;
+                cfg.save(data);
+                var svc = new PackageService(data, root);
+
+                // 1. Nested pack with managed files, flat leaf, and excluded BGA in a nested song directory.
+                String cid = "b" + "s".repeat(58);
+                var nestedFiles = new LinkedHashMap<String, String>();
+                nestedFiles.put("a/b/c/song.bms", "#TITLE Nested\n");
+                nestedFiles.put("a/b/c/song.wav", "wav-data");
+                nestedFiles.put("a/b/c/movie.mp4", "bga-data");
+                nestedFiles.put("top.bms", "#TITLE Top\n");
+                consumerPack(root.resolve("nested-src"), "nested", cid, "", nestedFiles, signer, keyHome,
+                        kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data, c -> c.subscriptions.add(
+                        new ChickPkgConfig.Subscription("nested", "nested", cid, true, snapshot, fullInstall)));
+
+                svc.syncSubscriptions("nested", null, null);
+
+                var pins = ChickPkgConfig.State.load(data).kuboPeers.get(kubo.peerId).packages.get("nested");
+                check("direct".equals(kubo.pins.get(cid))
+                        && "direct".equals(kubo.pins.get(cid + "/a"))
+                        && "direct".equals(kubo.pins.get(cid + "/a/b"))
+                        && "direct".equals(kubo.pins.get(cid + "/a/b/c")),
+                        "root and every intermediate directory are direct-pinned (non-recursive): " + kubo.pins);
+                check("recursive".equals(kubo.pins.get(cid + "/a/b/c/song.bms"))
+                        && "recursive".equals(kubo.pins.get(cid + "/a/b/c/song.wav"))
+                        && "recursive".equals(kubo.pins.get(cid + "/top.bms")),
+                        "managed leaf files are recursively pinned: " + kubo.pins);
+                check(!kubo.pins.containsKey(cid + "/a/b/c/movie.mp4"),
+                        "excluded BGA file is not pinned: " + kubo.pins);
+
+                int idxRoot = pins.directPins.indexOf(cid);
+                int idxA = pins.directPins.indexOf(cid + "/a");
+                int idxAB = pins.directPins.indexOf(cid + "/a/b");
+                int idxABC = pins.directPins.indexOf(cid + "/a/b/c");
+                int idxLeaf = pins.directPins.indexOf(cid + "/a/b/c/song.bms");
+                check(idxRoot == 0 && idxA > idxRoot && idxAB > idxA && idxABC > idxAB && idxLeaf > idxABC,
+                        "directPins keeps deterministic top-down ancestor-before-leaf order: " + pins.directPins);
+
+                // 2. Post-GC reconcile: enforce that every ancestor prefix of a requested path is currently pinned.
+                OpKubo.Hook requirePinnedAncestors = (ex, q) -> {
+                    for (String target : q.getOrDefault("arg", List.of())) {
+                        int slash = target.indexOf('/');
+                        while (slash > 0) {
+                            String ancestor = target.substring(0, slash);
+                            if (!kubo.pins.containsKey(ancestor)) {
+                                sendText(ex, 500, "{\"Message\":\"ipld: could not find " + ancestor + "\",\"Type\":\"error\"}");
+                                return true;
+                            }
+                            slash = target.indexOf('/', slash + 1);
+                        }
+                    }
+                    return false;
+                };
+                kubo.hooks.put("pin/ls", requirePinnedAncestors);
+                kubo.hooks.put("pin/rm", requirePinnedAncestors);
+
+                var recClean = svc.reconcile("nested", false, null).packages().get(0);
+                check(recClean.drifts().isEmpty() && "PINNED_INSTALLED".equals(recClean.seedingState()),
+                        "post-GC reconcile succeeds with zero drifts when intermediate dirs are pinned: " + recClean);
+
+                // Removing an intermediate directory pin must be detected by reconcile.
+                kubo.pins.remove(cid + "/a/b");
+                var recMissing = svc.reconcile("nested", false, null).packages().get(0);
+                check(recMissing.drifts().contains(PackageService.DriftKind.DRIFT_PIN) || !recMissing.details().isEmpty(),
+                        "reconcile detects missing intermediate directory pin: " + recMissing);
+                kubo.pins.put(cid + "/a/b", "direct");
+
+                // 3. Deepest-first unpin: with requirePinnedAncestors active on pin/ls and pin/rm,
+                // any parent-before-child unpin would fail with HTTP 500.
+                int rmMark = kubo.calls.size();
+                var unpin = svc.unpinSubscription("nested");
+                check(unpin.pinsRemoved() && unpin.verified() && "UNPINNED".equals(unpin.seedingState())
+                        && kubo.pins.isEmpty(),
+                        "deepest-first unpin succeeds under post-GC ancestor resolution: " + unpin + " pins=" + kubo.pins);
+                var rmCalls = kubo.calls.subList(rmMark, kubo.calls.size()).stream()
+                        .filter(c -> c.startsWith("pin/rm ")).toList();
+                int rmSongBms = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/a/b/c/song.bms "));
+                int rmSongWav = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/a/b/c/song.wav "));
+                int rmABC = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/a/b/c "));
+                int rmAB = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/a/b "));
+                int rmA = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/a "));
+                int rmTop = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + "/top.bms "));
+                int rmRoot = indexOf(rmCalls, c -> c.startsWith("pin/rm " + cid + " "));
+                check(rmSongBms >= 0 && rmSongWav >= 0 && rmABC > rmSongBms && rmABC > rmSongWav
+                        && rmAB > rmABC && rmA > rmAB && rmRoot > rmA && rmRoot > rmTop,
+                        "unpin removes deepest leaves before intermediate dirs before root: " + rmCalls);
+
+                // 4. Edge case: package with zero managed files keeps only a non-recursive pin on targetCid.
+                String cidEmpty = "b" + "t".repeat(58);
+                var emptyManifest = new ChickPkgManifest(1, "only-bga", "only-bga", "1.0.0", "",
+                        List.of(), Map.of("video/clip.mp4", new ChickPkgManifest.FileEntry(
+                                "video/clip.mp4", 8, sha256("bga-only"), ChickPkgManifest.Category.BGA, false)),
+                        List.of());
+                var emptyRec = new ChickPkgConfig.State.PackageRecord();
+                emptyRec.id = "only-bga";
+                emptyRec.name = "only-bga";
+                var emptyState = ChickPkgConfig.State.load(data);
+                var emptyPlan = ThreeWayDiff.compute(emptyRec.files, emptyManifest.files,
+                        root.resolve("ipfs").resolve("only-bga"), false, true);
+                try (var kuboClient = new KuboClient(URI.create(kubo.endpoint()), "")) {
+                    new WalUpdater(data, root.resolve("ipfs"), kuboClient).apply(
+                            emptyState, emptyRec, cidEmpty, emptyManifest, emptyPlan,
+                            ChickPkgConfig.Seeding.installed_only, false, null, null, null);
+                }
+                var emptyPins = ChickPkgConfig.State.load(data).kuboPeers.get(kubo.peerId).packages.get("only-bga");
+                check(emptyPins.directPins.equals(List.of(cidEmpty))
+                        && "direct".equals(kubo.pins.get(cidEmpty)) && kubo.pins.size() == 1
+                        && svc.reconcile("only-bga", false, null).packages().get(0).drifts().isEmpty(),
+                        "package with no managed files keeps only non-recursive root pin: " + emptyPins.directPins);
+
+                // 5. Partial installed_only download direct-pins intermediate dirs without recursively pinning siblings.
+                kubo.hooks.clear();
+                String cidPart = "b" + "v".repeat(58);
+                String partChart = "#TITLE PartialNested\n";
+                var partFiles = new LinkedHashMap<String, String>();
+                partFiles.put("d1/d2/p.bms", partChart);
+                partFiles.put("d1/d2/p.wav", "wav-p");
+                partFiles.put("d1/d2/bg.mp4", "bga-p");
+                consumerPack(root.resolve("part-src"), "part-nested", cidPart, "", partFiles, signer, keyHome,
+                        kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data, c -> c.subscriptions.add(
+                        new ChickPkgConfig.Subscription("part-nested", "part-nested", cidPart, true, snapshot, indexOnly)));
+                svc.syncSubscriptions("part-nested", null, null);
+                svc.downloadByRequest(sha256(partChart), null, null, null, List.of(), null, null);
+                check("direct".equals(kubo.pins.get(cidPart + "/d1"))
+                        && "direct".equals(kubo.pins.get(cidPart + "/d1/d2"))
+                        && "recursive".equals(kubo.pins.get(cidPart + "/d1/d2/p.bms"))
+                        && "recursive".equals(kubo.pins.get(cidPart + "/d1/d2/p.wav"))
+                        && !kubo.pins.containsKey(cidPart + "/d1/d2/bg.mp4")
+                        && svc.reconcile("part-nested", false, null).packages().get(0).drifts().isEmpty(),
+                        "partial installed_only direct-pins intermediate subdirs and reconciles cleanly: " + kubo.pins);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
     }
 
     /** Stateful fake Kubo: pins, MFS, keys and content with a call log and per-endpoint hooks. */
