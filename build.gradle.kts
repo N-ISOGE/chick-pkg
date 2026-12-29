@@ -36,24 +36,63 @@ tasks.named<Jar>("jar") {
 
 val verifyBundleDocs = tasks.register("verifyBundleDocs") {
     group = "verification"
-    description = "Verify required public docs exist, contain no broken local links, and have no internal terms."
+    description = "Verify root README and all bundled docs exist, are non-empty, and contain no broken relative links."
     doLast {
         val docsDir = file("docs")
-        val required = listOf("README.md", "package-format.md", "publishing.md", "legacy-table-ipfs.md", "protocol.md")
+        val required = listOf("README.md", "architecture-uml.md", "package-format.md", "publishing.md", "legacy-table-ipfs.md", "protocol.md")
         val linkRegex = Regex("""\[[^\]]+]\(([^)#]+)(?:#[^)]+)?\)""")
-        for (name in required) {
-            val f = docsDir.resolve(name)
-            check(f.isFile) { "Missing required bundle doc: docs/$name" }
-            val content = f.readText(Charsets.UTF_8)
-            check(content.isNotBlank()) { "Bundle doc is empty: docs/$name" }
+        fun checkLinks(baseDir: File, docFile: File, label: String) {
+            check(docFile.isFile) { "Missing required doc: $label" }
+            val content = docFile.readText(Charsets.UTF_8)
+            check(content.isNotBlank()) { "Doc is empty: $label" }
             for (match in linkRegex.findAll(content)) {
                 val target = match.groupValues[1].trim()
                 if (target.startsWith("http://") || target.startsWith("https://") || target.startsWith("mailto:")) continue
-                check(docsDir.resolve(target).normalize().isFile) {
-                    "Broken relative link '$target' in docs/$name"
+                check(baseDir.resolve(target).normalize().isFile) {
+                    "Broken relative link '$target' in $label"
                 }
             }
         }
+        checkLinks(projectDir, file("README.md"), "README.md")
+        for (name in required) {
+            checkLinks(docsDir, docsDir.resolve(name), "docs/$name")
+        }
+    }
+}
+
+val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries") {
+    group = "verification"
+    description = "Enforce chick-pkg internal package layering boundaries."
+    doLast {
+        val srcRoot = file("src/main/java/chickpkg")
+        val importRegex = Regex("""(?m)^\s*import\s+([a-zA-Z0-9_.]+)\s*;""")
+        val violations = mutableListOf<String>()
+        srcRoot.walkTopDown().filter { it.isFile && it.extension == "java" }.forEach { f ->
+            val rel = f.relativeTo(srcRoot).invariantSeparatorsPath
+            val pkg = if ('/' in rel) rel.substringBefore('/') else ""
+            val imports = importRegex.findAll(f.readText(Charsets.UTF_8)).map { it.groupValues[1] }.toList()
+            for (imp in imports) {
+                val internalPkg = if (imp.startsWith("chickpkg.")) imp.removePrefix("chickpkg.").substringBefore('.') else null
+                when (pkg) {
+                    "util", "json", "toml" -> if (internalPkg != null && internalPkg != pkg) {
+                        violations += "$rel must be a leaf package (forbidden import $imp)"
+                    }
+                    "ipfs" -> if (internalPkg != null && internalPkg !in setOf("ipfs", "json", "util")) {
+                        violations += "$rel cannot import higher layer $imp"
+                    }
+                    "rpc" -> if (imp.startsWith("javafx.") || internalPkg == "ui") {
+                        violations += "$rel must stay headless (forbidden import $imp)"
+                    }
+                    "ui" -> if (internalPkg == "rpc") {
+                        violations += "$rel cannot depend on rpc layer ($imp)"
+                    }
+                    "crypto" -> if (imp == "chickpkg.pkg.ChickPkgConfig") {
+                        violations += "$rel must use util.AtomicFiles instead of ChickPkgConfig"
+                    }
+                }
+            }
+        }
+        check(violations.isEmpty()) { "Architecture boundary violations:\n" + violations.joinToString("\n") }
     }
 }
 
@@ -85,7 +124,7 @@ tasks.named<Test>("test") {
 }
 
 tasks.named("check") {
-    dependsOn(chickPkgTest, verifyBundleDocs, verifyJarExcludesHostApi)
+    dependsOn(chickPkgTest, verifyBundleDocs, verifyArchitectureBoundaries, verifyJarExcludesHostApi)
 }
 
 val distZip = tasks.register<Zip>("distZip") {
