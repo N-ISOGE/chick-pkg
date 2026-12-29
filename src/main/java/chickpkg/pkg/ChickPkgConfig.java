@@ -4,13 +4,11 @@ import chickpkg.ipfs.PathSafety;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.toml.MiniToml;
 import chickpkg.json.MiniJson;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
 import java.net.URI;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -22,7 +20,6 @@ import java.util.*;
 public final class ChickPkgConfig {
     public static final String DEFAULT_KUBO_ENDPOINT = "http://127.0.0.1:5001";
     public static final String DEFAULT_IPFS_ROOT = "ipfs";
-    private static final long[] NTFS_BACKOFF_MS = { 50, 100, 200, 400, 800 };
 
     public record Subscription(String id, String name, String source, boolean enabled) {
         public Map<String, Object> toMap() {
@@ -305,88 +302,23 @@ public final class ChickPkgConfig {
     }
 
     public static void writeAtomicDurable(Path target, String content) throws IOException {
-        Files.createDirectories(target.getParent());
-        Path tmp = target.resolveSibling(target.getFileName() + ".tmp." + UUID.randomUUID());
-        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
-        try {
-            try (FileChannel ch = FileChannel.open(tmp,
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                ByteBuffer bb = ByteBuffer.wrap(bytes);
-                while (bb.hasRemaining()) ch.write(bb);
-                ch.force(true);
-            }
-            moveWithBackoff(tmp, target);
-        } finally {
-            deleteWithBackoff(tmp);
-        }
+        AtomicFiles.writeAtomicDurable(target, content);
     }
 
     public static void moveWithBackoff(Path src, Path dst) throws IOException {
-        retryNtfs(() -> {
-            try {
-                Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ex) {
-                Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
-            }
-        });
+        AtomicFiles.moveWithBackoff(src, dst);
     }
 
     public static void copyWithBackoff(Path src, Path dst) throws IOException {
-        retryNtfs(() -> Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING));
+        AtomicFiles.copyWithBackoff(src, dst);
     }
 
     public static boolean deleteWithBackoff(Path target) throws IOException {
-        boolean[] deleted = {false};
-        retryNtfs(() -> deleted[0] = Files.deleteIfExists(target));
-        return deleted[0];
-    }
-
-    @FunctionalInterface
-    private interface IoOp { void run() throws IOException; }
-
-    private static void retryNtfs(IoOp op) throws IOException {
-        IOException last = null;
-        for (int attempt = 0; attempt <= NTFS_BACKOFF_MS.length; attempt++) {
-            try {
-                op.run();
-                return;
-            } catch (FileSystemException e) {
-                last = e;
-                if (attempt == NTFS_BACKOFF_MS.length) break;
-                try {
-                    Thread.sleep(NTFS_BACKOFF_MS[attempt]);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted during NTFS backoff retry", ie);
-                }
-            }
-        }
-        throw last;
+        return AtomicFiles.deleteWithBackoff(target);
     }
 
     public static java.io.Closeable acquireDataLock(Path dataDir) throws IOException {
-        Files.createDirectories(dataDir);
-        Path lockFile = dataDir.resolve("chick-pkg.lock");
-        FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        FileLock lock;
-        try {
-            lock = ch.tryLock();
-        } catch (java.nio.channels.OverlappingFileLockException ex) {
-            ch.close();
-            DebugLog.log("lock.contention", "kind=in_jvm file=" + lockFile.getFileName());
-            throw new IOException("Another chick-pkg operation is already in progress in this JVM", ex);
-        } catch (IOException | RuntimeException ex) {
-            ch.close();
-            throw ex;
-        }
-        if (lock == null) {
-            ch.close();
-            DebugLog.log("lock.contention", "kind=cross_proc file=" + lockFile.getFileName());
-            throw new IOException("Another chick-pkg operation is already in progress (" + lockFile + ")");
-        }
-        return () -> {
-            try { lock.release(); } finally { ch.close(); }
-        };
+        return AtomicFiles.acquireDataLock(dataDir);
     }
 
     /** Appends synced chart paths for subsequent --stdio library/added delivery. */

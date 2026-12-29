@@ -218,7 +218,7 @@ public final class PackagePublisher {
                     var pins = peer.published.computeIfAbsent(meta.id, k -> new ChickPkgConfig.State.PeerPinRecord());
                     // Diff previous published pin against the new CID under OwnerKey(PUBLISHED, id).
                     try {
-                        WalUpdater.replacePins(kubo, state, peerId, owner, pins,
+                        PinOwnership.replacePins(kubo, state, peerId, owner, pins,
                                 keepSeedingAndMfs ? cid : "", Set.of(), keepSeedingAndMfs, token);
                     } catch (IOException e) {
                         String w = "Previous pin cleanup skipped: " + e.getMessage();
@@ -232,7 +232,7 @@ public final class PackagePublisher {
                         try {
                             String expected = path.equals(pins.mfsPath) ? pins.mfsCid : "";
                             if (!state.isMfsPathUsedByOther(peerId, owner, path)
-                                    && WalUpdater.safeMfsLink(kubo, path, expected, cid)) {
+                                    && PinOwnership.safeMfsLink(kubo, path, expected, cid)) {
                                 pins.mfsPath = path;
                                 pins.mfsCid = cid;
                                 mfsPath = path;
@@ -251,7 +251,7 @@ public final class PackagePublisher {
                         }
                     } else if (!pins.mfsPath.isBlank()) {
                         try {
-                            if (!WalUpdater.removeLink(kubo, state, peerId, owner, pins)) {
+                            if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
                                 String w = "DRIFT_MFS: refused to remove " + pins.mfsPath;
                                 warnings.add(w);
                                 report.accept(w);

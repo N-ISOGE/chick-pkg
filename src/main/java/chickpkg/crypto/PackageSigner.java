@@ -2,9 +2,9 @@ package chickpkg.crypto;
 
 import chickpkg.json.MiniJson;
 import chickpkg.pkg.BgaClassifier;
-import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.ChickPkgManifest;
 import chickpkg.pkg.ChickPkgToml;
+import chickpkg.util.AtomicFiles;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -178,7 +178,7 @@ public final class PackageSigner {
                 SIG_SCHEMA, meta.id, meta.version, key.keyAlgo(), key.keyFormat(), effectiveScope,
                 key.publicKeyB64(), key.ipnsId(), filesDigest, meta.subpackages,
                 now, Base64.getEncoder().encodeToString(sigBytes));
-        ChickPkgConfig.writeAtomicDurable(packageDir.toAbsolutePath().normalize().resolve(SIG_FILE_NAME),
+        AtomicFiles.writeAtomicDurable(packageDir.toAbsolutePath().normalize().resolve(SIG_FILE_NAME),
                 MiniJson.stringifyPretty(env.toMap()));
         return env;
     }
