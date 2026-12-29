@@ -76,6 +76,7 @@ public final class ChickPkgGui {
     private Local local;
     private PackageService.ReconcileReport report;
     private PublishedInfo lastPublish;
+    private String lastSyncTarget;
     private final Set<String> expanded = new HashSet<>();
     /** Optimistic-concurrency token and form snapshot captured when chick-pkg.toml was last scanned or saved. */
     private String loadedSourceSha256 = "";
@@ -128,11 +129,25 @@ public final class ChickPkgGui {
     private record PublishOutcome(PackagePublisher.PublishResult result, Local local, Throwable ipnsError,
             PackagePublisher.PublishOutcomeReason reason) {}
 
+    private record SyncOutcome(List<PackageService.SyncSummary> results, Checked checked) {}
+
     private record RecoveryImportRequest(String code, char[] passphrase) {}
 
     /** Metadata form values compared against what was last loaded from or saved to chick-pkg.toml. */
     private record FormSnapshot(String folder, String id, String name, String version, List<String> authors,
             String event, boolean stagefile, boolean absorbNested) {}
+
+    /** One sync attempt shown in the shared operation banner. */
+    private static final class SyncJob {
+        final String target;
+        PublishBanner.Row row;
+        volatile KuboClient.CancellationToken token;
+        volatile boolean cancelRequested;
+
+        SyncJob(String target) {
+            this.target = target;
+        }
+    }
 
     /** One publish attempt shown as a banner row; retries reuse the same job and row. */
     private static final class PublishJob {
@@ -327,6 +342,21 @@ public final class ChickPkgGui {
         HBox toolbar = new HBox(6, syncBtn, unpinBtn, detachMfsBtn, new Separator(Orientation.VERTICAL), removeBtn);
         toolbar.setAlignment(Pos.CENTER_LEFT);
 
+        publishBanner = new PublishBanner(
+                locale,
+                this::cancelOperation,
+                this::retryIpnsOnly,
+                row -> {
+                    if (row.kind() != PublishBanner.Kind.PUBLISH) return;
+                    var res = jobOf(row).result;
+                    if (res != null) copyCidToClipboard(res.cid());
+                },
+                row -> {
+                    if (row.kind() != PublishBanner.Kind.PUBLISH) return;
+                    addPublishedSubscription(jobOf(row).result);
+                },
+                this::retryOperation);
+
         legacyHint = new Label(t("hint.legacy"));
         legacyHint.setWrapText(true);
         style(legacyHint, "cp-hint");
@@ -349,7 +379,7 @@ public final class ChickPkgGui {
         HBox addBar = new HBox(6, addName, addSource, add);
         addBar.setAlignment(Pos.CENTER_LEFT);
 
-        return card(header(t("title.subs"), summaryLabel), toolbar, legacyHint, tree, addBar);
+        return card(header(t("title.subs"), summaryLabel), toolbar, publishBanner.node(), legacyHint, tree, addBar);
     }
 
     // ---- Card 3: policy ----
@@ -469,18 +499,7 @@ public final class ChickPkgGui {
         GridPane step3 = grid();
         addRow(step3, 0, t("lbl.cid"), cidRow);
 
-        publishBanner = new PublishBanner(
-                locale,
-                this::cancelPublish,
-                this::retryIpnsOnly,
-                row -> {
-                    var res = jobOf(row).result;
-                    if (res != null) copyCidToClipboard(res.cid());
-                },
-                row -> addPublishedSubscription(jobOf(row).result),
-                this::retryPublish);
-
-        VBox content = new VBox(8, publishBanner.node(), stepTitle("step.source"), step1, new Separator(),
+        VBox content = new VBox(8, stepTitle("step.source"), step1, new Separator(),
                 stepTitle("step.sign"), step2, new Separator(), stepTitle("step.result"), step3);
         TitledPane pane = new TitledPane(t("title.publish"), content);
         pane.setExpanded(false);
@@ -920,6 +939,8 @@ public final class ChickPkgGui {
         PackageService.ReconcileReport rep = null;
         try {
             rep = new PackageService(dataDir, gameRoot).reconcile(null, false, token);
+        } catch (KuboClient.CancelledException e) {
+            throw e;
         } catch (IOException e) {
             status(t("st.error", PanelText.message(e)));
         }
@@ -994,8 +1015,31 @@ public final class ChickPkgGui {
         var row = selected();
         if (row != null && row.publishedId() != null && row.subscriptionId() == null) return;
         String target = row == null ? null : row.subscriptionId();
+        lastSyncTarget = target;
+        runSync(new SyncJob(target));
+    }
+
+    private void retrySync(PublishBanner.Row row) {
+        String target = row.tag() instanceof SyncJob prev ? prev.target : lastSyncTarget;
+        lastSyncTarget = target;
+        runSync(new SyncJob(target));
+    }
+
+    private void cancelSync(PublishBanner.Row row) {
+        if (!(row.tag() instanceof SyncJob job)) return;
+        job.cancelRequested = true;
+        var token = job.token;
+        if (token != null) token.cancel();
+        row.markCancelling(t("sync.cancelling"));
+        status(t("sync.cancelling"));
+    }
+
+    private void runSync(SyncJob job) {
         long gen = checkGeneration;
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        var bannerRow = publishBanner.addSyncRow(t("st.syncing"), job);
+        job.row = bannerRow;
+        bannerRow.showSyncProgress(t("st.syncing"), -1.0);
         var lastUiMs = new java.util.concurrent.atomic.AtomicLong(0L);
         var doneFiles = new java.util.concurrent.atomic.AtomicInteger(0);
         var totalFiles = new java.util.concurrent.atomic.AtomicInteger(0);
@@ -1006,30 +1050,65 @@ public final class ChickPkgGui {
                 long prev = lastUiMs.get();
                 if (now - prev >= 180L && lastUiMs.compareAndSet(prev, now)) {
                     int total = totalFiles.get();
-                    if (total > 0) status(t("st.syncingFiles", doneFiles.get(), total, formatBytes(bytesWritten)));
-                    else status(t("st.syncingBytes", formatBytes(bytesWritten)));
+                    if (total > 0) {
+                        int done = doneFiles.get();
+                        String msg = t("st.syncingFiles", done, total, formatBytes(bytesWritten));
+                        double pct = Math.max(0.0, Math.min(1.0, (double) done / total));
+                        fx(() -> bannerRow.showSyncProgress(msg, pct));
+                        if (!job.cancelRequested) status(msg);
+                    } else {
+                        String msg = t("st.syncingBytes", formatBytes(bytesWritten));
+                        fx(() -> bannerRow.showSyncProgress(msg, -1.0));
+                        if (!job.cancelRequested) status(msg);
+                    }
                 }
             }
 
             @Override
             public void onFile(int completed, int total, long totalBytes) {
                 doneFiles.set(completed);
-                totalFiles.set(total);
+                int prevTotal = totalFiles.getAndSet(total);
                 long now = System.currentTimeMillis();
                 long prev = lastUiMs.get();
-                if (completed == total || (now - prev >= 180L && lastUiMs.compareAndSet(prev, now))) {
+                if (completed == total || (prevTotal == 0 && total > 0)
+                        || (now - prev >= 180L && lastUiMs.compareAndSet(prev, now))) {
                     lastUiMs.set(now);
-                    status(t("st.syncingFiles", completed, total, formatBytes(totalBytes)));
+                    String msg = t("st.syncingFiles", completed, total, formatBytes(totalBytes));
+                    double pct = total > 0 ? Math.max(0.0, Math.min(1.0, (double) completed / total)) : -1.0;
+                    fx(() -> bannerRow.showSyncProgress(msg, pct));
+                    if (!job.cancelRequested) status(msg);
                 }
             }
         };
         submit(t("st.syncing"), token -> {
-            var results = new PackageService(dataDir, gameRoot).syncSubscriptions(target, token, progress);
-            DebugLog.logElapsed("gui.sync", t0, "target=" + Objects.toString(target, "*") + " count=" + results.size());
-            for (var s : results) s.warnings().forEach(w -> status(s.name() + ": " + w));
-            status(t("st.synced", results.size()));
-            return reconcileAndRead(token);
-        }, result -> applyChecked(result, gen));
+            job.token = token;
+            if (job.cancelRequested) token.cancel();
+            token.throwIfCancelled();
+            var results = new PackageService(dataDir, gameRoot).syncSubscriptions(job.target, token, progress);
+            DebugLog.logElapsed("gui.sync", t0, "target=" + Objects.toString(job.target, "*") + " count=" + results.size());
+            return new SyncOutcome(results, reconcileAndRead(token));
+        }, outcome -> {
+            applyChecked(outcome.checked(), gen);
+            List<String> warnings = new ArrayList<>();
+            for (var s : outcome.results()) {
+                for (var w : s.warnings()) warnings.add(s.name() + ": " + w);
+            }
+            String okMsg = t("sync.ok", outcome.results().size());
+            if (!warnings.isEmpty()) {
+                String warnText = String.join("; ", warnings);
+                bannerRow.showSyncOutcome(okMsg, warnText, false);
+                status(okMsg + " · " + warnText);
+            } else {
+                bannerRow.showSyncOutcome(okMsg, "", false);
+                status(okMsg);
+            }
+        }, err -> {
+            boolean cancelled = err instanceof KuboClient.CancelledException;
+            String msg = cancelled ? t("sync.cancelled") : t("sync.failed", PanelText.message(err));
+            bannerRow.showSyncOutcome(msg, "", true);
+            status(msg);
+            submit(null, refreshToken -> reconcileAndRead(refreshToken), checked -> applyChecked(checked, gen));
+        });
     }
 
     private static String formatBytes(long bytes) {
@@ -1744,6 +1823,16 @@ public final class ChickPkgGui {
             if (!confirmKeyExport(probe)) return;
             runPublish(job, probe);
         });
+    }
+
+    private void cancelOperation(PublishBanner.Row row) {
+        if (row.kind() == PublishBanner.Kind.SYNC) cancelSync(row);
+        else cancelPublish(row);
+    }
+
+    private void retryOperation(PublishBanner.Row row) {
+        if (row.kind() == PublishBanner.Kind.SYNC) retrySync(row);
+        else retryPublish(row);
     }
 
     private void retryPublish(PublishBanner.Row row) {

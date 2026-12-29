@@ -305,7 +305,9 @@ public final class PackageService {
         if (cancel != null) cancel.throwIfCancelled();
         String resolvedCid;
         try {
-            resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target());
+            resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
+        } catch (KuboClient.CancelledException e) {
+            throw e;
         } catch (IOException e) {
             if (kindChanged) throw e;
             return offlineFallback(state, rec, e);
@@ -313,7 +315,9 @@ public final class PackageService {
 
         List<KuboClient.LsLink> links;
         try {
-            links = kubo.listDir(resolvedCid, false);
+            links = kubo.listDir(resolvedCid, false, cancel);
+        } catch (KuboClient.CancelledException e) {
+            throw e;
         } catch (IOException e) {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
             return offlineFallback(state, rec, e);
@@ -344,6 +348,8 @@ public final class PackageService {
                 remote.verify(rec, trust);
                 manifest = remote.manifest();
                 if (indexed) generation = remote;
+            } catch (KuboClient.CancelledException e) {
+                throw e;
             } catch (IOException e) {
                 if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
                 return offlineFallback(state, rec, e);
@@ -1498,7 +1504,7 @@ public final class PackageService {
             var meta = ChickPkgToml.parse(kubo.catString(rootCid + "/" + ChickPkgToml.FILE_NAME,
                     KuboClient.MAX_MANIFEST_BYTES, cancel));
             Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-            walkLsTree(kubo, rootCid, "", tree, new ArrayList<>(), meta);
+            walkLsTree(kubo, rootCid, "", tree, new ArrayList<>(), meta, cancel);
             PathSafety.checkCaseCollisions(tree.keySet());
             long[] remaining = { limits.maxPackageDownloadBytes() };
             var result = BgaClassifier.classify(meta, List.copyOf(tree.keySet()), List.of(), null, rel -> {
@@ -1532,7 +1538,7 @@ public final class PackageService {
         // Legacy CID without chick-pkg.json: traverse with resolve-type=true
         Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
         List<String> cp932Warnings = new ArrayList<>();
-        walkLsTree(kubo, rootCid, "", files, cp932Warnings);
+        walkLsTree(kubo, rootCid, "", files, cp932Warnings, null, cancel);
         if (files.isEmpty()) {
             throw new IOException("No files found in IPFS CID: " + rootCid);
         }
@@ -1557,12 +1563,13 @@ public final class PackageService {
             Map<String, ChickPkgManifest.FileEntry> out,
             List<String> cp932Warnings
     ) throws IOException {
-        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null);
+        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null, null);
     }
 
     private void walkLsTree(KuboClient kubo, String cid, String prefix,
-            Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings, ChickPkgToml meta) throws IOException {
-        List<KuboClient.LsLink> links = kubo.listDir(cid, true);
+            Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings, ChickPkgToml meta,
+            KuboClient.CancellationToken cancel) throws IOException {
+        List<KuboClient.LsLink> links = kubo.listDir(cid, true, cancel);
         if (meta != null && !meta.absorbNested && !prefix.isEmpty() && links.stream().anyMatch(l ->
                 ChickPkgToml.FILE_NAME.equalsIgnoreCase(l.name()) && !l.isDirectory())) return;
         for (KuboClient.LsLink link : links) {
@@ -1575,11 +1582,11 @@ public final class PackageService {
             boolean isDir = link.isDirectory();
             if (link.isUnknownType()) {
                 // Defensive fallback if an endpoint ignores resolve-type=true
-                isDir = !kubo.listDir(link.hash(), true).isEmpty();
+                isDir = !kubo.listDir(link.hash(), true, cancel).isEmpty();
             }
             if (isDir) {
                 if (meta != null && meta.subpackages.stream().anyMatch(s -> s.path().equalsIgnoreCase(rel))) continue;
-                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta);
+                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta, cancel);
             } else {
                 if (meta != null && (PackageSigner.SIG_FILE_NAME.equals(link.name())
                         || (!prefix.isEmpty() && ChickPkgToml.FILE_NAME.equals(link.name())))) continue;

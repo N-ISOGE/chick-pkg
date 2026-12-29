@@ -238,6 +238,10 @@ public final class PanelText {
         put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
         put("st.synced", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
+        put("sync.cancelling", "Cancelling sync...", "同期をキャンセル中...", "동기화 취소 중...");
+        put("sync.cancelled", "Sync cancelled", "同期がキャンセルされました", "동기화 취소됨");
+        put("sync.failed", "Sync failed: %s", "同期失敗: %s", "동기화 실패: %s");
+        put("sync.ok", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
         put("st.unpinned", "Unpinned %s", "%s のピンを解除しました", "%s 핀 해제됨");
         put("st.unpinUnverified", "Unpin of %s not confirmed", "%s のピン解除を確認できませんでした", "%s 핀 해제를 확인하지 못함");
         put("st.removed", "Removed %s", "%s を削除しました", "%s 제거됨");

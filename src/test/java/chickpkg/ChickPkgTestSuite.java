@@ -2808,6 +2808,8 @@ public final class ChickPkgTestSuite {
         AtomicInteger pinAddCount = new AtomicInteger(0);
         AtomicInteger pinUpdateCount = new AtomicInteger(0);
         AtomicBoolean isV1Pinned = new AtomicBoolean(false);
+        var resolveStallEntered = new java.util.concurrent.CountDownLatch(1);
+        var lsStallEntered = new java.util.concurrent.CountDownLatch(1);
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newCachedThreadPool(r -> {
@@ -2828,8 +2830,24 @@ public final class ChickPkgTestSuite {
             switch (path) {
                 case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\",\"Commit\":\"abc123\"}");
                 case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"12D3KooWTest\"}");
-                case "/api/v0/name/resolve" -> sendText(ex, 200, "{\"Path\":\"/ipfs/" + cidV1 + "\"}");
+                case "/api/v0/name/resolve" -> {
+                    String arg = first(q, "arg");
+                    if (arg != null && arg.contains("stall")) {
+                        resolveStallEntered.countDown();
+                        try { Thread.sleep(5000); } catch (InterruptedException ignored) {}
+                        ex.close();
+                        return;
+                    }
+                    sendText(ex, 200, "{\"Path\":\"/ipfs/" + cidV1 + "\"}");
+                }
                 case "/api/v0/ls" -> {
+                    String arg = first(q, "arg");
+                    if (arg != null && arg.contains("stall")) {
+                        lsStallEntered.countDown();
+                        try { Thread.sleep(5000); } catch (InterruptedException ignored) {}
+                        ex.close();
+                        return;
+                    }
                     boolean noSize = "false".equals(first(q, "size"));
                     boolean noResolve = "false".equals(first(q, "resolve-type"));
                     if (noSize && noResolve) sawLsFlags.set(true);
@@ -2886,6 +2904,73 @@ public final class ChickPkgTestSuite {
             check(cidV1.equals(client.resolveName("_dnslink.pack.example.org")), "name/resolve");
             List<KuboClient.LsLink> links = client.listDir(cidV1);
             check(sawLsFlags.get() && links.size() == 1 && links.get(0).isFile(), "ls flags and parse");
+
+            // Cancellable resolveName & listDir (pre-cancelled and mid-flight)
+            var preCancelled = new KuboClient.CancellationToken();
+            preCancelled.cancel();
+            expectThrows(KuboClient.CancelledException.class, "pre-cancelled resolveName",
+                    () -> client.resolveName("_dnslink.pack.example.org", preCancelled));
+            expectThrows(KuboClient.CancelledException.class, "pre-cancelled listDir",
+                    () -> client.listDir(cidV1, false, preCancelled));
+
+            var resolveToken = new KuboClient.CancellationToken();
+            Thread resolveCanceller = new Thread(() -> {
+                try {
+                    if (resolveStallEntered.await(3, TimeUnit.SECONDS)) resolveToken.cancel();
+                } catch (InterruptedException ignored) {}
+            });
+            resolveCanceller.setDaemon(true);
+            resolveCanceller.start();
+            expectThrows(KuboClient.CancelledException.class, "mid-flight cancelled resolveName",
+                    () -> client.resolveName("_dnslink.stall.example.org", resolveToken));
+            resolveCanceller.join(2000);
+
+            var lsToken = new KuboClient.CancellationToken();
+            Thread lsCanceller = new Thread(() -> {
+                try {
+                    if (lsStallEntered.await(3, TimeUnit.SECONDS)) lsToken.cancel();
+                } catch (InterruptedException ignored) {}
+            });
+            lsCanceller.setDaemon(true);
+            lsCanceller.start();
+            expectThrows(KuboClient.CancelledException.class, "mid-flight cancelled listDir",
+                    () -> client.listDir("stall-" + cidV1, false, lsToken));
+            lsCanceller.join(2000);
+
+            // PackageService.syncOne must rethrow CancelledException instead of falling back to cached CID
+            Path cancelRoot = tmpDir.resolve("sync-cancel-test");
+            Path cancelData = Files.createDirectories(cancelRoot.resolve("data"));
+            Path cancelGame = Files.createDirectories(cancelRoot.resolve("game"));
+            var cancelCfg = new ChickPkgConfig();
+            cancelCfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            cancelCfg.kuboBearerToken = "secret-token";
+            cancelCfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                    "stall-sub", "Stall Pack", "stall.example.org", true));
+            cancelCfg.save(cancelData);
+            var cancelState = new ChickPkgConfig.State();
+            var cachedRec = new ChickPkgConfig.State.PackageRecord();
+            cachedRec.id = "stall-sub";
+            cachedRec.name = "Stall Pack";
+            cachedRec.address = "stall.example.org";
+            cachedRec.resolvedCid = cidV1;
+            cachedRec.lastCid = cidV1;
+            cancelState.packages.put("stall-sub", cachedRec);
+            cancelState.save(cancelData);
+            var syncResolveToken = new KuboClient.CancellationToken();
+            Thread syncResolveCanceller = new Thread(() -> {
+                try {
+                    Thread.sleep(120);
+                    syncResolveToken.cancel();
+                } catch (InterruptedException ignored) {}
+            });
+            syncResolveCanceller.setDaemon(true);
+            syncResolveCanceller.start();
+            var cancelSvc = new PackageService(cancelData, cancelGame);
+            expectThrows(KuboClient.CancelledException.class, "syncOne rethrows CancelledException during resolveName",
+                    () -> cancelSvc.syncSubscriptions("stall-sub", syncResolveToken, null));
+            syncResolveCanceller.join(2000);
+            check(!ChickPkgConfig.State.load(cancelData).packages.get("stall-sub").stale,
+                    "cancelled sync must not mark cached package stale via offlineFallback");
 
             Path out = tmpDir.resolve("song.bms");
             KuboClient.CatResult res = client.catToFile(cidV1 + "/song.bms", out, 1024, (long) sampleData.length(), sampleSha, null, null);
@@ -3582,6 +3667,17 @@ public final class ChickPkgTestSuite {
         check(PanelText.t(Locale.GERMAN, "btn.check").equals("Check Kubo"), "English fallback");
         check(PanelText.t(ja, "badge.unchecked").equals("未確認"), "Japanese labels");
         check(PanelText.t(ko, "badge.unchecked").equals("미확인"), "Korean labels");
+        for (String key : List.of("sync.cancelling", "sync.cancelled", "sync.failed", "sync.ok")) {
+            String enVal = PanelText.t(en, key);
+            String jaVal = PanelText.t(ja, key);
+            String koVal = PanelText.t(ko, key);
+            check(!enVal.equals(key) && !enVal.isBlank(), "EN key present: " + key);
+            check(!jaVal.equals(key) && !jaVal.isBlank() && !jaVal.equals(enVal), "JA key localized: " + key);
+            check(!koVal.equals(key) && !koVal.isBlank() && !koVal.equals(enVal) && !koVal.equals(jaVal), "KO key localized: " + key);
+        }
+        check(PanelText.t(en, "sync.failed", "boom").contains("boom"), "sync.failed formats reason");
+        check(PanelText.t(ja, "sync.ok", 2).contains("2"), "sync.ok formats count");
+        check(PanelText.t(ko, "sync.ok", 3).contains("3"), "sync.ok formats count (ko)");
 
         check(PanelText.subscriptionSummary(en, "200208 behappy1", "INSTALLED", false, List.of(), "full_pack")
                 .equals("200208 behappy1 [UNCHECKED · full_pack]"), "unchecked summary");

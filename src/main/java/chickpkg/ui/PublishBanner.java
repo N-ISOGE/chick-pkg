@@ -16,15 +16,19 @@ import javafx.scene.layout.VBox;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Pure JavaFX view component shown at the top of the publish card. It lists one row per publish
- * attempt (accumulated in-session) with live progress, cancellation, and outcome-specific recovery actions.
- * The container is hidden and unmanaged while it has no rows.
+ * Pure JavaFX operation banner rendered above the subscriptions tree. It displays active and recent
+ * sync and publish operations with live progress, in-window cancellation, and outcome-specific
+ * recovery actions. The container is hidden and unmanaged while it has no rows.
  */
 final class PublishBanner {
-    /** Localized stage/outcome shown next to the package name. */
+    /** Operation kind for a banner row. */
+    enum Kind { PUBLISH, SYNC }
+
+    /** Localized stage/outcome shown next to the package name on publish rows. */
     enum Stage { WAITING, SIGNING, UPLOADING, MFS, IPNS, DONE, PARTIAL, FAILED, CANCELLED }
 
     private static final double MAX_LIST_HEIGHT = 180;
@@ -67,14 +71,33 @@ final class PublishBanner {
         return container;
     }
 
-    /** Adds a new row at the top (newest first) in the waiting state. */
+    /** Adds a new publish row at the top (newest first) in the waiting state. */
     Row addRow(String title, Object tag) {
-        Row row = new Row(title, tag);
+        Row row = new Row(Kind.PUBLISH, title, tag);
         rows.add(row);
         rowsBox.getChildren().add(0, row.box);
         row.applyBusy();
         updateVisibility();
         return row;
+    }
+
+    /** Replaces any previous sync row and adds a new sync row at the top in the running state. */
+    Row addSyncRow(String title, Object tag) {
+        rows.removeIf(r -> {
+            if (r.kind != Kind.SYNC) return false;
+            rowsBox.getChildren().remove(r.box);
+            return true;
+        });
+        Row row = new Row(Kind.SYNC, title, tag);
+        rows.add(row);
+        rowsBox.getChildren().add(0, row.box);
+        row.applyBusy();
+        updateVisibility();
+        return row;
+    }
+
+    void removeRow(Row row) {
+        if (row != null) remove(row);
     }
 
     /** Disables worker-bound recovery actions on every row while the serialized worker is busy. */
@@ -116,23 +139,31 @@ final class PublishBanner {
         return PanelText.t(locale, key);
     }
 
-    /** One publish attempt. */
+    /** One publish or sync operation row. */
     final class Row {
+        private final Kind kind;
         private final VBox box;
         private final Label title;
         private final Label stageLabel;
         private final Label detail;
         private final ProgressBar progress;
         private final HBox actionsRow;
-        private final Button cancelBtn, retryIpnsBtn, copyCidBtn, addSubBtn, retryBtn, dismissBtn;
+        private final Button cancelBtn, retryIpnsBtn, copyCidBtn, addSubBtn, retryBtn, dismissBtn, syncDismissBtn;
         private final Object tag;
         private boolean cancelling;
 
-        private Row(String titleText, Object tag) {
+        private Row(Kind kind, String titleText, Object tag) {
+            this.kind = kind;
             this.tag = tag;
             title = new Label(titleText);
-            title.setStyle("-fx-font-weight: bold;");
             title.setMinWidth(0);
+            if (kind == Kind.SYNC) {
+                title.setWrapText(true);
+                title.setMinHeight(Region.USE_PREF_SIZE);
+                title.setMaxWidth(Double.MAX_VALUE);
+            } else {
+                title.setStyle("-fx-font-weight: bold;");
+            }
             stageLabel = new Label();
             stageLabel.setMinWidth(Region.USE_PREF_SIZE);
             detail = new Label();
@@ -149,6 +180,7 @@ final class PublishBanner {
             retryBtn = button(t("btn.retry"), () -> onRetry.accept(this));
             dismissBtn = button(t("btn.dismissRow"), () -> remove(this));
             dismissBtn.setTooltip(new Tooltip(t("btn.dismiss")));
+            syncDismissBtn = button(t("btn.dismiss"), () -> remove(this));
 
             actionsRow = new HBox(6);
             actionsRow.setAlignment(Pos.CENTER_LEFT);
@@ -158,18 +190,40 @@ final class PublishBanner {
 
             box = new VBox(4, topRow, detail, progress, actionsRow);
             box.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 6 8 6 8;");
-            showProgress(Stage.WAITING, "", -1.0);
+            if (kind == Kind.SYNC) {
+                showSyncProgress(titleText, -1.0);
+            } else {
+                showProgress(Stage.WAITING, "", -1.0);
+            }
+        }
+
+        Kind kind() {
+            return kind;
         }
 
         Object tag() {
             return tag;
         }
 
-        /** Running or queued: progress bar and Cancel, no recovery actions. */
+        /** Running or queued publish: progress bar and Cancel, no recovery actions. */
         void showProgress(Stage stage, String detailText, double value) {
             if (stage == Stage.WAITING) cancelling = false;
+            show(stageLabel, true);
             stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
             setDetail(cancelling ? t("pub.cancelling") : detailText);
+            progress.setProgress(value);
+            show(progress, true);
+            show(cancelBtn, true);
+            cancelBtn.setDisable(cancelling);
+            actionsRow.getChildren().clear();
+            show(actionsRow, false);
+        }
+
+        /** Running sync: status message, enabled Cancel, and progress bar. */
+        void showSyncProgress(String message, double value) {
+            show(stageLabel, false);
+            setDetail("");
+            title.setText(cancelling ? t("sync.cancelling") : Objects.toString(message, ""));
             progress.setProgress(value);
             show(progress, true);
             show(cancelBtn, true);
@@ -181,11 +235,17 @@ final class PublishBanner {
         void markCancelling(String text) {
             cancelling = true;
             cancelBtn.setDisable(true);
-            setDetail(text);
+            if (kind == Kind.SYNC) {
+                title.setText(Objects.toString(text, ""));
+            } else {
+                setDetail(text);
+            }
         }
 
-        /** Finished (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
+        /** Finished publish (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
         void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
+            cancelling = false;
+            show(stageLabel, true);
             stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
             setDetail(detailText);
             show(progress, false);
@@ -195,6 +255,21 @@ final class PublishBanner {
             if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
             if (canRetry) actionsRow.getChildren().add(retryBtn);
             actionsRow.getChildren().addAll(spacer(), dismissBtn);
+            show(actionsRow, true);
+            applyBusy();
+        }
+
+        /** Finished sync (complete, cancelled, or failed): Retry (when applicable) and Dismiss replace progress. */
+        void showSyncOutcome(String message, String detailText, boolean canRetry) {
+            cancelling = false;
+            show(stageLabel, false);
+            title.setText(Objects.toString(message, ""));
+            setDetail(detailText);
+            show(progress, false);
+            show(cancelBtn, false);
+            actionsRow.getChildren().clear();
+            if (canRetry) actionsRow.getChildren().add(retryBtn);
+            actionsRow.getChildren().addAll(spacer(), syncDismissBtn);
             show(actionsRow, true);
             applyBusy();
         }

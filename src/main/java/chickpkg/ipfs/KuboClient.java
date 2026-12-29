@@ -639,8 +639,12 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public String resolveName(String nameOrPath) throws IOException {
+        return resolveName(nameOrPath, null);
+    }
+
+    public String resolveName(String nameOrPath, CancellationToken cancel) throws IOException {
         String arg = nameOrPath.startsWith("/ipns/") ? nameOrPath : "/ipns/" + nameOrPath;
-        Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg), DEFAULT_RESOLVE_TIMEOUT);
+        Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg), DEFAULT_RESOLVE_TIMEOUT, cancel);
         String path = JsonCodec.asString(obj, "Path");
         if (path == null) throw new IOException("Missing Path in /api/v0/name/resolve response");
         ParsedAddress parsed = parseAddress(path);
@@ -652,7 +656,12 @@ public final class KuboClient implements AutoCloseable {
 
     /** Default fast listing with size=false&resolve-type=false. */
     public List<LsLink> listDir(String cidOrSubpath) throws IOException {
-        return listDir(cidOrSubpath, false);
+        return listDir(cidOrSubpath, false, null);
+    }
+
+    /** Default fast listing with size=false&resolve-type=false, cancellable via token. */
+    public List<LsLink> listDir(String cidOrSubpath, CancellationToken cancel) throws IOException {
+        return listDir(cidOrSubpath, false, cancel);
     }
 
     /**
@@ -660,8 +669,16 @@ public final class KuboClient implements AutoCloseable {
      * Pass resolveType=true when traversing legacy directories lacking chick-pkg.json so link types (dir vs file) are resolved.
      */
     public List<LsLink> listDir(String cidOrSubpath, boolean resolveType) throws IOException {
+        return listDir(cidOrSubpath, resolveType, null);
+    }
+
+    /**
+     * Lists directory links with size=false (avoids recursive stat latency), cancellable via token.
+     * Pass resolveType=true when traversing legacy directories lacking chick-pkg.json so link types (dir vs file) are resolved.
+     */
+    public List<LsLink> listDir(String cidOrSubpath, boolean resolveType, CancellationToken cancel) throws IOException {
         String path = "/api/v0/ls?arg=" + enc(cidOrSubpath) + "&size=false&resolve-type=" + resolveType;
-        Map<String, Object> obj = postJson(path, DEFAULT_RESOLVE_TIMEOUT);
+        Map<String, Object> obj = postJson(path, DEFAULT_RESOLVE_TIMEOUT, cancel);
         List<Object> objects = JsonCodec.asList(obj, "Objects");
         if (objects == null || objects.isEmpty()) return List.of();
         List<LsLink> links = new ArrayList<>();
@@ -957,8 +974,12 @@ public final class KuboClient implements AutoCloseable {
     }
 
     private Map<String, Object> postJson(String pathAndQuery, Duration timeout) throws IOException {
+        return postJson(pathAndQuery, timeout, null);
+    }
+
+    private Map<String, Object> postJson(String pathAndQuery, Duration timeout, CancellationToken cancel) throws IOException {
         HttpRequest req = buildPost(pathAndQuery, timeout);
-        HttpResponse<String> res = sendRaw(req);
+        HttpResponse<String> res = cancel == null ? sendRaw(req) : sendRawCancellable(req, cancel, timeout);
         return responseJson(res, pathAndQuery);
     }
 
@@ -1038,6 +1059,10 @@ public final class KuboClient implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             fut.cancel(true);
+            if (cancel != null && cancel.isCancelled()) {
+                DebugLog.logElapsed("kubo.http.cancelled", t0, "host=" + hostPort + " path=" + path);
+                throw new CancelledException();
+            }
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Interrupted calling Kubo", e);
         } catch (TimeoutException e) {
@@ -1045,6 +1070,10 @@ public final class KuboClient implements AutoCloseable {
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Timed out calling Kubo");
         } catch (ExecutionException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                DebugLog.logElapsed("kubo.http.cancelled", t0, "host=" + hostPort + " path=" + path);
+                throw new CancelledException();
+            }
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e.getCause());
             if (e.getCause() instanceof ProtocolException pe && isTrailerProtocolError(pe)) {
                 throw new IOException("Kubo stream trailer error (X-Stream-Error): " + pe.getMessage(), pe);
