@@ -102,11 +102,11 @@ Filenames are preserved exactly as authored (including valid special characters 
 - Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`)
 - Forbidden characters (`< > : " / \ | ? *`, control chars) or trailing dot/space
 - Case-insensitive (NTFS) path collisions
-- Reserved metadata names: `chick-pkg.toml` and `chick-pkg.sig.json` in **any letter case** (`CHICK-PKG.SIG.JSON`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase files may sit at the package root, and they are metadata, not payload. The same rule applies to a `chick-pkg.json` file list and to packages read from IPFS.
+- Reserved metadata names: `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` in **any letter case** (`CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase files may sit at the package root, and they are metadata, not payload. The same rule applies to a `chick-pkg.json` file list, to the derived `chick-pkg-index.json` file list and to packages read from IPFS.
 - The plugin data directory (`--data-dir`) must not be inside the package folder, and the package folder must not be inside the data directory. Either overlap stops the scan with `Package and data directories must not overlap`.
 
 ### 2-Tier Ignore
-Default built-in ignores always skip dot-directories (`.git/`, etc.), `chick-pkg.sig.json`, and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns` (see [Glob Rules](#glob-rules)). Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
+Default built-in ignores always skip dot-directories (`.git/`, etc.), the root `chick-pkg-index.json` and `chick-pkg-sig.json` (both are generated at publish time), and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns` (see [Glob Rules](#glob-rules)). Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
 
 ---
 
@@ -123,9 +123,10 @@ Default built-in ignores always skip dot-directories (`.git/`, etc.), `chick-pkg
 ## 4. Client Resolution Order, `chick-pkg.json` & Safety Limits
 
 Clients inspect a package root CID in order:
-1. **`chick-pkg.toml`** (standard author metadata; standard publisher writes `chick-pkg.toml` + `chick-pkg.sig.json`)
-2. **`chick-pkg.json`** (optional explicit index, `schemaVersion: 1`, supported for external/pre-indexed packs)
-3. **Plain tree** (legacy difficulty-table fallback; see [Legacy Table IPFS Rules](legacy-table-ipfs.md))
+1. **`chick-pkg-index.json`** (derived package index, `schemaVersion: 1`, written by the standard publisher; see [Derived Index](#derived-index-chick-pkg-indexjson))
+2. **`chick-pkg.toml`** (standard author metadata; the standard publisher writes `chick-pkg.toml` + `chick-pkg-index.json` + `chick-pkg-sig.json`)
+3. **`chick-pkg.json`** (optional explicit index, `schemaVersion: 1`, supported for external/pre-indexed packs)
+4. **Plain tree** (legacy difficulty-table fallback; see [Legacy Table IPFS Rules](legacy-table-ipfs.md))
 
 ```json
 {
@@ -147,6 +148,40 @@ Clients inspect a package root CID in order:
   ]
 }
 ```
+
+### Derived Index (`chick-pkg-index.json`)
+
+`--cli publish` (and the GUI) generates `chick-pkg-index.json` from the same scan that it signs and uploads it next to `chick-pkg-sig.json`. You never write it by hand. It lets a subscriber learn every file, size, SHA-256 and chart hash of a release by reading three small files (index, TOML, signature) instead of walking the whole tree.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "sample-pack",
+  "version": "2026-12-28-r1",
+  "charts": [
+    {
+      "path": "song01/another.bms",
+      "md5": "0123456789abcdef0123456789abcdef",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "org_md5": ["fedcba9876543210fedcba9876543210"]
+    }
+  ],
+  "files": [
+    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "category": "chart", "preserve": false }
+  ],
+  "toml": { "path": "chick-pkg.toml", "fileSize": 123, "sha256": "0c9a9dcba4408f8027f8643656a2e440b17987512e61263caa9c1c44611c6826", "category": "other", "preserve": false }
+}
+```
+
+| Member | Rule |
+| --- | --- |
+| `schemaVersion` | Exactly `1`. |
+| `id`, `version` | Must equal the `id` and `version` of `chick-pkg.toml`. `version` may be empty, otherwise it uses the same `<year>-<month>-<day>[-<tag>]` form. |
+| `files[]` | Every retained payload file **except** the root TOML. All five fields (`path`, `fileSize`, `sha256`, `category`, `preserve`) are required. Reserved metadata names are refused. |
+| `toml` | The root `chick-pkg.toml` descriptor (same five fields, path exactly `chick-pkg.toml`, never category `chart`). It takes part in the signed digest. |
+| `charts[]` | One lookup entry per chart: `path`, `md5`, `sha256` and optional `org_md5` (base-chart MD5 hints from `[sabun].org_md5`). Every chart must match a `files[]` entry with category `chart` and the **same `sha256`**, otherwise the whole index is rejected (`Chart disagrees with indexed file`). |
+
+The index itself and `chick-pkg-sig.json` are excluded from `files_digest`, so adding or regenerating them never invalidates a signature. Charts' `md5` and `org_md5` are lookup hints only; a download always re-verifies the requested hash against real bytes. Subscribers keep the verified index and signature under `<dataDir>/indexes/<id>.json` and `<dataDir>/signatures/<id>.json` (never inside `ipfs/<name>/`), and a volatile stat cache under `<dataDir>/cache/<id>.json` that only skips re-hashing unchanged managed files. The normative rules are in the repository-only [Package Format spec](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson) (not part of the bundled docs).
 
 ### Default Resource Limits
 - Max package download: **8 GiB**

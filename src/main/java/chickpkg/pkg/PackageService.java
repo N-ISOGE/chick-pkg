@@ -2,6 +2,8 @@ package chickpkg.pkg;
 
 import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.pkg.ChickPkgConfig.SourceKind;
+import chickpkg.pkg.ChickPkgConfig.SubscriptionMode;
 import chickpkg.pkg.ChickPkgConfig.State.PeerPinRecord;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
@@ -10,6 +12,7 @@ import chickpkg.util.DebugLog;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -167,36 +170,60 @@ public final class PackageService {
             // Keep the WAL rollback snapshot independent of the candidate signer and CID.
             rec = ChickPkgConfig.State.PackageRecord.fromMap(sub.id(), rec.toMap());
         }
-        rec.address = sub.source();
-        KuboClient.ParsedAddress parsed = KuboClient.parseAddress(sub.source());
+        var parsed = KuboClient.parseAddress(sub.source());
+        boolean snapshot = sub.sourceKind() == SourceKind.snapshot;
+        if (snapshot != "cid".equals(parsed.kind())) throw new IOException("Source kind does not match address");
+        if (rec.address != null && !rec.address.isBlank() && !rec.resolvedCid.isBlank()
+                && ChickPkgConfig.Subscription.inferKind(rec.address) != sub.sourceKind()) {
+            if (parsed.target().startsWith("k51") && !rec.trustedIpnsId.isBlank()
+                    && !parsed.target().equals(rec.trustedIpnsId))
+                throw new IOException("Signer key changed from previously trusted IPNS ID");
+            throw new IOException("Source kind changed; use explicit source conversion");
+        }
+        if (cancel != null) cancel.throwIfCancelled();
         String resolvedCid;
-        List<String> extraWarnings = new ArrayList<>();
-        if ("cid".equals(parsed.kind())) {
-            resolvedCid = parsed.target();
-        } else {
-            try {
-                resolvedCid = kubo.resolveName(parsed.target());
-            } catch (IOException e) {
-                if (rec.lastCid != null && !rec.lastCid.isBlank()) {
-                    extraWarnings.add("Name resolution failed; keeping cached CID " + rec.lastCid + ": " + e.getMessage());
-                    return new SyncSummary(sub.id(), rec.name, rec.lastCid, true, 0, 0, 0, List.of(), extraWarnings);
-                }
-                throw e;
-            }
+        try {
+            resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target());
+        } catch (IOException e) {
+            return offlineFallback(state, rec, e);
         }
 
-        rec.lifecycle = ChickPkgConfig.PackageLifecycle.SYNCING;
-        // Older state omitted excluded files, so refresh the manifest when that information is absent.
+        List<KuboClient.LsLink> links;
+        try {
+            links = kubo.listDir(resolvedCid, false);
+        } catch (IOException e) {
+            if (!isConnectivityFailure(e)) throw e;
+            return offlineFallback(state, rec, e);
+        }
+        var metadata = metadataNames(links);
+        boolean indexed = metadata.contains(ChickPkgIndex.FILE_NAME);
+        boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
+        if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
         boolean same = resolvedCid.equals(rec.lastCid) && !rec.files.isEmpty();
-        ChickPkgManifest manifest;
-        if (!same && rec.lastCid != null && !rec.lastCid.isBlank())
-            rec.lifecycle = ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
+        if (snapshot && !resolvedCid.equals(rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid)) {
+            // A fixed CID has no update history in common with a different snapshot.
+            clearTrust(rec);
+        }
+        rec.address = sub.source();
         String trusted = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")
                 ? parsed.target() : rec.trustedIpnsId;
-        var links = kubo.listDir(resolvedCid, false);
-        boolean signed = links.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equals(l.name()));
-        if (!signed && !trusted.isBlank()) throw new IOException("Missing signature for trusted package");
-        if (!signed && same && (rec.includeBga || rec.tracksExclusions)) {
+        if (!signed && (!trusted.isBlank() || indexed && !snapshot))
+            throw new IOException("Missing signature for trusted package");
+        if (!indexed && sub.mode() == SubscriptionMode.index_only)
+            throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
+
+        var extraWarnings = new ArrayList<String>();
+        ChickPkgManifest manifest;
+        IndexedGeneration generation = null;
+        if (indexed) {
+            try {
+                generation = readIndexed(kubo, resolvedCid, metadata, rec, trusted, cancel);
+            } catch (IOException e) {
+                if (!isConnectivityFailure(e)) throw e;
+                return offlineFallback(state, rec, e);
+            }
+            manifest = generation.manifest();
+        } else if (!signed && same && (rec.includeBga || rec.tracksExclusions)) {
             Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
             rec.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
                     path, f.fileSize(), f.sha256(), f.category(), f.preserve())));
@@ -205,14 +232,36 @@ public final class PackageService {
         } else {
             manifest = readManifest(kubo, resolvedCid, rec.id, rec.name, cancel, links, signed ? rec : null, trusted);
         }
-        extraWarnings.addAll(manifest.cp932Warnings.stream().map(p -> "Non-CP932 path (LR2 compatibility warning): " + p).toList());
+        extraWarnings.addAll(manifest.cp932Warnings.stream()
+                .map(p -> "Non-CP932 path (LR2 compatibility warning): " + p).toList());
+        if (cancel != null) cancel.throwIfCancelled();
+        boolean sameIndex = resolvedCid.equals(rec.resolvedCid);
+        String previousCid = rec.resolvedCid;
+        rec.resolvedCid = resolvedCid;
+        rec.resolvedAtEpochMs = System.currentTimeMillis();
+        rec.stale = false;
+        if (sub.mode() == SubscriptionMode.index_only) {
+            rec.pendingIndexCid = resolvedCid;
+            rec.lifecycle = rec.lastCid == null || rec.lastCid.isBlank() ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
+                    : same ? ChickPkgConfig.PackageLifecycle.INSTALLED : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
+            saveGeneration(rec, generation);
+            state.packages.put(rec.id, rec);
+            state.save(dataDir);
+            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(), extraWarnings);
+        }
 
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
-        ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, packageDir, cfg.includeBga, cfg.preserveOrig);
+        var hints = indexed && same && ipfsRoot.toString().equals(rec.installRoot)
+                ? PackageIndexStore.loadStatCache(dataDir, rec.id, resolvedCid, rec.signedFilesDigest, ipfsRoot.toString())
+                : Map.<String, PackageIndexStore.CachedStat>of();
+        var plan = ThreeWayDiff.compute(rec.files, manifest.files, packageDir, cfg.includeBga, cfg.preserveOrig, hints);
+        rec.installedScope = cfg.includeBga ? "FULL" : "NON_BGA";
+        rec.pendingIndexCid = "";
         rec.lifecycle = ChickPkgConfig.PackageLifecycle.APPLYING;
         WalUpdater.ApplyResult applied;
         try {
-            applied = updater.apply(state, rec, resolvedCid, manifest, plan, cfg.seeding, cfg.includeBga, cancel, progress);
+            applied = updater.apply(state, rec, resolvedCid, manifest, plan, cfg.seeding, cfg.includeBga, cancel,
+                    progress, WalUpdater.StagingVerifier.NONE, generation == null ? null : generation.toml());
         } catch (IOException | RuntimeException failure) {
             // Roll back incomplete moves before the failed job becomes visible to the caller.
             try {
@@ -221,6 +270,12 @@ public final class PackageService {
                 failure.addSuppressed(recovery);
             }
             throw failure;
+        }
+        if (generation != null) {
+            saveGeneration(rec, generation);
+            saveStats(rec, packageDir);
+        } else if (!previousCid.isEmpty() && !sameIndex) {
+            PackageIndexStore.deletePackageArtifacts(dataDir, rec.id);
         }
         List<String> allWarnings = new ArrayList<>(extraWarnings);
         allWarnings.addAll(applied.warnings());
@@ -235,6 +290,266 @@ public final class PackageService {
                 applied.addedOrUpdatedCharts(),
                 allWarnings
         );
+    }
+
+    private SyncSummary offlineFallback(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
+            IOException failure) throws IOException {
+        if (failure instanceof KuboClient.CancelledException) throw failure;
+        var prior = state.packages.get(rec.id);
+        if (prior == null) throw failure;
+        String cid = prior.resolvedCid;
+        if (cid.isBlank() && prior.installedScope.isBlank()) cid = prior.lastCid;
+        if (cid == null || cid.isBlank()) throw failure;
+        PackageIndexStore.markStale(dataDir, prior.id);
+        prior.stale = true;
+        state.save(dataDir);
+        return new SyncSummary(prior.id, prior.name, cid, true, 0, 0, 0, List.of(),
+                List.of("Resolution failed; keeping cached CID " + cid + ": " + failure.getMessage()));
+    }
+
+    private static void clearTrust(ChickPkgConfig.State.PackageRecord rec) {
+        rec.trustedIpnsId = "";
+        rec.authenticatedPackageId = "";
+        rec.signedAtEpochMs = 0;
+        rec.signedFilesDigest = "";
+        rec.keyScope = "";
+    }
+
+    private static Set<String> metadataNames(List<KuboClient.LsLink> links) throws IOException {
+        Set<String> names = new HashSet<>();
+        for (var link : links) {
+            String name = link.name();
+            if (!PathSafety.isReservedMetadataPath(name)) continue;
+            if (link.isDirectory() || !names.add(name) || !(ChickPkgToml.FILE_NAME.equals(name)
+                    || ChickPkgIndex.FILE_NAME.equals(name) || PackageSigner.SIG_FILE_NAME.equals(name)))
+                throw new IOException("Reserved metadata path: " + name);
+        }
+        return names;
+    }
+
+    private record IndexedGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature, String toml) {}
+
+    private IndexedGeneration readIndexed(KuboClient kubo, String cid, Set<String> metadata,
+            ChickPkgConfig.State.PackageRecord candidate, String trusted, KuboClient.CancellationToken cancel)
+            throws IOException {
+        var index = ChickPkgIndex.parse(kubo.catString(cid + "/" + ChickPkgIndex.FILE_NAME,
+                KuboClient.MAX_MANIFEST_BYTES, cancel));
+        if (index.files().size() > limits.maxEntries()) throw new IOException("Index exceeds entry limit");
+        long remaining = limits.maxTotalExtractBytes();
+        var warnings = new ArrayList<String>();
+        for (var file : index.files()) {
+            if (file.fileSize() > limits.maxSingleFileBytes() || file.fileSize() > remaining)
+                throw new IOException("Indexed file exceeds extraction limits: " + file.path());
+            remaining -= file.fileSize();
+            if (!PathSafety.isCp932Encodable(file.path())) warnings.add(file.path());
+        }
+        var files = index.toManifestFiles();
+        var descriptor = files.get(ChickPkgToml.FILE_NAME);
+        String toml = null;
+        ChickPkgToml meta = null;
+        if (metadata.contains(ChickPkgToml.FILE_NAME)) {
+            toml = kubo.catString(cid + "/" + ChickPkgToml.FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
+            meta = ChickPkgToml.parse(toml);
+            if (!index.id().equals(meta.id) || !index.version().equals(meta.version))
+                throw new IOException("Index and TOML id or version mismatch");
+            if (descriptor != null && (descriptor.fileSize() != toml.getBytes(StandardCharsets.UTF_8).length
+                    || !descriptor.sha256().equals(ThreeWayDiff.sha256OfText(toml))))
+                throw new IOException("Indexed TOML digest mismatch");
+        } else if (descriptor != null) {
+            throw new IOException("Missing indexed TOML");
+        }
+        var charts = index.charts().stream().map(c -> new ChickPkgManifest.ChartEntry(
+                c.path(), c.md5(), c.sha256(), c.orgMd5(), null)).toList();
+        var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(),
+                meta == null ? index.id() : meta.name, index.version(), "", charts, files, warnings);
+        String signature = null;
+        if (metadata.contains(PackageSigner.SIG_FILE_NAME)) {
+            signature = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
+            verifySigned(signature, manifest, meta == null ? null : meta.keyScope,
+                    meta == null ? null : meta.subpackages, candidate, trusted);
+        }
+        return new IndexedGeneration(index, manifest, signature, toml);
+    }
+
+    private void saveGeneration(ChickPkgConfig.State.PackageRecord rec, IndexedGeneration generation) throws IOException {
+        var stored = new PackageIndexStore.StoredIndex(rec.id, rec.resolvedCid, rec.resolvedAtEpochMs,
+                generation.signature() != null, false, rec.trustedIpnsId, rec.signedAtEpochMs,
+                rec.signedFilesDigest, generation.index());
+        PackageIndexStore.saveVerifiedGeneration(dataDir, stored, generation.signature());
+    }
+
+    private void saveStats(ChickPkgConfig.State.PackageRecord rec, Path packageDir) {
+        var entries = new LinkedHashMap<String, PackageIndexStore.CachedStat>();
+        for (var entry : rec.files.entrySet()) {
+            var f = entry.getValue();
+            if (f.state() != ChickPkgConfig.FileState.MANAGED) continue;
+            try {
+                Path path = PathSafety.resolveContained(packageDir, entry.getKey());
+                var attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isRegularFile() && attrs.size() == f.fileSize())
+                    entries.put(entry.getKey(), new PackageIndexStore.CachedStat(
+                            attrs.size(), attrs.lastModifiedTime().toMillis(), f.sha256()));
+            } catch (IOException | RuntimeException ignored) {
+                // Rehash on the next sync.
+            }
+        }
+        PackageIndexStore.saveStatCache(dataDir, rec.id, new PackageIndexStore.StatCache(
+                rec.resolvedCid, rec.signedFilesDigest, rec.installRoot, entries));
+    }
+
+    /** Change the configured source explicitly, retaining installed files across mode and source changes. */
+    public void convertSubscriptionSource(String id, String newSource, SourceKind newKind,
+            SubscriptionMode newMode, boolean confirmSignerChange) throws IOException {
+        var parsed = KuboClient.parseAddress(newSource);
+        if (newKind == null || newMode == null || (newKind == SourceKind.snapshot) != "cid".equals(parsed.kind()))
+            throw new IOException("Invalid source kind or mode");
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Recover the pending transaction before converting a subscription");
+            var cfg = ChickPkgConfig.load(dataDir);
+            var old = cfg.subscriptions.stream().filter(s -> s.id().equals(id)).findFirst()
+                    .orElseThrow(() -> new IOException("Unknown subscription: " + id));
+            var state = ChickPkgConfig.State.load(dataDir);
+            var rec = state.packages.get(id);
+            var oldAddress = KuboClient.parseAddress(old.source());
+            String previous = rec == null ? "" : rec.trustedIpnsId;
+            if (previous.isBlank() && oldAddress.target().startsWith("k51")) previous = oldAddress.target();
+            String next = parsed.target().startsWith("k51") ? parsed.target() : "";
+            boolean changed = !oldAddress.equals(parsed);
+            // DNSLink and CIDs do not identify a key. Never infer a matching signer from the address.
+            boolean reset = old.sourceKind() != newKind || changed && (next.isBlank() || !next.equals(previous));
+            if (reset && !confirmSignerChange)
+                throw new IOException("Source kind or signer change requires confirmation");
+
+            var replacement = new ChickPkgConfig.Subscription(id, old.name(), newSource.trim(),
+                    old.enabled(), newKind, newMode);
+            cfg.subscriptions.set(cfg.subscriptions.indexOf(old), replacement);
+            if (reset) {
+                PackageIndexStore.deletePackageArtifacts(dataDir, id);
+                if (rec != null) {
+                    clearTrust(rec);
+                    rec.address = newSource.trim();
+                    rec.resolvedCid = "";
+                    rec.resolvedAtEpochMs = 0;
+                    rec.pendingIndexCid = "";
+                    rec.stale = false;
+                    rec.lifecycle = ChickPkgConfig.lifecycleOf(replacement, rec);
+                    state.save(dataDir);
+                }
+            }
+            // Publish the new source only after the previous generation and trust have been cleared.
+            cfg.saveLocked(dataDir);
+        }
+    }
+
+    public enum OfflineVerifyMode { FULL, NON_BGA, INSTALLED_ONLY }
+    public enum OfflineVerifyStatus { PASS, DRIFT, INCOMPLETE, FAIL }
+
+    public record OfflineVerifyResult(String id, OfflineVerifyMode mode, OfflineVerifyStatus status,
+            String detail, List<String> driftFiles, List<String> missingFiles, List<String> tamperedFiles) {
+        public OfflineVerifyResult {
+            driftFiles = List.copyOf(driftFiles);
+            missingFiles = List.copyOf(missingFiles);
+            tamperedFiles = List.copyOf(tamperedFiles);
+        }
+
+        private OfflineVerifyResult(String id, OfflineVerifyMode mode, OfflineVerifyStatus status, String detail) {
+            this(id, mode, status, detail, List.of(), List.of(), List.of());
+        }
+    }
+
+    /** Verify the local generation first, then read installed bytes without consulting the stat cache or Kubo. */
+    public OfflineVerifyResult verifyOffline(String id, OfflineVerifyMode mode) throws IOException {
+        Objects.requireNonNull(mode, "mode");
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            var rec = ChickPkgConfig.State.load(dataDir).packages.get(id);
+            ChickPkgIndex index;
+            try {
+                var stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
+                var raw = PackageIndexStore.loadSignature(dataDir, id);
+                if (stored == null || !stored.signed() || raw.isEmpty())
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing signed generation");
+                var signature = PackageSigner.parseEnvelope(raw.get());
+                if (!stored.signedFilesDigest().equals(signature.filesDigest()))
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
+                index = stored.index();
+                var result = PackageSigner.verifyEnvelope(signature, index.id(), index.version(), null,
+                        PackageSigner.computeFilesDigest(index.toManifestFiles()), null, stored.signerIpnsId());
+                if (!result.valid()) return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, result.reason());
+                if (stored.signedAtEpochMs() != signature.signedAtEpochMs()
+                        || !stored.signerIpnsId().equals(signature.ipnsId()))
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Signer metadata mismatch");
+                if (rec == null || !rec.resolvedCid.isBlank() && !stored.rootCid().equals(rec.resolvedCid))
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
+                if (!rec.trustedIpnsId.isBlank() && !rec.trustedIpnsId.equals(signature.ipnsId())
+                        || !rec.authenticatedPackageId.isBlank() && !rec.authenticatedPackageId.equals(index.id())
+                        || rec.signedAtEpochMs > signature.signedAtEpochMs()
+                        || !rec.signedFilesDigest.isBlank() && !rec.signedFilesDigest.equals(signature.filesDigest()))
+                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Generation disagrees with trusted state");
+            } catch (IOException | IllegalArgumentException e) {
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Invalid signed metadata: " + e.getMessage());
+            }
+            Path root = config().resolveIpfsRoot(gameBaseDir);
+            if (!rec.installRoot.isBlank() && !root.equals(Path.of(rec.installRoot).toAbsolutePath().normalize()))
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Installation root changed");
+            if (rec.lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING
+                    || rec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING)
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+            Path dir = PathSafety.validateContainedChildDir(root, PathSafety.validatePackageName(rec.name));
+            return verifyInstalled(id, mode, index, rec, dir);
+        }
+    }
+
+    private static OfflineVerifyResult verifyInstalled(String id, OfflineVerifyMode mode, ChickPkgIndex index,
+            ChickPkgConfig.State.PackageRecord rec, Path dir) {
+        var drift = new ArrayList<String>();
+        var missing = new ArrayList<String>();
+        var tampered = new ArrayList<String>();
+        boolean installedOnly = mode == OfflineVerifyMode.INSTALLED_ONLY;
+        int checked = 0;
+        var files = index.toManifestFiles();
+        for (var file : files.values()) {
+            if (mode == OfflineVerifyMode.NON_BGA && file.category() == ChickPkgManifest.Category.BGA) continue;
+            String path = file.path();
+            var local = rec.files.get(path);
+            if (local == null || local.state() != ChickPkgConfig.FileState.MANAGED) {
+                if (installedOnly) continue;
+                if (local != null && (local.state() == ChickPkgConfig.FileState.MODIFIED_BY_USER
+                        || local.state() == ChickPkgConfig.FileState.USER_DELETED)) drift.add(path);
+                else missing.add(path);
+                continue;
+            }
+            if (local.sha256().isBlank() || local.fileSize() < 0
+                    || !rec.pendingIndexCid.isEmpty() && !local.sha256().equalsIgnoreCase(file.sha256())) {
+                missing.add(path);
+                continue;
+            }
+            try {
+                Path actual = PathSafety.resolveContained(dir, path);
+                if (Files.notExists(actual, LinkOption.NOFOLLOW_LINKS)) {
+                    missing.add(path);
+                } else if (!Files.isRegularFile(actual, LinkOption.NOFOLLOW_LINKS)
+                        || !ThreeWayDiff.sha256OfFile(actual).equalsIgnoreCase(file.sha256())
+                        || Files.size(actual) != file.fileSize()) {
+                    tampered.add(path);
+                } else {
+                    checked++;
+                }
+            } catch (IOException e) {
+                tampered.add(path);
+            }
+        }
+        if (installedOnly) {
+            rec.files.forEach((path, local) -> {
+                if (local.state() == ChickPkgConfig.FileState.MANAGED && !files.containsKey(path)) missing.add(path);
+            });
+        }
+        OfflineVerifyStatus status = !tampered.isEmpty() ? OfflineVerifyStatus.FAIL
+                : !missing.isEmpty() ? OfflineVerifyStatus.INCOMPLETE
+                : !drift.isEmpty() ? OfflineVerifyStatus.DRIFT
+                : checked == 0 ? OfflineVerifyStatus.INCOMPLETE : OfflineVerifyStatus.PASS;
+        return new OfflineVerifyResult(id, mode, status, "Verified " + checked + " files", drift, missing, tampered);
     }
 
     public enum UnpinScope { BOTH, SUBSCRIPTION_ONLY, PUBLISHED_ONLY }
@@ -397,6 +712,7 @@ public final class PackageService {
                 }
             }
 
+            PackageIndexStore.invalidateStatCache(dataDir, id);
             boolean filesDeleted = false;
             if (pkgDir != null) {
                 Path normPkgDir = resolveComparablePath(pkgDir);
@@ -423,6 +739,7 @@ public final class PackageService {
                 }
             }
 
+            PackageIndexStore.deletePackageArtifacts(dataDir, id);
             state.packages.remove(id);
             if (!mfsBlocked) {
                 for (var peer : state.kuboPeers.values()) {
@@ -869,11 +1186,9 @@ public final class PackageService {
     ChickPkgManifest readManifest(KuboClient kubo, String rootCid, String fallbackId, String fallbackName,
             KuboClient.CancellationToken cancel, List<KuboClient.LsLink> topLinks,
             ChickPkgConfig.State.PackageRecord signedRecord, String trusted) throws IOException {
-        for (var link : topLinks) {
-            if (PathSafety.isReservedMetadataPath(link.name()) && (link.isDirectory()
-                    || !(ChickPkgToml.FILE_NAME.equals(link.name()) || PackageSigner.SIG_FILE_NAME.equals(link.name()))))
-                throw new IOException("Reserved metadata path: " + link.name());
-        }
+        var metadata = metadataNames(topLinks);
+        if (metadata.contains(ChickPkgIndex.FILE_NAME))
+            return readIndexed(kubo, rootCid, metadata, signedRecord, trusted, cancel).manifest();
         if (topLinks.stream().anyMatch(l -> ChickPkgToml.FILE_NAME.equals(l.name()) && !l.isDirectory())) {
             var meta = ChickPkgToml.parse(kubo.catString(rootCid + "/" + ChickPkgToml.FILE_NAME,
                     KuboClient.MAX_MANIFEST_BYTES, cancel));
@@ -938,9 +1253,15 @@ public final class PackageService {
             ChickPkgToml.KeyScope scope, List<ChickPkgToml.SubpackageRef> children,
             ChickPkgConfig.State.PackageRecord candidate,
             String trusted, KuboClient.CancellationToken cancel) throws IOException {
+        var json = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
+        verifySigned(json, manifest, scope, children, candidate, trusted);
+    }
+
+    private static void verifySigned(String json, ChickPkgManifest manifest, ChickPkgToml.KeyScope scope,
+            List<ChickPkgToml.SubpackageRef> children, ChickPkgConfig.State.PackageRecord candidate,
+            String trusted) throws IOException {
         if (!candidate.trustedIpnsId.isBlank() && trusted.startsWith("k51") && !candidate.trustedIpnsId.equals(trusted))
             throw new IOException("Signer key changed from previously trusted IPNS ID");
-        var json = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
         try {
             var envelope = PackageSigner.parseEnvelope(json);
             var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version, scope,
@@ -950,7 +1271,7 @@ public final class PackageService {
                 throw new IOException("Signed package ID differs from previously authenticated package ID");
             if (candidate.signedAtEpochMs > 0 && envelope.signedAtEpochMs() < candidate.signedAtEpochMs)
                 throw new IOException("Signed package rollback rejected: signed_at older than installed version");
-            if (candidate.signedAtEpochMs == envelope.signedAtEpochMs() && !cid.equals(candidate.lastCid)
+            if (candidate.signedAtEpochMs == envelope.signedAtEpochMs()
                     && !envelope.filesDigest().equals(candidate.signedFilesDigest))
                 throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
             candidate.signedFilesDigest = envelope.filesDigest();

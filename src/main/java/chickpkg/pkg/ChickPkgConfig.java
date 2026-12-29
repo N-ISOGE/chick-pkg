@@ -21,9 +21,33 @@ public final class ChickPkgConfig {
     public static final String DEFAULT_KUBO_ENDPOINT = "http://127.0.0.1:5001";
     public static final String DEFAULT_IPFS_ROOT = "ipfs";
 
-    public record Subscription(String id, String name, String source, boolean enabled) {
+    public enum SubscriptionMode { full_install, index_only }
+    public enum SourceKind { snapshot, subscription }
+
+    public record Subscription(String id, String name, String source, boolean enabled,
+            SourceKind sourceKind, SubscriptionMode mode) {
+        public Subscription(String id, String name, String source, boolean enabled) {
+            this(id, name, source, enabled, inferKind(source), SubscriptionMode.full_install);
+        }
+
+        static SourceKind inferKind(String source) {
+            try {
+                if ("cid".equals(KuboClient.parseAddress(source).kind())) return SourceKind.snapshot;
+            } catch (IOException ignored) {
+                // Address errors are reported by sync.
+            }
+            return SourceKind.subscription;
+        }
+
         public Map<String, Object> toMap() {
-            return new LinkedHashMap<>(Map.of("id", id, "name", name, "source", source, "enabled", enabled));
+            var item = new LinkedHashMap<String, Object>();
+            item.put("id", id);
+            item.put("name", name);
+            item.put("source", source);
+            item.put("enabled", enabled);
+            item.put("source_kind", sourceKind.name());
+            item.put("mode", mode.name());
+            return item;
         }
     }
 
@@ -168,9 +192,16 @@ public final class ChickPkgConfig {
             String id = field(sub, "id", "").trim();
             String name = PathSafety.validatePackageName(nonBlank(field(sub, "name", ""), id));
             String source = field(sub, "source", "").trim();
-            if (id.isBlank() || source.isBlank() || !ids.add(id) || !names.add(name.toLowerCase(Locale.ROOT)))
+            if (id.isBlank() || source.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
+                    || !names.add(name.toLowerCase(Locale.ROOT)))
                 throw new IOException("Missing or duplicate subscription: " + id);
-            cfg.subscriptions.add(new Subscription(id, name, source, field(sub, "enabled", true)));
+            try {
+                SourceKind kind = SourceKind.valueOf(field(sub, "source_kind", Subscription.inferKind(source).name()));
+                SubscriptionMode mode = SubscriptionMode.valueOf(field(sub, "mode", SubscriptionMode.full_install.name()));
+                cfg.subscriptions.add(new Subscription(id, name, source, field(sub, "enabled", true), kind, mode));
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Invalid source_kind or mode for " + id, e);
+            }
         }
         return cfg;
     }
@@ -369,6 +400,11 @@ public final class ChickPkgConfig {
             public String installRoot = "";
             public String address;
             public String lastCid;
+            public String installedScope = "";
+            public String resolvedCid = "";
+            public long resolvedAtEpochMs;
+            public boolean stale;
+            public String pendingIndexCid = "";
             public String trustedIpnsId = "";
             public long signedAtEpochMs;
             public String authenticatedPackageId = "";
@@ -402,6 +438,11 @@ public final class ChickPkgConfig {
                 if (!signedFilesDigest.isBlank()) m.put("signedFilesDigest", signedFilesDigest);
                 m.put("keyScope", keyScope);
                 m.put("lastCid", lastCid == null ? "" : lastCid);
+                if (!installedScope.isEmpty()) m.put("installedScope", installedScope);
+                if (!resolvedCid.isEmpty()) m.put("resolvedCid", resolvedCid);
+                if (resolvedAtEpochMs > 0) m.put("resolvedAtEpochMs", resolvedAtEpochMs);
+                if (stale) m.put("stale", true);
+                if (!pendingIndexCid.isEmpty()) m.put("pendingIndexCid", pendingIndexCid);
                 m.put("directPins", List.copyOf(directPins));
                 m.put("pinnedCid", pinnedCid == null ? "" : pinnedCid);
                 m.put("includeBga", includeBga);
@@ -427,6 +468,12 @@ public final class ChickPkgConfig {
                 r.signedAtEpochMs = signedAt == null ? 0L : signedAt;
                 r.authenticatedPackageId = nonNull(JsonCodec.asString(pm, "authenticatedPackageId"));
                 r.signedFilesDigest = nonNull(JsonCodec.asString(pm, "signedFilesDigest"));
+                String scope = nonNull(JsonCodec.asString(pm, "installedScope"));
+                if (Set.of("FULL", "NON_BGA", "PARTIAL").contains(scope)) r.installedScope = scope;
+                r.resolvedCid = nonNull(JsonCodec.asString(pm, "resolvedCid"));
+                r.resolvedAtEpochMs = Math.max(0L, number(pm, "resolvedAtEpochMs"));
+                r.stale = Boolean.TRUE.equals(JsonCodec.asBoolean(pm, "stale"));
+                r.pendingIndexCid = nonNull(JsonCodec.asString(pm, "pendingIndexCid"));
                 r.keyScope = nonNull(JsonCodec.asString(pm, "keyScope"));
                 r.lifecycle = PackageLifecycle.valueOf(nonBlank(JsonCodec.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));

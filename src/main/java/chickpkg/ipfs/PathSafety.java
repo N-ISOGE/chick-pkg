@@ -17,8 +17,19 @@ import java.util.regex.Pattern;
  */
 public final class PathSafety {
     public static boolean isReservedMetadataPath(String normalizedRelPath) {
-        return "chick-pkg.toml".equalsIgnoreCase(normalizedRelPath)
-                || "chick-pkg.sig.json".equalsIgnoreCase(normalizedRelPath);
+        int slash = normalizedRelPath.indexOf('/');
+        String first = slash < 0 ? normalizedRelPath : normalizedRelPath.substring(0, slash);
+        return "chick-pkg.toml".equalsIgnoreCase(first)
+                || "chick-pkg-sig.json".equalsIgnoreCase(first)
+                || "chick-pkg-index.json".equalsIgnoreCase(first)
+                || isObsoleteSignaturePath(normalizedRelPath);
+    }
+
+    /** Old root signature name ({@code chick-pkg.sig.json}); never payload and never trusted. */
+    public static boolean isObsoleteSignaturePath(String normalizedRelPath) {
+        int slash = normalizedRelPath.indexOf('/');
+        String first = slash < 0 ? normalizedRelPath : normalizedRelPath.substring(0, slash);
+        return "chick-pkg.sig.json".equalsIgnoreCase(first);
     }
 
     private static final Pattern WINDOWS_RESERVED =

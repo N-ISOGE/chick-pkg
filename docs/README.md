@@ -23,7 +23,7 @@
 
 ### Data Directory, Seeding & MFS
 
-- Plugin data (`config.toml`, `state.json` v2, `tx.journal` v3, `keys/`, opt-in `debug.log`) resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg.home` → `tools/chick-pkg/data/` (when launched inside `tools/chick-pkg/`, keeping plugin installs portable and preserving `data/` across ZIP upgrades) → `~/.chick-pkg/` (standalone CLI fallback). Back up `data/keys/` before deleting `tools/chick-pkg/`.
+- Plugin data (`config.toml`, `state.json` v2, `tx.journal` v3, `keys/`, per-subscription `indexes/<id>.json` + `signatures/<id>.json` + volatile `cache/<id>.json`, opt-in `debug.log`) resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg.home` → `tools/chick-pkg/data/` (when launched inside `tools/chick-pkg/`, keeping plugin installs portable and preserving `data/` across ZIP upgrades) → `~/.chick-pkg/` (standalone CLI fallback). Back up `data/keys/` before deleting `tools/chick-pkg/`.
 - Installed song packages live under `<gameRoot>/ipfs/<package-name>/`.
 
 | Seeding policy | Kubo pins | Kubo MFS (`/chick-pkg/...`) | Disk impact |
@@ -34,15 +34,22 @@
 
 Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root and links `/chick-pkg/pub/<id>`. Before overwriting or removing any `/chick-pkg/...` MFS entry, `chick-pkg` checks `/api/v0/files/stat` (and re-verifies immediately before removal via `filesRmIfMatches`) against recorded `mfsCid`, blocking external modifications with `DRIFT_MFS`.
 
+### Indexed Sync, `index_only` & Offline Verification
+
+- **Derived index:** `--cli publish` generates `chick-pkg-index.json` (`schemaVersion: 1`: `id`, `version`, `charts[]`, `files[]` and a `toml` descriptor) and uploads it next to `chick-pkg-sig.json`. Subscribers verify a release by reading only the index, the TOML and the signature, then fetch each changed file exactly once. Neither file is ever stored inside `ipfs/<package-name>/`; they live under `data/indexes/` and `data/signatures/`.
+- **Subscription fields (`config.toml`):** `source_kind = "snapshot" | "subscription"` and `mode = "full_install" | "index_only"`. `index_only` stores the verified index without touching files, and switching a subscription from `full_install` to `index_only` keeps all local files. Changing the source kind or signer needs the explicit, confirmed `convertSubscriptionSource` operation.
+- **On-demand downloads:** the host's chart request is answered from the local chart index, then from stored subscription indexes (only the requested song's folder is installed lazily, without touching pins or other files), then from legacy hints. `chart.resolve` / `--cli lookup` answer "where is this chart?" read-only, without locks, network or writes.
+- **Offline-first:** if resolution fails, the last verified CID is kept and the package is marked `stale` until the next successful sync. `--cli verify-offline --id <id> [--mode full|non_bga|installed_only]` re-checks installed files against the stored index and signature (`PASS`, `DRIFT`, `INCOMPLETE`, `FAIL`).
+
 ### Security Model & Destructive Operations
 
-- **Verified by default:** Ed25519 signatures on subscribed packages and on-demand packages containing `chick-pkg.sig.json` (`SIG_SCHEMA = 1`, v2 canonical payload, rollback & package-ID continuity); pre-commit chart hash verification for on-demand downloads; loopback-only or HTTPS+Bearer restriction + persistent peer-change gate (`keyExportPendingPeerId`) for private key export; junction-safe `deleteTree` and `installRoot`/`published.localDir` checks on `Remove`.
+- **Verified by default:** Ed25519 signatures on subscribed packages and on-demand packages containing `chick-pkg-sig.json` (`SIG_SCHEMA = 1`, v2 canonical payload, rollback & package-ID continuity). A `snapshot` source (a fixed CID) is self-certifying and may be unsigned, while a `subscription` source (IPNS / DNSLink) requires a signature for indexed releases and pins its signer on first use; pre-commit chart hash verification for on-demand downloads; loopback-only or HTTPS+Bearer restriction + persistent peer-change gate (`keyExportPendingPeerId`) for private key export; junction-safe `deleteTree` and `installRoot`/`published.localDir` checks on `Remove`.
 - **Explicitly not verified / user-owned:** Unsigned legacy plain trees have no author signature (chart hash is still verified); `Remove` deletes the entire contained package folder under `ipfs/` (including `.orig` backups and user edits) only when `installRoot` matches and no published source overlaps; `Unpin` never deletes local files.
 
 ### BGA Toggle & Signatures
 
 - **Video-only BGA:** Only video files (`.mp4`, `.wmv`, `.mpg`, `.webm`, `.avi`, etc.) are classified as BGA by default; static images and `#STAGEFILE` / `#BANNER` / `#BACKBMP` are kept when `preserve_stagefile = true` (default) unless overridden by `[bga].include`. Turning **Include BGA** off deletes only unmodified `MANAGED` videos (`EXCLUDED_BY_POLICY`) and preserves `MODIFIED_BY_USER` files; turning it back on restores only `EXCLUDED_BY_POLICY` files (`USER_DELETED` stays deleted).
-- **Ed25519 signatures:** Packages are CID-first (`chick-pkg.sig.json` records `key_algo`, `key_format`, `signed_at_epoch_ms`, package `id`, and subpackages). Tampered, mismatched, downgraded, or rolled-back releases are rejected before local files are modified. See [Publishing Guide](publishing.md).
+- **Ed25519 signatures:** Packages are CID-first (`chick-pkg-sig.json` records `key_algo`, `key_format`, `signed_at_epoch_ms`, package `id`, and subpackages). Tampered, mismatched, downgraded, or rolled-back releases are rejected before local files are modified. See [Publishing Guide](publishing.md).
 
 ### Known Limitations & Removal
 
@@ -73,6 +80,7 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 ### 主な仕様
 - **起動時無通信と 3 平面 Reconcile:** 設定ウィンドウを開いただけでは Kubo に接続せず `UNCHECKED` で開始します。**Kubo を確認**または `--cli reconcile` で版・PeerID・ピン・MFS・ローカルファイルを照合し、同時発生したすべてのドリフト（`DRIFT_PIN` / `DRIFT_MFS` / `DRIFT_KEY` / `KEY_MISMATCH` / `PEER_CHANGED`）を表示します。
 - **シーディング・MFS・削除保護:** 既定は `none`（ピンなし・MFS なし）。`installed_only` は導入済みファイル（共有 leaf CID を `resolvedPins` で保護）とルートのみピンし MFS を作成しません。`full_pack` および公開時の MFS 露出選択時のみ ID 単位の `/chick-pkg/{sub,pub,ondemand}/<id>` を作成し、変更・削除直前にも `/api/v0/files/stat` で CID を再照合します。**削除 (Remove)** は `installRoot`・公開元重複・未完了 `tx.journal`・junction を検証し、**ピン解除 (Unpin)** はローカルファイルを保持します。
+- **インデックス同期:** 公開時に生成される `chick-pkg-index.json` と `chick-pkg-sig.json` は `data/indexes/`・`data/signatures/` に保存され、インストール先フォルダには置かれません。購読は `source_kind`（`snapshot` / `subscription`）と `mode`（`full_install` / `index_only`）を持ち、読み取り専用の `chart.resolve`（`--cli lookup`）と、オフライン検証 `--cli verify-offline` を利用できます。
 - **署名・公開・診断ログ:** 設定と状態は優先順位（`--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg.home` → `tools/chick-pkg/data/` → `~/.chick-pkg/`）で解決され、`config.toml`、`state.json` v2、`tx.journal` v3、`keys/` を保存します（`tools/chick-pkg/` 削除前に `data/keys/` のバックアップを推奨）。公開時は一覧上部に進捗バー・キャンセル・結果別リカバリ（IPNS 失敗時の **IPNS のみ再試行** 等）を表示し、CID・ピン・MFS を IPNS 前に永続化します。遠隔・PeerID 変更ノードへの秘密鍵送信は再起動後も確認ゲート（`keyExportPendingPeerId`）を要求します。フッター左端のオプトイン **デバッグログ**（既定 OFF・2 MiB ローテーション・秘密情報マスク）で実機トラブルシュートが可能です。詳細は[アーキテクチャ](architecture-uml.md)・[プロトコル](protocol.md)・[公開ガイド](publishing.md)を参照してください。
 
 ---
@@ -89,4 +97,5 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 ### 핵심 동작
 - **초기 로드 무통신 & 3평면 Reconcile:** 설정 창을 열 때는 로컬 파일만 읽고 Kubo RPC를 호출하지 않습니다(`UNCHECKED` 배지). **Kubo 확인** 또는 `--cli reconcile`로 버전·PeerID·핀·MFS·로컬 파일을 대조하며 동시 발생한 모든 드리프트(`DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY`, `KEY_MISMATCH`, `PEER_CHANGED`)를 병기합니다.
 - **시딩·MFS·제거 보호:** 기본값은 `none`(핀·MFS 없음). `installed_only`는 설치된 파일(공유 leaf CID를 `resolvedPins`로 보호)과 루트만 핀하고 MFS를 만들지 않습니다. `full_pack` 및 게시 시 MFS 노출 체크 시에만 ID 스코프 `/chick-pkg/{sub,pub,ondemand}/<id>`를 사용하며, 덮어쓰기·삭제 직전에도 `/api/v0/files/stat` CID 대조로 불일치 시 차단(`DRIFT_MFS`)합니다. **제거(Remove)** 는 `installRoot`·게시 원본 겹침·미완료 `tx.journal`·중첩 junction을 검증하며, **핀 해제(Unpin)** 는 로컬 파일을 유지합니다.
+- **인덱스 동기화:** 게시 시 생성되는 `chick-pkg-index.json`과 `chick-pkg-sig.json`은 `data/indexes/`·`data/signatures/`에 보관되며 설치 폴더에는 놓이지 않습니다. 구독은 `source_kind`(`snapshot` / `subscription`)와 `mode`(`full_install` / `index_only`)를 가지며, 읽기 전용 `chart.resolve`(`--cli lookup`)와 오프라인 검증 `--cli verify-offline`을 사용할 수 있습니다.
 - **서명·게시·진단 로그:** 설정과 상태는 우선순위(`--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg.home` → `tools/chick-pkg/data/` → `~/.chick-pkg/`)로 결정되며 `config.toml`, PeerID 분리 `state.json` v2, `tx.journal` v3, `keys/`를 보관합니다(`tools/chick-pkg/` 삭제 전 `data/keys/` 백업 권장). 게시 중 목록 상단에 실시간 진행바·취소·결과별 대처(IPNS 실패 시 재업로드 없는 **IPNS만 재시도** 등)가 표시되며, CID·핀·MFS는 IPNS 발행 전 선저장됩니다. 원격·PeerID 변경 노드로 개인 키를 보낼 때 창 재시작 후에도 유지되는 확인 게이트(`keyExportPendingPeerId`)와 전송 직전 재검증을 거칩니다. 하단 좌측 옵트인 **디버그 로그**(기본 OFF · 2 MiB 로테이션 · 비밀정보 자동 마스킹)로 실기 진단을 지원합니다. 자세한 내용은 [아키텍처](architecture-uml.md)·[프로토콜](protocol.md)·[게시 가이드](publishing.md)를 참고하세요.

@@ -2,6 +2,7 @@ package chickpkg.rpc;
 
 import chickpkg.ipfs.KuboClient;
 import chickpkg.json.JsonCodec;
+import chickpkg.pkg.ChartDownloadService;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.util.DebugLog;
@@ -112,6 +113,7 @@ public final class StdioDaemon {
             case "initialize" -> handleInitialize(id, params);
             case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "ipfs.pinControl" ->
                     handleControl(id, method, params == null ? Map.of() : params);
+            case "chart.resolve" -> handleResolve(id, params);
             case "download" -> handleDownload(id, params);
             case "$/cancelRequest" -> handleCancel(params);
             case "shutdown" -> handleShutdown(id);
@@ -217,6 +219,46 @@ public final class StdioDaemon {
             case "published_only", "published" -> PackageService.UnpinScope.PUBLISHED_ONLY;
             default -> null;
         };
+    }
+
+    /** Lock-free chart lookup on the control lane; never queued behind downloads. */
+    private void handleResolve(Object id, Map<String, Object> params) {
+        if (id == null) return;
+        Map<String, Object> p = params == null ? Map.of() : params;
+        Object sha = p.get("sha256");
+        Object md5 = p.get("md5");
+        Object parent = p.get("includeParent");
+        String sha256;
+        String md5Hex;
+        try {
+            if (sha != null && !(sha instanceof String) || md5 != null && !(md5 instanceof String))
+                throw new IllegalArgumentException("sha256 and md5 must be strings");
+            if (parent != null && !(parent instanceof Boolean))
+                throw new IllegalArgumentException("includeParent must be a boolean");
+            sha256 = ChartDownloadService.normalizeHash((String) sha, 64, "sha256");
+            md5Hex = ChartDownloadService.normalizeHash((String) md5, 32, "md5");
+            if (sha256 == null && md5Hex == null) throw new IllegalArgumentException("sha256 or md5 is required");
+        } catch (IllegalArgumentException e) {
+            sendError(id, ERR_INVALID_PARAMS, e.getMessage(), null);
+            return;
+        }
+        boolean includeParent = Boolean.TRUE.equals(parent);
+        runControl(id, () -> boundedResolution(id, ChartDownloadService.readOnly(dataDir, gameBaseDir)
+                .resolveReadOnly(sha256, md5Hex, includeParent)));
+    }
+
+    /** Halves the candidate list (marking it truncated) until the response frame fits in 1 MiB. */
+    private static Map<String, Object> boundedResolution(Object id, ChartDownloadService.Resolution resolution) {
+        while (true) {
+            Map<String, Object> result = resolution.toMap();
+            Map<String, Object> msg = new LinkedHashMap<>();
+            msg.put("jsonrpc", "2.0");
+            msg.put("id", id);
+            msg.put("result", result);
+            int bytes = JsonCodec.stringify(msg).getBytes(StandardCharsets.UTF_8).length + 1;
+            if (bytes <= MAX_LINE_BYTES || resolution.candidates().isEmpty()) return result;
+            resolution = resolution.limit(resolution.candidates().size() / 2);
+        }
     }
 
     private void runControl(Object id, Callable<Object> op) {
@@ -395,6 +437,9 @@ public final class StdioDaemon {
             } catch (PackageService.PolicyRefusedException e) {
                 DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_POLICY_REFUSED + " msg=" + e.getMessage());
                 sendError(id, ERR_POLICY_REFUSED, e.getMessage(), fallbackUrl);
+            } catch (ChartDownloadService.DataLockBusyException e) {
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_PLACEMENT + " msg=" + e.getMessage());
+                sendError(id, ERR_PLACEMENT, e.getMessage(), fallbackUrl);
             } catch (IOException e) {
                 boolean net = isNetworkLike(e);
                 int code = net ? ERR_NETWORK : ERR_PLACEMENT;
