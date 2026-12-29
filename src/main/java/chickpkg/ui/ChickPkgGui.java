@@ -1002,7 +1002,7 @@ public final class ChickPkgGui {
         boolean unconfirmed = peerChangedUnconfirmed;
         submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
-            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown(), probe.remote());
             submit(null, token -> {
                 var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
                 new PackageService(dataDir, gameRoot).importKeyToKubo(key, approval);
@@ -1065,7 +1065,7 @@ public final class ChickPkgGui {
             long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
             PackageService.KeyExportApproval approval = verifiedProbe == null ? null
                     : new PackageService.KeyExportApproval(
-                            verifiedProbe.endpoint(), verifiedProbe.peerId(), verifiedProbe.peerUnknown());
+                            verifiedProbe.endpoint(), verifiedProbe.peerId(), verifiedProbe.peerUnknown(), verifiedProbe.remote());
             try {
                 var result = PackagePublisher.publish(dataDir, gameRoot, Path.of(folder), keyName, keep, ipns, null,
                         approval, token, null, progress);
@@ -1118,7 +1118,7 @@ public final class ChickPkgGui {
         boolean unconfirmed = peerChangedUnconfirmed;
         submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
-            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown(), probe.remote());
             showPublishProgress(t("pub.ipns", pub.name()), -1.0);
             submit(t("pub.ipns", pub.name()), token -> {
                 long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;

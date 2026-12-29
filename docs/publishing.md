@@ -27,9 +27,12 @@ java -cp "lib/*" chickpkg.Main --cli scan-local --dir "<dir>"
 # 3. Sign and upload to Kubo (pins + links /chick-pkg/pub/<id> by default)
 java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher
 
-# Optional: upload without seeding/MFS, or also publish to IPNS (--confirm-peer required on remote/changed peers)
+# Optional: upload without seeding/MFS, or also publish to IPNS
 java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --no-mfs
-java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --lifetime 8760h --confirm-peer <peerId>
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --lifetime 8760h
+
+# Remote Kubo IPNS publish (requires kubo.expected_peer_id in config.toml + explicit opt-in)
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --lifetime 8760h --allow-remote-key-import
 ```
 
 - `publish` streams classified files plus `chick-pkg.sig.json` to Kubo `/api/v0/add` via a single 256 KiB buffered multipart stream with `cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, and `wrap-with-directory=true`.
@@ -44,13 +47,25 @@ Ed25519 signing keys are generated and stored in the plugin keystore (`<dataDir>
 
 - **Crypto agility:** Both keystore records and `chick-pkg.sig.json` explicitly record `key_algo = "ed25519"` and `key_format = "pem-pkcs8-cleartext"` inside the signed payload. Unsupported algorithms are rejected rather than guessed.
 - **Key scope (`key_scope`):** `"publisher"` (default — one key signs multiple packs) or `"package"` (one key per package). Omitting `key_scope` in `chick-pkg.toml` inherits the key's scope; an explicit mismatch is rejected at signing time.
-- **Private key transfer protection:** `--cli key-import-kubo` (and IPNS publish auto-import) generates PKCS#8 PEM on the fly and sends it to `/api/v0/key/import?format=pem-pkcs8-cleartext`. It is **idempotent** when Kubo already holds the same `k51...` key, fails on name collision with a different key, requires `--confirm-peer <peerId>` on remote/changed peers, and is **strictly refused over plain remote HTTP** (only loopback or `https://` + `auth_token_env` is allowed).
+- **Private key transfer protection:** `--cli key-import-kubo` (and IPNS publish auto-import) generates PKCS#8 PEM on the fly and sends it to `/api/v0/key/import?format=pem-pkcs8-cleartext`. It is **idempotent** when Kubo already holds the same `k51...` key and fails on name collision with a different key.
+  - **Local loopback Kubo (`127.0.0.1` / `localhost`):** Works without `expected_peer_id` or `--allow-remote-key-import` (only requires `--confirm-peer <peerId>` if the local node's PeerID changed).
+  - **Remote Kubo nodes:** Strictly refused over plain HTTP. Before sending any private key bytes, `chick-pkg` requires:
+    1. `https://` `rpc_url` with bearer token authentication (`auth_token_env`).
+    2. `expected_peer_id` pinned under `[kubo]` in `config.toml` (verified live against `/api/v0/id` inside `KuboClient.keyImportPkcs8Pem`; mismatch or missing `/api/v0/id` aborts before any key upload).
+    3. Explicit `--allow-remote-key-import` opt-in on `--cli publish --ipns` or `--cli key-import-kubo`.
+
+```toml
+[kubo]
+rpc_url = "https://kubo.example.com:5001"
+auth_token_env = "KUBO_API_TOKEN"
+expected_peer_id = "12D3KooW..."
+```
 
 | Command | Purpose |
 | --- | --- |
 | `--cli key-gen --name <name> [--scope publisher\|package]` | Generates a new Ed25519 key in `<dataDir>/keys/`. |
 | `--cli key-list` | Lists keys (`key_algo`, `key_format`, `key_scope`, public key, `k51...` IPNS ID). |
-| `--cli key-import-kubo --name <name> [--confirm-peer <peerId>]` | Imports the key into Kubo under the exact same `k51...` ID (loopback or HTTPS+Bearer only). |
+| `--cli key-import-kubo --name <name> [--confirm-peer <peerId>] [--allow-remote-key-import]` | Imports the key into Kubo under the exact same `k51...` ID (loopback, or HTTPS+Bearer + pinned `expected_peer_id` + `--allow-remote-key-import` for remote nodes). |
 | `--cli sign --dir <path> --key <name>` | Signs the package offline and writes `chick-pkg.sig.json`. |
 | `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json` locally. |
 

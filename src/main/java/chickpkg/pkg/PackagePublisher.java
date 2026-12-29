@@ -352,7 +352,8 @@ public final class PackagePublisher {
             token.throwIfCancelled();
             var currentState = ChickPkgConfig.State.loadSnapshot(dataDir);
             confirmedPeer = PackageService.verifyKeyExportTarget(kubo, cfg, currentState, approval);
-            String imported = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
+            boolean allowRemote = approval != null && approval.allowRemoteKeyImport();
+            String imported = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key), allowRemote);
             if (!ipnsId.equals(imported)) throw new IOException("Imported Kubo key ID mismatch");
         }
         token.throwIfCancelled();

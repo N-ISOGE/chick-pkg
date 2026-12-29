@@ -100,6 +100,7 @@ public final class PackageService {
                 URI.create(cfg.kuboEndpoint),
                 token,
                 cfg.localNodeOnly,
+                cfg.kuboExpectedPeerId,
                 KuboClient.DEFAULT_CONTROL_TIMEOUT,
                 KuboClient.DEFAULT_STREAM_IDLE_TIMEOUT
         );
@@ -249,7 +250,11 @@ public final class PackageService {
         public KuboOfflineOnRemoveException(String message, Throwable cause) { super(message, cause); }
     }
 
-    public record KeyExportApproval(String endpoint, String peerId, boolean allowUnknownPeer) {}
+    public record KeyExportApproval(String endpoint, String peerId, boolean allowUnknownPeer, boolean allowRemoteKeyImport) {
+        public KeyExportApproval(String endpoint, String peerId, boolean allowUnknownPeer) {
+            this(endpoint, peerId, allowUnknownPeer, false);
+        }
+    }
 
     public UnpinResult unpinSubscription(String id) throws IOException {
         return unpinTarget(id, UnpinScope.BOTH);
@@ -521,17 +526,35 @@ public final class PackageService {
 
     public static String verifyKeyExportTarget(KuboClient kubo, ChickPkgConfig cfg, ChickPkgConfig.State state,
             KeyExportApproval approval) throws IOException {
+        boolean remote = !KuboClient.isLoopbackUri(kubo.endpoint());
+        boolean allowRemote = approval != null && approval.allowRemoteKeyImport();
+        if (remote) {
+            if (!allowRemote) {
+                throw new IOException("Refusing private-key import to non-loopback Kubo endpoint without explicit --allow-remote-key-import opt-in: " + kubo.endpoint());
+            }
+            if (cfg.kuboExpectedPeerId == null || cfg.kuboExpectedPeerId.isBlank()) {
+                throw new IOException("Refusing private-key import to non-loopback Kubo endpoint without configured kubo.expected_peer_id: " + kubo.endpoint());
+            }
+        }
         String currentPeer = kubo.tryPeerId().orElse("");
+        if (remote && !cfg.kuboExpectedPeerId.trim().equals(currentPeer)) {
+            throw new IOException("Refusing private-key import: remote Kubo PeerID mismatch (expected "
+                    + cfg.kuboExpectedPeerId.trim() + ", got " + (currentPeer.isBlank() ? "<unknown>" : currentPeer) + ")");
+        }
         if (approval != null) {
             if (approval.endpoint() != null && !approval.endpoint().isBlank()
                     && !approval.endpoint().equals(cfg.kuboEndpoint)) {
                 throw new IOException("Kubo RPC endpoint changed after confirmation");
             }
-            if (!approval.peerId().isBlank()) {
-                if (!approval.peerId().equals(currentPeer)) {
+            String approvedPeer = approval.peerId() == null ? "" : approval.peerId().trim();
+            if (!approvedPeer.isBlank()) {
+                if (!approvedPeer.equals(currentPeer)) {
                     throw new IOException("Kubo PeerID changed after confirmation: expected "
-                            + approval.peerId() + ", got " + (currentPeer.isBlank() ? "<unknown>" : currentPeer));
+                            + approvedPeer + ", got " + (currentPeer.isBlank() ? "<unknown>" : currentPeer));
                 }
+                return currentPeer;
+            }
+            if (remote) {
                 return currentPeer;
             }
             if (!approval.allowUnknownPeer() || !currentPeer.isBlank()) {
@@ -539,12 +562,11 @@ public final class PackageService {
             }
             return "";
         }
-        boolean remote = !KuboClient.isLoopbackUri(kubo.endpoint());
         boolean peerUnknown = currentPeer.isBlank();
         boolean peerChanged = (!state.lastActivePeerId.isBlank() && !peerUnknown
                 && !state.lastActivePeerId.equals(currentPeer))
                 || (!peerUnknown && currentPeer.equals(state.keyExportPendingPeerId));
-        if (remote || peerChanged || peerUnknown) {
+        if (peerChanged || peerUnknown) {
             throw new IOException("Key export requires explicit peer confirmation (--confirm-peer "
                     + (peerUnknown ? "<unknown>" : currentPeer) + ")");
         }
@@ -563,7 +585,8 @@ public final class PackageService {
                     throw new IOException("Kubo already has a different key named '" + key.name() + "'");
                 }
                 String confirmedPeer = verifyKeyExportTarget(kubo, cfg, state, approval);
-                String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
+                boolean allowRemote = approval != null && approval.allowRemoteKeyImport();
+                String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key), allowRemote);
                 if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
                 if (!confirmedPeer.isBlank()) {
                     state.lastActivePeerId = confirmedPeer;

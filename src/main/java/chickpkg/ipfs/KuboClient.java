@@ -119,17 +119,18 @@ public final class KuboClient implements AutoCloseable {
     private final URI endpoint;
     private final String hostPort;
     private final String bearerToken;
+    private final String expectedPeerId;
     private final HttpClient http;
     private final ScheduledExecutorService watchdog;
     private final Duration controlTimeout;
     private final Duration streamIdleTimeout;
 
     public KuboClient(URI endpoint, String bearerToken) {
-        this(endpoint, bearerToken, false, DEFAULT_CONTROL_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT);
+        this(endpoint, bearerToken, false, "", DEFAULT_CONTROL_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT);
     }
 
     public KuboClient(URI endpoint, String bearerToken, Duration controlTimeout, Duration streamIdleTimeout) {
-        this(endpoint, bearerToken, false, controlTimeout, streamIdleTimeout);
+        this(endpoint, bearerToken, false, "", controlTimeout, streamIdleTimeout);
     }
 
     public static void validateEndpoint(URI endpoint) {
@@ -144,6 +145,16 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public KuboClient(URI endpoint, String bearerToken, boolean enforceLoopback, Duration controlTimeout, Duration streamIdleTimeout) {
+        this(endpoint, bearerToken, enforceLoopback, "", controlTimeout, streamIdleTimeout);
+    }
+
+    public KuboClient(URI endpoint, String bearerToken, boolean enforceLoopback, String expectedPeerId,
+            Duration controlTimeout, Duration streamIdleTimeout) {
+        this(endpoint, bearerToken, enforceLoopback, expectedPeerId, controlTimeout, streamIdleTimeout, SHARED_HTTP);
+    }
+
+    KuboClient(URI endpoint, String bearerToken, boolean enforceLoopback, String expectedPeerId,
+            Duration controlTimeout, Duration streamIdleTimeout, HttpClient httpClient) {
         validateEndpoint(endpoint);
         String scheme = endpoint.getScheme();
         boolean loopback = isLoopbackUri(endpoint);
@@ -157,9 +168,10 @@ public final class KuboClient implements AutoCloseable {
         this.endpoint = endpoint;
         this.hostPort = endpoint.getHost() + (endpoint.getPort() > 0 ? ":" + endpoint.getPort() : "");
         this.bearerToken = tok;
+        this.expectedPeerId = expectedPeerId == null ? "" : expectedPeerId.trim();
         this.controlTimeout = controlTimeout;
         this.streamIdleTimeout = streamIdleTimeout;
-        this.http = SHARED_HTTP;
+        this.http = Objects.requireNonNull(httpClient, "httpClient");
         this.watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "chickpkg-kubo-watchdog");
             t.setDaemon(true);
@@ -168,6 +180,8 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public URI endpoint() { return endpoint; }
+
+    public String expectedPeerId() { return expectedPeerId; }
 
     public static boolean isLoopbackUri(URI uri) {
         if (uri == null) return false;
@@ -333,9 +347,27 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public String keyImportPkcs8Pem(String keyName, String pemText) throws IOException {
+        return keyImportPkcs8Pem(keyName, pemText, false);
+    }
+
+    public String keyImportPkcs8Pem(String keyName, String pemText, boolean allowRemoteKeyImport) throws IOException {
         URI ep = Objects.requireNonNull(this.endpoint, "endpoint");
-        if (!isLoopbackUri(ep) && (!"https".equalsIgnoreCase(ep.getScheme()) || bearerToken.isEmpty()))
-            throw new IOException("Refusing private-key import over non-loopback endpoint without authenticated HTTPS: " + ep);
+        if (!isLoopbackUri(ep)) {
+            if (!"https".equalsIgnoreCase(ep.getScheme()) || bearerToken.isEmpty()) {
+                throw new IOException("Refusing private-key import over non-loopback endpoint without authenticated HTTPS: " + ep);
+            }
+            if (!allowRemoteKeyImport) {
+                throw new IOException("Refusing private-key import to non-loopback Kubo endpoint without explicit --allow-remote-key-import opt-in: " + ep);
+            }
+            if (expectedPeerId.isEmpty()) {
+                throw new IOException("Refusing private-key import to non-loopback Kubo endpoint without configured kubo.expected_peer_id: " + ep);
+            }
+            String actualPeerId = peerId();
+            if (!expectedPeerId.equals(actualPeerId)) {
+                throw new IOException("Refusing private-key import: remote Kubo PeerID mismatch (expected "
+                        + expectedPeerId + ", got " + actualPeerId + ")");
+            }
+        }
         String boundary = "chickpkg-" + UUID.randomUUID();
         String body = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"key.pem\"\r\n"
                 + "Content-Type: application/octet-stream\r\n\r\n" + pemText + "\r\n--" + boundary + "--\r\n";

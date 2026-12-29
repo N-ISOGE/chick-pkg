@@ -69,6 +69,8 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Remote Kubo PeerID pinning, --allow-remote-key-import opt-in, and legacy config.json validation (Group 31)",
+                ChickPkgTestSuite::testRemotePeerIdPinningAndLegacyConfigValidation);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -3389,6 +3391,106 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testRemotePeerIdPinningAndLegacyConfigValidation() throws Exception {
+        // 1. Direct KuboClient.keyImportPkcs8Pem remote HTTPS gates (opt-in, expected_peer_id, live /api/v0/id match, secret redaction)
+        chickpkg.ipfs.KuboClientRemoteKeyImportTests.runAll();
+
+        Path root = Files.createTempDirectory("chickpkg-remote-pin-");
+        try {
+            // 2. Legacy config.json validates kuboEndpoint (rejects userinfo & unsupported schemes without leaking creds)
+            Path legacyDir = Files.createDirectories(root.resolve("legacy"));
+            for (String badEndpoint : List.of(
+                    "http://user:supersecret@127.0.0.1:5001",
+                    "https://user:supersecret@kubo.example.test:5001",
+                    "ftp://127.0.0.1:5001",
+                    "file:///etc/passwd",
+                    "not a valid uri")) {
+                Files.writeString(legacyDir.resolve("config.json"),
+                        JsonCodec.stringify(Map.of("kuboEndpoint", badEndpoint)), StandardCharsets.UTF_8);
+                IOException err = expectThrows(IOException.class, "legacy bad endpoint: " + badEndpoint,
+                        () -> ChickPkgConfig.load(legacyDir));
+                check(err.getMessage().contains("Invalid kuboEndpoint") && !err.getMessage().contains("supersecret"),
+                        "legacy endpoint error should be sanitized: " + err.getMessage());
+            }
+
+            // 3. Legacy config.json kuboExpectedPeerId and config.toml [kubo].expected_peer_id round-trip
+            String pinnedPeer = "12D3KooWPinnedRemotePeerId1234567890";
+            Files.writeString(legacyDir.resolve("config.json"),
+                    JsonCodec.stringify(Map.of(
+                            "kuboEndpoint", "https://kubo.example.test:5001",
+                            "kuboBearerToken", "tok",
+                            "kuboExpectedPeerId", pinnedPeer)),
+                    StandardCharsets.UTF_8);
+            ChickPkgConfig legacyLoaded = ChickPkgConfig.load(legacyDir);
+            check(pinnedPeer.equals(legacyLoaded.kuboExpectedPeerId), "legacy kuboExpectedPeerId loaded");
+            legacyLoaded.save(legacyDir);
+            String savedToml = Files.readString(legacyDir.resolve("config.toml"), StandardCharsets.UTF_8);
+            check(savedToml.contains("expected_peer_id = \"" + pinnedPeer + "\""), "config.toml persists expected_peer_id");
+            ChickPkgConfig tomlLoaded = ChickPkgConfig.load(legacyDir);
+            check(pinnedPeer.equals(tomlLoaded.kuboExpectedPeerId), "config.toml expected_peer_id round-trip");
+            try (var kubo = new PackageService(legacyDir, legacyDir).openKubo(tomlLoaded)) {
+                check(pinnedPeer.equals(kubo.expectedPeerId()), "PackageService.openKubo passes expectedPeerId");
+            }
+
+            // 4. Loopback CLI publish --ipns and key-import-kubo succeed without expected_peer_id or --allow-remote-key-import
+            Path loopData = Files.createDirectories(root.resolve("loop-data"));
+            Path loopPack = Files.createDirectories(root.resolve("loop-pack"));
+            Files.writeString(loopPack.resolve("chick-pkg.toml"),
+                    "schema = 1\nid = \"loop-pack\"\nname = \"Loop Pack\"\nversion = \"2026-12-29-r1\"\n",
+                    StandardCharsets.UTF_8);
+            Files.writeString(loopPack.resolve("chart.bms"), "#TITLE Loop\n", StandardCharsets.UTF_8);
+            var loopKey = ChickPkgKeyStore.generateKey(loopData, "loopkey", ChickPkgToml.KeyScope.publisher);
+            AtomicBoolean keyImported = new AtomicBoolean(false);
+            AtomicInteger namePublishCount = new AtomicInteger(0);
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            try {
+                server.createContext("/api/v0/", ex -> {
+                    if (!"POST".equals(ex.getRequestMethod())) { sendText(ex, 405, ""); return; }
+                    switch (ex.getRequestURI().getPath()) {
+                        case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"12D3KooWLoopbackPeer\"}");
+                        case "/api/v0/key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys",
+                                keyImported.get() ? List.of(Map.of("Name", "loopkey", "Id", loopKey.ipnsId())) : List.of())));
+                        case "/api/v0/key/import" -> {
+                            ex.getRequestBody().readAllBytes();
+                            keyImported.set(true);
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "loopkey", "Id", loopKey.ipnsId())));
+                        }
+                        case "/api/v0/add" -> {
+                            ex.getRequestBody().readAllBytes();
+                            sendText(ex, 200, "{\"Name\":\"\",\"Hash\":\"" + ROOT_CID + "\"}\n");
+                        }
+                        case "/api/v0/name/publish" -> {
+                            namePublishCount.incrementAndGet();
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Name", loopKey.ipnsId(), "Value", "/ipfs/" + ROOT_CID)));
+                        }
+                        default -> sendText(ex, 200, "{}");
+                    }
+                });
+                server.start();
+                var loopCfg = new ChickPkgConfig();
+                loopCfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                loopCfg.kuboExpectedPeerId = "";
+                loopCfg.save(loopData);
+
+                String importOut = cli(loopData, 0, "key-import-kubo", "--name", "loopkey");
+                check(Boolean.TRUE.equals(JsonCodec.parseObject(importOut).get("ok")) && keyImported.get(),
+                        "loopback key-import-kubo works without expected_peer_id or --allow-remote-key-import");
+
+                keyImported.set(false);
+                String publishOut = cli(loopData, 0, "publish", "--dir", loopPack.toString(),
+                        "--key", "loopkey", "--no-mfs", "--ipns");
+                var pubJson = JsonCodec.parseObject(publishOut);
+                check(Boolean.TRUE.equals(pubJson.get("ok")) && Boolean.TRUE.equals(pubJson.get("ipnsPublished"))
+                        && keyImported.get() && namePublishCount.get() == 1,
+                        "loopback publish --ipns works without expected_peer_id or --allow-remote-key-import");
+            } finally {
+                server.stop(0);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }

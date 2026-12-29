@@ -48,6 +48,7 @@ public final class ChickPkgConfig {
     private boolean automatic = true;
     public String kuboEndpoint = discovered;
     public String kuboBearerToken = "";
+    public String kuboExpectedPeerId = "";
     public String ipfsRoot = DEFAULT_IPFS_ROOT;
     public boolean includeBga = true;
     public boolean preserveOrig = true;
@@ -91,7 +92,9 @@ public final class ChickPkgConfig {
         Map<String, Object> obj = JsonCodec.parseObject(text);
         ChickPkgConfig cfg = new ChickPkgConfig();
         cfg.setEndpoint(JsonCodec.asString(obj, "kuboEndpoint"));
+        cfg.validateConfiguredEndpoint("kuboEndpoint");
         cfg.kuboBearerToken = nonNull(JsonCodec.asString(obj, "kuboBearerToken"));
+        cfg.kuboExpectedPeerId = nonNull(JsonCodec.asString(obj, "kuboExpectedPeerId"));
         cfg.ipfsRoot = nonBlank(JsonCodec.asString(obj, "ipfsRoot"), DEFAULT_IPFS_ROOT);
         cfg.includeBga = boolOr(JsonCodec.asBoolean(obj, "includeBga"), true);
         cfg.preserveOrig = boolOr(JsonCodec.asBoolean(obj, "preserveOrig"), true);
@@ -120,6 +123,16 @@ public final class ChickPkgConfig {
         kuboEndpoint = nonBlank(value, discovered);
     }
 
+    private void validateConfiguredEndpoint(String fieldName) throws IOException {
+        if (automatic) return;
+        try {
+            KuboClient.validateEndpoint(URI.create(kuboEndpoint));
+        } catch (IllegalArgumentException e) {
+            // URI parse errors may include credentials from the input.
+            throw new IOException("Invalid " + fieldName + ": expected HTTP or HTTPS with a host and no credentials");
+        }
+    }
+
     private static <T> T field(Map<?, ?> map, String key, T fallback) throws IOException {
         if (!map.containsKey(key)) return fallback;
         Object value = map.get(key);
@@ -135,14 +148,7 @@ public final class ChickPkgConfig {
                 || !(root.getOrDefault("subscriptions", List.of()) instanceof List<?> subs))
             throw new IOException("Invalid configuration tables");
         cfg.setEndpoint(field(k, "rpc_url", ""));
-        if (!cfg.automatic) {
-            try {
-                KuboClient.validateEndpoint(URI.create(cfg.kuboEndpoint));
-            } catch (IllegalArgumentException e) {
-                // URI parse errors may include credentials from the input.
-                throw new IOException("Invalid kubo.rpc_url: expected HTTP or HTTPS with a host and no credentials");
-            }
-        }
+        cfg.validateConfiguredEndpoint("kubo.rpc_url");
         cfg.localNodeOnly = cfg.automatic;
         cfg.authTokenEnv = field(k, "auth_token_env", "").trim();
         if (!cfg.authTokenEnv.isEmpty()) {
@@ -151,6 +157,7 @@ public final class ChickPkgConfig {
             }
             cfg.kuboBearerToken = nonNull(System.getenv(cfg.authTokenEnv));
         }
+        cfg.kuboExpectedPeerId = field(k, "expected_peer_id", "").trim();
         cfg.gatewayFallback = field(p, "gateway_fallback", false);
         cfg.debugLog = field(p, "debug_log", false);
         cfg.includeBga = field(p, "include_bga", true);
@@ -180,6 +187,7 @@ public final class ChickPkgConfig {
         Map<String, Object> kuboMap = new LinkedHashMap<>();
         kuboMap.put("rpc_url", automatic && discovered.equals(kuboEndpoint) ? "" : kuboEndpoint);
         kuboMap.put("auth_token_env", authTokenEnv);
+        kuboMap.put("expected_peer_id", kuboExpectedPeerId);
         root.put("kubo", kuboMap);
         Map<String, Object> policyMap = new LinkedHashMap<>();
         policyMap.put("gateway_fallback", gatewayFallback);

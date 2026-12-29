@@ -45,7 +45,7 @@ public final class Main {
             switch (option) {
                 case "--stdio" -> stdio = true;
                 case "--gui" -> gui = true;
-                case "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
+                case "--ipns", "--no-mfs", "--verify-hashes", "--allow-remote-key-import" -> options.put(option, "true");
                 case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
@@ -91,7 +91,8 @@ public final class Main {
             }
             System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
-            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
+            System.err.println("  --cli key-import-kubo --name <name> [--confirm-peer <peerId>] [--allow-remote-key-import]");
+            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>] [--allow-remote-key-import]");
             System.exit(2);
         } catch (Exception e) {
             Map<String, Object> err = new LinkedHashMap<>();
@@ -111,6 +112,14 @@ public final class Main {
     /** Imports a keystore key into Kubo; returns true when Kubo already holds the same key. */
     public static boolean importKeyToKubo(PackageService svc, ChickPkgKeyStore.KeyRecord key) throws IOException {
         return svc.importKeyToKubo(key, null);
+    }
+
+    private static PackageService.KeyExportApproval buildKeyExportApproval(Map<String, String> options) {
+        String confirmPeer = options.get("--confirm-peer");
+        boolean allowRemote = options.containsKey("--allow-remote-key-import");
+        boolean hasConfirmPeer = confirmPeer != null && !confirmPeer.isBlank();
+        if (!hasConfirmPeer && !allowRemote) return null;
+        return new PackageService.KeyExportApproval(null, hasConfirmPeer ? confirmPeer.trim() : "", false, allowRemote);
     }
 
     private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
@@ -141,10 +150,7 @@ public final class Main {
             }
             case "key-import-kubo" -> {
                 var key = ChickPkgKeyStore.loadKey(dataDir, options.get("--name"));
-                String confirmPeer = options.get("--confirm-peer");
-                PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
-                        ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
-                boolean alreadyPresent = svc.importKeyToKubo(key, approval);
+                boolean alreadyPresent = svc.importKeyToKubo(key, buildKeyExportApproval(options));
                 resp.put("ok", true);
                 resp.put("already_present", alreadyPresent);
                 resp.putAll(key.toPublicMap());
@@ -172,12 +178,9 @@ public final class Main {
             case "publish" -> {
                 if (scanDir == null || options.getOrDefault("--key", "").isBlank())
                     throw new IOException("--dir and --key are required for publish");
-                String confirmPeer = options.get("--confirm-peer");
-                PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
-                        ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
                 var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir, options.get("--key"),
                         !options.containsKey("--no-mfs"), options.containsKey("--ipns"), options.get("--lifetime"),
-                        approval, new KuboClient.CancellationToken(), System.err::println);
+                        buildKeyExportApproval(options), new KuboClient.CancellationToken(), System.err::println);
                 resp.put("ok", true);
                 resp.putAll(result.toMap());
             }
