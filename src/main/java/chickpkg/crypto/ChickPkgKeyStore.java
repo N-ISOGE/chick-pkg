@@ -2,8 +2,8 @@ package chickpkg.crypto;
 
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.MiniJson;
-import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.ChickPkgToml;
+import chickpkg.util.AtomicFiles;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -95,7 +95,7 @@ public final class ChickPkgKeyStore {
     public static KeyRecord generateKey(Path dataDir, String name, ChickPkgToml.KeyScope scope) throws IOException {
         String cleanName = validateKeyName(name);
         ChickPkgToml.KeyScope effectiveScope = scope == null ? ChickPkgToml.KeyScope.publisher : scope;
-        try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
+        try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir)) {
             Path dir = keysDir(dataDir);
             PathSafety.rejectSymlinkOrReparsePoint(dir);
             Files.createDirectories(dir);
