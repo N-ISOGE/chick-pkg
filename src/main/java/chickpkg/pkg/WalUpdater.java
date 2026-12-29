@@ -80,6 +80,10 @@ public final class WalUpdater {
             throw new IOException("Corrupt tx.journal refused: " + e.getMessage(), e);
         }
 
+        Long version = MiniJson.asLong(j, "schemaVersion");
+        if (version == null || (version != 2L && version != 3L)) {
+            throw new IOException("Unsupported tx.journal schemaVersion: " + version);
+        }
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
         String stageStr = MiniJson.asString(j, "stage");
@@ -149,7 +153,12 @@ public final class WalUpdater {
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);
             } else {
-                st.packages.put(pkgId, ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap));
+                var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
+                // Pin ownership can change independently of the local file transaction.
+                var current = st.packages.get(pkgId);
+                restored.pinnedCid = current == null ? "" : current.pinnedCid;
+                restored.directPins = current == null ? new ArrayList<>() : current.directPins;
+                st.packages.put(pkgId, restored);
             }
             st.save(dataDir);
         }
@@ -431,7 +440,7 @@ public final class WalUpdater {
             Map<String, Object> prevRecordSnapshot
     ) throws IOException {
         Map<String, Object> j = new LinkedHashMap<>();
-        j.put("schemaVersion", 2);
+        j.put("schemaVersion", 3);
         j.put("stage", stage.name());
         // Persist the remaining obligation before any retry can fail, even on a locked journal.
         j.put("pending", stage == Stage.COMMITTED ? "CLEANUP_PENDING" : "RECOVERY_PENDING");
