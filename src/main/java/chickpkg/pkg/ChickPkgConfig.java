@@ -362,6 +362,135 @@ public final class ChickPkgConfig {
             }
         }
 
+        public static final class SubpackageRecord {
+            public String id = "";
+            public String path = "";
+            public String lastCid = "";
+            public String trustedIpnsId = "";
+            public long signedAtEpochMs;
+            public String authenticatedPackageId = "";
+            public String keyScope = "";
+            public Map<String, ManagedFile> files = new LinkedHashMap<>();
+            public Map<String, SubpackageRecord> subpackages = new LinkedHashMap<>();
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", id);
+                m.put("path", path);
+                m.put("lastCid", lastCid == null ? "" : lastCid);
+                m.put("trustedIpnsId", trustedIpnsId == null ? "" : trustedIpnsId);
+                m.put("signedAtEpochMs", signedAtEpochMs);
+                m.put("authenticatedPackageId", authenticatedPackageId == null ? "" : authenticatedPackageId);
+                m.put("keyScope", keyScope == null ? "" : keyScope);
+                Map<String, Object> fm = new LinkedHashMap<>();
+                for (var e : files.entrySet()) fm.put(e.getKey(), e.getValue().toMap());
+                m.put("files", fm);
+                if (!subpackages.isEmpty()) {
+                    m.put("subpackages", encode(subpackages, SubpackageRecord::toMap));
+                }
+                return m;
+            }
+
+            public static SubpackageRecord fromMap(String key, Map<String, Object> sm) throws IOException {
+                SubpackageRecord r = new SubpackageRecord();
+                r.id = nonBlank(JsonCodec.asString(sm, "id"), key);
+                String rawPath = nonBlank(JsonCodec.asString(sm, "path"), r.id);
+                r.path = PathSafety.normalizeRelativePath(rawPath);
+                r.lastCid = nonNull(JsonCodec.asString(sm, "lastCid"));
+                r.trustedIpnsId = nonNull(JsonCodec.asString(sm, "trustedIpnsId"));
+                Long signedAt = JsonCodec.asLong(sm, "signedAtEpochMs");
+                r.signedAtEpochMs = signedAt == null ? 0L : signedAt;
+                r.authenticatedPackageId = nonNull(JsonCodec.asString(sm, "authenticatedPackageId"));
+                r.keyScope = nonNull(JsonCodec.asString(sm, "keyScope"));
+                decodeManagedFiles(JsonCodec.asObject(sm, "files"), r.files);
+                decodeSubpackages(JsonCodec.asObject(sm, "subpackages"), r.subpackages);
+                return r;
+            }
+
+            public void collectMountedFiles(String prefix, Map<String, ManagedFile> out) {
+                for (var e : files.entrySet()) {
+                    out.put(prefix + "/" + e.getKey(), e.getValue());
+                }
+                for (var child : subpackages.values()) {
+                    String childMount = child.path == null || child.path.isBlank() ? child.id : child.path;
+                    child.collectMountedFiles(prefix + "/" + childMount, out);
+                }
+            }
+        }
+
+        private static void decodeManagedFiles(Map<String, Object> fm, Map<String, ManagedFile> out) throws IOException {
+            if (fm == null) return;
+            for (var fe : fm.entrySet()) {
+                if (!(fe.getValue() instanceof Map<?, ?> fObj)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> fMap = (Map<String, Object>) fObj;
+                String rel = PathSafety.normalizeRelativePath(fe.getKey());
+                String sha = nonNull(JsonCodec.asString(fMap, "sha256"));
+                Long sz = JsonCodec.asLong(fMap, "fileSize");
+                ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(JsonCodec.asString(fMap, "category"));
+                boolean pres = Boolean.TRUE.equals(JsonCodec.asBoolean(fMap, "preserve"));
+                out.put(rel, new ManagedFile(sha, sz == null ? -1L : sz, cat, pres,
+                        FileState.parse(JsonCodec.asString(fMap, "state"))));
+            }
+        }
+
+        private static void decodeSubpackages(Map<String, Object> subs, Map<String, SubpackageRecord> out) throws IOException {
+            if (subs == null) return;
+            for (var se : subs.entrySet()) {
+                if (!(se.getValue() instanceof Map<?, ?> sObj)) {
+                    throw new IOException("Corrupt state.json: expected object at subpackages." + se.getKey());
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> sMap = (Map<String, Object>) sObj;
+                SubpackageRecord child = SubpackageRecord.fromMap(se.getKey(), sMap);
+                out.put(child.id, child);
+            }
+        }
+
+        public static final class SharedAssetRecord {
+            public String sha256 = "";
+            public long fileSize = -1L;
+            public Set<String> owners = new LinkedHashSet<>();
+
+            public SharedAssetRecord() {}
+
+            public SharedAssetRecord(String sha256, long fileSize, Collection<String> owners) {
+                this.sha256 = sha256 == null ? "" : sha256.trim().toLowerCase(Locale.ROOT);
+                this.fileSize = fileSize;
+                if (owners != null) this.owners.addAll(owners);
+            }
+
+            public int refCount() {
+                return owners.size();
+            }
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("sha256", sha256);
+                m.put("fileSize", fileSize);
+                List<String> sortedOwners = new ArrayList<>(owners);
+                Collections.sort(sortedOwners);
+                m.put("owners", sortedOwners);
+                m.put("refCount", sortedOwners.size());
+                return m;
+            }
+
+            public static SharedAssetRecord fromMap(String key, Map<String, Object> m) {
+                String sha = nonBlank(JsonCodec.asString(m, "sha256"), key).toLowerCase(Locale.ROOT);
+                if (!SharedAssetStore.isValidSha256(sha)) {
+                    throw new IllegalArgumentException("Invalid shared asset sha256: " + sha);
+                }
+                Long sz = JsonCodec.asLong(m, "fileSize");
+                List<String> ownerList = new ArrayList<>();
+                if (m.get("owners") instanceof List<?> rawOwners) {
+                    for (Object o : rawOwners) {
+                        if (o instanceof String s && !s.isBlank()) ownerList.add(s);
+                    }
+                }
+                return new SharedAssetRecord(sha, sz == null ? -1L : sz, ownerList);
+            }
+        }
+
         public static final class PackageRecord {
             public String id;
             public String origin = "SUBSCRIPTION";
@@ -385,7 +514,17 @@ public final class ChickPkgConfig {
             public boolean tracksExclusions;
             public long lastSyncEpochMs;
             public Map<String, ManagedFile> files = new LinkedHashMap<>();
+            public Map<String, SubpackageRecord> subpackages = new LinkedHashMap<>();
             public Map<String, String> chartHashIndex = new LinkedHashMap<>();
+
+            public Map<String, ManagedFile> collectAllManagedFiles() {
+                Map<String, ManagedFile> all = new LinkedHashMap<>(files);
+                for (var child : subpackages.values()) {
+                    String mount = child.path == null || child.path.isBlank() ? child.id : child.path;
+                    child.collectMountedFiles(mount, all);
+                }
+                return all;
+            }
 
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
@@ -408,6 +547,9 @@ public final class ChickPkgConfig {
                 Map<String, Object> fm = new LinkedHashMap<>();
                 for (var e : files.entrySet()) fm.put(e.getKey(), e.getValue().toMap());
                 m.put("files", fm);
+                if (!subpackages.isEmpty()) {
+                    m.put("subpackages", encode(subpackages, SubpackageRecord::toMap));
+                }
                 m.put("chartHashIndex", new LinkedHashMap<>(chartHashIndex));
                 return m;
             }
@@ -433,21 +575,8 @@ public final class ChickPkgConfig {
                 r.includeBga = boolOr(JsonCodec.asBoolean(pm, "includeBga"), true);
                 Long ts = JsonCodec.asLong(pm, "lastSyncEpochMs");
                 r.lastSyncEpochMs = ts == null ? 0L : ts;
-                Map<String, Object> fm = JsonCodec.asObject(pm, "files");
-                if (fm != null) {
-                    for (var fe : fm.entrySet()) {
-                        if (!(fe.getValue() instanceof Map<?, ?> fObj)) continue;
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> fMap = (Map<String, Object>) fObj;
-                        String rel = PathSafety.normalizeRelativePath(fe.getKey());
-                        String sha = nonNull(JsonCodec.asString(fMap, "sha256"));
-                        Long sz = JsonCodec.asLong(fMap, "fileSize");
-                        ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(JsonCodec.asString(fMap, "category"));
-                        boolean pres = Boolean.TRUE.equals(JsonCodec.asBoolean(fMap, "preserve"));
-                        r.files.put(rel, new ManagedFile(sha, sz == null ? -1L : sz, cat, pres,
-                                FileState.parse(JsonCodec.asString(fMap, "state"))));
-                    }
-                }
+                decodeManagedFiles(JsonCodec.asObject(pm, "files"), r.files);
+                decodeSubpackages(JsonCodec.asObject(pm, "subpackages"), r.subpackages);
                 Map<String, Object> idx = JsonCodec.asObject(pm, "chartHashIndex");
                 if (idx != null) {
                     for (var ie : idx.entrySet()) {
@@ -460,7 +589,7 @@ public final class ChickPkgConfig {
 
         public static final int STATE_SCHEMA_VERSION = 2;
         private static final Set<String> V2_ONLY_FIELDS = Set.of("lastActivePeerId", "keyExportPendingPeerId",
-                "lastReconciledEpochMs", "published", "kuboPeers", "legacyUnattributed");
+                "lastReconciledEpochMs", "published", "kuboPeers", "legacyUnattributed", "sharedAssets");
 
         private static long number(Map<String, Object> m, String key) {
             Long value = JsonCodec.asLong(m, key);
@@ -635,7 +764,53 @@ public final class ChickPkgConfig {
         public final Map<String, PublishedRecord> published = new LinkedHashMap<>();
         public final Map<String, PeerKuboState> kuboPeers = new LinkedHashMap<>();
         public final Map<String, LegacyPinRecord> legacyUnattributed = new LinkedHashMap<>();
+        public final Map<String, SharedAssetRecord> sharedAssets = new LinkedHashMap<>();
         private final Map<String, Object> extraFields = new LinkedHashMap<>();
+
+        public void addAssetOwner(String sha256, long fileSize, String ownerKey) {
+            if (!SharedAssetStore.isValidSha256(sha256) || ownerKey == null || ownerKey.isBlank()) return;
+            String norm = sha256.trim().toLowerCase(Locale.ROOT);
+            var rec = sharedAssets.computeIfAbsent(norm, k -> new SharedAssetRecord(k, fileSize, List.of()));
+            if (fileSize >= 0) rec.fileSize = fileSize;
+            rec.owners.add(ownerKey);
+        }
+
+        /** Removes all shared-asset owner references belonging to {@code packageId} (parent and all children). Returns hashes whose refcount dropped to zero. */
+        public Set<String> removeAssetOwnersForPackage(String packageId) {
+            Set<String> unreferenced = new LinkedHashSet<>();
+            if (packageId == null || packageId.isBlank()) return unreferenced;
+            Iterator<Map.Entry<String, SharedAssetRecord>> it = sharedAssets.entrySet().iterator();
+            while (it.hasNext()) {
+                var e = it.next();
+                e.getValue().owners.removeIf(owner -> SharedAssetStore.ownerBelongsToPackage(owner, packageId));
+                if (e.getValue().owners.isEmpty()) {
+                    unreferenced.add(e.getKey());
+                    it.remove();
+                }
+            }
+            return unreferenced;
+        }
+
+        public Map<String, Object> snapshotSharedAssets() {
+            return encode(sharedAssets, SharedAssetRecord::toMap);
+        }
+
+        public void restoreSharedAssets(Map<String, Object> snapshot) throws IOException {
+            sharedAssets.clear();
+            if (snapshot == null) return;
+            for (String key : snapshot.keySet()) {
+                var record = JsonCodec.asObject(snapshot, key);
+                if (record == null) throw new IOException("Corrupt sharedAssets snapshot at " + key);
+                try {
+                    SharedAssetRecord rec = SharedAssetRecord.fromMap(key, record);
+                    if (!rec.owners.isEmpty()) {
+                        sharedAssets.put(rec.sha256, rec);
+                    }
+                } catch (IllegalArgumentException e) {
+                    throw new IOException("Corrupt sharedAssets entry " + key + ": " + e.getMessage(), e);
+                }
+            }
+        }
 
         public PeerKuboState peerState(String peerId) {
             if (peerId == null || peerId.isBlank()) return null;
@@ -784,6 +959,7 @@ public final class ChickPkgConfig {
                 decode(root, "published", st.published, PublishedRecord::fromMap);
                 decodeKuboPeers(root, st.kuboPeers);
                 decode(root, "legacyUnattributed", st.legacyUnattributed, (key, m) -> LegacyPinRecord.fromMap(m));
+                decode(root, "sharedAssets", st.sharedAssets, SharedAssetRecord::fromMap);
             }
             for (var e : root.entrySet()) {
                 if (!e.getKey().equals("schemaVersion") && !e.getKey().equals("packages")
@@ -845,6 +1021,9 @@ public final class ChickPkgConfig {
             root.put("published", encode(published, PublishedRecord::toMap));
             root.put("kuboPeers", encode(kuboPeers, PeerKuboState::toMap));
             root.put("legacyUnattributed", encode(legacyUnattributed, LegacyPinRecord::toMap));
+            if (!sharedAssets.isEmpty()) {
+                root.put("sharedAssets", encode(sharedAssets, SharedAssetRecord::toMap));
+            }
             extraFields.forEach(root::putIfAbsent);
             writeAtomicDurable(file, JsonCodec.stringifyPretty(root));
             if (migratingV1) {

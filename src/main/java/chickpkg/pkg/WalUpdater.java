@@ -117,6 +117,7 @@ public final class WalUpdater {
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
             var state = ChickPkgConfig.State.load(dataDir);
+            cleanupObsoleteBlobs(state, readStringList(j, "obsoleteBlobs"));
             var rec = state.packages.get(pkgId);
             if (rec != null) {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
@@ -165,26 +166,39 @@ public final class WalUpdater {
             ChickPkgConfig.copyWithBackoff(restore.getValue(), target);
         }
 
-        // Restore previous state.json entry if it had been mutated
-        if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
+        // Restore previous state.json entry (including subpackages) and sharedAssets if mutated
+        ChickPkgConfig.State restoredState = null;
+        if (pkgId != null && !pkgId.isBlank() && (j.containsKey("prevRecord") || j.containsKey("prevSharedAssets"))) {
             ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
-            Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
-            if (prevRecMap == null) {
-                st.packages.remove(pkgId);
-            } else {
-                var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
-                // Pin ownership can change independently of the local file transaction.
-                var current = st.packages.get(pkgId);
-                restored.pinnedCid = current == null ? "" : current.pinnedCid;
-                restored.directPins = current == null ? new ArrayList<>() : current.directPins;
-                st.packages.put(pkgId, restored);
+            if (j.containsKey("prevRecord")) {
+                Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
+                if (prevRecMap == null) {
+                    st.packages.remove(pkgId);
+                } else {
+                    var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
+                    // Pin ownership can change independently of the local file transaction.
+                    var current = st.packages.get(pkgId);
+                    restored.pinnedCid = current == null ? "" : current.pinnedCid;
+                    restored.directPins = current == null ? new ArrayList<>() : current.directPins;
+                    st.packages.put(pkgId, restored);
+                }
+            }
+            if (j.containsKey("prevSharedAssets")) {
+                st.restoreSharedAssets(JsonCodec.asObject(j, "prevSharedAssets"));
             }
             st.save(dataDir);
+            restoredState = st;
+        }
+        List<String> createdBlobs = readStringList(j, "createdBlobs");
+        if (!createdBlobs.isEmpty()) {
+            ChickPkgConfig.State st = restoredState != null ? restoredState : ChickPkgConfig.State.load(dataDir);
+            cleanupObsoleteBlobs(st, createdBlobs);
         }
 
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
         writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
-                Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null);
+                Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null,
+                null, List.of(), List.of());
         deleteTree(stagingDir);
         ChickPkgConfig.deleteWithBackoff(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
@@ -220,6 +234,21 @@ public final class WalUpdater {
             String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
             ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
+        return apply(state, record, targetCid, manifest, null, plan, seeding, includeBga, cancel, progress, verifier);
+    }
+
+    public ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, PackageService.ResolvedPackage resolved, ThreeWayDiff.DiffPlan plan,
+            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
+        return apply(state, record, targetCid, resolved.manifest(), resolved, plan, seeding, includeBga, cancel, progress, verifier);
+    }
+
+    private ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest manifest, PackageService.ResolvedPackage resolved,
+            ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding, boolean includeBga,
+            KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
+            StagingVerifier verifier) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         recoverIfNeeded();
         checkCancelled(cancel);
@@ -238,12 +267,16 @@ public final class WalUpdater {
         }
 
 
-        // Snapshot previous PackageRecord for exact state rollback on crash
+        // Snapshot previous PackageRecord and sharedAssets for exact state rollback on crash
         ChickPkgConfig.State.PackageRecord existingInState = state.packages.get(record.id);
         Map<String, Object> prevRecordSnapshot = existingInState == null ? null : existingInState.toMap();
+        Map<String, Object> prevSharedAssetsSnapshot = state.snapshotSharedAssets();
+        Map<String, ChickPkgConfig.State.ManagedFile> prevAllFiles = record.collectAllManagedFiles();
+        Map<String, String> sourceCidPaths = resolved == null ? Map.of() : resolved.sourceCidPaths();
 
         List<String> backupRels = new ArrayList<>();
         List<String> plannedCreatedRels = new ArrayList<>();
+        List<String> createdBlobs = new ArrayList<>();
         List<Path> addedCharts = new ArrayList<>();
         List<String> warnings = new ArrayList<>(plan.warnings());
         Map<String, KuboClient.CatResult> downloadedResults = new LinkedHashMap<>();
@@ -252,7 +285,8 @@ public final class WalUpdater {
         int origBackups = 0;
 
         // Stage 1: STAGING (fetch into isolated payloadDir; verify size/hash/limits + force)
-        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels,
+                prevRecordSnapshot, prevSharedAssetsSnapshot, createdBlobs, List.of());
         deleteTree(stagingDir);
         Files.createDirectories(payloadDir);
         Files.createDirectories(rollbackDir);
@@ -262,25 +296,35 @@ public final class WalUpdater {
             checkCancelled(cancel);
             ChickPkgManifest.FileEntry f = act.targetFile();
             Path stagedPath = PathSafety.resolveContained(payloadDir, f.path());
-            String cidPath = targetCid + "/" + f.path();
+            String cidPath = sourceCidPaths.getOrDefault(f.path(), targetCid + "/" + f.path());
             long remaining = limits.maxPackageDownloadBytes() - cumulative;
             long singleCap = Math.min(limits.maxSingleFileBytes(), remaining);
-            Long expectedSize = f.fileSize() >= 0 ? f.fileSize() : null;
-            if (expectedSize == null && (f.sha256() == null || f.sha256().isBlank())) {
-                long statSize = kubo.statFileSize(cidPath);
-                if (statSize >= 0) expectedSize = statSize;
+            KuboClient.CatResult res;
+            if (SharedAssetStore.isValidSha256(f.sha256()) && SharedAssetStore.hasValidBlob(ipfsRoot, f.sha256())) {
+                SharedAssetStore.linkOrCopyFromBlob(ipfsRoot, f.sha256(), stagedPath);
+                long sz = Files.size(stagedPath);
+                if (sz > singleCap) {
+                    throw new IOException("Asset exceeds download/file size limit: " + f.path());
+                }
+                res = new KuboClient.CatResult(sz, f.sha256().toLowerCase(Locale.ROOT));
+            } else {
+                Long expectedSize = f.fileSize() >= 0 ? f.fileSize() : null;
+                if (expectedSize == null && (f.sha256() == null || f.sha256().isBlank())) {
+                    long statSize = kubo.statFileSize(cidPath);
+                    if (statSize >= 0) expectedSize = statSize;
+                }
+                final long baseBytes = cumulative;
+                KuboClient.ProgressCallback fileProgress = progress == null ? null : bytes -> progress.onBytes(baseBytes + bytes);
+                res = kubo.catToFile(
+                        cidPath,
+                        stagedPath,
+                        singleCap,
+                        expectedSize,
+                        f.sha256(),
+                        cancel,
+                        fileProgress
+                );
             }
-            final long baseBytes = cumulative;
-            KuboClient.ProgressCallback fileProgress = progress == null ? null : bytes -> progress.onBytes(baseBytes + bytes);
-            KuboClient.CatResult res = kubo.catToFile(
-                    cidPath,
-                    stagedPath,
-                    singleCap,
-                    expectedSize,
-                    f.sha256(),
-                    cancel,
-                    fileProgress
-            );
             downloadedResults.put(f.path(), res);
             cumulative += res.bytes();
             downloaded++;
@@ -302,6 +346,22 @@ public final class WalUpdater {
                             + e.getClass().getSimpleName());
                 }
                 throw e;
+            }
+        }
+
+        // Materialize staged files into the content-addressed shared asset store (hard-linked to payloadDir)
+        for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
+            checkCancelled(cancel);
+            ChickPkgManifest.FileEntry f = act.targetFile();
+            KuboClient.CatResult res = downloadedResults.get(f.path());
+            String sha = res != null && SharedAssetStore.isValidSha256(res.sha256())
+                    ? res.sha256().toLowerCase(Locale.ROOT)
+                    : (SharedAssetStore.isValidSha256(f.sha256()) ? f.sha256().toLowerCase(Locale.ROOT) : "");
+            if (!sha.isEmpty()) {
+                Path stagedPath = PathSafety.resolveContained(payloadDir, f.path());
+                if (SharedAssetStore.materializeBlobAndLink(ipfsRoot, sha, stagedPath)) {
+                    createdBlobs.add(sha);
+                }
             }
         }
 
@@ -328,9 +388,9 @@ public final class WalUpdater {
                 Path target = PathSafety.resolveContained(packageDir, act.path());
                 if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
                     if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED) {
-                        var previous = record.files.get(act.path());
+                        var previous = prevAllFiles.get(act.path());
                         if (previous == null) {
-                            previous = record.files.entrySet().stream()
+                            previous = prevAllFiles.entrySet().stream()
                                     .filter(e -> e.getKey().equalsIgnoreCase(act.path()))
                                     .map(Map.Entry::getValue).findFirst().orElse(null);
                         }
@@ -350,12 +410,14 @@ public final class WalUpdater {
                 }
             }
         }
-        writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels,
+                prevRecordSnapshot, prevSharedAssetsSnapshot, createdBlobs, List.of());
 
         // Stage 3: MOVED_NEW (move from payloadDir -> packageDir; delete obsolete managed files)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.MOVED_NEW);
-        writeJournal(Stage.MOVED_NEW, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.MOVED_NEW, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels,
+                prevRecordSnapshot, prevSharedAssetsSnapshot, createdBlobs, List.of());
 
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
             checkCancelled(cancel);
@@ -388,7 +450,6 @@ public final class WalUpdater {
                 preserved.add(action.path());
         }
         Set<String> excludedBga = plan.excludedBgaPaths();
-        Map<String, ChickPkgConfig.State.ManagedFile> prevFilesCopy = new LinkedHashMap<>(record.files);
         boolean sameCid = targetCid.equals(record.lastCid);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
         record.lastCid = targetCid;
@@ -396,6 +457,16 @@ public final class WalUpdater {
         record.tracksExclusions = true;
         record.lastSyncEpochMs = System.currentTimeMillis();
         record.files.clear();
+        record.subpackages.clear();
+        if (resolved != null && !resolved.subpackages().isEmpty()) {
+            record.subpackages.putAll(resolved.subpackages());
+        }
+
+        Map<String, PackageService.SubpackageFileSlot> childSlots = resolved == null ? Map.of() : resolved.childFileSlots();
+        Map<String, String> fileOwnerKeys = resolved == null ? Map.of() : resolved.fileOwnerKeys();
+        Set<String> obsoleteBlobs = state.removeAssetOwnersForPackage(record.id);
+
+        Map<String, ChickPkgConfig.State.ManagedFile> allFinalFiles = new LinkedHashMap<>();
         for (ChickPkgManifest.FileEntry f : manifest.files.values()) {
             var status = excludedBga.contains(f.path()) ? ChickPkgConfig.FileState.EXCLUDED_BY_POLICY
                     : userDeleted.contains(f.path()) ? ChickPkgConfig.FileState.USER_DELETED
@@ -408,14 +479,28 @@ public final class WalUpdater {
                 finalSha = catRes.sha256();
                 finalSize = catRes.bytes();
             } else if (finalSha == null || finalSha.isBlank()) {
-                ChickPkgConfig.State.ManagedFile oldMf = prevFilesCopy.get(f.path());
+                ChickPkgConfig.State.ManagedFile oldMf = prevAllFiles.get(f.path());
                 if (sameCid && oldMf != null && !oldMf.sha256().isBlank()) {
                     finalSha = oldMf.sha256();
                     finalSize = oldMf.fileSize();
                 }
             }
-            record.files.put(f.path(), new ChickPkgConfig.State.ManagedFile(
-                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status));
+            var managed = new ChickPkgConfig.State.ManagedFile(
+                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status);
+            allFinalFiles.put(f.path(), managed);
+            PackageService.SubpackageFileSlot slot = childSlots.get(f.path());
+            if (slot != null) {
+                slot.ownerRecord().files.put(slot.childRelPath(), managed);
+            } else {
+                record.files.put(f.path(), managed);
+            }
+            if (status == ChickPkgConfig.FileState.MANAGED && SharedAssetStore.isValidSha256(finalSha)) {
+                String normSha = finalSha.toLowerCase(Locale.ROOT);
+                String ownerKey = fileOwnerKeys.getOrDefault(f.path(),
+                        SharedAssetStore.parentFileOwnerKey(record.id, f.path()));
+                state.addAssetOwner(normSha, finalSize, ownerKey);
+                obsoleteBlobs.remove(normSha);
+            }
         }
 
         record.chartHashIndex.clear();
@@ -425,7 +510,7 @@ public final class WalUpdater {
         }
         // For legacy packages without manifest charts[], index downloaded chart hashes directly
         if (manifest.charts.isEmpty()) {
-            for (var e : record.files.entrySet()) {
+            for (var e : allFinalFiles.entrySet()) {
                 if (PathSafety.isChartPath(e.getKey()) && !e.getValue().sha256().isBlank()) {
                     record.chartHashIndex.put("sha256:" + e.getValue().sha256(), e.getKey());
                     Path chartPath = PathSafety.resolveContained(packageDir, e.getKey());
@@ -440,9 +525,9 @@ public final class WalUpdater {
         Set<String> desired = new LinkedHashSet<>();
         if (seeding == ChickPkgConfig.Seeding.installed_only) {
             desired.add(targetCid);
-            for (var entry : record.files.entrySet()) {
+            for (var entry : allFinalFiles.entrySet()) {
                 if (entry.getValue().state() == ChickPkgConfig.FileState.MANAGED && !preserved.contains(entry.getKey()))
-                    desired.add(targetCid + "/" + entry.getKey());
+                    desired.add(sourceCidPaths.getOrDefault(entry.getKey(), targetCid + "/" + entry.getKey()));
             }
         }
         if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
@@ -453,11 +538,14 @@ public final class WalUpdater {
         state.save(dataDir);
 
         // Stage 4: COMMITTED
+        List<String> obsoleteList = new ArrayList<>(obsoleteBlobs);
         faultInjector.beforeStageTransition(Stage.COMMITTED);
-        writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels,
+                prevRecordSnapshot, prevSharedAssetsSnapshot, createdBlobs, obsoleteList);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
         state.save(dataDir);
         deleteTree(stagingDir);
+        cleanupObsoleteBlobs(state, obsoleteList);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
         ChickPkgConfig.deleteWithBackoff(journalFile());
@@ -469,6 +557,23 @@ public final class WalUpdater {
         return new ApplyResult(List.copyOf(addedCharts), downloaded, deleted, origBackups, List.copyOf(warnings));
     }
 
+    private void cleanupObsoleteBlobs(ChickPkgConfig.State state, List<String> candidates) throws IOException {
+        for (String sha : candidates) {
+            SharedAssetStore.deleteBlobIfUnreferenced(ipfsRoot, state, sha);
+        }
+    }
+
+    private static List<String> readStringList(Map<String, Object> map, String key) {
+        List<String> out = new ArrayList<>();
+        List<Object> raw = JsonCodec.asList(map, key);
+        if (raw != null) {
+            for (Object item : raw) {
+                if (item instanceof String s && !s.isBlank()) out.add(s);
+            }
+        }
+        return out;
+    }
+
     private void writeJournal(
             Stage stage,
             String pkgId,
@@ -476,7 +581,10 @@ public final class WalUpdater {
             String targetCid,
             List<String> backupRels,
             List<String> createdRels,
-            Map<String, Object> prevRecordSnapshot
+            Map<String, Object> prevRecordSnapshot,
+            Map<String, Object> prevSharedAssetsSnapshot,
+            List<String> createdBlobs,
+            List<String> obsoleteBlobs
     ) throws IOException {
         Map<String, Object> j = new LinkedHashMap<>();
         j.put("schemaVersion", 3);
@@ -490,6 +598,9 @@ public final class WalUpdater {
         j.put("backups", backupRels);
         j.put("createdTargets", createdRels);
         j.put("prevRecord", prevRecordSnapshot);
+        if (prevSharedAssetsSnapshot != null) j.put("prevSharedAssets", prevSharedAssetsSnapshot);
+        if (createdBlobs != null && !createdBlobs.isEmpty()) j.put("createdBlobs", createdBlobs);
+        if (obsoleteBlobs != null && !obsoleteBlobs.isEmpty()) j.put("obsoleteBlobs", obsoleteBlobs);
         ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
     }
 

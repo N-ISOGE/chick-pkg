@@ -69,6 +69,8 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("State v2 nested subpackages, bounded chain verification, refcounted shared assets & WAL recovery (Group 31)",
+                ChickPkgTestSuite::testStateV2SubpackagesAndRefcountedAssets);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -3389,6 +3391,521 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void publishLocalDirToMockKubo(
+            Path dir,
+            String cid,
+            Map<String, String> bodies,
+            Map<String, List<Map<String, Object>>> dirLinks
+    ) throws IOException {
+        List<Map<String, Object>> links = new ArrayList<>();
+        try (var stream = Files.list(dir)) {
+            for (Path p : stream.sorted().toList()) {
+                if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
+                String name = p.getFileName().toString();
+                bodies.put(cid + "/" + name, Files.readString(p, StandardCharsets.UTF_8));
+                links.add(Map.of("Name", name, "Type", 2, "Hash", cid));
+            }
+        }
+        dirLinks.put(cid, links);
+    }
+
+    private static void testStateV2SubpackagesAndRefcountedAssets() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-stage2-");
+        try {
+            // 1. PackageSigner.verifySubpackageChain: cycle, depth limit, and modified/null child subpackages
+            var pubKey = ChickPkgKeyStore.generateKey(root, "pub", ChickPkgToml.KeyScope.publisher);
+            var childKey = ChickPkgKeyStore.generateKey(root, "child", ChickPkgToml.KeyScope.package_scope);
+            var grandKey = ChickPkgKeyStore.generateKey(root, "grand", ChickPkgToml.KeyScope.package_scope);
+            var rogueKey = ChickPkgKeyStore.generateKey(root, "rogue", ChickPkgToml.KeyScope.package_scope);
+
+            String cidPinned = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzda";
+            String cidDyn = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdb";
+            String cidGrand = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdc";
+            String cidParentV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdd";
+            String cidParentV2 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzde";
+            String cidPack2 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdf";
+            String cidDynV2 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdg";
+
+            Path signScratch = Files.createDirectories(root.resolve("sign-scratch"));
+            Path pDir = Files.createDirectories(signScratch.resolve("parent"));
+            Path cDir = Files.createDirectories(signScratch.resolve("child"));
+            Files.writeString(cDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "child-a"
+                    name = "Child A"
+                    version = "2026-12-29-r1"
+                    [[subpackages]]
+                    id = "grand-a"
+                    cid = "%s"
+                    """.formatted(cidGrand));
+            Files.writeString(cDir.resolve("c.bms"), "#TITLE child");
+            var childEnv = PackageSigner.signLocalPackage(cDir, childKey);
+
+            Files.writeString(pDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "parent-a"
+                    name = "Parent A"
+                    version = "2026-12-29-r1"
+                    [[subpackages]]
+                    id = "child-a"
+                    ipns = "%s"
+                    """.formatted(childKey.ipnsId()));
+            Files.writeString(pDir.resolve("p.bms"), "#TITLE parent");
+            var parentEnv = PackageSigner.signLocalPackage(pDir, pubKey);
+
+            // Valid child with matching subpackages at max depth 4
+            var okDepth4 = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, childEnv,
+                    childEnv.filesDigest(), childEnv.subpackages(), Set.of("id:parent-a"), 4, 4);
+            check(okDepth4.valid(), "depth == maxDepth accepted");
+
+            // Exceeds max depth (5 > 4)
+            var tooDeep = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, childEnv,
+                    childEnv.filesDigest(), childEnv.subpackages(), Set.of("id:parent-a"), 5, 4);
+            check(!tooDeep.valid() && tooDeep.reason().contains("depth"), "depth > maxDepth rejected");
+
+            // Ancestor cycle (child-a already in visited)
+            var cycleRes = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, childEnv,
+                    childEnv.filesDigest(), childEnv.subpackages(), Set.of("id:parent-a", "id:child-a"), 2, 4);
+            check(!cycleRes.valid() && cycleRes.reason().contains("cycle"), "ancestor cycle rejected");
+
+            // Modified child subpackage list rejected
+            var modifiedSubs = List.of(new ChickPkgToml.SubpackageRef("tampered", "tampered", cidPinned, "", ""));
+            var modRes = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, childEnv,
+                    childEnv.filesDigest(), modifiedSubs, Set.of("id:parent-a"), 1, 4);
+            check(!modRes.valid() && modRes.reason().contains("Subpackage references modified"),
+                    "modified child subpackage list rejected");
+
+            // Null child subpackage list rejected in bounded overload
+            var nullSubs = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, childEnv,
+                    childEnv.filesDigest(), null, Set.of("id:parent-a"), 1, 4);
+            check(!nullSubs.valid(), "null child subpackage list rejected");
+
+            // Unsigned dynamic child rejected
+            var unsignedDyn = PackageSigner.verifySubpackageChain(parentEnv, "child-a", cidDyn, null,
+                    childEnv.filesDigest(), List.of(), Set.of("id:parent-a"), 1, 4);
+            check(!unsignedDyn.valid(), "unsigned dynamic child rejected");
+
+            // 2. State v1 -> v2 migration preserves packages and rejects v1 with sharedAssets
+            Path migDir = Files.createDirectories(root.resolve("mig"));
+            String v1Bad = "{\"schemaVersion\":1,\"sharedAssets\":{},\"packages\":{}}";
+            Files.writeString(migDir.resolve("state.json"), v1Bad);
+            expectIOException("schemaVersion 1 cannot contain v2 fields", () -> ChickPkgConfig.State.load(migDir));
+
+            String v1Valid = "{\"schemaVersion\":1,\"packages\":{\"legacy-pack\":{\"name\":\"Legacy\",\"lastCid\":\"" + cidPinned + "\"}}}";
+            Files.writeString(migDir.resolve("state.json"), v1Valid);
+            var migrated = ChickPkgConfig.State.load(migDir);
+            check(migrated.loadedSchemaVersion == 1 && migrated.packages.containsKey("legacy-pack"), "v1 loaded");
+            migrated.save(migDir);
+            check(migrated.loadedSchemaVersion == 2
+                    && Files.isRegularFile(migDir.resolve("state.json.v1.bak"))
+                    && JsonCodec.asLong(JsonCodec.parseObject(Files.readString(migDir.resolve("state.json"))), "schemaVersion") == 2L,
+                    "v1 upgraded to v2 on save");
+
+            // 3. Full PackageService recursive sync (pinned + dynamic IPNS + depth-2 dynamic public_key),
+            //    per-child rollback & TOFU, shared-asset deduplication & refcount cleanup
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            Path authors = Files.createDirectories(root.resolve("authors"));
+
+            String sharedBga = "SHARED_BGA_BINARY_PAYLOAD_0123456789";
+            String sharedBgaSha = sha256(sharedBga);
+
+            // Grandchild (depth 2, dynamic via public_key only)
+            Path grandDir = Files.createDirectories(authors.resolve("grand"));
+            Files.writeString(grandDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "grand-pack"
+                    name = "Grand Pack"
+                    version = "2026-12-29-r1"
+                    """);
+            Files.writeString(grandDir.resolve("g.bms"), "#TITLE grand\n#VIDEOFILE bga.mp4\n");
+            Files.writeString(grandDir.resolve("bga.mp4"), sharedBga);
+            var grandSigned = PackageSigner.signLocalPackage(grandDir, grandKey);
+
+            // Dynamic child (depth 1, dynamic via IPNS, declares grandchild via public_key only)
+            Path dynDir = Files.createDirectories(authors.resolve("dyn"));
+            Files.writeString(dynDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "dyn-sub"
+                    name = "Dyn Sub"
+                    version = "2026-12-29-r1"
+                    [[subpackages]]
+                    id = "grand-pack"
+                    path = "nested/grand"
+                    public_key = "%s"
+                    """.formatted(grandKey.publicKeyB64()));
+            Files.writeString(dynDir.resolve("d.bms"), "#TITLE dyn\n");
+            var dynSigned = PackageSigner.signLocalPackage(dynDir, childKey);
+
+            // Pinned child (depth 1, fixed CID)
+            Path pinnedDir = Files.createDirectories(authors.resolve("pinned"));
+            Files.writeString(pinnedDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "pinned-sub"
+                    name = "Pinned Sub"
+                    version = "2026-12-29-r1"
+                    """);
+            Files.writeString(pinnedDir.resolve("pin.bms"), "#TITLE pinned\n#VIDEOFILE bga.mp4\n");
+            Files.writeString(pinnedDir.resolve("bga.mp4"), sharedBga);
+            PackageSigner.signLocalPackage(pinnedDir, pubKey);
+
+            // Parent v1 (declares both pinned-sub and dyn-sub, and also contains sharedBga)
+            Path parentDir = Files.createDirectories(authors.resolve("parent"));
+            Files.writeString(parentDir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "event-pack"
+                    name = "Event Pack"
+                    version = "2026-12-29-r1"
+                    [[subpackages]]
+                    id = "pinned-sub"
+                    path = "songs/pinned"
+                    cid = "%s"
+                    [[subpackages]]
+                    id = "dyn-sub"
+                    path = "songs/dyn"
+                    ipns = "%s"
+                    """.formatted(cidPinned, childKey.ipnsId()));
+            Files.writeString(parentDir.resolve("root.bms"), "#TITLE root\n#VIDEOFILE bga.mp4\n");
+            Files.writeString(parentDir.resolve("bga.mp4"), sharedBga);
+            PackageSigner.signLocalPackage(parentDir, pubKey);
+
+            // Second independent top-level package sharing the exact same BGA file
+            Path pack2Dir = Files.createDirectories(authors.resolve("pack2"));
+            Files.writeString(pack2Dir.resolve("chick-pkg.toml"), """
+                    schema = 1
+                    id = "pack-two"
+                    name = "Pack Two"
+                    version = "2026-12-29-r1"
+                    """);
+            Files.writeString(pack2Dir.resolve("two.bms"), "#TITLE two\n#VIDEOFILE bga.mp4\n");
+            Files.writeString(pack2Dir.resolve("bga.mp4"), sharedBga);
+            PackageSigner.signLocalPackage(pack2Dir, pubKey);
+
+            var bodies = new ConcurrentHashMap<String, String>();
+            var dirLinks = new ConcurrentHashMap<String, List<Map<String, Object>>>();
+            var ipnsMap = new ConcurrentHashMap<String, String>();
+            ipnsMap.put(childKey.ipnsId(), cidDyn);
+            ipnsMap.put(grandKey.ipnsId(), cidGrand);
+
+            publishLocalDirToMockKubo(grandDir, cidGrand, bodies, dirLinks);
+            publishLocalDirToMockKubo(dynDir, cidDyn, bodies, dirLinks);
+            publishLocalDirToMockKubo(pinnedDir, cidPinned, bodies, dirLinks);
+            publishLocalDirToMockKubo(parentDir, cidParentV1, bodies, dirLinks);
+            publishLocalDirToMockKubo(pack2Dir, cidPack2, bodies, dirLinks);
+
+            var bgaCatCount = new java.util.concurrent.atomic.AtomicInteger();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/version", ex -> sendText(ex, 200, "{\"Version\":\"0.30.0\"}"));
+            server.createContext("/api/v0/id", ex -> sendText(ex, 200, "{\"ID\":\"PeerStage2\"}"));
+            server.createContext("/api/v0/name/resolve", ex -> {
+                String arg = parseQuery(ex.getRequestURI().getRawQuery()).getOrDefault("arg", List.of("")).get(0);
+                String lookup = arg.startsWith("/ipns/") ? arg.substring("/ipns/".length()) : arg;
+                String target = ipnsMap.get(lookup);
+                if (target == null) sendText(ex, 500, "{\"Message\":\"not found\"}");
+                else sendText(ex, 200, "{\"Path\":\"/ipfs/" + target + "\"}");
+            });
+            server.createContext("/api/v0/ls", ex -> {
+                String arg = parseQuery(ex.getRequestURI().getRawQuery()).getOrDefault("arg", List.of("")).get(0);
+                List<Map<String, Object>> links = dirLinks.getOrDefault(arg, List.of());
+                sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Hash", arg, "Links", links)))));
+            });
+            server.createContext("/api/v0/cat", ex -> {
+                String arg = parseQuery(ex.getRequestURI().getRawQuery()).getOrDefault("arg", List.of("")).get(0);
+                String body = bodies.get(arg);
+                if (body == null) { sendText(ex, 500, "{\"Message\":\"not found: " + arg + "\"}"); return; }
+                if (arg.endsWith("/bga.mp4")) bgaCatCount.incrementAndGet();
+                sendText(ex, 200, body);
+            });
+            server.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("event-pack", "EventPack", cidParentV1, true));
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-two", "PackTwo", cidPack2, true));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+                svc.syncSubscriptions("event-pack", null, null);
+
+                Path ipfsRoot = gameDir.resolve("ipfs");
+                Path parentBga = ipfsRoot.resolve("EventPack/bga.mp4");
+                Path pinnedBga = ipfsRoot.resolve("EventPack/songs/pinned/bga.mp4");
+                Path grandBga = ipfsRoot.resolve("EventPack/songs/dyn/nested/grand/bga.mp4");
+                check(Files.isRegularFile(ipfsRoot.resolve("EventPack/root.bms")), "parent chart installed");
+                check(Files.isRegularFile(ipfsRoot.resolve("EventPack/songs/pinned/pin.bms")), "pinned subpackage chart installed");
+                check(Files.isRegularFile(ipfsRoot.resolve("EventPack/songs/dyn/d.bms")), "dynamic IPNS subpackage chart installed");
+                check(Files.isRegularFile(ipfsRoot.resolve("EventPack/songs/dyn/nested/grand/g.bms")), "depth-2 public_key grandchild installed");
+                check(sharedBga.equals(Files.readString(grandBga)), "grandchild BGA content intact");
+
+                // Verify nested subpackage records in state.json v2
+                var st1 = ChickPkgConfig.State.load(dataDir);
+                var pRec = st1.packages.get("event-pack");
+                check(pRec != null && pRec.subpackages.size() == 2, "two direct subpackages persisted");
+                var dynRec = pRec.subpackages.get("dyn-sub");
+                check(dynRec != null && cidDyn.equals(dynRec.lastCid)
+                        && childKey.ipnsId().equals(dynRec.trustedIpnsId)
+                        && dynRec.signedAtEpochMs == dynSigned.signedAtEpochMs()
+                        && "dyn-sub".equals(dynRec.authenticatedPackageId)
+                        && "package".equals(dynRec.keyScope)
+                        && dynRec.files.containsKey("d.bms"),
+                        "dynamic child metadata persisted independently");
+                var grandRec = dynRec.subpackages.get("grand-pack");
+                check(grandRec != null && cidGrand.equals(grandRec.lastCid)
+                        && grandKey.ipnsId().equals(grandRec.trustedIpnsId)
+                        && grandRec.signedAtEpochMs == grandSigned.signedAtEpochMs()
+                        && grandRec.files.containsKey("bga.mp4"),
+                        "grandchild metadata persisted independently");
+
+                // Verify shared asset refcount = 3 (parent + pinned-sub + grand-pack) and physical deduplication
+                var sharedRec = st1.sharedAssets.get(sharedBgaSha);
+                check(sharedRec != null && sharedRec.refCount() == 3, "shared BGA refcount == 3, got " + (sharedRec == null ? 0 : sharedRec.refCount()));
+                Path blobPath = ipfsRoot.resolve(".assets/" + sharedBgaSha.substring(0, 2) + "/" + sharedBgaSha);
+                check(Files.isRegularFile(blobPath, LinkOption.NOFOLLOW_LINKS), "content-addressed blob stored in .assets");
+                check(Files.isSameFile(parentBga, blobPath) && Files.isSameFile(pinnedBga, blobPath)
+                        && Files.isSameFile(grandBga, blobPath), "single physical copy via hard links");
+
+                // Sync pack-two -> refcount becomes 4 and reuses cached .assets blob without extra /cat during staging
+                int catsBeforePack2 = bgaCatCount.get();
+                svc.syncSubscriptions("pack-two", null, null);
+                // Only 1 hashFile call during remote signature verification, 0 extra staging downloads!
+                check(bgaCatCount.get() == catsBeforePack2 + 1, "pack-two reused cached .assets blob in WAL staging");
+                var st2 = ChickPkgConfig.State.load(dataDir);
+                check(st2.sharedAssets.get(sharedBgaSha).refCount() == 4, "shared BGA refcount == 4 after pack-two");
+                check(Files.isSameFile(ipfsRoot.resolve("PackTwo/bga.mp4"), blobPath), "pack-two shares physical blob");
+
+                // 4. Child rollback protection (older signedAtEpochMs rejected while preserving local state)
+                st2.packages.get("event-pack").subpackages.get("dyn-sub").signedAtEpochMs = dynSigned.signedAtEpochMs() + 10_000L;
+                st2.save(dataDir);
+                expectIOException("Subpackage rollback rejected", () -> svc.syncSubscriptions("event-pack", null, null));
+                // Restore timestamp
+                st2.packages.get("event-pack").subpackages.get("dyn-sub").signedAtEpochMs = dynSigned.signedAtEpochMs();
+                st2.save(dataDir);
+
+                // 5. Child signer key change rejected (TOFU continuity)
+                Path rogueDynDir = Files.createDirectories(authors.resolve("dyn-rogue"));
+                Files.writeString(rogueDynDir.resolve("chick-pkg.toml"), Files.readString(dynDir.resolve("chick-pkg.toml")));
+                Files.writeString(rogueDynDir.resolve("d.bms"), "#TITLE rogue\n");
+                PackageSigner.signLocalPackage(rogueDynDir, rogueKey);
+                publishLocalDirToMockKubo(rogueDynDir, cidDynV2, bodies, dirLinks);
+                ipnsMap.put(childKey.ipnsId(), cidDynV2);
+                expectIOException("Subpackage verification failed", () -> svc.syncSubscriptions("event-pack", null, null));
+                ipnsMap.put(childKey.ipnsId(), cidDyn);
+
+                // 6. Remove pack-two -> refcount drops 4 -> 3, blob stays intact
+                svc.removeSubscription("pack-two", true);
+                var st3 = ChickPkgConfig.State.load(dataDir);
+                check(st3.sharedAssets.get(sharedBgaSha).refCount() == 3
+                        && Files.isRegularFile(blobPath, LinkOption.NOFOLLOW_LINKS)
+                        && sharedBga.equals(Files.readString(parentBga)),
+                        "removing one owner decrements refcount and keeps blob intact");
+
+                // 7. Update event-pack to drop both subpackages (only parent owns sharedBga -> refcount drops 3 -> 1)
+                Path parentV2Dir = Files.createDirectories(authors.resolve("parent-v2"));
+                Files.writeString(parentV2Dir.resolve("chick-pkg.toml"), """
+                        schema = 1
+                        id = "event-pack"
+                        name = "Event Pack"
+                        version = "2026-12-29-r2"
+                        """);
+                Files.writeString(parentV2Dir.resolve("root.bms"), "#TITLE root v2\n#VIDEOFILE bga.mp4\n");
+                Files.writeString(parentV2Dir.resolve("bga.mp4"), sharedBga);
+                Thread.sleep(5);
+                PackageSigner.signLocalPackage(parentV2Dir, pubKey);
+                publishLocalDirToMockKubo(parentV2Dir, cidParentV2, bodies, dirLinks);
+
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.clear();
+                    c.subscriptions.add(new ChickPkgConfig.Subscription("event-pack", "EventPack", cidParentV2, true));
+                });
+                svc.syncSubscriptions("event-pack", null, null);
+                var st4 = ChickPkgConfig.State.load(dataDir);
+                check(st4.packages.get("event-pack").subpackages.isEmpty(), "dropped subpackages removed from state");
+                check(!Files.exists(pinnedBga) && !Files.exists(grandBga), "dropped subpackage files deleted");
+                check(st4.sharedAssets.get(sharedBgaSha).refCount() == 1
+                        && Files.isRegularFile(blobPath, LinkOption.NOFOLLOW_LINKS)
+                        && sharedBga.equals(Files.readString(parentBga)),
+                        "dropping children leaves parent owner and blob intact");
+
+                // 8. Remove final owner -> refcount drops to 0 and underlying .assets blob is deleted
+                svc.removeSubscription("event-pack", true);
+                var st5 = ChickPkgConfig.State.load(dataDir);
+                check(!st5.sharedAssets.containsKey(sharedBgaSha) && Files.notExists(blobPath),
+                        "final owner removal deletes shared asset entry and physical blob");
+
+                // 9. Remote cycle detection (A -> B -> A) and max depth enforcement (> 4) before disk writes
+                String cidCycA = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzca";
+                String cidCycB = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzcb";
+                Path cycADir = Files.createDirectories(authors.resolve("cyc-a"));
+                Path cycBDir = Files.createDirectories(authors.resolve("cyc-b"));
+                Files.writeString(cycADir.resolve("chick-pkg.toml"), """
+                        schema = 1
+                        id = "cyc-a"
+                        name = "Cyc A"
+                        version = "2026-12-29-r1"
+                        [[subpackages]]
+                        id = "cyc-b"
+                        cid = "%s"
+                        """.formatted(cidCycB));
+                Files.writeString(cycADir.resolve("a.bms"), "#TITLE a");
+                PackageSigner.signLocalPackage(cycADir, pubKey);
+                Files.writeString(cycBDir.resolve("chick-pkg.toml"), """
+                        schema = 1
+                        id = "cyc-b"
+                        name = "Cyc B"
+                        version = "2026-12-29-r1"
+                        [[subpackages]]
+                        id = "cyc-a"
+                        cid = "%s"
+                        """.formatted(cidCycA));
+                Files.writeString(cycBDir.resolve("b.bms"), "#TITLE b");
+                PackageSigner.signLocalPackage(cycBDir, pubKey);
+                publishLocalDirToMockKubo(cycADir, cidCycA, bodies, dirLinks);
+                publishLocalDirToMockKubo(cycBDir, cidCycB, bodies, dirLinks);
+
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.clear();
+                    c.subscriptions.add(new ChickPkgConfig.Subscription("cyc-a", "CycA", cidCycA, true));
+                });
+                expectIOException("cycle", () -> svc.syncSubscriptions("cyc-a", null, null));
+                check(Files.notExists(ipfsRoot.resolve("CycA")), "cyclic package wrote zero files to disk");
+
+                // Max depth > 4 rejected (chain of depth 5: d0 -> d1 -> d2 -> d3 -> d4 -> d5)
+                String[] depthCids = {
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzaa",
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzab",
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzac",
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzad",
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzae",
+                        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzaf"
+                };
+                for (int i = 5; i >= 0; i--) {
+                    Path dDir = Files.createDirectories(authors.resolve("depth-" + i));
+                    String subBlock = i == 5 ? "" : """
+                            [[subpackages]]
+                            id = "depth-%d"
+                            cid = "%s"
+                            """.formatted(i + 1, depthCids[i + 1]);
+                    Files.writeString(dDir.resolve("chick-pkg.toml"), """
+                            schema = 1
+                            id = "depth-%d"
+                            name = "Depth %d"
+                            version = "2026-12-29-r1"
+                            %s
+                            """.formatted(i, i, subBlock));
+                    Files.writeString(dDir.resolve("s.bms"), "#TITLE d" + i);
+                    PackageSigner.signLocalPackage(dDir, pubKey);
+                    publishLocalDirToMockKubo(dDir, depthCids[i], bodies, dirLinks);
+                }
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.clear();
+                    c.subscriptions.add(new ChickPkgConfig.Subscription("depth-0", "Depth0", depthCids[0], true));
+                });
+                expectIOException("depth", () -> svc.syncSubscriptions("depth-0", null, null));
+                check(Files.notExists(ipfsRoot.resolve("Depth0")), "over-depth package wrote zero files to disk");
+
+                // Overlapping subpackage mount paths rejected
+                String cidOverlap = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzba";
+                Path ovDir = Files.createDirectories(authors.resolve("overlap"));
+                Files.writeString(ovDir.resolve("chick-pkg.toml"), """
+                        schema = 1
+                        id = "overlap-pack"
+                        name = "Overlap"
+                        version = "2026-12-29-r1"
+                        [[subpackages]]
+                        id = "sub-a"
+                        path = "songs"
+                        cid = "%s"
+                        [[subpackages]]
+                        id = "sub-b"
+                        path = "songs/extra"
+                        cid = "%s"
+                        """.formatted(cidPinned, cidGrand));
+                Files.writeString(ovDir.resolve("o.bms"), "#TITLE o");
+                PackageSigner.signLocalPackage(ovDir, pubKey);
+                publishLocalDirToMockKubo(ovDir, cidOverlap, bodies, dirLinks);
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.clear();
+                    c.subscriptions.add(new ChickPkgConfig.Subscription("overlap-pack", "Overlap", cidOverlap, true));
+                });
+                expectIOException("Overlapping subpackage mount paths", () -> svc.syncSubscriptions("overlap-pack", null, null));
+
+                // Cumulative resource limit (maxEntries = 3) enforced across parent + subpackages
+                var tightSvc = new PackageService(dataDir, gameDir, new ChickPkgManifest.Limits(
+                        ChickPkgManifest.DEFAULT_MAX_PACKAGE_DOWNLOAD_BYTES,
+                        ChickPkgManifest.DEFAULT_MAX_TOTAL_EXTRACT_BYTES,
+                        ChickPkgManifest.DEFAULT_MAX_SINGLE_FILE_BYTES,
+                        3));
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.clear();
+                    c.subscriptions.add(new ChickPkgConfig.Subscription("event-pack", "EventPack", cidParentV1, true));
+                });
+                expectIOException("Entry count exceeds limit", () -> tightSvc.syncSubscriptions("event-pack", null, null));
+
+                // 10. WAL crash recovery restores parent, child SubpackageRecord, and sharedAssets refcounts atomically
+                Path walData = Files.createDirectories(root.resolve("wal-data"));
+                Path walIpfs = Files.createDirectories(root.resolve("wal-ipfs"));
+                try (var kubo = new KuboClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "")) {
+                    var walState = new ChickPkgConfig.State();
+                    var walRec = new ChickPkgConfig.State.PackageRecord();
+                    walRec.id = "event-pack";
+                    walRec.name = "EventPack";
+                    walRec.address = cidParentV1;
+
+                    var topV1 = kubo.listDir(cidParentV1, false);
+                    var resolvedV1 = svc.resolvePackageTree(kubo, cidParentV1, walRec.id, walRec.name, null, topV1,
+                            walRec, Map.of(), "", null);
+                    var normalWal = new WalUpdater(walData, walIpfs, kubo);
+                    var planV1 = ThreeWayDiff.compute(Map.of(), resolvedV1.manifest().files,
+                            walIpfs.resolve("EventPack"), true, true);
+                    normalWal.apply(walState, walRec, cidParentV1, resolvedV1, planV1,
+                            ChickPkgConfig.Seeding.none, true, null, null, WalUpdater.StagingVerifier.NONE);
+                    var beforeCrash = ChickPkgConfig.State.load(walData);
+                    check(beforeCrash.packages.get("event-pack").subpackages.size() == 2
+                            && beforeCrash.sharedAssets.get(sharedBgaSha).refCount() == 3,
+                            "WAL v1 committed parent + 2 children + 3 shared-asset refs");
+
+                    // Simulate crash right before COMMITTED when upgrading to parentV2 (which drops both children & adds new root.bms)
+                    var walRecV2 = ChickPkgConfig.State.PackageRecord.fromMap("event-pack",
+                            beforeCrash.packages.get("event-pack").toMap());
+                    var topV2 = kubo.listDir(cidParentV2, false);
+                    var resolvedV2 = svc.resolvePackageTree(kubo, cidParentV2, walRecV2.id, walRecV2.name, null, topV2,
+                            walRecV2, walRecV2.subpackages, "", null);
+                    var planV2 = ThreeWayDiff.compute(walRecV2.collectAllManagedFiles(), resolvedV2.manifest().files,
+                            walIpfs.resolve("EventPack"), true, true);
+                    var crashWal = new WalUpdater(walData, walIpfs, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+                        if (next == WalUpdater.Stage.COMMITTED) throw new IOException("Simulated crash before COMMITTED");
+                    });
+                    expectThrows(IOException.class, "simulated WAL crash", () -> crashWal.apply(
+                            beforeCrash, walRecV2, cidParentV2, resolvedV2, planV2,
+                            ChickPkgConfig.Seeding.none, true, null, null, WalUpdater.StagingVerifier.NONE));
+
+                    // Recover -> must restore parent, both children, files, and sharedAssets refcount == 3
+                    check(normalWal.recoverIfNeeded(), "WAL crash recovery ran");
+                    var afterRecover = ChickPkgConfig.State.load(walData);
+                    var recAfter = afterRecover.packages.get("event-pack");
+                    check(cidParentV1.equals(recAfter.lastCid), "parent lastCid restored");
+                    check(recAfter.subpackages.size() == 2
+                            && cidDyn.equals(recAfter.subpackages.get("dyn-sub").lastCid)
+                            && cidPinned.equals(recAfter.subpackages.get("pinned-sub").lastCid),
+                            "child SubpackageRecords restored");
+                    check(afterRecover.sharedAssets.get(sharedBgaSha).refCount() == 3,
+                            "sharedAssets refcount restored to 3");
+                    check(Files.isRegularFile(walIpfs.resolve("EventPack/songs/pinned/pin.bms"))
+                            && Files.isRegularFile(walIpfs.resolve("EventPack/songs/dyn/nested/grand/g.bms"))
+                            && Files.readString(walIpfs.resolve("EventPack/root.bms")).contains("#TITLE root\n"),
+                            "parent and child files restored to v1");
+                    String v2RootSha = sha256("#TITLE root v2\n#VIDEOFILE bga.mp4\n");
+                    Path v2Blob = walIpfs.resolve(".assets/" + v2RootSha.substring(0, 2) + "/" + v2RootSha);
+                    check(Files.notExists(v2Blob), "unreferenced v2 blob cleaned up on rollback");
+                }
+            } finally {
+                server.stop(0);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }

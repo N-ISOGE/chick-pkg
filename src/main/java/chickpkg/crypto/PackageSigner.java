@@ -21,6 +21,7 @@ import java.util.*;
 public final class PackageSigner {
     public static final String SIG_FILE_NAME = "chick-pkg.sig.json";
     public static final int SIG_SCHEMA = 1;
+    public static final int DEFAULT_MAX_SUBPACKAGE_DEPTH = 4;
 
     public enum AuthoringState { DRAFT, INDEXED, PUBLISHED, DIRTY }
 
@@ -291,7 +292,7 @@ public final class PackageSigner {
     }
 
     /**
-     * Chained subpackage verification:
+     * Chained subpackage verification (depth 1, default max depth, parent identity tracked).
      * 1. Fixed snapshot (pinned CID): verifies childActualCid matches parent's signed subpackage ref CID.
      * 2. Dynamic update tracking (ipns / public_key): requires non-blank childFilesDigest and verifies
      *    childEnvelope is validly signed by the child public_key/ipns trusted in the parent's signed manifest.
@@ -303,6 +304,45 @@ public final class PackageSigner {
             SignedEnvelope childEnvelopeOrNull,
             String childFilesDigest
     ) throws IOException {
+        List<ChickPkgToml.SubpackageRef> childSubs = childEnvelopeOrNull == null
+                ? List.of()
+                : childEnvelopeOrNull.subpackages();
+        Set<String> visited = parentEnvelope == null ? Set.of() : Set.of("id:" + parentEnvelope.id());
+        return verifySubpackageChain(parentEnvelope, subpackageId, childActualCid, childEnvelopeOrNull,
+                childFilesDigest, childSubs, visited, 1, DEFAULT_MAX_SUBPACKAGE_DEPTH);
+    }
+
+    /**
+     * Bounded recursive chained subpackage verification:
+     * - Enforces maximum recursion depth (default {@link #DEFAULT_MAX_SUBPACKAGE_DEPTH}).
+     * - Detects self-references and ancestor cycles via {@code visitedIdentities}.
+     * - Passes {@code childCurrentSubpackages} (never {@code null}) into {@link #verifyEnvelope}
+     *   so unsigned or modified child subpackage lists are rejected.
+     */
+    public static VerificationResult verifySubpackageChain(
+            SignedEnvelope parentEnvelope,
+            String subpackageId,
+            String childActualCid,
+            SignedEnvelope childEnvelopeOrNull,
+            String childFilesDigest,
+            List<ChickPkgToml.SubpackageRef> childCurrentSubpackages,
+            Set<String> visitedIdentities,
+            int depth,
+            int maxDepth
+    ) throws IOException {
+        if (parentEnvelope == null) {
+            return new VerificationResult(false, "Parent signed envelope is required",
+                    "", "", ChickPkgToml.KeyScope.publisher, AuthoringState.DIRTY);
+        }
+        if (maxDepth < 0 || depth < 1 || depth > maxDepth) {
+            return new VerificationResult(false,
+                    "Subpackage recursion depth exceeds limit (" + maxDepth + "): depth=" + depth,
+                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
+        }
+        if (subpackageId == null || subpackageId.isBlank()) {
+            return new VerificationResult(false, "Subpackage id is required",
+                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
+        }
         ChickPkgToml.SubpackageRef ref = parentEnvelope.subpackages().stream()
                 .filter(s -> s.id().equals(subpackageId))
                 .findFirst()
@@ -311,11 +351,28 @@ public final class PackageSigner {
             return new VerificationResult(false, "Subpackage not declared in signed parent manifest: " + subpackageId,
                     "", "", ChickPkgToml.KeyScope.publisher, AuthoringState.DIRTY);
         }
+        Set<String> visited = visitedIdentities == null ? Set.of() : visitedIdentities;
+        if (isCycle(parentEnvelope, ref, subpackageId, childActualCid, childEnvelopeOrNull, visited)) {
+            return new VerificationResult(false, "Subpackage cycle detected: " + subpackageId,
+                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
+        }
         if (ref.isPinned()) {
             if (childActualCid == null || !ref.cid().equals(childActualCid)) {
                 return new VerificationResult(false,
                         "Pinned subpackage CID mismatch: expected " + ref.cid() + ", got " + childActualCid,
                         parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
+            }
+            if (childEnvelopeOrNull != null) {
+                if (childCurrentSubpackages == null) {
+                    return new VerificationResult(false,
+                            "Signed pinned subpackage verification requires declared child subpackages",
+                            parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
+                }
+                VerificationResult childRes = verifyEnvelope(
+                        childEnvelopeOrNull, subpackageId, childFilesDigest, childCurrentSubpackages, null);
+                if (!childRes.valid()) {
+                    return childRes;
+                }
             }
             return new VerificationResult(true, "Pinned subpackage CID verified by parent signature",
                     parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.PUBLISHED);
@@ -329,6 +386,10 @@ public final class PackageSigner {
                 return new VerificationResult(false, "Dynamic subpackage verification requires actual child files_digest",
                         "", "", ChickPkgToml.KeyScope.publisher, AuthoringState.DIRTY);
             }
+            if (childCurrentSubpackages == null) {
+                return new VerificationResult(false, "Dynamic subpackage verification requires declared child subpackages",
+                        "", "", ChickPkgToml.KeyScope.publisher, AuthoringState.DIRTY);
+            }
             if (!ref.publicKey().isEmpty() && !ref.ipns().isEmpty()) {
                 byte[] pk1 = ChickPkgKeyStore.resolveTrustedPublicKey(ref.publicKey());
                 byte[] pk2 = ChickPkgKeyStore.resolveTrustedPublicKey(ref.ipns());
@@ -338,10 +399,41 @@ public final class PackageSigner {
                 }
             }
             String trusted = !ref.publicKey().isEmpty() ? ref.publicKey() : ref.ipns();
-            return verifyEnvelope(childEnvelopeOrNull, subpackageId, childFilesDigest, null, trusted);
+            return verifyEnvelope(childEnvelopeOrNull, subpackageId, childFilesDigest, childCurrentSubpackages, trusted);
         }
         return new VerificationResult(false, "Subpackage has neither pinned cid nor dynamic ipns/public_key",
                 "", "", ChickPkgToml.KeyScope.publisher, AuthoringState.DRAFT);
+    }
+
+    private static boolean isCycle(
+            SignedEnvelope parentEnvelope,
+            ChickPkgToml.SubpackageRef ref,
+            String subpackageId,
+            String childActualCid,
+            SignedEnvelope childEnvelopeOrNull,
+            Set<String> visited
+    ) {
+        if (parentEnvelope.id().equals(subpackageId)) return true;
+        if (visited.contains(subpackageId) || visited.contains("id:" + subpackageId)) return true;
+        if (childEnvelopeOrNull != null && childEnvelopeOrNull.id() != null && !childEnvelopeOrNull.id().isBlank()) {
+            String cidId = childEnvelopeOrNull.id();
+            if (parentEnvelope.id().equals(cidId) || visited.contains(cidId) || visited.contains("id:" + cidId)) {
+                return true;
+            }
+        }
+        if (childActualCid != null && !childActualCid.isBlank()
+                && (visited.contains(childActualCid) || visited.contains("cid:" + childActualCid))) {
+            return true;
+        }
+        if (ref.cid() != null && !ref.cid().isBlank()
+                && (visited.contains(ref.cid()) || visited.contains("cid:" + ref.cid()))) {
+            return true;
+        }
+        if (ref.ipns() != null && !ref.ipns().isBlank()
+                && (visited.contains(ref.ipns()) || visited.contains("ipns:" + ref.ipns()))) {
+            return true;
+        }
+        return false;
     }
 
     /** Evaluates Layer 3 authoring state for a local package directory. */

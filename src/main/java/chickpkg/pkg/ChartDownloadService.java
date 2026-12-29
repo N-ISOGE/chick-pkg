@@ -133,11 +133,13 @@ final class ChartDownloadService {
                     var topLinks = kubo.listDir(cid, false);
                     boolean signed = topLinks.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
                     if (!signed && !trusted.isBlank()) throw new IOException("Missing signature for trusted package");
-                    ChickPkgManifest manifest = service.readManifest(kubo, cid, pkgId, pkgId, cancel, topLinks,
-                            signed ? rec : null, trusted);
+                    PackageService.ResolvedPackage resolved = service.resolvePackageTree(
+                            kubo, cid, pkgId, pkgId, cancel, topLinks, signed ? rec : null, rec.subpackages, trusted, parsed);
+                    ChickPkgManifest manifest = resolved.manifest();
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
-                    ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
+                    ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.collectAllManagedFiles(), manifest.files, baseDir,
+                            cfg.includeBga, cfg.preserveOrig);
                     WalUpdater.StagingVerifier verifier = hasAppend ? WalUpdater.StagingVerifier.NONE : payloadDir -> {
                         Set<String> replaced = new HashSet<>();
                         for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
@@ -158,7 +160,7 @@ final class ChartDownloadService {
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
-                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
+                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, resolved, plan, cfg.seeding,
                             cfg.includeBga, cancel, progress, verifier);
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
