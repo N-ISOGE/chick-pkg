@@ -244,6 +244,9 @@ public final class BgaClassifier {
         for (Path child : children) {
             PathSafety.rejectSymlinkOrReparsePoint(child);
             String leaf = child.getFileName().toString();
+            if (dir.equals(root) && PathSafety.isObsoleteSignaturePath(leaf))
+                throw new IOException("Obsolete root signature file 'chick-pkg.sig.json' found; delete it and re-sign to generate '"
+                        + PackageSigner.SIG_FILE_NAME + "'");
             if (dir.equals(root) && PathSafety.isReservedMetadataPath(leaf)
                     && (!Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)
                         || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals(PackageSigner.SIG_FILE_NAME)

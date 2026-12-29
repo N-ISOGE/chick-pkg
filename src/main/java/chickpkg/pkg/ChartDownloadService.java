@@ -252,7 +252,17 @@ public final class ChartDownloadService {
         found.addAll(parents);
         if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) return Resolution.STALE_LOCAL;
         String status = local ? "local_hit" : found.isEmpty() ? "not_found" : "index_hit";
-        return new Resolution(status, found, false).limit(MAX_RESOLVE_CANDIDATES);
+        return new Resolution(status, dedupe(found), false).limit(MAX_RESOLVE_CANDIDATES);
+    }
+
+    /** Drops repeated (packageId, relativePath, kind) rows, keeping the first (highest-priority) one. */
+    private static List<Candidate> dedupe(List<Candidate> candidates) {
+        var seen = new HashSet<String>();
+        var out = new ArrayList<Candidate>(candidates.size());
+        for (var c : candidates) {
+            if (seen.add(c.packageId() + "\0" + c.relativePath().toLowerCase(Locale.ROOT) + "\0" + c.kind())) out.add(c);
+        }
+        return out;
     }
 
     /** Installed chart located through the chart index and confirmed against the bytes on disk. */

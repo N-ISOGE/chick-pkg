@@ -483,6 +483,20 @@ public final class ChickPkgTestSuite {
         expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
                 "schemaVersion", 1, "id", "pack", "files", List.of(Map.of("path", "CHICK-PKG-INDEX.JSON/song.bms",
                         "fileSize", 0, "sha256", sha256(""), "category", "chart"))))));
+        check(PathSafety.isObsoleteSignaturePath("Chick-Pkg.Sig.Json") && PathSafety.isObsoleteSignaturePath("chick-pkg.sig.json/x")
+                && !PathSafety.isObsoleteSignaturePath("nested/chick-pkg.sig.json")
+                && PathSafety.isReservedMetadataPath("CHICK-PKG.SIG.JSON"), "obsolete root signature path is reserved");
+        Path obsoleteRoot = Files.createTempDirectory("obsolete-sig");
+        try {
+            Files.writeString(obsoleteRoot.resolve(ChickPkgToml.FILE_NAME), "schema=1\nid='obsolete'\n");
+            Files.writeString(obsoleteRoot.resolve("a.txt"), "a");
+            check(BgaClassifier.scanLocalPackage(obsoleteRoot).files().containsKey("a.txt"), "clean pack scans");
+            Files.writeString(obsoleteRoot.resolve("chick-pkg.sig.json"), "{}");
+            expectIOException("Obsolete root signature file 'chick-pkg.sig.json'",
+                    () -> BgaClassifier.scanLocalPackage(obsoleteRoot));
+        } finally {
+            WalUpdater.deleteTree(obsoleteRoot);
+        }
         var tool = JsonCodec.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
         var caps = JsonCodec.asObject(tool, "capabilities");
         check(List.of(1L).equals(caps.get("chart.resolve")) && List.of(1L).equals(caps.get("song.download"))
@@ -700,6 +714,10 @@ public final class ChickPkgTestSuite {
                     "local_hit requires matching bytes on disk");
             Files.writeString(gammaB, chartB);
             check("local_hit".equals(lookup.resolveReadOnly(shaB, null, false).status()), "restored local hit");
+            var deduped = lookup.resolveReadOnly(shaB, null, false).candidates();
+            check(deduped.stream().filter(c -> "gamma".equals(c.packageId())).count() == 1
+                    && deduped.stream().map(c -> c.packageId() + "\0" + c.relativePath().toLowerCase(Locale.ROOT) + "\0" + c.kind())
+                            .distinct().count() == deduped.size(), "local and index hits are deduplicated");
 
             // Lazy song-unit installs (include_bga=false) preserve everything outside the song.
             ChickPkgConfig.update(data, c -> c.includeBga = false);
