@@ -70,7 +70,8 @@ public final class ChickPkgGui {
     private int busy;
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
-    private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn;
+    private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn, importKeyBtn, publishBtn, saveConnBtn, revertConnBtn;
+    private Tooltip dirtyTooltip, unpinTooltip, removeTooltip, detachMfsTooltip;
     private Label statusLabel;
 
     private Local local;
@@ -86,6 +87,7 @@ public final class ChickPkgGui {
     private Label badge;
     private TextField rpcField, tokenField, saveField;
     private Button saveBrowse;
+    private HBox dirtyBar;
     private HBox recoveryBar;
     private Label summaryLabel, legacyHint, policyHint;
     private PublishBanner publishBanner;
@@ -178,12 +180,13 @@ public final class ChickPkgGui {
         });
     }
 
-    /** Builds the 4-card scrollable pane plus bottom status/Save/Close bar. */
+    /** Builds the 4-card scrollable pane plus bottom debug-log/status/Close bar. */
     public Parent createWindowRoot(Path dataDir, Path gameRoot, Locale locale) {
         this.locale = locale == null ? Locale.ENGLISH : locale;
         this.dataDir = dataDir == null ? ChickPkgConfig.defaultDataDir() : dataDir.toAbsolutePath().normalize();
         this.gameRoot = gameRoot == null ? Path.of("").toAbsolutePath().normalize()
                 : gameRoot.toAbsolutePath().normalize();
+        dirtyTooltip = new Tooltip(t("tip.unsavedConn"));
         worker = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "chick-pkg-gui");
             t.setDaemon(true);
@@ -241,7 +244,7 @@ public final class ChickPkgGui {
         }
 
         configInputs.forEach(c -> c.setDisable(true));
-        updateSelectionButtons();
+        updateConnectionDirtyUi();
         reloadLocal(true);
         return frame;
     }
@@ -257,12 +260,28 @@ public final class ChickPkgGui {
             return alert.showAndWait().orElse(cancel) == close;
         }
         if (!connectionDirty) return true;
-        ButtonType close = new ButtonType(t("btn.close"), ButtonBar.ButtonData.YES);
-        ButtonType cancel = ButtonType.CANCEL;
-        var alert = new Alert(Alert.AlertType.CONFIRMATION, t("dlg.unsavedConn"), close, cancel);
+        ButtonType save = new ButtonType(t("btn.save"), ButtonBar.ButtonData.YES);
+        ButtonType dontSave = new ButtonType(t("btn.dontSave"), ButtonBar.ButtonData.NO);
+        ButtonType cancel = new ButtonType(t("btn.cancel"), ButtonBar.ButtonData.CANCEL_CLOSE);
+        var alert = new Alert(Alert.AlertType.CONFIRMATION, t("dlg.unsavedConn"), save, dontSave, cancel);
         alert.initOwner(owner);
         alert.setHeaderText(null);
-        return alert.showAndWait().orElse(cancel) == close;
+        ButtonType choice = alert.showAndWait().orElse(cancel);
+        if (choice == dontSave) return true;
+        if (choice != save) return false;
+        try {
+            ChickPkgConfig.update(dataDir, connectionEdit());
+            connectionDirty = false;
+            editGeneration++;
+            checkGeneration++;
+            report = null;
+            updateConnectionDirtyUi();
+            return true;
+        } catch (IOException e) {
+            DebugLog.logError("gui.conn_save_close", e);
+            if (statusLabel != null) statusLabel.setText(t("st.error", PanelText.message(e)));
+            return false;
+        }
     }
 
     public void dispose() {
@@ -309,7 +328,25 @@ public final class ChickPkgGui {
         addRow(grid, 0, t("lbl.rpc"), rpcField);
         addRow(grid, 1, t("lbl.token"), tokenField);
         addRow(grid, 2, t("lbl.save"), saveRow);
-        return card(header(t("title.conn"), badge, check), grid);
+
+        Label dirtyText = new Label(t("conn.dirtyBar"));
+        style(dirtyText, "cp-dirty-text");
+        dirtyText.setWrapText(true);
+        dirtyText.setMinHeight(Region.USE_PREF_SIZE);
+        dirtyText.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(dirtyText, Priority.ALWAYS);
+        revertConnBtn = action(t("btn.revert"), this::revertConnection);
+        revertConnBtn.setMinWidth(Region.USE_PREF_SIZE);
+        saveConnBtn = action(t("btn.save"), this::saveConnectionOffline);
+        saveConnBtn.setMinWidth(Region.USE_PREF_SIZE);
+        style(saveConnBtn, "cp-btn-primary");
+        dirtyBar = new HBox(8, dirtyText, revertConnBtn, saveConnBtn);
+        dirtyBar.setAlignment(Pos.CENTER_LEFT);
+        style(dirtyBar, "cp-dirty-bar");
+        dirtyBar.setVisible(false);
+        dirtyBar.setManaged(false);
+
+        return card(header(t("title.conn"), badge, check), grid, dirtyBar);
     }
 
     // ---- Card 2: subscriptions & packages ----
@@ -319,11 +356,14 @@ public final class ChickPkgGui {
         style(summaryLabel, "cp-hint");
         syncBtn = action(t("btn.sync"), this::syncNow);
         unpinBtn = action(t("btn.unpin"), this::unpinSelected);
-        unpinBtn.setTooltip(new Tooltip(t("tip.unpin")));
+        unpinTooltip = new Tooltip(t("tip.unpin"));
+        unpinBtn.setTooltip(unpinTooltip);
         removeBtn = action(t("btn.remove"), this::removeSelected);
-        removeBtn.setTooltip(new Tooltip(t("tip.remove")));
+        removeTooltip = new Tooltip(t("tip.remove"));
+        removeBtn.setTooltip(removeTooltip);
         detachMfsBtn = action(t("btn.detachMfs"), this::detachMfsSelected);
-        detachMfsBtn.setTooltip(new Tooltip(t("tip.detachMfs")));
+        detachMfsTooltip = new Tooltip(t("tip.detachMfs"));
+        detachMfsBtn.setTooltip(detachMfsTooltip);
         HBox toolbar = new HBox(6, syncBtn, unpinBtn, detachMfsBtn, new Separator(Orientation.VERTICAL), removeBtn);
         toolbar.setAlignment(Pos.CENTER_LEFT);
 
@@ -437,15 +477,15 @@ public final class ChickPkgGui {
         keepBox = new CheckBox(t("chk.keep"));
         keepBox.setSelected(true);
         ipnsBox = new CheckBox(t("chk.ipns"));
-        Button publish = action(t("btn.publish"), this::publish);
-        publish.setMinWidth(Region.USE_PREF_SIZE);
-        HBox publishRow = new HBox(12, keepBox, ipnsBox, spacer(), publish);
+        publishBtn = action(t("btn.publish"), this::publish);
+        publishBtn.setMinWidth(Region.USE_PREF_SIZE);
+        HBox publishRow = new HBox(12, keepBox, ipnsBox, spacer(), publishBtn);
         publishRow.setAlignment(Pos.CENTER_LEFT);
 
         ipnsKeyBox = profileComboBox();
         Button newPackIpnsKeyBtn = action(t("btn.newPackIpnsKey"), this::newPackIpnsKey);
         newPackIpnsKeyBtn.setMinWidth(Region.USE_PREF_SIZE);
-        Button importKeyBtn = action(t("btn.importKey"), this::importKey);
+        importKeyBtn = action(t("btn.importKey"), this::importKey);
         importKeyBtn.setMinWidth(Region.USE_PREF_SIZE);
         HBox ipnsKeyRow = new HBox(6, ipnsKeyBox, newPackIpnsKeyBtn, importKeyBtn);
         ipnsKeyRow.setAlignment(Pos.CENTER_LEFT);
@@ -672,7 +712,7 @@ public final class ChickPkgGui {
             report = null;
             rebuildTree();
         }
-        updateBadge();
+        updateConnectionDirtyUi();
     }
 
     private void autoSaveDebugLog() {
@@ -768,8 +808,58 @@ public final class ChickPkgGui {
         if (save == null) return;
         ChickPkgConfig.update(dataDir, save.edit());
         fx(() -> {
-            if (editGeneration == save.generation()) connectionDirty = false;
+            if (editGeneration == save.generation()) {
+                connectionDirty = false;
+                updateConnectionDirtyUi();
+            }
         });
+    }
+
+    /** Validates and saves Kubo RPC / Token env offline without contacting Kubo. */
+    private void saveConnectionOffline() {
+        var save = pendingEdit();
+        if (save == null) return;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(null, token -> {
+            ChickPkgConfig.update(dataDir, save.edit());
+            DebugLog.logElapsed("gui.conn_saved_offline", t0, "");
+            return readLocal();
+        }, loaded -> {
+            boolean current = (editGeneration == save.generation());
+            if (current) {
+                connectionDirty = false;
+                report = null;
+            }
+            applyLocal(loaded, current);
+            updateConnectionDirtyUi();
+            status(t("st.connSaved"));
+        }, err -> status(t("st.error", PanelText.message(err))));
+    }
+
+    /** Restores Kubo RPC / Token env from the last loaded local snapshot and clears the dirty state. */
+    private void revertConnection() {
+        if (!initialLoaded || local == null) return;
+        populating = true;
+        try {
+            rpcField.setText(local.rpcUrl());
+            rpcField.setPromptText(local.cfg().kuboEndpoint);
+            tokenField.setText(local.cfg().authTokenEnv);
+        } finally {
+            populating = false;
+        }
+        connectionDirty = false;
+        editGeneration++;
+        checkGeneration++;
+        report = null;
+        updateConnectionDirtyUi();
+        status(t("st.connReverted"));
+    }
+
+    /** Early-return guard for Kubo-contacting handlers while connection edits are unsaved. */
+    private boolean blockIfConnectionDirty() {
+        if (!connectionDirty) return false;
+        status(t("tip.unsavedConn"));
+        return true;
     }
 
     // ---- tree ----
@@ -865,15 +955,44 @@ public final class ChickPkgGui {
 
     private void updateSelectionButtons() {
         if (syncBtn == null) return;
-        boolean disabled = busy > 0;
+        boolean isBusy = busy > 0;
         var row = selected();
         boolean isPublished = row != null && row.publishedId() != null && row.subscriptionId() == null;
         boolean hasTarget = row != null && (row.subscriptionId() != null || row.publishedId() != null);
         boolean isSub = row != null && row.subscriptionId() != null;
-        syncBtn.setDisable(disabled || isPublished);
-        unpinBtn.setDisable(disabled || !hasTarget);
-        removeBtn.setDisable(disabled || !isSub);
-        detachMfsBtn.setDisable(disabled || !hasMfsDrift(row));
+        syncBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, !isPublished));
+        unpinBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, hasTarget));
+        removeBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, isSub));
+        detachMfsBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, hasMfsDrift(row)));
+        syncBtn.setTooltip(connectionDirty ? dirtyTooltip : null);
+        unpinBtn.setTooltip(connectionDirty ? dirtyTooltip : unpinTooltip);
+        removeBtn.setTooltip(connectionDirty ? dirtyTooltip : removeTooltip);
+        detachMfsBtn.setTooltip(connectionDirty ? dirtyTooltip : detachMfsTooltip);
+    }
+
+    private void updateKuboGating() {
+        boolean isBusy = busy > 0;
+        updateSelectionButtons();
+        if (importKeyBtn != null) {
+            importKeyBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, true));
+            importKeyBtn.setTooltip(connectionDirty ? dirtyTooltip : null);
+        }
+        if (publishBtn != null) {
+            publishBtn.setDisable(PanelText.isKuboActionDisabled(isBusy, connectionDirty, true));
+            publishBtn.setTooltip(connectionDirty ? dirtyTooltip : null);
+        }
+        if (publishBanner != null) {
+            publishBanner.setKuboGated(connectionDirty);
+        }
+    }
+
+    private void updateConnectionDirtyUi() {
+        if (dirtyBar != null) {
+            dirtyBar.setVisible(connectionDirty);
+            dirtyBar.setManaged(connectionDirty);
+        }
+        updateBadge();
+        updateKuboGating();
     }
 
     /** True only when the last reconcile reported DRIFT_MFS for the selected package or publication. */
@@ -902,9 +1021,24 @@ public final class ChickPkgGui {
     }
 
     private void updateBadge() {
-        if (report == null) badge.setText(t("badge.unchecked"));
-        else badge.setText(PanelText.badge(locale, report.nodeState().name(), report.kuboVersion(),
-                report.peerId(), report.peerChanged()));
+        if (badge == null) return;
+        String nodeState = report == null ? null : report.nodeState().name();
+        String version = report == null ? "" : report.kuboVersion();
+        String peerId = report == null ? "" : report.peerId();
+        boolean peerChanged = report != null && report.peerChanged();
+        badge.setText(PanelText.badge(locale, connectionDirty, nodeState, version, peerId, peerChanged));
+        if (connectionDirty) {
+            if (!badge.getStyleClass().contains("cp-badge-unsaved")) badge.getStyleClass().add("cp-badge-unsaved");
+            if (styleFallback) {
+                badge.setStyle("-fx-background-color: #FEF3C7; -fx-text-fill: #B45309; "
+                        + "-fx-border-color: #FCD34D; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-weight: bold;");
+            }
+        } else {
+            badge.getStyleClass().remove("cp-badge-unsaved");
+            if (styleFallback) {
+                badge.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8;");
+            }
+        }
     }
 
     private PackageTreeRow selected() {
@@ -985,12 +1119,19 @@ public final class ChickPkgGui {
             return Map.entry(new Checked(rep, readLocal()), applied);
         }, done -> {
             boolean applied = done.getValue();
-            applyChecked(done.getKey(), gen, edit == null || applied);
-            status((applied ? t("st.connApplied") : t("st.checked")) + " · " + badge.getText());
+            var checked = done.getKey();
+            applyChecked(checked, gen, edit == null || applied);
+            updateConnectionDirtyUi();
+            var rep = checked.report();
+            String checkBadge = rep == null ? t("badge.unchecked")
+                    : PanelText.badge(locale, rep.nodeState().name(), rep.kuboVersion(),
+                            rep.peerId(), rep.peerChanged());
+            status((applied ? t("st.connApplied") : t("st.checked")) + " · " + checkBadge);
         });
     }
 
     private void syncNow() {
+        if (blockIfConnectionDirty()) return;
         var row = selected();
         if (row != null && row.publishedId() != null && row.subscriptionId() == null) return;
         String target = row == null ? null : row.subscriptionId();
@@ -1039,6 +1180,7 @@ public final class ChickPkgGui {
     }
 
     private void unpinSelected() {
+        if (blockIfConnectionDirty()) return;
         var row = selected();
         if (row == null || (row.subscriptionId() == null && row.publishedId() == null)) return;
         boolean isSub = row.subscriptionId() != null;
@@ -1068,6 +1210,7 @@ public final class ChickPkgGui {
     private record RemoveOutcome(PackageService.RemoveResult result, Local local) {}
 
     private void removeSelected() {
+        if (blockIfConnectionDirty()) return;
         var row = selected();
         if (row == null || row.subscriptionId() == null || local == null) return;
         String id = row.subscriptionId();
@@ -1100,6 +1243,7 @@ public final class ChickPkgGui {
 
     private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline,
             boolean releasePins) {
+        if (blockIfConnectionDirty()) return;
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
             try {
@@ -1127,6 +1271,7 @@ public final class ChickPkgGui {
     }
 
     private void detachMfsSelected() {
+        if (blockIfConnectionDirty()) return;
         var row = selected();
         if (!hasMfsDrift(row)) return;
         boolean isPublished = row.subscriptionId() == null;
@@ -1676,6 +1821,7 @@ public final class ChickPkgGui {
     }
 
     private void importKey() {
+        if (blockIfConnectionDirty()) return;
         PublisherProfileMeta profile = ipnsKeyBox.getValue();
         if (profile == null || !profile.isPackageKey()) {
             status(t("err.selectPackIpnsKey"));
@@ -1697,6 +1843,7 @@ public final class ChickPkgGui {
     }
 
     private void publish() {
+        if (blockIfConnectionDirty()) return;
         String folder = folderField.getText().trim();
         if (folder.isEmpty()) return;
         PublisherProfileMeta publisherKey = publisherKeyBox.getValue();
@@ -1735,6 +1882,7 @@ public final class ChickPkgGui {
 
     /** Confirms the key export target first when IPNS is requested, then runs the job. */
     private void startPublish(PublishJob job) {
+        if (blockIfConnectionDirty()) return;
         if (!job.req.ipns()) {
             runPublish(job, null);
             return;
@@ -1884,6 +2032,7 @@ public final class ChickPkgGui {
     }
 
     private void retryIpnsOnly(PublishBanner.Row row) {
+        if (blockIfConnectionDirty()) return;
         var job = jobOf(row);
         var pub = job.result;
         if (pub == null || pub.cid().isBlank() || pub.ipnsKeyId().isBlank()) return;
@@ -2024,7 +2173,7 @@ public final class ChickPkgGui {
         boolean now = busy > 0;
         actions.forEach(c -> c.setDisable(now));
         if (publishBanner != null) publishBanner.setBusy(now);
-        updateSelectionButtons();
+        updateKuboGating();
     }
 
     private void fx(Runnable r) {
@@ -2068,6 +2217,9 @@ public final class ChickPkgGui {
             case "cp-card" -> node.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 6; -fx-padding: 10;");
             case "cp-section-title" -> node.setStyle("-fx-font-weight: bold;");
             case "cp-badge" -> node.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8;");
+            case "cp-dirty-bar" -> node.setStyle("-fx-background-color: #FFFBEB; -fx-border-color: #F59E0B; -fx-border-radius: 4; -fx-padding: 6 10 6 10;");
+            case "cp-dirty-text" -> node.setStyle("-fx-text-fill: #92400E;");
+            case "cp-btn-primary" -> node.setStyle("-fx-base: #1F6FEB; -fx-text-fill: white;");
             default -> node.setStyle("-fx-opacity: 0.8;");
         }
     }

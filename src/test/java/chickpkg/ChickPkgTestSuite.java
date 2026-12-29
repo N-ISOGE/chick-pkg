@@ -3597,6 +3597,87 @@ public final class ChickPkgTestSuite {
         check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED"), "peer badge");
         check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("Kubo v0.43.0 · Peer 12D3…efgh"),
                 "online badge");
+        check(PanelText.badge(en, true, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("UNSAVED"),
+                "dirty badge overrides online");
+        check(PanelText.badge(ja, true, "KUBO_OFFLINE", "", "", false).equals("未保存"), "dirty badge ja");
+        check(PanelText.badge(ko, true, null, "", "", false).equals("저장 안 됨"), "dirty badge ko");
+        check(PanelText.badge(en, false, null, "", "", false).equals("UNCHECKED"), "clean unchecked badge");
+
+        for (String key : List.of("badge.unsaved", "btn.revert", "btn.save", "btn.dontSave", "btn.cancel",
+                "conn.dirtyBar", "tip.unsavedConn", "st.connSaved", "st.connReverted", "dlg.unsavedConn")) {
+            for (Locale loc : List.of(en, ja, ko)) {
+                String text = PanelText.t(loc, key);
+                check(text != null && !text.isBlank() && !text.equals(key),
+                        "localized string present for " + key + " (" + loc.getLanguage() + ")");
+            }
+        }
+        check(PanelText.t(en, "btn.revert").equals("Revert"), "revert en");
+        check(PanelText.t(ja, "btn.revert").equals("元に戻す"), "revert ja");
+        check(PanelText.t(ko, "btn.revert").equals("되돌리기"), "revert ko");
+
+        check(!PanelText.isKuboActionDisabled(false, false, true), "kubo action enabled when clean and idle");
+        check(PanelText.isKuboActionDisabled(false, true, true), "kubo action disabled when connectionDirty");
+        check(PanelText.isKuboActionDisabled(true, false, true), "kubo action disabled when busy");
+        check(PanelText.isKuboActionDisabled(false, false, false), "kubo action disabled without target");
+        check("tip.unsavedConn".equals(PanelText.kuboActionTooltipKey(true, "tip.unpin")), "dirty overrides tooltip");
+        check("tip.unsavedConn".equals(PanelText.kuboActionTooltipKey(true, null)), "dirty sets tooltip when default null");
+        check("tip.unpin".equals(PanelText.kuboActionTooltipKey(false, "tip.unpin")), "clean restores default tooltip");
+        check(PanelText.kuboActionTooltipKey(false, null) == null, "clean keeps null tooltip");
+
+        // Verify offline connection save validation via ChickPkgConfig.update() preserves config on error and peerId on success
+        Path offlineTmp = Files.createTempDirectory("chick-pkg-offline-save-");
+        try {
+            var initialCfg = new ChickPkgConfig();
+            initialCfg.kuboEndpoint = "http://127.0.0.1:5001";
+            initialCfg.authTokenEnv = "KUBO_TOKEN";
+            initialCfg.save(offlineTmp);
+            var initialState = new ChickPkgConfig.State();
+            initialState.lastActivePeerId = "12D3KooWOldPeer";
+            initialState.save(offlineTmp);
+            String beforeToml = Files.readString(offlineTmp.resolve("config.toml"), StandardCharsets.UTF_8);
+
+            expectIOException("Invalid kubo.rpc_url", () -> ChickPkgConfig.update(offlineTmp, cfg -> {
+                cfg.kuboEndpoint = "ftp://127.0.0.1:5002";
+                cfg.authTokenEnv = "KUBO_API_TOKEN";
+            }));
+            check(beforeToml.equals(Files.readString(offlineTmp.resolve("config.toml"), StandardCharsets.UTF_8)),
+                    "invalid rpc_url leaves config.toml unchanged");
+
+            expectIOException("Invalid kubo.rpc_url", () -> ChickPkgConfig.update(offlineTmp, cfg -> {
+                cfg.kuboEndpoint = "http://user:pass@127.0.0.1:5002";
+            }));
+            check(beforeToml.equals(Files.readString(offlineTmp.resolve("config.toml"), StandardCharsets.UTF_8)),
+                    "credential rpc_url leaves config.toml unchanged");
+
+            expectIOException("Invalid auth_token_env", () -> ChickPkgConfig.update(offlineTmp, cfg -> {
+                cfg.kuboEndpoint = "http://127.0.0.1:5002";
+                cfg.authTokenEnv = "Bearer raw-secret-token";
+            }));
+            check(beforeToml.equals(Files.readString(offlineTmp.resolve("config.toml"), StandardCharsets.UTF_8)),
+                    "raw token in auth_token_env leaves config.toml unchanged");
+
+            ChickPkgConfig.update(offlineTmp, cfg -> {
+                cfg.kuboEndpoint = "http://127.0.0.1:5002";
+                cfg.authTokenEnv = "KUBO_API_TOKEN";
+            });
+            var reloadedCfg = ChickPkgConfig.load(offlineTmp);
+            check("http://127.0.0.1:5002".equals(reloadedCfg.kuboEndpoint), "offline save updated rpc_url");
+            check("KUBO_API_TOKEN".equals(reloadedCfg.authTokenEnv), "offline save updated auth_token_env");
+            var reloadedState = ChickPkgConfig.State.load(offlineTmp);
+            check("12D3KooWOldPeer".equals(reloadedState.lastActivePeerId),
+                    "offline save preserves lastActivePeerId for peer change detection");
+
+            ChickPkgConfig.update(offlineTmp, cfg -> {
+                cfg.kuboEndpoint = "";
+                cfg.authTokenEnv = "";
+            });
+            var autoCfg = ChickPkgConfig.load(offlineTmp);
+            check("".equals(((Map<?, ?>) autoCfg.toMap(null).get("kubo")).get("rpc_url")),
+                    "offline save supports clearing rpc_url back to auto-discovery");
+            check("".equals(autoCfg.authTokenEnv), "offline save supports clearing auth_token_env");
+        } finally {
+            WalUpdater.deleteTree(offlineTmp);
+        }
 
         check(!PanelText.isRemoteRpc(""), "blank RPC is local discovery");
         check(!PanelText.isRemoteRpc("http://127.0.0.1:5001"), "loopback RPC");
@@ -3709,7 +3790,8 @@ public final class ChickPkgTestSuite {
         String url = PanelText.stylesheetDataUrl();
         check(url.startsWith("data:text/css;base64,"), "stylesheet is a data URL");
         String css = new String(Base64.getDecoder().decode(url.substring(url.indexOf(',') + 1)), StandardCharsets.UTF_8);
-        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-hint"))
+        for (String cls : List.of(".cp-card", ".cp-section-title", ".cp-badge", ".cp-badge-unsaved",
+                ".cp-dirty-bar", ".cp-dirty-text", ".cp-btn-primary", ".cp-hint"))
             check(css.contains(cls), "stylesheet defines " + cls);
 
         Path jar = Path.of("build", "libs", "chick-pkg.jar");

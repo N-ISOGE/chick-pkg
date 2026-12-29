@@ -34,7 +34,9 @@ final class PublishBanner {
     private final VBox container;
     private final VBox rowsBox;
     private final List<Row> rows = new ArrayList<>();
+    private final Tooltip dirtyTooltip;
     private boolean busy;
+    private boolean kuboGated;
 
     PublishBanner(
             Locale locale,
@@ -50,6 +52,7 @@ final class PublishBanner {
         this.onCopyCid = onCopyCid;
         this.onAddSub = onAddSub;
         this.onRetry = onRetry;
+        this.dirtyTooltip = new Tooltip(t("tip.unsavedConn"));
 
         rowsBox = new VBox(6);
         rowsBox.setPadding(new Insets(1));
@@ -80,6 +83,12 @@ final class PublishBanner {
     /** Disables worker-bound recovery actions on every row while the serialized worker is busy. */
     void setBusy(boolean busy) {
         this.busy = busy;
+        rows.forEach(Row::applyBusy);
+    }
+
+    /** Disables Kubo-contacting retry actions and attaches an explanatory tooltip while connection edits are unsaved. */
+    void setKuboGated(boolean gated) {
+        this.kuboGated = gated;
         rows.forEach(Row::applyBusy);
     }
 
@@ -200,9 +209,13 @@ final class PublishBanner {
         }
 
         private void applyBusy() {
-            retryIpnsBtn.setDisable(busy);
+            boolean kuboDisabled = PanelText.isKuboActionDisabled(busy, kuboGated, true);
+            retryIpnsBtn.setDisable(kuboDisabled);
+            retryBtn.setDisable(kuboDisabled);
+            Tooltip tip = kuboGated ? dirtyTooltip : null;
+            retryIpnsBtn.setTooltip(tip);
+            retryBtn.setTooltip(tip);
             addSubBtn.setDisable(busy);
-            retryBtn.setDisable(busy);
         }
 
         private void setDetail(String text) {

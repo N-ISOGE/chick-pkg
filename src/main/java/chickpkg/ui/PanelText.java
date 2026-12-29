@@ -21,6 +21,12 @@ public final class PanelText {
             .cp-section-title { -fx-font-weight: bold; -fx-font-size: 1.08em; }
             .cp-badge { -fx-background-color: derive(-fx-base, -6%); -fx-background-radius: 10; \
             -fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-size: 0.92em; }
+            .cp-badge-unsaved { -fx-background-color: #FEF3C7; -fx-text-fill: #B45309; \
+            -fx-border-color: #FCD34D; -fx-font-weight: bold; }
+            .cp-dirty-bar { -fx-background-color: #FFFBEB; -fx-border-color: #F59E0B; \
+            -fx-border-radius: 4; -fx-background-radius: 4; -fx-padding: 6 10 6 10; }
+            .cp-dirty-text { -fx-text-fill: #92400E; -fx-font-size: 0.92em; }
+            .cp-btn-primary { -fx-base: #1F6FEB; -fx-text-fill: white; }
             .cp-hint { -fx-text-fill: derive(-fx-text-base-color, 40%); -fx-font-size: 0.92em; }
             .cp-recovery { -fx-background-color: derive(-fx-accent, 85%); -fx-border-color: -fx-accent; \
             -fx-border-width: 0 0 1 0; }
@@ -42,10 +48,17 @@ public final class PanelText {
         put("btn.save", "Save", "保存", "저장");
         put("btn.close", "Close", "閉じる", "닫기");
         put("btn.dontSave", "Don't Save", "保存しない", "저장 안 함");
+        put("btn.revert", "Revert", "元に戻す", "되돌리기");
         put("dlg.unsaved", "Save changes before closing?", "閉じる前に変更を保存しますか?", "닫기 전에 변경 사항을 저장할까요?");
-        put("dlg.unsavedConn", "Kubo RPC / Token settings have not been verified & applied via 'Check Kubo'. Close without applying?",
-                "Kubo RPC・トークン設定はまだ「Kubo を確認」で検証・適用されていません。適用せずに閉じますか?",
-                "Kubo RPC / 토큰 설정이 아직 'Kubo 확인'으로 검증·적용되지 않았습니다. 적용하지 않고 닫을까요?");
+        put("dlg.unsavedConn", "Kubo RPC / Token settings have unsaved changes. Save before closing?",
+                "Kubo RPC・トークン設定に未保存の変更があります。閉じる前に保存しますか?",
+                "Kubo RPC / 토큰 설정에 저장되지 않은 변경 사항이 있습니다. 닫기 전에 저장할까요?");
+        put("conn.dirtyBar", "Unsaved Kubo connection changes. Save or revert before syncing or publishing.",
+                "Kubo 接続設定に未保存の変更があります。同期や公開の前に保存または元に戻してください。",
+                "저장되지 않은 Kubo 연결 변경 사항이 있습니다. 동기화하거나 게시하기 전에 저장하거나 되돌리세요.");
+        put("tip.unsavedConn", "Save or revert Kubo connection changes first.",
+                "先に Kubo 接続設定の変更を保存または元に戻してください。",
+                "먼저 Kubo 연결 설정 변경 사항을 저장하거나 되돌리세요.");
         put("tip.unpin", "Keep subscription and local song files; only stop seeding (unpin & remove MFS) on this node.",
                 "購読とローカル曲ファイルは残し、このノードのシード(ピン・MFS)のみ停止します。",
                 "구독과 로컬 곡 파일은 유지하고 이 노드의 시딩(핀·MFS)만 중지합니다.");
@@ -60,6 +73,7 @@ public final class PanelText {
                 "이 노드에서 어긋난 MFS 항목의 추적만 해제합니다. MFS 항목 자체는 변경하지 않습니다.");
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
+        put("badge.unsaved", "UNSAVED", "未保存", "저장 안 됨");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
         put("lbl.rpc", "Kubo RPC", "Kubo RPC", "Kubo RPC");
         put("lbl.token", "Token env", "トークン環境変数", "토큰 환경 변수");
@@ -234,6 +248,8 @@ public final class PanelText {
         put("st.checking", "Checking Kubo...", "Kubo を確認中...", "Kubo 확인 중...");
         put("st.checked", "Kubo check complete", "Kubo の確認が完了しました", "Kubo 확인 완료");
         put("st.connApplied", "Kubo verified & connection saved", "Kubo を確認し接続設定を保存しました", "Kubo 확인 및 연결 설정 저장됨");
+        put("st.connSaved", "Connection settings saved (not checked yet)", "接続設定を保存しました (未確認)", "연결 설정이 저장되었습니다 (미확인)");
+        put("st.connReverted", "Connection changes reverted", "接続設定の変更を元に戻しました", "연결 설정 변경 사항을 되돌렸습니다");
         put("st.syncing", "Syncing...", "同期中...", "동기화 중...");
         put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
@@ -378,6 +394,22 @@ public final class PanelText {
         if (peerChanged) return "PEER_CHANGED";
         String text = "Kubo v" + version + " · Peer " + shortPeer(peerId);
         return "DEGRADED".equals(nodeState) ? text + " · DEGRADED" : text;
+    }
+
+    public static String badge(Locale locale, boolean connectionDirty, String nodeState, String version, String peerId,
+            boolean peerChanged) {
+        if (connectionDirty) return t(locale, "badge.unsaved");
+        return badge(locale, nodeState, version, peerId, peerChanged);
+    }
+
+    /** True when a Kubo-contacting action must stay disabled due to busy state, unsaved connection edits, or missing target. */
+    public static boolean isKuboActionDisabled(boolean busy, boolean connectionDirty, boolean targetAvailable) {
+        return busy || connectionDirty || !targetAvailable;
+    }
+
+    /** Returns the tooltip key for a Kubo action, overriding the default tooltip while connection edits are unsaved. */
+    public static String kuboActionTooltipKey(boolean connectionDirty, String defaultTipKey) {
+        return connectionDirty ? "tip.unsavedConn" : defaultTipKey;
     }
 
     public static String shortPeer(String peerId) {
