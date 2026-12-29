@@ -75,6 +75,54 @@ final class PinOwnership {
         return pins;
     }
 
+    private static void addInstalledPin(KuboClient kubo, String path, boolean recursive,
+            Map<String, String> resolved, KuboClient.CancellationToken cancel) throws IOException {
+        if (cancel != null) cancel.throwIfCancelled();
+        try {
+            var added = kubo.pinAddResolved(path, recursive, cancel);
+            if (!added.isEmpty()) resolved.put(path, added.get(0));
+        } catch (IOException e) {
+            if (!Objects.toString(e.getMessage(), "").toLowerCase(Locale.ROOT).contains("is pinned recursively"))
+                throw e;
+            DebugLog.log("pin.add", "path=" + path + " warning=already_pinned_recursively");
+        }
+        if (KuboClient.isValidCid(path)) resolved.putIfAbsent(path, path);
+    }
+
+    /**
+     * A lazy install adds only its own song files. It never replaces the root, other generations or MFS.
+     * Without a peer ID the pins could not be attributed, so none are added and the verified install stands.
+     */
+    static PinReconcileResult addPartialPins(KuboClient kubo, ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            Set<String> paths, KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
+        if (cancel != null) cancel.throwIfCancelled();
+        String peerId;
+        try {
+            peerId = kubo.tryPeerId().orElse("");
+        } catch (KuboClient.CancelledException e) {
+            throw e;
+        } catch (IOException e) {
+            peerId = "";
+        }
+        if (peerId.isBlank()) {
+            String warning = "Kubo peer unavailable; partial install kept without seeding pins";
+            warnings.add(warning);
+            DebugLog.log("pin.partial", "pkg=" + record.id + " warning=peer_unavailable pinsSkipped=" + paths.size());
+            return null;
+        }
+        var pins = packagePins(state, peerId, record);
+        var direct = new LinkedHashSet<>(pins.directPins);
+        for (String path : paths) {
+            addInstalledPin(kubo, path, true, pins.resolvedPins, cancel);
+            direct.add(path);
+        }
+        pins.directPins = new ArrayList<>(direct);
+        record.directPins = new ArrayList<>(direct);
+        record.pinnedCid = pins.pinnedCid;
+        if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+        return new PinReconcileResult(peerId, pins);
+    }
+
     static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
             String root, Set<String> direct, KuboClient.CancellationToken cancel) throws IOException {
@@ -90,28 +138,31 @@ final class PinOwnership {
         if (!old.isBlank()) obsolete.add(old);
         Map<String, String> prevResolved = new LinkedHashMap<>(pins.resolvedPins);
         Map<String, String> nextResolved = new LinkedHashMap<>();
-        boolean downgrade = !direct.isEmpty() && root.equals(old) && pins.directPins.isEmpty();
-        boolean sharedRoot = !root.isBlank() && state.isCidPinnedByOther(peerId, owner, root);
-        if (downgrade && !sharedRoot) {
-            KuboClient.PinKind actualOld = kubo.pinType(old);
-            if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN) {
-                kubo.pinRemove(old, true);
-            }
-        }
-        if (!root.isBlank() && !rootAlreadyPinned) {
-            List<String> added = kubo.pinAddResolved(root, direct.isEmpty(), cancel);
-            if (!added.isEmpty()) nextResolved.put(root, added.get(0));
-            else if (KuboClient.isValidCid(root)) nextResolved.put(root, root);
-        } else if (!root.isBlank() && KuboClient.isValidCid(root)) {
-            nextResolved.put(root, root);
-        }
+        // Keep recursive coverage until every child has its own pin. A direct root pin
+        // cannot replace a recursive pin on the same CID until the latter is removed.
         for (String path : direct) {
+            if (path.equals(root)) continue;
+            if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+            addInstalledPin(kubo, path, true, nextResolved, cancel);
+        }
+        boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
+        boolean sharedRoot = downgrade && state.isCidPinnedByOther(peerId, owner, root);
+        if (downgrade && !sharedRoot) {
             if (cancel != null) cancel.throwIfCancelled();
-            if (!path.equals(root)) {
-                List<String> added = kubo.pinAddResolved(path, true, cancel);
-                if (!added.isEmpty()) nextResolved.put(path, added.get(0));
-                else if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+            KuboClient.PinKind actualOld = kubo.pinType(old);
+            if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN)
+                kubo.pinRemove(old, true);
+        }
+        if (!root.isBlank() && !rootAlreadyPinned && !sharedRoot) {
+            if (direct.isEmpty()) {
+                List<String> added = kubo.pinAddResolved(root, true, cancel);
+                if (!added.isEmpty()) nextResolved.put(root, added.get(0));
+            } else {
+                addInstalledPin(kubo, root, false, nextResolved, cancel);
             }
+        }
+        if (!root.isBlank() && KuboClient.isValidCid(root)) {
+            nextResolved.putIfAbsent(root, root);
         }
         Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());
         obsolete.remove(root);
@@ -127,7 +178,7 @@ final class PinOwnership {
                 if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(path, true);
                 else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(path, false);
                 else if (actual == KuboClient.PinKind.UNKNOWN) {
-                    kubo.pinRemove(path, !path.equals(old) || pins.directPins.isEmpty());
+                    kubo.pinRemove(path, !path.equals(old) || !pins.directPins.contains(old));
                 }
             }
         }
