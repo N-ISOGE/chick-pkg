@@ -2,6 +2,7 @@ package chickpkg.crypto;
 
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.BgaClassifier;
+import chickpkg.pkg.ChickPkgIndex;
 import chickpkg.pkg.ChickPkgManifest;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.util.AtomicFiles;
@@ -19,7 +20,7 @@ import java.util.*;
  * Layer 3 authoring state evaluation (DRAFT / INDEXED / SIGNED / DIRTY / INVALID).
  */
 public final class PackageSigner {
-    public static final String SIG_FILE_NAME = "chick-pkg.sig.json";
+    public static final String SIG_FILE_NAME = "chick-pkg-sig.json";
     public static final int SIG_SCHEMA = 1;
 
     public enum AuthoringState { DRAFT, INDEXED, SIGNED, DIRTY, INVALID }
@@ -94,13 +95,13 @@ public final class PackageSigner {
 
     private PackageSigner() {}
 
-    /** Computes deterministic SHA-256 digest over all indexed package files (excluding chick-pkg.sig.json). */
+    /** Covers the TOML and payload, excluding derived index and signature metadata. */
     public static String computeFilesDigest(Map<String, ChickPkgManifest.FileEntry> files) {
         MessageDigest md = sha256();
         List<String> sortedPaths = new ArrayList<>(files.keySet());
         Collections.sort(sortedPaths);
         for (String path : sortedPaths) {
-            if (SIG_FILE_NAME.equalsIgnoreCase(path)) continue;
+            if (SIG_FILE_NAME.equalsIgnoreCase(path) || ChickPkgIndex.FILE_NAME.equalsIgnoreCase(path)) continue;
             ChickPkgManifest.FileEntry f = files.get(path);
             String line = f.path() + "\0" + f.fileSize() + "\0" + f.sha256().toLowerCase(Locale.ROOT)
                     + "\0" + f.category().wireValue() + "\0" + f.preserve() + "\n";
@@ -154,7 +155,7 @@ public final class PackageSigner {
 
     /**
      * Scans a local package directory, resolves key_scope (inheriting key's scope when omitted in chick-pkg.toml,
-     * rejecting explicit mismatch), signs canonical digest, and writes chick-pkg.sig.json.
+     * rejecting explicit mismatch), signs canonical digest, and writes chick-pkg-sig.json.
      */
     public static SignedEnvelope signLocalPackage(Path packageDir, ChickPkgKeyStore.KeyRecord key) throws IOException {
         return signLocalPackage(packageDir, null, key, 0L);
@@ -270,7 +271,7 @@ public final class PackageSigner {
                 signedAt, sigB64);
     }
 
-    /** Verifies a local package directory against its chick-pkg.sig.json and optional trusted key/IPNS ID. */
+    /** Verifies a local package directory against its chick-pkg-sig.json and optional trusted key/IPNS ID. */
     public static VerificationResult verifyLocalPackage(Path packageDir, String trustedKeyOrIpns) throws IOException {
         Path root = packageDir.toAbsolutePath().normalize();
         BgaClassifier.ClassifiedPackage scanned = BgaClassifier.scanLocalPackage(root);

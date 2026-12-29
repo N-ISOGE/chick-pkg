@@ -5,6 +5,7 @@ import chickpkg.crypto.PackageSigner;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.BgaClassifier;
+import chickpkg.pkg.ChartDownloadService;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
@@ -45,8 +46,10 @@ public final class Main {
             switch (option) {
                 case "--stdio" -> stdio = true;
                 case "--gui" -> gui = true;
-                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
-                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
+                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes", "--include-parent" ->
+                        options.put(option, "true");
+                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer",
+                        "--sha256", "--md5", "--mode" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
@@ -72,7 +75,8 @@ public final class Main {
             String runMode = stdio ? "stdio" : gui ? "gui" : "cli";
             boolean debugEnabled = false;
             try {
-                debugEnabled = ChickPkgConfig.load(dataDir).debugLog;
+                boolean lookup = "cli".equals(runMode) && "lookup".equals(cliCommand);
+                debugEnabled = !lookup && ChickPkgConfig.load(dataDir).debugLog;
             } catch (IOException ignored) {}
             DebugLog.configure(dataDir, runMode, debugEnabled);
             DebugLog.log("startup", "mode=" + runMode + " dataDir=" + dataDir + " gameRoot=" + gameBaseDir
@@ -89,8 +93,10 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
+            System.err.println("  --cli lookup [--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
+            System.err.println("  --cli verify-offline --id <id> [--mode full|non_bga|installed_only]");
             System.err.println("  --cli publish --dir <path> --key <name> [--allow-republish-change] [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --key <name> [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.exit(2);
@@ -321,11 +327,38 @@ public final class Main {
                 resp.put("ok", true);
                 resp.put("id", targetId);
             }
+            case "lookup" -> {
+                // Same lock-free, write-free lookup as the chart.resolve RPC.
+                var result = ChartDownloadService.readOnly(dataDir, gameBaseDir).resolveReadOnly(
+                        options.get("--sha256"), options.get("--md5"), options.containsKey("--include-parent"));
+                resp.put("ok", true);
+                resp.putAll(result.toMap());
+            }
+            case "verify-offline" -> {
+                if (targetId == null || targetId.isBlank()) throw new IOException("--id is required for verify-offline");
+                String rawMode = options.getOrDefault("--mode", "full");
+                var mode = switch (rawMode.trim().toLowerCase(Locale.ROOT)) {
+                    case "full" -> PackageService.OfflineVerifyMode.FULL;
+                    case "non_bga" -> PackageService.OfflineVerifyMode.NON_BGA;
+                    case "installed_only" -> PackageService.OfflineVerifyMode.INSTALLED_ONLY;
+                    default -> throw new IOException("Invalid --mode: " + rawMode);
+                };
+                var result = svc.verifyOffline(targetId, mode);
+                resp.put("ok", result.status() == PackageService.OfflineVerifyStatus.PASS);
+                resp.put("id", result.id());
+                resp.put("mode", result.mode().name().toLowerCase(Locale.ROOT));
+                resp.put("status", result.status().name());
+                resp.put("detail", result.detail());
+                resp.put("driftFiles", result.driftFiles());
+                resp.put("missingFiles", result.missingFiles());
+                resp.put("tamperedFiles", result.tamperedFiles());
+            }
             default -> throw new IOException("Unknown --cli command: " + cmd);
         }
         out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
-        if (Boolean.FALSE.equals(resp.get("valid"))) System.exit(1);
+        if (Boolean.FALSE.equals(resp.get("valid"))
+                || "verify-offline".equals(cmd) && Boolean.FALSE.equals(resp.get("ok"))) System.exit(1);
     }
 
     /**

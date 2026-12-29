@@ -70,6 +70,8 @@ public final class ChickPkgTestSuite {
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
         run("Author and publisher lifecycle (Group 31)", ChickPkgTestSuite::testAuthorPublisherEpic);
+        run("Consumer index, lazy install, offline verification and lock-free lookup (Group 32)",
+                ChickPkgTestSuite::testConsumerEpic);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -84,7 +86,7 @@ public final class ChickPkgTestSuite {
             expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(base + bad));
         for (String bad : List.of("schema=1.0\nid='epic'", "schema=1\nid=1"))
             expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(bad));
-        for (String name : List.of("CHICK-PKG.SIG.JSON", "Chick-pkg.Toml", "chick-pkg.sig.json", "chick-pkg.toml")) {
+        for (String name : List.of("CHICK-PKG-SIG.JSON", "Chick-pkg.Toml", "chick-pkg-sig.json", "chick-pkg.toml")) {
             check(PathSafety.isReservedMetadataPath(name) && !PathSafety.isReservedMetadataPath("nested/" + name),
                     "root metadata only");
             expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
@@ -129,7 +131,7 @@ public final class ChickPkgTestSuite {
                 expectIOException("[ignore].patterns", () -> BgaClassifier.scanLocalPackage(pack));
             }
             Files.writeString(toml, rules);
-            Path variant = Files.writeString(pack.resolve("CHICK-PKG.SIG.JSON"), "{}");
+            Path variant = Files.writeString(pack.resolve("CHICK-PKG-SIG.JSON"), "{}");
             expectIOException("reserved metadata", () -> BgaClassifier.scanLocalPackage(pack));
             Files.delete(variant);
             expectIOException("overlap", () -> BgaClassifier.scanLocalPackage(pack, root));
@@ -323,6 +325,566 @@ public final class ChickPkgTestSuite {
                     && replaced.signedAtEpochMs > record.signedAtEpochMs && !pinnedUpload.get(), "confirmed replacement");
         } finally {
             server.stop(0);
+        }
+    }
+
+    private record ConsumerPack(ChickPkgIndex index, PackageSigner.SignedEnvelope envelope) {}
+
+    /** Writes a package source tree with its derived index (and optional signature) and serves it under cid. */
+    private static ConsumerPack consumerPack(Path dir, String id, String cid, String extraToml, Map<String, String> files,
+            ChickPkgKeyStore.KeyRecord key, Path keyHome, Map<String, String> bodies,
+            Map<String, List<Map<String, Object>>> ls) throws Exception {
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve(ChickPkgToml.FILE_NAME),
+                "schema=1\nid='" + id + "'\nname='" + id + "'\nversion='2026-1-1'\n" + extraToml);
+        for (var e : files.entrySet()) {
+            Path p = dir.resolve(e.getKey());
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, e.getValue());
+        }
+        var index = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(dir, keyHome), dir);
+        Files.writeString(dir.resolve(ChickPkgIndex.FILE_NAME), index.toJson());
+        var envelope = key == null ? null : PackageSigner.signLocalPackage(dir, keyHome, key, 0L);
+        var links = new ArrayList<Map<String, Object>>();
+        try (var list = Files.list(dir)) {
+            for (Path p : list.sorted().toList())
+                links.add(Map.of("Name", p.getFileName().toString(), "Type", Files.isDirectory(p) ? 1 : 2, "Hash", cid));
+        }
+        ls.put(cid, links);
+        try (var walk = Files.walk(dir)) {
+            for (Path p : walk.filter(Files::isRegularFile).toList())
+                bodies.put(cid + "/" + dir.relativize(p).toString().replace('\\', '/'), Files.readString(p));
+        }
+        return new ConsumerPack(index, envelope);
+    }
+
+    private static HttpServer startCountingKubo(Map<String, String> bodies, Map<String, List<Map<String, Object>>> ls,
+            Map<String, AtomicInteger> cats) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "consumer-kubo");
+            t.setDaemon(true);
+            return t;
+        }));
+        server.createContext("/api/v0/", ex -> {
+            String arg = first(parseQuery(ex.getRequestURI().getRawQuery()), "arg");
+            switch (ex.getRequestURI().getPath()) {
+                case "/api/v0/cat" -> {
+                    cats.computeIfAbsent(arg, k -> new AtomicInteger()).incrementAndGet();
+                    String body = bodies.get(arg);
+                    if (body == null) sendText(ex, 404, "not found: " + arg);
+                    else sendText(ex, 200, body);
+                }
+                case "/api/v0/ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects",
+                        List.of(Map.of("Links", ls.getOrDefault(arg, List.of()))))));
+                case "/api/v0/pin/ls" -> sendText(ex, 500, "not pinned");
+                case "/api/v0/pin/add", "/api/v0/pin/update", "/api/v0/pin/rm" -> sendText(ex, 200, "{\"Pins\":[]}");
+                default -> sendText(ex, 404, "unknown");
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static int catsOf(Map<String, AtomicInteger> cats, String cidPath) {
+        var count = cats.get(cidPath);
+        return count == null ? 0 : count.get();
+    }
+
+    /** Payload transfers for a root CID, excluding the root metadata files. */
+    private static int payloadCats(Map<String, AtomicInteger> cats, String cid) {
+        int total = 0;
+        for (var e : cats.entrySet()) {
+            if (e.getKey().startsWith(cid + "/") && !PathSafety.isReservedMetadataPath(e.getKey().substring(cid.length() + 1)))
+                total += e.getValue().get();
+        }
+        return total;
+    }
+
+    private static String downloadRequest(long id, String sha256, String url) {
+        return JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", id, "method", "download",
+                "params", Map.of("sha256", sha256, "hints", Map.of("url", url))));
+    }
+
+    private static String chartResolve(long id, String paramsJson) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"chart.resolve\",\"params\":" + paramsJson + "}";
+    }
+
+    /** Interactive stdio daemon: requests can be interleaved with lock changes made by the test thread. */
+    private static final class DaemonSession implements AutoCloseable {
+        private final PipedOutputStream stdin = new PipedOutputStream();
+        private final LinkedBlockingQueue<String> lines = new LinkedBlockingQueue<>();
+        private final Map<Object, Map<String, Object>> responses = new HashMap<>();
+        private final Thread thread;
+
+        DaemonSession(Path data, Path game) throws IOException {
+            var in = new PipedInputStream(stdin, 1 << 16);
+            var out = new OutputStream() {
+                private final ByteArrayOutputStream line = new ByteArrayOutputStream();
+
+                @Override
+                public synchronized void write(int b) {
+                    if (b != '\n') {
+                        line.write(b);
+                        return;
+                    }
+                    lines.add(line.toString(StandardCharsets.UTF_8));
+                    line.reset();
+                }
+            };
+            thread = new Thread(() -> {
+                try {
+                    new StdioDaemon(data, game, in, out, System.err).run();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }, "consumer-daemon");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void send(String json) throws IOException {
+            stdin.write((json + "\n").getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+        }
+
+        Map<String, Object> await(long id, long timeoutMs) throws Exception {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (!responses.containsKey(id)) {
+                long left = deadline - System.currentTimeMillis();
+                String line = left <= 0 ? null : lines.poll(left, TimeUnit.MILLISECONDS);
+                if (line == null) throw new AssertionError("No response for request " + id);
+                var msg = JsonCodec.parseObject(line);
+                if (msg.get("id") != null && (msg.containsKey("result") || msg.containsKey("error")))
+                    responses.put(msg.get("id"), msg);
+            }
+            return responses.get(id);
+        }
+
+        @Override
+        public void close() throws Exception {
+            send("{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"shutdown\"}");
+            await(999, 15000);
+            stdin.close();
+            thread.join(15000);
+        }
+    }
+
+    private static void testConsumerEpic() throws Exception {
+        check(PackageSigner.SIG_FILE_NAME.equals("chick-pkg-sig.json")
+                && ChickPkgIndex.FILE_NAME.equals("chick-pkg-index.json"), "single-extension metadata names");
+        for (String name : List.of(ChickPkgToml.FILE_NAME, PackageSigner.SIG_FILE_NAME, ChickPkgIndex.FILE_NAME)) {
+            for (String variant : List.of(name, name.toUpperCase(Locale.ROOT),
+                    Character.toUpperCase(name.charAt(0)) + name.substring(1, 6) + name.substring(6).toUpperCase(Locale.ROOT)))
+                check(PathSafety.isReservedMetadataPath(variant) && PathSafety.isReservedMetadataPath(variant + "/song.bms")
+                        && !PathSafety.isReservedMetadataPath("song/" + variant),
+                        "reserved root metadata: " + variant);
+        }
+        expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
+                "schemaVersion", 1, "id", "pack", "files", List.of(Map.of("path", "CHICK-PKG-INDEX.JSON/song.bms",
+                        "fileSize", 0, "sha256", sha256(""), "category", "chart"))))));
+        var tool = JsonCodec.parseObject(Files.readString(Path.of("tool.json"), StandardCharsets.UTF_8));
+        var caps = JsonCodec.asObject(tool, "capabilities");
+        check(List.of(1L).equals(caps.get("chart.resolve")) && List.of(1L).equals(caps.get("song.download"))
+                && List.of(1L).equals(caps.get("library.notify")) && tool.containsKey("gui") && tool.containsKey("rpc")
+                && !tool.containsKey("panel"), "tool.json declares chart.resolve");
+
+        Path root = Files.createTempDirectory("consumer-epic");
+        var bodies = new ConcurrentHashMap<String, String>();
+        var ls = new ConcurrentHashMap<String, List<Map<String, Object>>>();
+        var cats = new ConcurrentHashMap<String, AtomicInteger>();
+        HttpServer server = startCountingKubo(bodies, ls, cats);
+        try {
+            Path data = Files.createDirectory(root.resolve("data"));
+            Path keyHome = Files.createDirectory(root.resolve("keys-home"));
+            Path ipfs = root.resolve("ipfs");
+            var signer = ChickPkgKeyStore.generateKey(keyHome, "consumer", ChickPkgToml.KeyScope.publisher);
+            String cidA = "b" + "k".repeat(58);
+            String cidB = "b" + "m".repeat(58);
+            String cidG = "b" + "n".repeat(58);
+            String chartA = "#TITLE A\n#ARTIST consumer\n";
+            String chartB = "#TITLE B\n";
+            String chartD = "#TITLE D\n";
+            String shaA = sha256(chartA);
+            String shaB = sha256(chartB);
+            String shaD = sha256(chartD);
+            String md5A = md5(chartA);
+            String md5B = md5(chartB);
+            var alphaFiles = new LinkedHashMap<String, String>();
+            alphaFiles.put("songA/a.bms", chartA);
+            alphaFiles.put("songA/a.ogg", "ogg-a");
+            alphaFiles.put("songA/movie.mp4", "video-a");
+            alphaFiles.put("songA/nested/other.bms", "#TITLE Nested\n");
+            alphaFiles.put("songA/nested/sounds/other.wav", "other");
+            alphaFiles.put("root.bms", "#TITLE Root\n");
+            alphaFiles.put("sounds/root.wav", "root");
+            alphaFiles.put("songB/b.bms", chartB);
+            alphaFiles.put("songB/b.wav", "wav-b");
+            alphaFiles.put("songD/d.bms", chartD);
+            var alpha = consumerPack(root.resolve("src-alpha"), "alpha", cidA, "", alphaFiles, signer, keyHome, bodies, ls);
+            var betaFiles = new LinkedHashMap<String, String>();
+            betaFiles.put("songB/b.bms", chartB);
+            for (int i = 0; i < 33; i++) betaFiles.put(String.format("songC/c%02d.bms", i), "#TITLE C" + i + "\n");
+            consumerPack(root.resolve("src-beta"), "beta", cidB, "[sabun]\norg_md5=['" + md5A + "']\n", betaFiles,
+                    null, keyHome, bodies, ls);
+            consumerPack(root.resolve("src-gamma"), "gamma", cidG, "",
+                    Map.of("songB/b.bms", chartB, "songB/b.wav", "wav-b"), signer, keyHome, bodies, ls);
+
+            String indexJson = alpha.index().toJson();
+            check(ChickPkgIndex.parse(indexJson).charts().size() == 5, "index round trip");
+            expectIOException("Chart disagrees", () -> ChickPkgIndex.parse(indexJson.replaceFirst(shaA, sha256("other"))));
+            expectIOException("Invalid or duplicate chart path",
+                    () -> ChickPkgIndex.parse(indexJson.replace("songA/a.bms", "songA/a.txt")));
+            var badChart = new ChickPkgManifest.FileEntry("a.txt", 0, sha256(""), ChickPkgManifest.Category.CHART, false);
+            var badScan = new BgaClassifier.ClassifiedPackage(ChickPkgToml.parse(META), Map.of("a.txt", badChart),
+                    List.of(), List.of());
+            expectIOException("Invalid chart path", () -> ChickPkgIndex.fromScan(badScan, root));
+
+            // index_only stores the verified generation (index + signature) without downloading songs.
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            var cids = Map.of("alpha", cidA, "beta", cidB, "gamma", cidG);
+            for (String id : List.of("beta", "gamma", "alpha"))
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription(id, id, cids.get(id), true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only));
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+            svc.syncSubscriptions(null, null, null);
+            for (var e : cids.entrySet()) {
+                check(Files.isRegularFile(data.resolve("indexes/" + e.getKey() + ".json"))
+                        && Files.notExists(ipfs.resolve(e.getKey())) && payloadCats(cats, e.getValue()) == 0
+                        && catsOf(cats, e.getValue() + "/" + ChickPkgIndex.FILE_NAME) == 1,
+                        "index_only resolves metadata only: " + e.getKey());
+            }
+            check(Files.isRegularFile(data.resolve("signatures/alpha.json"))
+                    && Files.isRegularFile(data.resolve("signatures/gamma.json"))
+                    && Files.notExists(data.resolve("signatures/beta.json")), "signatures stored by package id");
+            check(ChickPkgConfig.State.load(data).packages.get("alpha").files.isEmpty(), "no installed files");
+
+            // A syntactically valid cache and leftover state do not constitute a subscription.
+            String ghostSha = sha256("ghost");
+            Files.writeString(data.resolve("indexes/ghost.json"), Files.readString(data.resolve("indexes/beta.json"))
+                    .replace("beta", "ghost").replace(shaB, ghostSha));
+            check(PackageIndexStore.loadIndex(data, "ghost").orElseThrow().index().charts().stream()
+                    .anyMatch(c -> ghostSha.equals(c.sha256())), "valid orphan index fixture");
+            var initial = ChickPkgConfig.State.load(data);
+            var ghost = new ChickPkgConfig.State.PackageRecord();
+            ghost.id = ghost.name = "ghost";
+            ghost.address = ghost.resolvedCid = cidB;
+            initial.packages.put("ghost", ghost);
+            initial.packages.get("alpha").resolvedCid = cidB;
+            initial.save(data);
+            expectThrows(PackageService.NotFoundException.class, "orphan download",
+                    () -> svc.downloadByRequest(ghostSha, null, null, null, List.of(), null, null));
+            check(payloadCats(cats, cidB) == 0, "orphan does not fetch payload");
+
+            // Read-only lookup ignores the data lock.
+            var lookup = ChartDownloadService.readOnly(data, root);
+            check("not_found".equals(lookup.resolveReadOnly(shaA, null, false).status()), "mismatched resolved CID");
+            initial.packages.get("alpha").resolvedCid = cidA;
+            initial.save(data);
+            try (var held = ChickPkgConfig.acquireDataLock(data)) {
+                var hit = lookup.resolveReadOnly(shaB.toUpperCase(Locale.ROOT), null, false);
+                check("index_hit".equals(hit.status()) && !hit.truncated()
+                        && hit.candidates().stream().map(ChartDownloadService.Candidate::packageId).toList()
+                                .equals(List.of("gamma", "alpha", "beta"))
+                        && hit.candidates().stream().allMatch(c -> "direct".equals(c.kind())
+                                && "songB/b.bms".equals(c.relativePath()) && !c.stale())
+                        && hit.candidates().get(0).signed() && !hit.candidates().get(2).signed()
+                        && cidG.equals(hit.candidates().get(0).rootCid()), "signed packs first, then config order");
+                var parents = lookup.resolveReadOnly(null, md5A, true);
+                check("index_hit".equals(parents.status()) && parents.truncated() && parents.candidates().size() == 32
+                        && parents.candidates().get(0).equals(
+                                new ChartDownloadService.Candidate("alpha", "songA/a.bms", "direct", cidA, true, false))
+                        && parents.candidates().stream().skip(1)
+                                .allMatch(c -> "parent".equals(c.kind()) && "beta".equals(c.packageId())),
+                        "org_md5 parents follow direct matches, capped at 32");
+                check(lookup.resolveReadOnly(null, md5A, false).candidates().size() == 1, "parents only on request");
+                check("not_found".equals(lookup.resolveReadOnly(sha256("missing"), md5B, false).status()),
+                        "sha256 never falls back to md5");
+                check("not_found".equals(lookup.resolveReadOnly(sha256("missing"), md5A, true).status()),
+                        "sha256 never falls back to org_md5");
+                for (String[] bad : new String[][] { {null, null}, {"abc", null}, {null, shaB}, {shaB + "0", null},
+                        {"g".repeat(64), null} })
+                    expectThrows(IllegalArgumentException.class, "invalid lookup",
+                            () -> lookup.resolveReadOnly(bad[0], bad[1], false));
+                Files.writeString(data.resolve("tx.journal"), "{}");
+                check("stale_local".equals(lookup.resolveReadOnly(shaB, null, false).status()), "journal reports stale_local");
+                Files.delete(data.resolve("tx.journal"));
+            }
+
+            String url = "https://example.com/chart";
+            Path gammaB = ipfs.resolve("gamma/songB/b.bms").toAbsolutePath().normalize();
+            try (var session = new DaemonSession(data, root)) {
+                session.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":"
+                        + "{\"protocolVersion\":1,\"bmsRoots\":[],\"capabilities\":{}}}");
+                var init = session.await(1, 10000);
+                check(init.containsKey("result") && !JsonCodec.stringify(init).contains("chart.resolve"),
+                        "initialize does not duplicate tool.json capabilities");
+                session.send(chartResolve(4, "{\"sha256\":\"" + ghostSha + "\"}"));
+                check("not_found".equals(JsonCodec.asObject(session.await(4, 5000), "result").get("status")),
+                        "chart.resolve ignores orphaned indexes");
+                session.send(downloadRequest(2, shaB, url));
+                var lazy = JsonCodec.asObject(session.await(2, 30000), "result");
+                check(lazy != null && List.of(gammaB.toString()).equals(lazy.get("files")), "lazy install returns installed chart");
+                check(catsOf(cats, cidG + "/songB/b.bms") == 1 && catsOf(cats, cidG + "/songB/b.wav") == 1
+                        && payloadCats(cats, cidG) == 2 && Files.notExists(data.resolve("pending-added.jsonl")),
+                        "song-unit download without library/added queue");
+                var gamma = ChickPkgConfig.State.load(data).packages.get("gamma");
+                check("PARTIAL".equals(gamma.installedScope) && cidG.equals(gamma.lastCid)
+                        && gamma.files.keySet().equals(Set.of("songB/b.bms", "songB/b.wav"))
+                        && "songB/b.bms".equals(gamma.chartHashIndex.get("sha256:" + shaB)), "PARTIAL_APPLY record");
+
+                try (var held = ChickPkgConfig.acquireDataLock(data)) {
+                    session.send(chartResolve(3, "{\"sha256\":\"" + shaB + "\"}"));
+                    var local = JsonCodec.asObject(session.await(3, 5000), "result");
+                    var top = (Map<?, ?>) JsonCodec.asList(local, "candidates").get(0);
+                    check("local_hit".equals(local.get("status")) && "gamma".equals(top.get("packageId"))
+                            && "direct".equals(top.get("kind")) && cidG.equals(top.get("rootCid")),
+                            "chart.resolve local hit while the lock is held");
+                    String[] invalid = { "{}", "{\"sha256\":\"abc\"}", "{\"sha256\":123}",
+                            "{\"md5\":\"" + md5B + "\",\"includeParent\":\"yes\"}", "{\"md5\":\"" + shaB + "\"}" };
+                    for (int i = 0; i < invalid.length; i++) {
+                        session.send(chartResolve(10 + i, invalid[i]));
+                        var error = JsonCodec.asObject(session.await(10 + i, 5000), "error");
+                        check(error != null && Long.valueOf(StdioDaemon.ERR_INVALID_PARAMS).equals(error.get("code")),
+                                "invalid chart.resolve params " + invalid[i]);
+                    }
+                    session.send(chartResolve(20, "{\"sha256\":\"" + sha256("missing") + "\",\"md5\":\"" + md5B + "\"}"));
+                    check("not_found".equals(JsonCodec.asObject(session.await(20, 5000), "result").get("status")),
+                            "no md5 substitution over RPC");
+                    session.send(chartResolve(21, "{\"md5\":\"" + md5A + "\",\"includeParent\":true}"));
+                    var withParents = JsonCodec.asObject(session.await(21, 5000), "result");
+                    check(Boolean.TRUE.equals(withParents.get("truncated"))
+                            && JsonCodec.asList(withParents, "candidates").stream()
+                                    .anyMatch(c -> "parent".equals(((Map<?, ?>) c).get("kind"))), "RPC parent candidates");
+                    session.send(downloadRequest(22, shaB, url));
+                    Thread.sleep(150);
+                }
+                check(List.of(gammaB.toString()).equals(JsonCodec.asObject(session.await(22, 5000), "result").get("files")),
+                        "download waits for a briefly held lock");
+
+                var held = ChickPkgConfig.acquireDataLock(data);
+                try {
+                    session.send(downloadRequest(30, shaB, url));
+                    session.send(chartResolve(31, "{\"sha256\":\"" + shaB + "\"}"));
+                    check("local_hit".equals(JsonCodec.asObject(session.await(31, 1500), "result").get("status")),
+                            "control lane answers while a download waits");
+                    long t = System.nanoTime();
+                    expectIOException("already in progress", () -> svc.syncSubscriptions(null, null, null));
+                    check(System.nanoTime() - t < 1_000_000_000L, "in-process writes fail without waiting");
+                    var cliSync = JsonCodec.parseObject(cli(data, 1, "sync"));
+                    check(cliSync.get("error").toString().contains("already in progress"), "CLI writes fail immediately");
+                    var cliLookup = JsonCodec.parseObject(cli(data, 0, "lookup", "--game-dir", root.toString(),
+                            "--sha256", shaB));
+                    check(Boolean.TRUE.equals(cliLookup.get("ok")) && "local_hit".equals(cliLookup.get("status")),
+                            "CLI lookup is lock-free");
+                    var error = JsonCodec.asObject(session.await(30, 10000), "error");
+                    check(error != null && Long.valueOf(StdioDaemon.ERR_PLACEMENT).equals(error.get("code"))
+                            && error.get("message").toString().contains("2000 ms")
+                            && url.equals(JsonCodec.asObject(error, "data").get("fallbackUrl")),
+                            "lock timeout maps to -32004 with fallbackUrl");
+                } finally {
+                    held.close();
+                }
+                Files.writeString(data.resolve("tx.journal"), "{}");
+                session.send(chartResolve(40, "{\"sha256\":\"" + shaB + "\"}"));
+                check("stale_local".equals(JsonCodec.asObject(session.await(40, 5000), "result").get("status")),
+                        "chart.resolve reports stale_local during a transaction");
+                Files.delete(data.resolve("tx.journal"));
+            }
+
+            Files.writeString(gammaB, "#TITLE X\n");
+            var tampered = lookup.resolveReadOnly(shaB, null, false);
+            check("index_hit".equals(tampered.status()) && "gamma".equals(tampered.candidates().get(0).packageId()),
+                    "local_hit requires matching bytes on disk");
+            Files.writeString(gammaB, chartB);
+            check("local_hit".equals(lookup.resolveReadOnly(shaB, null, false).status()), "restored local hit");
+
+            // Lazy song-unit installs (include_bga=false) preserve everything outside the song.
+            ChickPkgConfig.update(data, c -> c.includeBga = false);
+            Path alphaDir = ipfs.resolve("alpha");
+            Path indexFile = data.resolve("indexes/alpha.json");
+            String indexText = Files.readString(indexFile);
+            // Tamper outside the requested song to prove the entire generation is checked before fetching.
+            Files.writeString(indexFile, indexText.replace(sha256("wav-b"), sha256("other")));
+            expectThrows(PackageService.NotFoundException.class, "tampered index",
+                    () -> svc.downloadByRequest(shaA, null, null, null, List.of(), null, null));
+            Files.writeString(indexFile, indexText);
+            Path sigFile = data.resolve("signatures/alpha.json");
+            String sigText = Files.readString(sigFile);
+            var invalidSignature = JsonCodec.parseObject(sigText);
+            invalidSignature.put("signature", Base64.getEncoder().encodeToString(new byte[64]));
+            Files.writeString(sigFile, JsonCodec.stringify(invalidSignature));
+            expectThrows(PackageService.NotFoundException.class, "tampered signature",
+                    () -> svc.downloadByRequest(shaA, null, null, null, List.of(), null, null));
+            Files.writeString(sigFile, sigText);
+            var state = ChickPkgConfig.State.load(data);
+            state.packages.get("alpha").installRoot = root.resolve("different-root").toString();
+            state.save(data);
+            expectIOException("Refusing partial install across different installRoot",
+                    () -> svc.downloadByRequest(shaA, null, null, null, List.of(), null, null));
+            check(payloadCats(cats, cidA) == 0 && Files.notExists(alphaDir) && Files.notExists(data.resolve("tx.journal")),
+                    "rejected installs never fetch or stage payload");
+            state.packages.get("alpha").installRoot = ipfs.resolve(".").toString();
+            state.save(data);
+            var songA = svc.downloadByRequest(shaA, null, null, null, List.of(), null, null);
+            check(songA.matchedCharts().equals(List.of(alphaDir.resolve("songA/a.bms").toAbsolutePath().normalize()))
+                    && Files.isRegularFile(alphaDir.resolve("songA/a.ogg"))
+                    && Files.notExists(alphaDir.resolve("songA/movie.mp4")) && Files.notExists(alphaDir.resolve("songB"))
+                    && payloadCats(cats, cidA) == 2, "lazy install fetches only the song and honors include_bga");
+            check(Files.notExists(alphaDir.resolve("songA/nested")), "nested independent song stays uninstalled");
+            state = ChickPkgConfig.State.load(data);
+            state.packages.get("alpha").lastCid = cidB;
+            state.packages.get("alpha").installedScope = "FULL";
+            state.packages.get("alpha").pinnedCid = cidA;
+            state.save(data);
+            Files.writeString(alphaDir.resolve("notes.txt"), "user notes");
+            svc.downloadByRequest(null, md5(chartD), null, null, List.of(), null, null);
+            var alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            check(Files.isRegularFile(alphaDir.resolve("songD/d.bms")) && Files.isRegularFile(alphaDir.resolve("songA/a.bms"))
+                    && Files.readString(alphaDir.resolve("notes.txt")).equals("user notes")
+                    && alphaRec.files.containsKey("songA/a.ogg") && alphaRec.files.containsKey("songD/d.bms")
+                    && alphaRec.files.get("songA/movie.mp4").state() == ChickPkgConfig.FileState.EXCLUDED_BY_POLICY
+                    && alphaRec.chartHashIndex.containsKey("sha256:" + shaA)
+                    && alphaRec.chartHashIndex.containsKey("sha256:" + shaD)
+                    && cidA.equals(alphaRec.pinnedCid) && "PARTIAL".equals(alphaRec.installedScope)
+                    && Files.notExists(data.resolve("pending-added.jsonl")),
+                    "PARTIAL_APPLY preserves out-of-scope files, index entries and pins");
+            state = ChickPkgConfig.State.load(data);
+            state.packages.get("alpha").pinnedCid = "";
+            state.packages.get("alpha").lastCid = cidA;
+            state.save(data);
+            svc.downloadByRequest(sha256(alphaFiles.get("root.bms")), null, null, null, List.of(), null, null);
+            check(Files.isRegularFile(alphaDir.resolve("sounds/root.wav")) && Files.notExists(alphaDir.resolve("songB"))
+                    && Files.notExists(alphaDir.resolve("songA/nested")), "root chart owns only its companion subtree");
+            var full = PackageService.OfflineVerifyMode.FULL;
+            check(svc.verifyOffline("alpha", PackageService.OfflineVerifyMode.INSTALLED_ONLY).status()
+                    == PackageService.OfflineVerifyStatus.PASS, "INSTALLED_ONLY passes a lazy partial install");
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.INCOMPLETE,
+                    "FULL reports a partial install incomplete");
+
+            // Promotion installs the remaining files exactly once; the signature stays in the data directory.
+            svc.convertSubscriptionSource("alpha", cidA, ChickPkgConfig.SourceKind.snapshot,
+                    ChickPkgConfig.SubscriptionMode.full_install, false);
+            svc.syncSubscriptions("alpha", null, null);
+            alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            check("NON_BGA".equals(alphaRec.installedScope) && Files.isRegularFile(alphaDir.resolve("songB/b.wav"))
+                    && catsOf(cats, cidA + "/songB/b.wav") == 1 && catsOf(cats, cidA + "/songA/a.bms") == 1
+                    && catsOf(cats, cidA + "/songA/movie.mp4") == 0
+                    && Files.isRegularFile(data.resolve("signatures/alpha.json"))
+                    && Files.notExists(alphaDir.resolve(PackageSigner.SIG_FILE_NAME))
+                    && Files.notExists(alphaDir.resolve(ChickPkgIndex.FILE_NAME)), "full_install promotion");
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.INCOMPLETE
+                    && svc.verifyOffline("alpha", PackageService.OfflineVerifyMode.NON_BGA).status()
+                            == PackageService.OfflineVerifyStatus.PASS, "NON_BGA passes with excluded BGA");
+            ChickPkgConfig.update(data, c -> c.includeBga = true);
+            svc.syncSubscriptions("alpha", null, null);
+            alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            check("FULL".equals(alphaRec.installedScope) && catsOf(cats, cidA + "/songA/movie.mp4") == 1
+                    && svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.PASS,
+                    "FULL passes on a complete install");
+
+            // Self-verification rehashes even when the stat cache still matches size and mtime.
+            Path wav = alphaDir.resolve("songB/b.wav");
+            var mtime = Files.getLastModifiedTime(wav);
+            Files.writeString(wav, "wav-X");
+            Files.setLastModifiedTime(wav, mtime);
+            var cached = PackageIndexStore.loadStatCache(data, "alpha", cidA, alphaRec.signedFilesDigest,
+                    alphaRec.installRoot).get("songB/b.wav");
+            check(cached != null && cached.size() == Files.size(wav)
+                    && cached.mtimeMs() == Files.getLastModifiedTime(wav).toMillis(), "stat cache matches tampered file");
+            var tamper = svc.verifyOffline("alpha", full);
+            check(tamper.status() == PackageService.OfflineVerifyStatus.FAIL
+                    && tamper.tamperedFiles().equals(List.of("songB/b.wav")), "verifyOffline bypasses the stat cache");
+            Files.writeString(wav, "wav-b");
+            Files.setLastModifiedTime(wav, mtime);
+
+            sigText = Files.readString(sigFile);
+            var env = alpha.envelope();
+            Files.writeString(sigFile, JsonCodec.stringify(new PackageSigner.SignedEnvelope(env.schema(), env.id(),
+                    env.version(), env.keyAlgo(), env.keyFormat(), env.keyScope(), env.publicKeyB64(), env.ipnsId(),
+                    env.filesDigest(), env.subpackages(), env.signedAtEpochMs(),
+                    Base64.getEncoder().encodeToString(new byte[64])).toMap()));
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.FAIL, "signature tamper");
+            Files.writeString(sigFile, sigText);
+            indexText = Files.readString(indexFile);
+            String wavSha = sha256("wav-b");
+            check(indexText.contains(wavSha) && indexText.contains(env.filesDigest()), "stored generation fields");
+            Files.writeString(indexFile, indexText.replace(wavSha, sha256("other")));
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.FAIL, "digest tamper");
+            Files.writeString(indexFile, indexText.replace(env.filesDigest(), sha256("other")));
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.INCOMPLETE,
+                    "generation pair mismatch");
+            Files.writeString(indexFile, indexText);
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.PASS, "restored");
+
+            Path ogg = alphaDir.resolve("songA/a.ogg");
+            Files.writeString(ogg, "ogg-a edited by user");
+            Files.delete(alphaDir.resolve("songA/movie.mp4"));
+            svc.syncSubscriptions("alpha", null, null);
+            var drift = svc.verifyOffline("alpha", full);
+            check(drift.status() == PackageService.OfflineVerifyStatus.DRIFT
+                    && drift.driftFiles().containsAll(List.of("songA/a.ogg", "songA/movie.mp4"))
+                    && Files.readString(ogg).equals("ogg-a edited by user"), "user edit and delete are DRIFT");
+            var cliDrift = JsonCodec.parseObject(cli(data, 1, "verify-offline", "--id", "alpha",
+                    "--game-dir", root.toString(), "--mode", "full"));
+            check("DRIFT".equals(cliDrift.get("status")) && Boolean.FALSE.equals(cliDrift.get("ok"))
+                    && "full".equals(cliDrift.get("mode")) && "alpha".equals(cliDrift.get("id")), "CLI verify-offline DRIFT");
+            var cliPass = JsonCodec.parseObject(cli(data, 0, "verify-offline", "--id", "gamma",
+                    "--game-dir", root.toString(), "--mode", "installed_only"));
+            check("PASS".equals(cliPass.get("status")) && Boolean.TRUE.equals(cliPass.get("ok"))
+                    && cliPass.keySet().containsAll(List.of("detail", "driftFiles", "missingFiles", "tamperedFiles")),
+                    "CLI verify-offline PASS");
+
+            for (String rel : alphaFiles.keySet())
+                check(catsOf(cats, cidA + "/" + rel) == 1, "alpha payload transferred exactly once: " + rel);
+            check(payloadCats(cats, cidG) == 2 && payloadCats(cats, cidB) == 0, "no repeated or unneeded transfers");
+
+            // Downgrade keeps installed files; offline resolution marks the generation stale.
+            svc.convertSubscriptionSource("alpha", cidA, ChickPkgConfig.SourceKind.snapshot,
+                    ChickPkgConfig.SubscriptionMode.index_only, false);
+            svc.syncSubscriptions("alpha", null, null);
+            alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            check(Files.isRegularFile(alphaDir.resolve("songB/b.bms")) && Files.readString(ogg).equals("ogg-a edited by user")
+                    && alphaRec.lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED
+                    && cidA.equals(alphaRec.pendingIndexCid), "index_only downgrade keeps installed files");
+            long resolvedAt = alphaRec.resolvedAtEpochMs;
+            server.stop(0);
+            var offline = svc.syncSubscriptions("alpha", null, null);
+            alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            check(alphaRec.stale && cidA.equals(alphaRec.resolvedCid) && alphaRec.resolvedAtEpochMs == resolvedAt
+                    && offline.get(0).warnings().get(0).contains("Resolution failed")
+                    && PackageIndexStore.loadIndex(data, "alpha").orElseThrow().stale(), "offline resolve marks stale");
+            check(lookup.resolveReadOnly(shaD, null, false).candidates().stream()
+                    .anyMatch(c -> "alpha".equals(c.packageId()) && c.stale()), "lookup reports stale candidates");
+
+            // Snapshot and subscription sources never inherit trust without confirmation.
+            expectIOException("requires confirmation", () -> svc.convertSubscriptionSource("alpha", signer.ipnsId(),
+                    ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install, false));
+            expectIOException("requires confirmation", () -> svc.convertSubscriptionSource("alpha", cidB,
+                    ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only, false));
+            check(Files.isRegularFile(indexFile) && signer.ipnsId().equals(
+                    ChickPkgConfig.State.load(data).packages.get("alpha").trustedIpnsId), "refused conversion keeps trust");
+            svc.convertSubscriptionSource("alpha", signer.ipnsId(), ChickPkgConfig.SourceKind.subscription,
+                    ChickPkgConfig.SubscriptionMode.full_install, true);
+            alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
+            var converted = ChickPkgConfig.load(data).subscriptions.stream().filter(s -> s.id().equals("alpha"))
+                    .findFirst().orElseThrow();
+            check(alphaRec.trustedIpnsId.isEmpty() && alphaRec.resolvedCid.isEmpty() && Files.notExists(indexFile)
+                    && Files.notExists(sigFile) && Files.isRegularFile(alphaDir.resolve("songA/a.bms"))
+                    && converted.sourceKind() == ChickPkgConfig.SourceKind.subscription
+                    && signer.ipnsId().equals(converted.source()), "confirmed conversion resets trust, keeps files");
+
+            ChickPkgConfig.update(data, c -> c.debugLog = true);
+            check(ChickPkgConfig.load(data).debugLog && Files.notExists(data.resolve("debug.log")), "debug enabled");
+            cli(data, 0, "lookup", "--sha256", shaB, "--game-dir", root.toString());
+            var badLookup = JsonCodec.parseObject(cli(data, 1, "lookup", "--sha256", "abc"));
+            check(Boolean.FALSE.equals(badLookup.get("ok")), "CLI lookup rejects malformed hashes");
+            check(Files.notExists(data.resolve("debug.log")), "CLI lookup never creates debug.log");
+        } finally {
+            server.stop(0);
+            WalUpdater.deleteTree(root);
         }
     }
 
@@ -709,7 +1271,8 @@ public final class ChickPkgTestSuite {
                                 || !"true".equals(first(q, "raw-leaves")) || !"false".equals(first(q, "pin"))
                                 || !"size-1048576".equals(first(q, "chunker"))
                                 || !body.contains("filename=\"%5Bartist%5D%20%E2%98%85Song%E2%98%85/chart.bms\"")
-                                || !body.contains("#TITLE Test") || !body.contains("filename=\"chick-pkg.sig.json\"")
+                                || !body.contains("#TITLE Test") || !body.contains("filename=\"chick-pkg-sig.json\"")
+                                || !body.contains("filename=\"chick-pkg-index.json\"")
                                 || !body.contains("filename=\"chick-pkg.toml\"") || body.contains(".DS_Store")
                                 || body.contains("hidden.tmp") || body.contains("excluded")) {
                             sendText(ex, 400, "unexpected upload"); return;
@@ -753,8 +1316,9 @@ public final class ChickPkgTestSuite {
                     && pins.mfsPath.equals(result.mfsPath()) && pins.mfsCid.equals(ROOT_CID), "publication state");
             check(result.cid().equals(ROOT_CID) && result.ipnsPublished() && result.ipnsId().equals(key.ipnsId())
                     && "/chick-pkg/pub/test-pack".equals(result.mfsPath())
-                    && messages.contains("1 chart.bms") && result.fileCount() == 3
+                    && messages.contains("1 chart.bms") && result.fileCount() == 4
                     && result.totalBytes() == Files.size(chart) + Files.size(toml)
+                    + Files.size(pack.resolve(ChickPkgIndex.FILE_NAME))
                     + Files.size(pack.resolve(PackageSigner.SIG_FILE_NAME)), "published package");
             calls.clear();
             var output = JsonCodec.parseObject(cli(data, 0, "publish", "--dir", pack.toString(), "--key", "author"));

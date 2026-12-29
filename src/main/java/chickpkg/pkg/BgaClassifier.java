@@ -1,5 +1,6 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 
@@ -40,6 +41,11 @@ public final class BgaClassifier {
 
     private static final Charset CP932 = Charset.forName("MS932");
 
+    public interface ScanResult {
+        ChickPkgToml metadata();
+        Map<String, ChickPkgManifest.FileEntry> files();
+    }
+
     public record ClassifiedPackage(
             ChickPkgToml metadata,
             Map<String, ChickPkgManifest.FileEntry> files,
@@ -47,7 +53,7 @@ public final class BgaClassifier {
             List<String> ignoredPaths,
             List<String> songDirs,
             List<String> cp932Warnings
-    ) {
+    ) implements ScanResult {
         public ClassifiedPackage(
                 ChickPkgToml metadata,
                 Map<String, ChickPkgManifest.FileEntry> files,
@@ -205,7 +211,7 @@ public final class BgaClassifier {
                 new ArrayList<>(songDirs), cp932Warnings);
     }
 
-    private static String findClosestSongDir(String fileDir, Set<String> allSongDirs) {
+    static String findClosestSongDir(String fileDir, Set<String> allSongDirs) {
         String cur = fileDir;
         while (true) {
             if (allSongDirs.contains(cur)) return cur;
@@ -240,7 +246,8 @@ public final class BgaClassifier {
             String leaf = child.getFileName().toString();
             if (dir.equals(root) && PathSafety.isReservedMetadataPath(leaf)
                     && (!Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)
-                        || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals("chick-pkg.sig.json"))))
+                        || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals(PackageSigner.SIG_FILE_NAME)
+                            || leaf.equals(ChickPkgIndex.FILE_NAME))))
                 throw new IOException("Non-canonical reserved metadata path: " + leaf);
             if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                 String dirName = child.getFileName().toString();
@@ -260,7 +267,8 @@ public final class BgaClassifier {
             } else if (Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
                 String fileName = child.getFileName().toString();
                 String rawRel = root.relativize(child).toString().replace('\\', '/');
-                if (fileName.equalsIgnoreCase("chick-pkg.sig.json") || isDefaultIgnoredPath(rawRel)) {
+                if (rawRel.equals(PackageSigner.SIG_FILE_NAME) || rawRel.equals(ChickPkgIndex.FILE_NAME)
+                        || isDefaultIgnoredPath(rawRel)) {
                     outIgnored.add(rawRel);
                     continue;
                 }
@@ -436,7 +444,7 @@ public final class BgaClassifier {
         return false;
     }
 
-    private static String parentRel(String rel) {
+    static String parentRel(String rel) {
         int slash = rel.lastIndexOf('/');
         return slash < 0 ? "" : rel.substring(0, slash);
     }

@@ -5,6 +5,7 @@ import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.toml.TomlCodec;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -220,6 +221,10 @@ public final class PackagePublisher {
         if (meta.hasUnresolvedSubpackages()) throw new IOException("Cannot publish unresolved subpackages");
         var previous = initial.published.get(meta.id);
         checkRepublish(previous, key, packageDir, allowRepublishOverwrite);
+        String indexText = ChickPkgIndex.fromScan(scan, packageDir).toJson();
+        int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
+        if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
+        AtomicFiles.writeAtomicDurable(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME), indexText);
         long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
         var signature = PackageSigner.canReuseExistingSignature(packageDir, scan, key);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
@@ -237,9 +242,10 @@ public final class PackagePublisher {
                 || !signature.filesDigest().equals(PackageSigner.computeFilesDigest(scan.files())))
             throw new IOException("Package changed while signing");
         var paths = new ArrayList<>(scan.files().keySet());
+        paths.add(ChickPkgIndex.FILE_NAME);
         paths.add(PackageSigner.SIG_FILE_NAME);
         Collections.sort(paths);
-        long totalBytes = signatureText.getBytes(StandardCharsets.UTF_8).length;
+        long totalBytes = (long) indexBytes + signatureText.getBytes(StandardCharsets.UTF_8).length;
         for (var entry : scan.files().values()) {
             totalBytes += entry.fileSize();
         }
@@ -262,6 +268,9 @@ public final class PackagePublisher {
             }
             if (!ThreeWayDiff.sha256OfText(signatureText).equals(upload.streamedDigests().get(PackageSigner.SIG_FILE_NAME)))
                 throw new IOException("Signature changed while uploading");
+            if (!ThreeWayDiff.sha256OfText(indexText).equals(upload.streamedDigests().get(ChickPkgIndex.FILE_NAME))
+                    || !Objects.equals((long) indexBytes, upload.streamedSizes().get(ChickPkgIndex.FILE_NAME)))
+                throw new IOException("Index changed while uploading");
             report.accept("CID " + cid);
             String ipnsId = key.ipnsId();
             String mfsPath = "";
