@@ -32,7 +32,7 @@ java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --
 java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --lifetime 8760h --confirm-peer <peerId>
 ```
 
-- `publish` streams classified files plus `chick-pkg.sig.json` to Kubo `/api/v0/add` via a single 256 KiB buffered multipart stream with `cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, and `wrap-with-directory=true`.
+- `publish` streams classified files plus `chick-pkg.sig.json` to Kubo `/api/v0/add` via a single 256 KiB buffered multipart stream with `wrap-with-directory=true`, `cid-version=1`, `hash=sha2-256`, `raw-leaves=true`, `chunker=size-1048576`, `trickle=false`, `max-file-links=1024`, `max-directory-links=0`, `max-hamt-fanout=256`, and `pin=<true|false>` (falling back once without the DAG-shaping flags if a pre-0.35 Kubo daemon responds with HTTP 400).
 - Keep the package folder unchanged during upload; stdout returns a single JSON result containing `cid`, `ipnsId`, `ipnsPublished`, `mfsPath`, and optional `warnings`, while progress logs go to stderr. If IPNS fails after upload, CID/pin/MFS are already persisted in `state.json` and the CLI exits non-zero with an error message containing the uploaded CID.
 - When `Keep seeding / Expose in MFS` is active (default on CLI unless `--no-mfs`), `chick-pkg` links `/chick-pkg/pub/<id>` after checking `/api/v0/files/stat` against the previous recorded `mfsCid` for that PeerID (and re-verifying before replacement). If another CID occupies that path, overwrite is refused and `DRIFT_MFS` is reported.
 
@@ -63,12 +63,20 @@ Back up `<dataDir>/keys/` securely: keys are stored on disk as JSON containing B
 
 ---
 
-## 4. Manual IPFS Upload Profile (`unixfs-v1-2025`)
+## 4. Deterministic IPFS Upload Profile (`unixfs-v1-2025`)
 
-If you run `ipfs add` manually instead of `--cli publish`, use the IPIP-0499 `unixfs-v1-2025` profile (CIDv1, 1 MiB fixed chunks, raw leaves, balanced width 1024, HAMT > 256 KiB) so unchanged files keep identical CIDs across revisions:
+`chick-pkg` uploads to Kubo `/api/v0/add` with the explicit IPIP-0499 `unixfs-v1-2025` DAG-shaping query parameters (`wrap-with-directory=true`, `cid-version=1`, `hash=sha2-256`, `raw-leaves=true`, `chunker=size-1048576`, `trickle=false`, `max-file-links=1024`, `max-directory-links=0`, `max-hamt-fanout=256`, `pin=<true|false>`), with an automatic single retry without the DAG-shaping flags on pre-0.35 Kubo daemons that reject them with HTTP 400.
+
+Kubo applies the `unixfs-v1-2025` profile at the node level via `ipfs config profile apply unixfs-v1-2025` (which also aligns HAMT directory threshold estimation on Kubo v0.40+ for large directories) or via explicit `ipfs add` flags rather than a `profile` query parameter on `/api/v0/add`. If you run `ipfs add` manually instead of `--cli publish`, apply the node profile or pass the explicit flags so unchanged files keep identical CIDs across revisions:
 
 ```bash
-ipfs add -r --profile=unixfs-v1-2025 "<dir>"
+# Option A: configure the Kubo node with the unixfs-v1-2025 profile (recommended for large directories)
+ipfs config profile apply unixfs-v1-2025
+ipfs add -r "<dir>"
+
+# Option B: pass explicit unixfs-v1-2025 flags to ipfs add
+ipfs add -r --cid-version=1 --hash=sha2-256 --raw-leaves=true --chunker=size-1048576 \
+  --trickle=false --max-file-links=1024 --max-directory-links=0 --max-hamt-fanout=256 "<dir>"
 ```
 
 Avoid variable chunkers (`rabin`, `buzhash`), which break deterministic CID reuse. Note that Singularity `balanced-packed` layouts for packs > 1 GiB can produce different CIDs from standard `unixfs-v1-2025`.
@@ -83,7 +91,7 @@ Avoid variable chunkers (`rabin`, `buzhash`), which break deterministic CID reus
 
 ### Updating an Existing Release
 1. Edit song files and bump `version` (`<year>-<month>-<day>-<tag>`, e.g. `2026-1-5-r1` or `2026-12-28-r1`).
-2. Re-run `--cli scan-local`, then publish via the launcher panel or `--cli publish` (or `--cli sign` + `ipfs add -r --profile=unixfs-v1-2025`).
+2. Re-run `--cli scan-local`, then publish via the launcher panel or `--cli publish` (or `--cli sign` + `ipfs add -r` with the `unixfs-v1-2025` profile or explicit flags from Section 4).
 3. Share the new CID or update DNSLink/IPNS. Clients reuse unchanged files via 3-way SHA-256 diff, preserve `UNTRACKED` files unless colliding with an incoming path, and back up conflicting user-edited files to non-colliding `.orig` copies when `preserve_orig = true`.
 
 See also: [Overview & Setup](README.md), [Package Format](package-format.md), [Protocol & CLI](protocol.md), [Architecture & UML](architecture-uml.md).

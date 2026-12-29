@@ -69,6 +69,7 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("KuboClient addDirectory unixfs-v1-2025 DAG params and HTTP 400 fallback", ChickPkgTestSuite::testAddDirectoryUnixFsParams);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -448,8 +449,13 @@ public final class ChickPkgTestSuite {
                 switch (method) {
                     case "add" -> {
                         if (!"true".equals(first(q, "wrap-with-directory")) || !"1".equals(first(q, "cid-version"))
+                                || !"sha2-256".equals(first(q, "hash"))
                                 || !"true".equals(first(q, "raw-leaves")) || !"true".equals(first(q, "pin"))
                                 || !"size-1048576".equals(first(q, "chunker"))
+                                || !"false".equals(first(q, "trickle"))
+                                || !"1024".equals(first(q, "max-file-links"))
+                                || !"0".equals(first(q, "max-directory-links"))
+                                || !"256".equals(first(q, "max-hamt-fanout"))
                                 || !body.contains("filename=\"%5Bartist%5D%20%E2%98%85Song%E2%98%85/chart.bms\"")
                                 || !body.contains("#TITLE Test") || !body.contains("filename=\"chick-pkg.sig.json\"")
                                 || !body.contains("filename=\"chick-pkg.toml\"") || body.contains(".DS_Store")
@@ -3390,6 +3396,95 @@ public final class ChickPkgTestSuite {
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
         } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testAddDirectoryUnixFsParams() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-unixfs-");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            Path pack = Files.createDirectories(root.resolve("pack"));
+            Files.writeString(pack.resolve("song.bms"), "#TITLE UnixFS\n", StandardCharsets.UTF_8);
+            var seenQueries = new CopyOnWriteArrayList<String>();
+            var seenBodies = new CopyOnWriteArrayList<String>();
+            var mode = new java.util.concurrent.atomic.AtomicReference<>("unixfs");
+            server.createContext("/api/v0/add", ex -> {
+                String rawQuery = ex.getRequestURI().getRawQuery();
+                seenQueries.add(rawQuery == null ? "" : rawQuery);
+                String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                seenBodies.add(body);
+                var q = parseQuery(rawQuery);
+                String curMode = mode.get();
+                if ("legacy400".equals(curMode)) {
+                    if (q.containsKey("max-file-links") || q.containsKey("max-directory-links")
+                            || q.containsKey("max-hamt-fanout") || q.containsKey("hash")
+                            || q.containsKey("trickle")) {
+                        sendText(ex, 400, "{\"Message\":\"unknown flag: max-file-links\",\"Code\":0}");
+                        return;
+                    }
+                } else if ("always400".equals(curMode)) {
+                    sendText(ex, 400, "{\"Message\":\"bad request\",\"Code\":0}");
+                    return;
+                } else if ("server500".equals(curMode)) {
+                    sendText(ex, 500, "{\"Message\":\"internal error\",\"Code\":0}");
+                    return;
+                }
+                sendText(ex, 200, "{\"Name\":\"song.bms\",\"Hash\":\"leaf\"}\n"
+                        + "{\"Name\":\"\",\"Hash\":\"" + ROOT_CID + "\"}");
+            });
+            server.start();
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            try (var client = new KuboClient(endpoint, "", true, Duration.ofSeconds(10), Duration.ofSeconds(10))) {
+                // 1. pin=true sends all unixfs-v1-2025 DAG-shaping parameters
+                String expectedPinTrue = "wrap-with-directory=true&cid-version=1&hash=sha2-256&raw-leaves=true"
+                        + "&chunker=size-1048576&trickle=false&max-file-links=1024"
+                        + "&max-directory-links=0&max-hamt-fanout=256&pin=true";
+                String expectedPinFalse = "wrap-with-directory=true&cid-version=1&hash=sha2-256&raw-leaves=true"
+                        + "&chunker=size-1048576&trickle=false&max-file-links=1024"
+                        + "&max-directory-links=0&max-hamt-fanout=256&pin=false";
+                String cidPinTrue = client.addDirectory(pack, List.of("song.bms"), true, null, null);
+                check(ROOT_CID.equals(cidPinTrue) && seenQueries.size() == 1, "unixfs pin=true upload");
+                check(expectedPinTrue.equals(seenQueries.get(0)),
+                        "exact unixfs-v1-2025 query for pin=true: " + seenQueries.get(0));
+
+                // 2. pin=false sends all unixfs-v1-2025 DAG-shaping parameters with pin=false
+                seenQueries.clear();
+                seenBodies.clear();
+                String cidPinFalse = client.addDirectory(pack, List.of("song.bms"), false, null, null);
+                check(ROOT_CID.equals(cidPinFalse) && seenQueries.size() == 1, "unixfs pin=false upload");
+                check(expectedPinFalse.equals(seenQueries.get(0)),
+                        "exact unixfs-v1-2025 query for pin=false: " + seenQueries.get(0));
+
+                // 3. HTTP 400 fallback for pre-0.35 Kubo daemons retries once without DAG-shaping flags
+                seenQueries.clear();
+                seenBodies.clear();
+                mode.set("legacy400");
+                String cidFallback = client.addDirectory(pack, List.of("song.bms"), true, null, null);
+                check(ROOT_CID.equals(cidFallback) && seenQueries.size() == 2,
+                        "legacy HTTP 400 fallback count: " + seenQueries.size());
+                check(expectedPinTrue.equals(seenQueries.get(0)),
+                        "initial request before fallback: " + seenQueries.get(0));
+                check("wrap-with-directory=true&cid-version=1&raw-leaves=true&chunker=size-1048576&pin=true"
+                        .equals(seenQueries.get(1)),
+                        "fallback request query: " + seenQueries.get(1));
+                check(seenBodies.get(1).contains("filename=\"song.bms\"") && seenBodies.get(1).contains("#TITLE UnixFS"),
+                        "fallback request includes multipart file payload");
+
+                // 4. Non-400 error (HTTP 500) does not trigger fallback retry
+                seenQueries.clear();
+                mode.set("server500");
+                expectIOException("Kubo HTTP 500", () -> client.addDirectory(pack, List.of("song.bms"), true, null, null));
+                check(seenQueries.size() == 1, "HTTP 500 must not retry: " + seenQueries.size());
+
+                // 5. Persistent HTTP 400 fails after a single fallback retry
+                seenQueries.clear();
+                mode.set("always400");
+                expectIOException("Kubo HTTP 400", () -> client.addDirectory(pack, List.of("song.bms"), true, null, null));
+                check(seenQueries.size() == 2, "persistent HTTP 400 stops after 1 retry: " + seenQueries.size());
+            }
+        } finally {
+            server.stop(0);
             WalUpdater.deleteTree(root);
         }
     }

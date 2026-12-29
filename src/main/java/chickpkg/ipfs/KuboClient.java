@@ -363,11 +363,20 @@ public final class KuboClient implements AutoCloseable {
         return addDirectory(rootDir, relativePaths, pin, cancel, progress, null);
     }
 
+    static String buildAddPath(boolean pin, boolean includeDagShaping) {
+        if (includeDagShaping) {
+            return "/api/v0/add?wrap-with-directory=true&cid-version=1&hash=sha2-256&raw-leaves=true"
+                    + "&chunker=size-1048576&trickle=false&max-file-links=1024"
+                    + "&max-directory-links=0&max-hamt-fanout=256&pin=" + pin;
+        }
+        return "/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
+                + "&chunker=size-1048576&pin=" + pin;
+    }
+
     public String addDirectory(Path rootDir, List<String> relativePaths, boolean pin,
             CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
         CancellationToken token = cancel == null ? new CancellationToken() : cancel;
         token.throwIfCancelled();
-        String boundary = "chickpkg-" + UUID.randomUUID();
         List<String> normalizedPaths = new ArrayList<>(relativePaths.size());
         for (String relative : relativePaths) {
             token.throwIfCancelled();
@@ -377,10 +386,23 @@ public final class KuboClient implements AutoCloseable {
                 throw new IOException("Expected a regular file: " + path);
             normalizedPaths.add(path);
         }
+        try {
+            return executeAddDirectory(rootDir, normalizedPaths, pin, true, token, progress, uploadProgress);
+        } catch (KuboHttpException e) {
+            if (e.statusCode != 400) throw e;
+            token.throwIfCancelled();
+            DebugLog.log("kubo.add.fallback", "host=" + hostPort + " status=400 retrying without DAG-shaping flags");
+            return executeAddDirectory(rootDir, normalizedPaths, pin, false, token, progress, uploadProgress);
+        }
+    }
+
+    private String executeAddDirectory(Path rootDir, List<String> normalizedPaths, boolean pin,
+            boolean includeDagShaping, CancellationToken token, BiConsumer<Integer, String> progress,
+            UploadProgress uploadProgress) throws IOException {
+        String boundary = "chickpkg-" + UUID.randomUUID();
         // Kubo can wait for the entire upload before returning response headers.
         Duration timeout = Duration.ofHours(24);
-        var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
-                + "&chunker=size-1048576&pin=" + pin, timeout);
+        var base = buildPost(buildAddPath(pin, includeDagShaping), timeout);
         var activeStream = new java.util.concurrent.atomic.AtomicReference<MultipartDirectoryStream>();
         AutoCloseable cancelStream = token.onCancel(() -> {
             MultipartDirectoryStream s = activeStream.getAndSet(null);
@@ -922,7 +944,11 @@ public final class KuboClient implements AutoCloseable {
     }
 
     private static final class KuboHttpException extends IOException {
-        KuboHttpException(String message) { super(message); }
+        final int statusCode;
+        KuboHttpException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
     }
 
     private Map<String, Object> postJson(String pathAndQuery, Duration timeout) throws IOException {
@@ -933,7 +959,8 @@ public final class KuboClient implements AutoCloseable {
 
     private static Map<String, Object> responseJson(HttpResponse<String> res, String pathAndQuery) throws IOException {
         if (res.statusCode() != 200) {
-            throw new KuboHttpException("Kubo HTTP " + res.statusCode() + " at " + pathAndQuery + ": " + truncate(res.body()));
+            throw new KuboHttpException(res.statusCode(),
+                    "Kubo HTTP " + res.statusCode() + " at " + pathAndQuery + ": " + truncate(res.body()));
         }
         try {
             return JsonCodec.parseObject(res.body());
@@ -1046,7 +1073,8 @@ public final class KuboClient implements AutoCloseable {
                         if (allow > 0) errBuf.write(buf, 0, allow);
                     });
                 } catch (IOException ignored) {}
-                throw new IOException("Kubo HTTP " + res.statusCode() + ": " + truncate(errBuf.toString(StandardCharsets.UTF_8)));
+                throw new KuboHttpException(res.statusCode(),
+                        "Kubo HTTP " + res.statusCode() + ": " + truncate(errBuf.toString(StandardCharsets.UTF_8)));
             }
             return res;
         } catch (CancellationException e) {
