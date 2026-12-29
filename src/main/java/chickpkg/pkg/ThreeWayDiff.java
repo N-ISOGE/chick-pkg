@@ -188,6 +188,15 @@ public final class ThreeWayDiff {
         return new DiffPlan(List.copyOf(actions), List.copyOf(warnings), downloadBytes);
     }
 
+    static String sha256OfText(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     public static String sha256OfFile(Path file) throws IOException {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");

@@ -17,7 +17,7 @@ public final class ChickPkgToml {
     public static final int SCHEMA_VERSION = 1;
     public static final String FILE_NAME = "chick-pkg.toml";
     private static final Pattern ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
-    private static final Pattern VERSION_PATTERN = Pattern.compile("(?:\\d+-\\d{1,2}-\\d{1,2}|\\d{8})(?:-[A-Za-z0-9._-]+)?");
+    private static final Pattern VERSION_PATTERN = Pattern.compile("\\d+-(\\d{1,2})-(\\d{1,2})(?:-[A-Za-z0-9._-]+)?");
 
     public enum KeyScope {
         publisher, package_scope;
@@ -127,54 +127,44 @@ public final class ChickPkgToml {
 
     public static ChickPkgToml parse(String tomlText) throws IOException {
         Map<String, Object> root = TomlCodec.parse(tomlText);
-        Long schema = TomlCodec.asLong(root, "schema");
-        if (schema == null || schema != (long) SCHEMA_VERSION) {
+        Object schema = root.get("schema");
+        if (!Long.valueOf(SCHEMA_VERSION).equals(schema)) {
             throw new IOException("Unsupported chick-pkg.toml schema: " + schema);
         }
-        String id = TomlCodec.asString(root, "id");
+        String id = field(root, "id", String.class, null);
         if (id == null || !ID_PATTERN.matcher(id).matches()) {
             throw new IOException("Invalid chick-pkg.toml id (expected lowercase [a-z0-9-]): " + id);
         }
-        String rawName = TomlCodec.asString(root, "name");
+        String rawName = field(root, "name", String.class, null);
         String name = PathSafety.validatePackageName(rawName == null || rawName.isBlank() ? id : rawName);
 
-        String version = Optional.ofNullable(TomlCodec.asString(root, "version")).orElse("").trim();
-        if (!version.isEmpty() && !VERSION_PATTERN.matcher(version).matches()) {
+        String version = field(root, "version", String.class, "");
+        var date = VERSION_PATTERN.matcher(version);
+        if (!version.isEmpty() && (!date.matches() || !inRange(date.group(1), 12) || !inRange(date.group(2), 31))) {
             throw new IOException("Invalid chick-pkg.toml version (expected <year>-<month>-<day>-<tag> or <year>-<month>-<day>): " + version);
         }
 
-        Map<String, Object> meta = TomlCodec.asTable(root, "meta");
-        List<String> authors = !TomlCodec.asStringList(root, "authors").isEmpty()
-                ? TomlCodec.asStringList(root, "authors")
-                : TomlCodec.asStringList(meta, "authors");
-        String event = Optional.ofNullable(TomlCodec.asString(root, "event"))
-                .orElse(Optional.ofNullable(TomlCodec.asString(meta, "event")).orElse(""));
+        List<String> authors = strings(root, null, "authors");
+        String event = field(root, "event", String.class, "");
+        boolean preserveStagefile = field(root, "preserve_stagefile", Boolean.class, true);
+        boolean absorbNested = field(root, "absorb_nested", Boolean.class, false);
+        String scope = field(root, "key_scope", String.class, null);
+        KeyScope keyScope = KeyScope.parseOptional(scope);
+        if (scope != null && (keyScope == null || !scope.equals(keyScope.wireValue())))
+            throw new IOException("Invalid key_scope: " + scope);
 
-        Boolean presStage = TomlCodec.asBoolean(root, "preserve_stagefile");
-        boolean preserveStagefile = presStage == null || presStage;
-
-        Boolean absorb = TomlCodec.asBoolean(root, "absorb_nested");
-        boolean absorbNested = Boolean.TRUE.equals(absorb);
-
-        KeyScope keyScope = KeyScope.parseOptional(TomlCodec.asString(root, "key_scope"));
-
-        Map<String, Object> bga = TomlCodec.asTable(root, "bga");
-        List<String> bgaInclude = TomlCodec.asStringList(bga, "include");
-        List<String> bgaExclude = TomlCodec.asStringList(bga, "exclude");
-
-        Map<String, Object> preserve = TomlCodec.asTable(root, "preserve");
-        List<String> preservePaths = TomlCodec.asStringList(preserve, "paths");
-
-        Map<String, Object> sabun = TomlCodec.asTable(root, "sabun");
-        List<String> orgMd5 = TomlCodec.asStringList(sabun, "org_md5");
-
-        Map<String, Object> ignore = TomlCodec.asTable(root, "ignore");
-        List<String> ignorePatterns = !TomlCodec.asStringList(ignore, "patterns").isEmpty()
-                ? TomlCodec.asStringList(ignore, "patterns")
-                : TomlCodec.asStringList(ignore, "paths");
+        List<String> bgaInclude = strings(root, "bga", "include");
+        List<String> bgaExclude = strings(root, "bga", "exclude");
+        List<String> preservePaths = strings(root, "preserve", "paths");
+        List<String> orgMd5 = strings(root, "sabun", "org_md5");
+        List<String> ignorePatterns = strings(root, "ignore", "patterns");
+        if (root.get("ignore") instanceof Map<?, ?> ignore && !Set.of("patterns").containsAll(ignore.keySet()))
+            throw new IOException("Only [ignore].patterns is supported");
 
         List<SubpackageRef> subpackages = new ArrayList<>();
         Object rawSubs = root.get("subpackages");
+        if (rawSubs != null && !(rawSubs instanceof List<?>))
+            throw new IOException("Expected [[subpackages]] table array");
         if (rawSubs instanceof List<?> list) {
             Set<String> seenIds = new HashSet<>();
             Set<String> seenPaths = new HashSet<>();
@@ -184,15 +174,15 @@ public final class ChickPkgToml {
                 }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) m;
-                String subId = Optional.ofNullable(TomlCodec.asString(sm, "id")).orElse("").trim();
+                String subId = field(sm, "id", String.class, "").trim();
                 if (!ID_PATTERN.matcher(subId).matches()) {
                     throw new IOException("Invalid subpackage id: " + subId);
                 }
-                String rawPath = Optional.ofNullable(TomlCodec.asString(sm, "path")).orElse(subId).trim();
+                String rawPath = field(sm, "path", String.class, subId).trim();
                 String subPath = PathSafety.normalizeRelativePath(rawPath);
-                String subCid = Optional.ofNullable(TomlCodec.asString(sm, "cid")).orElse("").trim();
-                String subIpns = Optional.ofNullable(TomlCodec.asString(sm, "ipns")).orElse("").trim();
-                String subPub = Optional.ofNullable(TomlCodec.asString(sm, "public_key")).orElse("").trim();
+                String subCid = field(sm, "cid", String.class, "").trim();
+                String subIpns = field(sm, "ipns", String.class, "").trim();
+                String subPub = field(sm, "public_key", String.class, "").trim();
                 if (!subCid.isEmpty() && (!subIpns.isEmpty() || !subPub.isEmpty())) {
                     throw new IOException("Subpackage '" + subId + "' must specify either fixed cid or dynamic ipns/public_key, not both");
                 }
@@ -229,6 +219,34 @@ public final class ChickPkgToml {
                 preserveStagefile, absorbNested, keyScope,
                 bgaInclude, bgaExclude, preservePaths, orgMd5, ignorePatterns, subpackages
         );
+    }
+
+    public boolean hasUnresolvedSubpackages() {
+        return subpackages.stream().anyMatch(ref -> !ref.isPinned() && !ref.isDynamic());
+    }
+
+    private static boolean inRange(String value, int max) {
+        int n = Integer.parseInt(value);
+        return n >= 1 && n <= max;
+    }
+
+    private static <T> T field(Map<String, Object> map, String key, Class<T> type, T fallback) throws IOException {
+        if (!map.containsKey(key)) return fallback;
+        if (!type.isInstance(map.get(key))) throw new IOException(key + " must be a " + type.getSimpleName());
+        return type.cast(map.get(key));
+    }
+
+    private static List<String> strings(Map<String, Object> root, String table, String key) throws IOException {
+        Map<?, ?> values = root;
+        if (table != null) {
+            if (!root.containsKey(table)) return List.of();
+            if (!(root.get(table) instanceof Map<?, ?> nested)) throw new IOException(table + " must be a table");
+            values = nested;
+        }
+        if (!values.containsKey(key)) return List.of();
+        if (!(values.get(key) instanceof List<?> list) || !list.stream().allMatch(String.class::isInstance))
+            throw new IOException((table == null ? "" : "[" + table + "].") + key + " must be an array of strings");
+        return list.stream().map(String.class::cast).toList();
     }
 
     private static void validateNoControlOrPipe(String value, String label) throws IOException {

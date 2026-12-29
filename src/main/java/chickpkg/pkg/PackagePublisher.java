@@ -14,12 +14,18 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 public final class PackagePublisher {
     public static final String DEFAULT_MFS_DIR = "/chick-pkg";
 
     private PackagePublisher() {}
+
+    private static final ConcurrentHashMap<String, Object> IPNS_LOCKS = new ConcurrentHashMap<>();
+
+    public enum PublishState { UNPUBLISHED, UPLOADING, CID_COMMITTED, PUBLISHED_CID, PARTIAL_CID_ONLY, PUBLISHED_IPNS }
+    public enum PublishOutcomeReason { OK, CANCELLED, REMOTE_OUTCOME_UNKNOWN, FAILED }
 
     public enum PublishStage { SIGNING, UPLOADING, MFS_LINKING, IPNS_PUBLISHING }
 
@@ -66,6 +72,12 @@ public final class PackagePublisher {
             this.partialResult = Objects.requireNonNull(partialResult);
         }
 
+        public PublishOutcomeReason reason() {
+            if (getCause() instanceof KuboClient.CancelledException) return PublishOutcomeReason.CANCELLED;
+            if (getCause() instanceof KuboClient.RemoteOutcomeUnknownException) return PublishOutcomeReason.REMOTE_OUTCOME_UNKNOWN;
+            return PublishOutcomeReason.FAILED;
+        }
+
         public PublishResult partialResult() {
             return partialResult;
         }
@@ -76,10 +88,12 @@ public final class PackagePublisher {
         if (!Files.isDirectory(dir)) throw new IOException("Select an existing package folder");
         Path file = PathSafety.resolveContained(dir, ChickPkgToml.FILE_NAME);
         if (!Files.notExists(file)) {
-            var meta = ChickPkgToml.parse(Files.readString(file));
+            String source = Files.readString(file);
+            var meta = ChickPkgToml.parse(source);
             return Map.of("ok", true, "exists", true, "id", meta.id, "name", meta.name,
                     "version", meta.version, "authors", meta.authors, "event", meta.event,
-                    "preserve_stagefile", meta.preserveStagefile);
+                    "preserve_stagefile", meta.preserveStagefile, "absorb_nested", meta.absorbNested,
+                    "source_sha256", ThreeWayDiff.sha256OfText(source));
         }
 
         String base = Objects.toString(dir.toAbsolutePath().normalize().getFileName(), "pack");
@@ -94,16 +108,36 @@ public final class PackagePublisher {
         }
         return Map.of("ok", true, "exists", false, "id", id, "name", name,
                 "version", LocalDate.now().format(DateTimeFormatter.ofPattern("y-M-d")) + "-r1",
-                "authors", List.of(), "event", "", "preserve_stagefile", true);
+                "authors", List.of(), "event", "", "preserve_stagefile", true, "absorb_nested", false, "source_sha256", "");
     }
 
     public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
             List<String> authors, String event, boolean preserveStagefile) throws IOException {
+        return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, null, null);
+    }
+
+    public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
+            List<String> authors, String event, boolean preserveStagefile, boolean absorbNested) throws IOException {
+        return writeMetadataToml(packageDir, id, name, version, authors, event, preserveStagefile, absorbNested, null);
+    }
+
+    public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
+            List<String> authors, String event, boolean preserveStagefile, boolean absorbNested,
+            String expectedSourceSha256) throws IOException {
+        return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, absorbNested, expectedSourceSha256);
+    }
+
+    private static synchronized Path updateMetadata(Path packageDir, String id, String name, String version,
+            List<String> authors, String event, boolean preserveStagefile, Boolean absorbNested,
+            String expectedSourceSha256) throws IOException {
         if (!Files.isDirectory(packageDir)) throw new IOException("Select an existing package folder");
         if (id == null || id.isBlank() || name == null || name.isBlank() || version == null || version.isBlank())
             throw new IOException("Package ID, name and version are required");
         Path target = PathSafety.resolveContained(packageDir, ChickPkgToml.FILE_NAME);
         String existing = Files.exists(target) ? Files.readString(target, StandardCharsets.UTF_8) : null;
+        String sourceHash = existing == null ? "" : ThreeWayDiff.sha256OfText(existing);
+        if (expectedSourceSha256 != null && !expectedSourceSha256.equals(sourceHash))
+            throw new IOException("Metadata changed since it was loaded");
         if (existing != null) {
             Map<String, Object> existingMap = TomlCodec.parse(existing);
             if (existingMap.containsKey("schema")
@@ -117,16 +151,21 @@ public final class PackagePublisher {
         updates.put("name", name.trim());
         updates.put("version", version.trim());
         updates.put("authors", authors == null ? List.of() : authors);
-        updates.put("event", Objects.requireNonNullElse(event, ""));
+        var removals = new ArrayList<>(List.of(List.of("meta", "authors"), List.of("meta", "event")));
+        if (event == null || event.isBlank()) removals.add(List.of("event"));
+        else updates.put("event", event);
         updates.put("preserve_stagefile", preserveStagefile);
-        String text = TomlCodec.updateTable(existing, updates,
-                List.of(List.of("meta", "authors"), List.of("meta", "event")));
+        if (absorbNested != null) updates.put("absorb_nested", absorbNested);
+        String text = TomlCodec.updateTable(existing, updates, removals);
         ChickPkgToml parsed = ChickPkgToml.parse(text);
         if (!parsed.id.equals(id) || !parsed.name.equals(updates.get("name"))
                 || !parsed.version.equals(updates.get("version")) || !parsed.authors.equals(updates.get("authors"))
-                || !parsed.event.equals(updates.get("event")) || parsed.preserveStagefile != preserveStagefile) {
+                || !parsed.event.equals(updates.getOrDefault("event", "")) || parsed.preserveStagefile != preserveStagefile
+                || (absorbNested != null && parsed.absorbNested != absorbNested)) {
             throw new IOException("Generated chick-pkg.toml does not match requested metadata");
         }
+        if (!sourceHash.equals(Files.notExists(target) ? "" : ThreeWayDiff.sha256OfFile(target)))
+            throw new IOException("Metadata changed while saving");
         ChickPkgConfig.writeAtomicDurable(target, text);
         ChickPkgToml.parse(Files.readString(target, StandardCharsets.UTF_8));
         return target;
@@ -157,27 +196,50 @@ public final class PackagePublisher {
             boolean keepSeedingAndMfs, boolean publishIpns, String ipnsLifetime,
             PackageService.KeyExportApproval approval,
             KuboClient.CancellationToken cancel, Consumer<String> log, PublishProgress progress) throws IOException {
+        return publish(dataDir, gameDir, packageDir, keyName, keepSeedingAndMfs, publishIpns, ipnsLifetime,
+                approval, cancel, log, progress, false);
+    }
+
+    public static PublishResult publish(Path dataDir, Path gameDir, Path packageDir, String keyName,
+            boolean keepSeedingAndMfs, boolean publishIpns, String ipnsLifetime,
+            PackageService.KeyExportApproval approval, KuboClient.CancellationToken cancel,
+            Consumer<String> log, PublishProgress progress, boolean allowRepublishOverwrite) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
         Consumer<String> report = log == null ? ignored -> {} : log;
         PublishProgress stage = progress == null ? (s, d, t, b, tb, m) -> {} : progress;
         token.throwIfCancelled();
         var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
-        if (dataDir.toRealPath().startsWith(packageDir.toRealPath()))
-            throw new IOException("Keep the signing keystore outside the package folder");
-        // Fail fast on corrupt state.json or tx.journal before uploading.
-        ChickPkgConfig.State.load(dataDir);
+        if (publishIpns && key.keyScope() != ChickPkgToml.KeyScope.package_scope)
+            throw new IOException("IPNS publishing requires a package key");
+        var initial = ChickPkgConfig.State.load(dataDir);
         stage.onStage(PublishStage.SIGNING, 0, 0, 0L, 0L, String.valueOf(packageDir.getFileName()));
         report.accept("Signing " + packageDir.getFileName());
-        var signature = PackageSigner.signLocalPackage(packageDir, key);
+        var scan = BgaClassifier.scanLocalPackage(packageDir, dataDir);
+        var meta = scan.metadata();
+        if (meta.hasUnresolvedSubpackages()) throw new IOException("Cannot publish unresolved subpackages");
+        var previous = initial.published.get(meta.id);
+        checkRepublish(previous, key, packageDir, allowRepublishOverwrite);
+        long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
+        var signature = PackageSigner.canReuseExistingSignature(packageDir, scan, key);
+        if (signature == null || signature.signedAtEpochMs() < lastSigned
+                || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
+            signature = PackageSigner.signLocalPackage(packageDir, dataDir, key, lastSigned);
+        }
+        if (key.keyScope() == ChickPkgToml.KeyScope.package_scope && key.boundPackageId().isBlank()) {
+            var bound = ChickPkgKeyStore.bindPackageId(dataDir, key.name(), meta.id);
+            if (!key.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
+            key = bound;
+        }
         token.throwIfCancelled();
-        var scan = BgaClassifier.scanLocalPackage(packageDir);
-        if (!signature.filesDigest().equals(PackageSigner.computeFilesDigest(scan.files())))
+        String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
+        if (!signature.equals(PackageSigner.parseEnvelope(signatureText))
+                || !signature.filesDigest().equals(PackageSigner.computeFilesDigest(scan.files())))
             throw new IOException("Package changed while signing");
         var paths = new ArrayList<>(scan.files().keySet());
         paths.add(PackageSigner.SIG_FILE_NAME);
         Collections.sort(paths);
-        long totalBytes = Files.size(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
+        long totalBytes = signatureText.getBytes(StandardCharsets.UTF_8).length;
         for (var entry : scan.files().values()) {
             totalBytes += entry.fileSize();
         }
@@ -186,16 +248,21 @@ public final class PackagePublisher {
         report.accept("Uploading " + paths.size() + " files (" + totalBytes + " bytes)");
         var cfg = ChickPkgConfig.load(dataDir);
         try (var kubo = new PackageService(dataDir, gameDir).openKubo(cfg)) {
-            String cid = kubo.addDirectory(packageDir, paths, keepSeedingAndMfs, token,
+            var upload = kubo.addDirectoryMeasured(packageDir, paths, false, token,
                     (index, path) -> report.accept(index + " " + path),
                     (fileIdx, totalFiles, sent, path) -> stage.onStage(
                             PublishStage.UPLOADING, fileIdx, totalFiles, sent, finalTotalBytes, path));
-            var afterScan = BgaClassifier.scanLocalPackage(packageDir);
-            if (!signature.filesDigest().equals(PackageSigner.computeFilesDigest(afterScan.files()))) {
-                throw new IOException("Package changed while uploading");
+            String cid = upload.cid();
+            if (!KuboClient.isValidCid(cid)) throw new IOException("Invalid uploaded CID");
+            // The scan digest already matches the envelope. Require every streamed byte count and hash to match it.
+            for (var file : scan.files().values()) {
+                if (!file.sha256().equals(upload.streamedDigests().get(file.path()))
+                        || !Objects.equals(file.fileSize(), upload.streamedSizes().get(file.path())))
+                    throw new IOException("Package changed while uploading: " + file.path());
             }
+            if (!ThreeWayDiff.sha256OfText(signatureText).equals(upload.streamedDigests().get(PackageSigner.SIG_FILE_NAME)))
+                throw new IOException("Signature changed while uploading");
             report.accept("CID " + cid);
-            var meta = scan.metadata();
             String ipnsId = key.ipnsId();
             String mfsPath = "";
             List<String> warnings = new ArrayList<>();
@@ -205,7 +272,15 @@ public final class PackagePublisher {
             try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
                 ChickPkgConfig.State.load(dataDir);
                 var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+                var latest = state.published.get(meta.id);
+                checkRepublish(latest, key, packageDir, allowRepublishOverwrite);
+                if (latest != null && (latest.signedAtEpochMs > signature.signedAtEpochMs()
+                        || (latest.signedAtEpochMs == signature.signedAtEpochMs()
+                            && !latest.publishedFilesDigest.equals(signature.filesDigest()))))
+                    throw new IOException("A newer publication was committed during upload");
+                token.throwIfCancelled();
                 String peerId = kubo.tryPeerId().orElse("");
+                if (peerId.isBlank() && keepSeedingAndMfs) throw new IOException("Cannot identify Kubo peer for pin ownership");
                 var pub = new ChickPkgConfig.State.PublishedRecord();
                 pub.id = meta.id;
                 pub.name = meta.name;
@@ -216,63 +291,15 @@ public final class PackagePublisher {
                 pub.ipnsId = ipnsId;
                 pub.ipnsPublished = false;
                 pub.publishedAtEpochMs = System.currentTimeMillis();
+                pub.publishedFilesDigest = signature.filesDigest();
+                pub.signedAtEpochMs = signature.signedAtEpochMs();
+                pub.cidProfile = "kubo-v0-rawleaves-cidv1-1m";
                 state.published.put(meta.id, pub);
-                if (!peerId.isBlank()) {
-                    if (state.lastActivePeerId.isBlank()) {
-                        state.lastActivePeerId = peerId;
-                    }
-                    var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, meta.id);
-                    var peer = state.peerState(peerId);
-                    var pins = peer.published.computeIfAbsent(meta.id, k -> new ChickPkgConfig.State.PeerPinRecord());
-                    // Diff previous published pin against the new CID under OwnerKey(PUBLISHED, id).
-                    try {
-                        PinOwnership.replacePins(kubo, state, peerId, owner, pins,
-                                keepSeedingAndMfs ? cid : "", Set.of(), keepSeedingAndMfs, token);
-                    } catch (IOException e) {
-                        String w = "Previous pin cleanup skipped: " + e.getMessage();
-                        warnings.add(w);
-                        report.accept(w);
-                        pins.pinnedCid = keepSeedingAndMfs ? cid : "";
-                        pins.directPins.clear();
-                    }
-                    if (keepSeedingAndMfs) {
-                        String path = DEFAULT_MFS_DIR + "/pub/" + meta.id;
-                        try {
-                            String expected = path.equals(pins.mfsPath) ? pins.mfsCid : "";
-                            if (!state.isMfsPathUsedByOther(peerId, owner, path)
-                                    && PinOwnership.safeMfsLink(kubo, path, expected, cid)) {
-                                pins.mfsPath = path;
-                                pins.mfsCid = cid;
-                                mfsPath = path;
-                                report.accept("MFS " + path);
-                            } else {
-                                pins.mfsPath = path;
-                                pins.mfsCid = "";
-                                String w = "DRIFT_MFS: refused to replace " + path;
-                                warnings.add(w);
-                                report.accept(w);
-                            }
-                        } catch (IOException e) {
-                            String w = "MFS skipped: " + e.getMessage();
-                            warnings.add(w);
-                            report.accept(w);
-                        }
-                    } else if (!pins.mfsPath.isBlank()) {
-                        try {
-                            if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
-                                String w = "DRIFT_MFS: refused to remove " + pins.mfsPath;
-                                warnings.add(w);
-                                report.accept(w);
-                            }
-                        } catch (IOException e) {
-                            String w = "MFS removal skipped: " + e.getMessage();
-                            warnings.add(w);
-                            report.accept(w);
-                        }
-                    }
-                }
-                state.save(dataDir);
+                if (peerId.isBlank()) state.save(dataDir);
+                else mfsPath = commitPins(dataDir, kubo, state, peerId, pub, keepSeedingAndMfs, token, warnings);
             }
+            if (!mfsPath.isBlank()) report.accept("MFS " + mfsPath);
+            warnings.forEach(report);
 
             var partial = new PublishResult(meta.id, meta.name, meta.version, cid, ipnsId, false,
                     paths.size(), totalBytes, key.name(), mfsPath, warnings);
@@ -302,6 +329,67 @@ public final class PackagePublisher {
         }
     }
 
+    private static void checkRepublish(ChickPkgConfig.State.PublishedRecord old, ChickPkgKeyStore.KeyRecord key,
+            Path dir, boolean allowChange) throws IOException {
+        if (old != null && !allowChange && (!key.name().equals(old.keyName)
+                || !dir.toAbsolutePath().normalize().equals(Path.of(old.localDir).toAbsolutePath().normalize())))
+            throw new IOException("Changing publication key or folder requires --allow-republish-change");
+    }
+
+    /** Called under the data lock. Compensate failed commits without removing pre-existing or shared pins. */
+    private static String commitPins(Path dataDir, KuboClient kubo, ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.PublishedRecord pub, boolean keep, KuboClient.CancellationToken token,
+            List<String> warnings) throws IOException {
+        if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+        var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, pub.id);
+        var pins = state.peerState(peerId).published.computeIfAbsent(pub.id, k -> new ChickPkgConfig.State.PeerPinRecord());
+        String oldPin = pins.pinnedCid;
+        String oldPath = pins.mfsPath;
+        String oldLink = pins.mfsCid;
+        String path = DEFAULT_MFS_DIR + "/pub/" + pub.id;
+        boolean newPin = keep && !pub.cid.equals(oldPin) && !state.isCidPinnedByOther(peerId, owner, pub.cid);
+        var prior = newPin ? kubo.pinType(pub.cid) : KuboClient.PinKind.RECURSIVE;
+        token.throwIfCancelled();
+        try {
+            PinOwnership.replacePins(kubo, state, peerId, owner, pins, keep ? pub.cid : "", Set.of(), token);
+            if (keep) {
+                String expected = path.equals(oldPath) ? oldLink : "";
+                if (!state.isMfsPathUsedByOther(peerId, owner, path)
+                        && PinOwnership.safeMfsLink(kubo, path, expected, pub.cid)) {
+                    pins.mfsPath = path;
+                    pins.mfsCid = pub.cid;
+                } else {
+                    pins.mfsPath = path;
+                    pins.mfsCid = "";
+                    warnings.add("DRIFT_MFS: refused to replace " + path);
+                }
+            } else if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
+                warnings.add("DRIFT_MFS: refused to remove " + oldPath);
+            }
+            state.save(dataDir);
+            return keep && pub.cid.equals(pins.mfsCid) ? path : "";
+        } catch (IOException failure) {
+            try {
+                if (!oldPin.isBlank() && !oldPin.equals(keep ? pub.cid : "")) kubo.pinAdd(oldPin);
+                if (!oldLink.isBlank() && !oldLink.equals(pins.mfsCid))
+                    PinOwnership.safeMfsLink(kubo, oldPath, pub.cid, oldLink);
+                else if (oldLink.isBlank() && pub.cid.equals(pins.mfsCid))
+                    PinOwnership.safeMfsRemove(kubo, path, pub.cid);
+            } catch (IOException recovery) {
+                failure.addSuppressed(recovery);
+            }
+            if (prior == KuboClient.PinKind.ABSENT || prior == KuboClient.PinKind.INDIRECT || prior == KuboClient.PinKind.DIRECT) {
+                try {
+                    kubo.pinRemove(pub.cid);
+                    if (prior == KuboClient.PinKind.DIRECT) kubo.pinAdd(pub.cid, false);
+                } catch (IOException recovery) {
+                    failure.addSuppressed(recovery);
+                }
+            }
+            throw failure;
+        }
+    }
+
     /** Publishes an already-uploaded CID to IPNS without re-uploading package files. */
     public static String publishIpnsOnly(Path dataDir, Path gameDir, String packageId, String cid, String keyName,
             String ipnsLifetime, PackageService.KeyExportApproval approval,
@@ -313,19 +401,7 @@ public final class PackagePublisher {
         token.throwIfCancelled();
         var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
         var cfg = ChickPkgConfig.load(dataDir);
-        // Prevent a stale Retry IPNS action from rolling IPNS back to an older CID.
-        var preState = ChickPkgConfig.State.load(dataDir);
-        if (packageId != null && !packageId.isBlank()) {
-            var currentPub = preState.published.get(packageId);
-            if (currentPub != null && !currentPub.cid.isBlank() && !cid.equals(currentPub.cid)) {
-                throw new IOException("Refusing stale IPNS publish: latest published CID for '" + packageId
-                        + "' is " + currentPub.cid + ", not " + cid);
-            }
-            if (currentPub != null && !currentPub.keyName.isBlank() && !key.name().equals(currentPub.keyName)) {
-                throw new IOException("Refusing IPNS publish with mismatched key '" + key.name()
-                        + "' (expected '" + currentPub.keyName + "')");
-            }
-        }
+        requireCurrentPublication(ChickPkgConfig.State.load(dataDir), packageId, cid, key);
         try (var kubo = new PackageService(dataDir, gameDir).openKubo(cfg)) {
             String ipnsId = publishIpnsWithKubo(dataDir, cfg, kubo, packageId, cid, key, ipnsLifetime, approval, token);
             report.accept("IPNS " + ipnsId);
@@ -338,9 +414,29 @@ public final class PackagePublisher {
         }
     }
 
+    private static ChickPkgConfig.State.PublishedRecord requireCurrentPublication(ChickPkgConfig.State state,
+            String packageId, String cid, ChickPkgKeyStore.KeyRecord key) throws IOException {
+        var pub = state.published.get(packageId);
+        if (pub == null || !cid.equals(pub.cid)) throw new IOException("Refusing stale IPNS publish for " + packageId);
+        if (!key.name().equals(pub.keyName) || !key.ipnsId().equals(pub.ipnsId))
+            throw new IOException("Refusing IPNS publish with mismatched key");
+        if (key.keyScope() != ChickPkgToml.KeyScope.package_scope || !key.boundPackageId().equals(packageId))
+            throw new IOException("IPNS publishing requires a package key bound to " + packageId);
+        return pub;
+    }
+
     private static String publishIpnsWithKubo(Path dataDir, ChickPkgConfig cfg, KuboClient kubo,
             String packageId, String cid, ChickPkgKeyStore.KeyRecord key, String ipnsLifetime,
             PackageService.KeyExportApproval approval, KuboClient.CancellationToken token) throws IOException {
+        synchronized (IPNS_LOCKS.computeIfAbsent(key.ipnsId(), ignored -> new Object())) {
+            return publishIpnsLocked(dataDir, cfg, kubo, packageId, cid, key, ipnsLifetime, approval, token);
+        }
+    }
+
+    private static String publishIpnsLocked(Path dataDir, ChickPkgConfig cfg, KuboClient kubo,
+            String packageId, String cid, ChickPkgKeyStore.KeyRecord key, String ipnsLifetime,
+            PackageService.KeyExportApproval approval, KuboClient.CancellationToken token) throws IOException {
+        requireCurrentPublication(ChickPkgConfig.State.load(dataDir), packageId, cid, key);
         token.throwIfCancelled();
         String ipnsId = key.ipnsId();
         String existing = kubo.keyList().get(key.name());
@@ -357,15 +453,13 @@ public final class PackagePublisher {
         }
         token.throwIfCancelled();
         String lifetime = ipnsLifetime == null || ipnsLifetime.isBlank() ? "8760h" : ipnsLifetime;
-        ipnsId = kubo.namePublish(cid, key.name(), lifetime);
         try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
             ChickPkgConfig.State.load(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-            var pub = packageId == null ? null : state.published.get(packageId);
-            if (pub != null && cid.equals(pub.cid)) {
-                pub.ipnsId = ipnsId;
-                pub.ipnsPublished = true;
-            }
+            var pub = requireCurrentPublication(state, packageId, cid, key);
+            if (!ipnsId.equals(kubo.namePublish(cid, key.name(), lifetime, token)))
+                throw new IOException("Published IPNS name does not match signing key");
+            pub.ipnsPublished = true;
             if (!confirmedPeer.isBlank()) {
                 state.lastActivePeerId = confirmedPeer;
                 if (confirmedPeer.equals(state.keyExportPendingPeerId)) state.keyExportPendingPeerId = "";

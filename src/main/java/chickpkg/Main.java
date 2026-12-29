@@ -45,8 +45,8 @@ public final class Main {
             switch (option) {
                 case "--stdio" -> stdio = true;
                 case "--gui" -> gui = true;
-                case "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
-                case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
+                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
+                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
@@ -89,13 +89,19 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
-            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
+            System.err.println("  --cli publish --dir <path> --key <name> [--allow-republish-change] [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
+            System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --key <name> [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.exit(2);
         } catch (Exception e) {
             Map<String, Object> err = new LinkedHashMap<>();
             err.put("ok", false);
+            if (e instanceof PackagePublisher.PartialPublishException partial) {
+                err.put("partial", true);
+                err.put("reason", partial.reason().name());
+                err.put("partialResult", partial.partialResult().toMap());
+            }
             err.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
             rawOut.println(JsonCodec.stringify(err));
             rawOut.flush();
@@ -161,11 +167,18 @@ public final class Main {
                     throw new IOException("authors must be an array of strings");
                 String event = JsonCodec.asString(json, "event");
                 Boolean preserve = JsonCodec.asBoolean(json, "preserve_stagefile");
-                if (event == null || preserve == null)
-                    throw new IOException("Expected a string event and boolean preserve_stagefile");
-                Path path = PackagePublisher.writeMetadataToml(scanDir, JsonCodec.asString(json, "id"),
-                        JsonCodec.asString(json, "name"), JsonCodec.asString(json, "version"),
-                        authors.stream().map(String.class::cast).toList(), event, preserve);
+                Boolean absorb = JsonCodec.asBoolean(json, "absorb_nested");
+                if ((json.containsKey("event") && event == null) || preserve == null
+                        || (json.containsKey("absorb_nested") && absorb == null))
+                    throw new IOException("Expected string event and boolean preserve_stagefile / absorb_nested");
+                String id = JsonCodec.asString(json, "id");
+                String name = JsonCodec.asString(json, "name");
+                String version = JsonCodec.asString(json, "version");
+                var names = authors.stream().map(String.class::cast).toList();
+                Path path = absorb == null
+                        ? PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve)
+                        : PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve, absorb,
+                                JsonCodec.asString(json, "source_sha256"));
                 resp.put("ok", true);
                 resp.put("path", path.toString());
             }
@@ -177,17 +190,34 @@ public final class Main {
                         ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
                 var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir, options.get("--key"),
                         !options.containsKey("--no-mfs"), options.containsKey("--ipns"), options.get("--lifetime"),
-                        approval, new KuboClient.CancellationToken(), System.err::println);
+                        approval, new KuboClient.CancellationToken(), System.err::println, null,
+                        options.containsKey("--allow-republish-change"));
                 resp.put("ok", true);
                 resp.putAll(result.toMap());
             }
+            case "publish-ipns-only" -> {
+                if (targetId == null || targetId.isBlank() || options.getOrDefault("--key", "").isBlank()
+                        || options.getOrDefault("--cid", "").isBlank())
+                    throw new IOException("--id, --cid and --key are required for publish-ipns-only");
+                String peer = options.get("--confirm-peer");
+                var approval = peer == null || peer.isBlank() ? null
+                        : new PackageService.KeyExportApproval(null, peer.trim(), false);
+                String ipns = PackagePublisher.publishIpnsOnly(dataDir, gameBaseDir, targetId, options.get("--cid"),
+                        options.get("--key"), options.get("--lifetime"), approval, new KuboClient.CancellationToken(),
+                        System.err::println);
+                resp.put("ok", true);
+                resp.put("id", targetId);
+                resp.put("cid", options.get("--cid"));
+                resp.put("ipnsId", ipns);
+                resp.put("ipnsPublished", true);
+            }
             case "sign" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
-                var envelope = PackageSigner.signLocalPackage(scanDir,
-                        ChickPkgKeyStore.loadKey(dataDir, options.get("--key")));
+                var envelope = PackageSigner.signLocalPackage(scanDir, dataDir,
+                        ChickPkgKeyStore.loadKey(dataDir, options.get("--key")), 0L);
                 resp.put("ok", true);
                 resp.putAll(envelope.toMap());
-                resp.put("authoring_state", PackageSigner.AuthoringState.PUBLISHED.name());
+                resp.put("authoring_state", PackageSigner.AuthoringState.SIGNED.name());
             }
             case "verify-sig" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
@@ -205,12 +235,12 @@ public final class Main {
                     resp.put("reason", Objects.toString(e.getMessage(), "Invalid signature"));
                     resp.put("ipns_id", "");
                     resp.put("key_scope", "");
-                    resp.put("authoring_state", PackageSigner.AuthoringState.DIRTY.name());
+                    resp.put("authoring_state", PackageSigner.AuthoringState.INVALID.name());
                 }
             }
             case "scan-local" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
-                var scan = BgaClassifier.scanLocalPackage(scanDir);
+                var scan = BgaClassifier.scanLocalPackage(scanDir, dataDir);
                 resp.put("ok", true);
                 resp.put("id", scan.metadata().id);
                 resp.put("name", scan.metadata().name);

@@ -84,13 +84,27 @@ public final class BgaClassifier {
      * ignore filters, reverse-traces all leaf song directories from chart files, and classifies Level 0 + Level 1 BGA.
      */
     public static ClassifiedPackage scanLocalPackage(Path packageRoot) throws IOException {
+        return scanLocalPackage(packageRoot, null);
+    }
+
+    public static ClassifiedPackage scanLocalPackage(Path packageRoot, Path dataDir) throws IOException {
         Path root = packageRoot.toAbsolutePath().normalize();
         PathSafety.rejectSymlinkOrReparsePoint(root);
+        if (dataDir != null) {
+            Path data = dataDir.toAbsolutePath().normalize();
+            Path ancestor = data;
+            while (ancestor.getParent() != null && Files.notExists(ancestor)) ancestor = ancestor.getParent();
+            Path realData = ancestor.toRealPath().resolve(ancestor.relativize(data)).normalize();
+            Path realRoot = root.toRealPath();
+            if (data.startsWith(root) || root.startsWith(data) || realData.startsWith(realRoot) || realRoot.startsWith(realData))
+                throw new IOException("Package and data directories must not overlap");
+        }
         Path tomlPath = root.resolve(ChickPkgToml.FILE_NAME);
         if (!Files.isRegularFile(tomlPath, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Missing " + ChickPkgToml.FILE_NAME + " in " + root);
         }
-        ChickPkgToml meta = ChickPkgToml.parse(Files.readString(tomlPath, StandardCharsets.UTF_8));
+        String source = Files.readString(tomlPath, StandardCharsets.UTF_8);
+        ChickPkgToml meta = ChickPkgToml.parse(source);
 
         List<String> rawRelPaths = new ArrayList<>();
         List<String> excludedSubPackages = new ArrayList<>();
@@ -102,8 +116,11 @@ public final class BgaClassifier {
         walkRespectingNestedPackages(root, root, meta.absorbNested, declaredSubPaths,
                 rawRelPaths, excludedSubPackages, ignoredPaths);
 
-        return classify(meta, rawRelPaths, excludedSubPackages, ignoredPaths, root,
+        var scan = classify(meta, rawRelPaths, excludedSubPackages, ignoredPaths, root,
                 rel -> Files.readAllBytes(PathSafety.resolveContained(root, rel)));
+        if (!scan.files().get(ChickPkgToml.FILE_NAME).sha256().equals(ThreeWayDiff.sha256OfText(source)))
+            throw new IOException("Metadata changed while scanning");
+        return scan;
     }
 
     @FunctionalInterface
@@ -118,11 +135,11 @@ public final class BgaClassifier {
 
     static ClassifiedPackage classify(ChickPkgToml meta, List<String> allRelPaths,
             List<String> excludedSubPackages, List<String> preIgnored, Path root, ChartReader charts) throws IOException {
-        List<PathMatcher> ignoreMatchers = compileGlobs(meta.ignorePatterns);
+        List<GlobMatcher> ignoreMatchers = GlobMatcher.compile("[ignore].patterns", meta.ignorePatterns);
         List<String> ignoredPaths = new ArrayList<>(preIgnored);
         List<String> filteredPaths = new ArrayList<>(allRelPaths.size());
         for (String rel : allRelPaths) {
-            if (isDefaultIgnoredPath(rel) || (!rel.equals(ChickPkgToml.FILE_NAME) && matchesAny(Path.of(rel), ignoreMatchers))) {
+            if (isDefaultIgnoredPath(rel) || (!rel.equals(ChickPkgToml.FILE_NAME) && matchesAny(rel, ignoreMatchers))) {
                 ignoredPaths.add(rel);
             } else {
                 filteredPaths.add(rel);
@@ -159,18 +176,17 @@ public final class BgaClassifier {
         }
 
         // 5. Level 1: Author [bga].include / [bga].exclude glob overrides + [preserve].paths
-        List<PathMatcher> incMatchers = compileGlobs(meta.bgaIncludeGlobs);
-        List<PathMatcher> excMatchers = compileGlobs(meta.bgaExcludeGlobs);
-        List<PathMatcher> presMatchers = compileGlobs(meta.preserveGlobs);
+        List<GlobMatcher> incMatchers = GlobMatcher.compile("[bga].include", meta.bgaIncludeGlobs);
+        List<GlobMatcher> excMatchers = GlobMatcher.compile("[bga].exclude", meta.bgaExcludeGlobs);
+        List<GlobMatcher> presMatchers = GlobMatcher.compile("[preserve].paths", meta.preserveGlobs);
 
         Map<String, ChickPkgManifest.FileEntry> entries = new LinkedHashMap<>();
         List<String> cp932Warnings = new ArrayList<>();
         for (String rel : filteredPaths) {
-            Path relP = Path.of(rel);
             boolean isBga = bgaPaths.contains(rel);
-            if (matchesAny(relP, incMatchers)) isBga = true;
-            if (matchesAny(relP, excMatchers)) isBga = false;
-            boolean preserve = matchesAny(relP, presMatchers);
+            if (matchesAny(rel, incMatchers)) isBga = true;
+            if (matchesAny(rel, excMatchers)) isBga = false;
+            boolean preserve = matchesAny(rel, presMatchers);
 
             ChickPkgManifest.Category cat;
             if (PathSafety.isChartPath(rel)) cat = ChickPkgManifest.Category.CHART;
@@ -221,6 +237,11 @@ public final class BgaClassifier {
         }
         for (Path child : children) {
             PathSafety.rejectSymlinkOrReparsePoint(child);
+            String leaf = child.getFileName().toString();
+            if (dir.equals(root) && PathSafety.isReservedMetadataPath(leaf)
+                    && (!Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)
+                        || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals("chick-pkg.sig.json"))))
+                throw new IOException("Non-canonical reserved metadata path: " + leaf);
             if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                 String dirName = child.getFileName().toString();
                 String relDir = root.relativize(child).toString().replace('\\', '/');
@@ -408,21 +429,9 @@ public final class BgaClassifier {
         }
     }
 
-    private static List<PathMatcher> compileGlobs(List<String> globs) {
-        if (globs == null || globs.isEmpty()) return List.of();
-        FileSystem fs = FileSystems.getDefault();
-        List<PathMatcher> out = new ArrayList<>(globs.size());
-        for (String g : globs) {
-            if (g != null && !g.isBlank()) {
-                out.add(fs.getPathMatcher("glob:" + g.trim().replace('\\', '/')));
-            }
-        }
-        return out;
-    }
-
-    private static boolean matchesAny(Path relPath, List<PathMatcher> matchers) {
-        for (PathMatcher m : matchers) {
-            if (m.matches(relPath)) return true;
+    private static boolean matchesAny(String relPath, List<GlobMatcher> matchers) {
+        for (GlobMatcher matcher : matchers) {
+            if (matcher.matches(relPath)) return true;
         }
         return false;
     }
