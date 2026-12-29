@@ -212,6 +212,67 @@ public final class ChickPkgTestSuite {
             Files.writeString(root.resolve("chick-pkg.toml"), "preserve_stagefile=false\n" + META);
             check(BgaClassifier.scanLocalPackage(root).files().get("group/sub/song/cover.png").category() == ChickPkgManifest.Category.OTHER,
                     "static image retained without stage protection");
+
+            // BMSON classification: strict, UTF-8 BOM, CP932, duplicate keys, trailing commas, and corrupt fallbacks
+            Path bmsonStrict = Files.createDirectories(root.resolve("bmson_strict"));
+            Files.writeString(root.resolve("chick-pkg.toml"), META);
+            Files.writeString(bmsonStrict.resolve("direct.mp4"), "direct");
+            Files.writeString(bmsonStrict.resolve("stage.mp4"), "stage");
+            Files.writeString(Files.createDirectories(bmsonStrict.resolve("clips")).resolve("strict.mp4"), "strict");
+            Files.writeString(bmsonStrict.resolve("clips/unref.mp4"), "unref");
+            Files.writeString(bmsonStrict.resolve("chart.bmson"),
+                    "\uFEFF{\"info\":{\"eyecatch_image\":\"stage.mp4\"},\"bga\":{\"bga_header\":[{\"id\":1,\"name\":\"clips/strict.avi\"}]}}");
+
+            Path bmsonDup = Files.createDirectories(root.resolve("bmson_dup"));
+            Files.writeString(bmsonDup.resolve("stage.mp4"), "stage");
+            Files.writeString(bmsonDup.resolve("old.mp4"), "old");
+            Files.writeString(Files.createDirectories(bmsonDup.resolve("clips")).resolve("dup.mp4"), "dup");
+            Files.writeString(bmsonDup.resolve("dup.bmson"),
+                    "{\"info\":{\"eyecatch_image\":\"old.mp4\",\"eyecatch_image\":\"stage.mp4\"},"
+                    + "\"bga\":{\"bga_header\":[{\"id\":1,\"name\":\"clips/dup.mp4\"}]}}");
+
+            Path bmsonTrailing = Files.createDirectories(root.resolve("bmson_trailing"));
+            Files.writeString(bmsonTrailing.resolve("stage.mp4"), "stage");
+            Files.writeString(Files.createDirectories(bmsonTrailing.resolve("clips")).resolve("trail.mp4"), "trail");
+            Files.writeString(bmsonTrailing.resolve("trail.bmson"),
+                    "{\"info\":{\"title_image\":\"stage.mp4\",},\"bga\":{\"bga_header\":[{\"id\":1,\"name\":\"clips/trail.mp4\",},],},}");
+
+            Path bmsonCp932 = Files.createDirectories(root.resolve("bmson_cp932"));
+            Files.writeString(Files.createDirectories(bmsonCp932.resolve("clips")).resolve("sjis.mp4"), "sjis");
+            Files.write(bmsonCp932.resolve("sjis.bmson"),
+                    "{\"info\":{\"title\":\"日本語\"},\"bga\":{\"bga_header\":[{\"id\":1,\"name\":\"clips/sjis.mp4\"}]}}"
+                            .getBytes(java.nio.charset.Charset.forName("MS932")));
+
+            String deepNest = "{\"a\":".repeat(70) + "0" + "}".repeat(70);
+            Map<String, String> fallbackCases = new LinkedHashMap<>();
+            fallbackCases.put("bmson_corrupt", "{\"bga\": {");
+            fallbackCases.put("bmson_empty", "");
+            fallbackCases.put("bmson_array", "[1, 2, 3]");
+            fallbackCases.put("bmson_overflow", "{\"x\":1e500}");
+            fallbackCases.put("bmson_deep", deepNest);
+            for (var e : fallbackCases.entrySet()) {
+                Path dir = Files.createDirectories(root.resolve(e.getKey()));
+                Files.writeString(dir.resolve("direct.mp4"), "direct");
+                Files.writeString(Files.createDirectories(dir.resolve("clips")).resolve("unref.mp4"), "unref");
+                Files.writeString(dir.resolve("broken.bmson"), e.getValue());
+            }
+
+            var bmsonFiles = BgaClassifier.scanLocalPackage(root).files();
+            check(bmsonFiles.get("bmson_strict/direct.mp4").category() == bga
+                    && bmsonFiles.get("bmson_strict/clips/strict.mp4").category() == bga
+                    && bmsonFiles.get("bmson_strict/clips/unref.mp4").category() != bga
+                    && bmsonFiles.get("bmson_strict/stage.mp4").category() != bga, "strict BOM BMSON headers");
+            check(bmsonFiles.get("bmson_dup/clips/dup.mp4").category() == bga
+                    && bmsonFiles.get("bmson_dup/stage.mp4").category() != bga
+                    && bmsonFiles.get("bmson_dup/old.mp4").category() == bga, "duplicate-key last-write-wins BMSON");
+            check(bmsonFiles.get("bmson_trailing/clips/trail.mp4").category() == bga
+                    && bmsonFiles.get("bmson_trailing/stage.mp4").category() != bga, "trailing-comma BMSON");
+            check(bmsonFiles.get("bmson_cp932/clips/sjis.mp4").category() == bga, "CP932 BMSON");
+            for (String dirName : fallbackCases.keySet()) {
+                check(bmsonFiles.get(dirName + "/direct.mp4").category() == bga
+                        && bmsonFiles.get(dirName + "/clips/unref.mp4").category() != bga,
+                        "BMSON fallback to Level 0: " + dirName);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }
@@ -3137,8 +3198,37 @@ public final class ChickPkgTestSuite {
         check(deep.equals(JsonCodec.stringify(atLimit)), "JSON depth 64 allowed");
         expectThrows(IllegalArgumentException.class, "JSON depth 65", () -> JsonCodec.stringify(List.of(atLimit)));
 
+        var lenientObj = JsonCodec.parseObjectLenient("/* comment */ {\"a\":1,\"a\":2,\"b\":[1,2,],}");
+        check(Long.valueOf(2L).equals(lenientObj.get("a")) && List.of(1L, 2L).equals(lenientObj.get("b")),
+                "parseObjectLenient supports comments, trailing commas, and last-write-wins duplicate keys");
+        for (String badLenient : List.of(
+                "",
+                "[]",
+                "\"str\"",
+                "{\"a\":1} trailing",
+                "{\"x\":1e500}",
+                "{\"x\":-1e500}",
+                "{\"a\":".repeat(70) + "0" + "}".repeat(70))) {
+            expectThrows(IllegalArgumentException.class, "lenient reject: " + badLenient,
+                    () -> JsonCodec.parseObjectLenient(badLenient));
+        }
+
         Path root = Files.createTempDirectory("chickpkg-g30-");
         try {
+            // 1b. Local JSON loaders convert malformed JSON IllegalArgumentException into IOException
+            Path loaderDataDir = Files.createDirectories(root.resolve("loader-data"));
+            Path keysDir = Files.createDirectories(loaderDataDir.resolve("keys"));
+            for (String malformed : List.of("{bad", "{\"a\":1,}", "{\"a\":1,\"a\":2}", "[]")) {
+                expectThrows(IOException.class, "parseEnvelope IOException: " + malformed,
+                        () -> PackageSigner.parseEnvelope(malformed));
+                Files.writeString(keysDir.resolve("badkey.json"), malformed, StandardCharsets.UTF_8);
+                expectThrows(IOException.class, "loadKey IOException: " + malformed,
+                        () -> ChickPkgKeyStore.loadKey(loaderDataDir, "badkey"));
+                Files.writeString(loaderDataDir.resolve("config.json"), malformed, StandardCharsets.UTF_8);
+                expectThrows(IOException.class, "legacy config.json IOException: " + malformed,
+                        () -> ChickPkgConfig.load(loaderDataDir));
+            }
+            Files.delete(loaderDataDir.resolve("config.json"));
             // 2. state.json & tx.journal schemaVersion strict fail-closed at JsonElement tree stage
             Path dataDir = Files.createDirectories(root.resolve("data"));
             Path stateFile = dataDir.resolve("state.json");

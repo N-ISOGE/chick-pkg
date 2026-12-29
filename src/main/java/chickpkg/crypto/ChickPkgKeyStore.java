@@ -166,7 +166,12 @@ public final class ChickPkgKeyStore {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Key not found in keystore: " + cleanName);
         }
-        Map<String, Object> m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+        Map<String, Object> m;
+        try {
+            m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Malformed keystore entry '" + cleanName + "': " + e.getMessage(), e);
+        }
         String algo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
                 .orElse(Optional.ofNullable(JsonCodec.asString(m, "algorithm")).orElse(DEFAULT_KEY_ALGO))
                 .trim().toLowerCase(Locale.ROOT);

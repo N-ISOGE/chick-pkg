@@ -88,7 +88,12 @@ public final class ChickPkgConfig {
             return new ChickPkgConfig();
         }
         String text = Files.readString(file, StandardCharsets.UTF_8);
-        Map<String, Object> obj = JsonCodec.parseObject(text);
+        Map<String, Object> obj;
+        try {
+            obj = JsonCodec.parseObject(text);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Malformed config.json: " + e.getMessage(), e);
+        }
         ChickPkgConfig cfg = new ChickPkgConfig();
         cfg.setEndpoint(JsonCodec.asString(obj, "kuboEndpoint"));
         cfg.kuboBearerToken = nonNull(JsonCodec.asString(obj, "kuboBearerToken"));

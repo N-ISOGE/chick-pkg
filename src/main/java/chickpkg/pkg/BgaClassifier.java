@@ -349,7 +349,7 @@ public final class BgaClassifier {
         try {
             String text = decodeUtf8OrCp932(chartFile);
             if (text.startsWith("\uFEFF")) text = text.substring(1);
-            Map<String, Object> root = JsonCodec.parseObject(text);
+            Map<String, Object> root = JsonCodec.parseObjectLenient(text);
             Map<String, Object> info = JsonCodec.asObject(root, "info");
             if (info != null) {
                 for (String key : List.of("eyecatch_image", "title_image", "banner_image", "back_image")) {
@@ -371,7 +371,7 @@ public final class BgaClassifier {
                     }
                 }
             }
-        } catch (IOException ignored) {
+        } catch (IOException | IllegalArgumentException ignored) {
             // Best-effort header scan; malformed BMSON still gets video-extension Level 0 classification
         }
     }

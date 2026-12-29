@@ -51,6 +51,122 @@ public final class JsonCodec {
     }
 
     /**
+     * Parses a JSON object in {@link Strictness#LENIENT} mode with last-write-wins duplicate keys
+     * and trailing-comma tolerance, preserving {@link #MAX_DEPTH} nesting limits and rejecting
+     * non-finite numbers.
+     */
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> parseObjectLenient(String text) {
+        if (text == null) {
+            throw new IllegalArgumentException("JSON input is null");
+        }
+        Object v = toJavaValue(parseElement(stripTrailingCommas(text), Strictness.LENIENT, true));
+        if (!(v instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("Expected JSON object");
+        }
+        return (Map<String, Object>) v;
+    }
+
+    /**
+     * Removes trailing commas immediately before '}' or ']' outside string literals and comments,
+     * since Gson's lenient JsonReader rejects trailing commas in objects and inserts null in arrays.
+     */
+    private static String stripTrailingCommas(String text) {
+        int n = text.length();
+        StringBuilder out = new StringBuilder(n);
+        int i = 0;
+        while (i < n) {
+            char c = text.charAt(i);
+            if (c == '"' || c == '\'') {
+                int end = scanQuoted(text, i, c);
+                out.append(text, i, end);
+                i = end;
+            } else if (c == '/' && i + 1 < n && text.charAt(i + 1) == '/') {
+                int end = scanLineComment(text, i + 2);
+                out.append(text, i, end);
+                i = end;
+            } else if (c == '#') {
+                int end = scanLineComment(text, i + 1);
+                out.append(text, i, end);
+                i = end;
+            } else if (c == '/' && i + 1 < n && text.charAt(i + 1) == '*') {
+                int end = scanBlockComment(text, i + 2);
+                out.append(text, i, end);
+                i = end;
+            } else if (c == ',') {
+                int next = skipWhitespaceAndComments(text, i + 1);
+                if (next < n && (text.charAt(next) == '}' || text.charAt(next) == ']')) {
+                    i++;
+                } else {
+                    out.append(c);
+                    i++;
+                }
+            } else {
+                out.append(c);
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    private static int scanQuoted(String text, int start, char quote) {
+        int n = text.length();
+        int i = start + 1;
+        while (i < n) {
+            char c = text.charAt(i);
+            if (c == '\\') {
+                i += (i + 1 < n) ? 2 : 1;
+            } else if (c == quote) {
+                return i + 1;
+            } else {
+                i++;
+            }
+        }
+        return n;
+    }
+
+    private static int scanLineComment(String text, int start) {
+        int n = text.length();
+        int i = start;
+        while (i < n && text.charAt(i) != '\n' && text.charAt(i) != '\r') {
+            i++;
+        }
+        return i;
+    }
+
+    private static int scanBlockComment(String text, int start) {
+        int n = text.length();
+        int i = start;
+        while (i + 1 < n) {
+            if (text.charAt(i) == '*' && text.charAt(i + 1) == '/') {
+                return i + 2;
+            }
+            i++;
+        }
+        return n;
+    }
+
+    private static int skipWhitespaceAndComments(String text, int start) {
+        int n = text.length();
+        int i = start;
+        while (i < n) {
+            char c = text.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                i++;
+            } else if (c == '/' && i + 1 < n && text.charAt(i + 1) == '/') {
+                i = scanLineComment(text, i + 2);
+            } else if (c == '#') {
+                i = scanLineComment(text, i + 1);
+            } else if (c == '/' && i + 1 < n && text.charAt(i + 1) == '*') {
+                i = scanBlockComment(text, i + 2);
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    /**
      * Parses a JSON object in {@link Strictness#STRICT} mode and validates {@code intField}
      * directly on the Gson {@link JsonElement} tree so strings, floats, booleans, nulls,
      * and overflows fail closed before domain deserialization.
@@ -122,16 +238,20 @@ public final class JsonCodec {
     }
 
     private static JsonElement parseElementStrict(String text) {
+        return parseElement(text, Strictness.STRICT, false);
+    }
+
+    private static JsonElement parseElement(String text, Strictness strictness, boolean allowDuplicateKeys) {
         if (text == null) {
             throw new IllegalArgumentException("JSON input is null");
         }
         try (JsonReader reader = new JsonReader(new StringReader(text))) {
-            reader.setStrictness(Strictness.STRICT);
+            reader.setStrictness(strictness);
             reader.setNestingLimit(MAX_DEPTH);
             if (reader.peek() == JsonToken.END_DOCUMENT) {
                 throw new IllegalArgumentException("Unexpected end of JSON");
             }
-            JsonElement element = readElement(reader);
+            JsonElement element = readElement(reader, allowDuplicateKeys);
             if (reader.peek() != JsonToken.END_DOCUMENT) {
                 throw new IllegalArgumentException("Trailing content in JSON");
             }
@@ -141,15 +261,17 @@ public final class JsonCodec {
         }
     }
 
-    private static JsonElement readElement(JsonReader reader) throws IOException {
+    private static JsonElement readElement(JsonReader reader, boolean allowDuplicateKeys) throws IOException {
         return switch (reader.peek()) {
             case BEGIN_OBJECT -> {
                 reader.beginObject();
                 JsonObject obj = new JsonObject();
                 while (reader.hasNext()) {
                     String name = reader.nextName();
-                    if (obj.has(name)) throw new IllegalArgumentException("Duplicate JSON key: " + name);
-                    obj.add(name, readElement(reader));
+                    if (!allowDuplicateKeys && obj.has(name)) {
+                        throw new IllegalArgumentException("Duplicate JSON key: " + name);
+                    }
+                    obj.add(name, readElement(reader, allowDuplicateKeys));
                 }
                 reader.endObject();
                 yield obj;
@@ -157,7 +279,7 @@ public final class JsonCodec {
             case BEGIN_ARRAY -> {
                 reader.beginArray();
                 JsonArray array = new JsonArray();
-                while (reader.hasNext()) array.add(readElement(reader));
+                while (reader.hasNext()) array.add(readElement(reader, allowDuplicateKeys));
                 reader.endArray();
                 yield array;
             }
