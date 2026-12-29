@@ -2,13 +2,21 @@ package chickpkg.util;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * Leaf atomic-file, NTFS backoff retry, and cross-process data-directory lock helpers.
@@ -16,6 +24,10 @@ import java.util.UUID;
  */
 public final class AtomicFiles {
     private static final long[] NTFS_BACKOFF_MS = { 50, 100, 200, 400, 800 };
+    public static final long DEFAULT_LOCK_WAIT_MS = 2_000L;
+    public static final long DEFAULT_LOCK_STEP_MS = 25L;
+    private static final ThreadLocal<Integer> L0_HELD = ThreadLocal.withInitial(() -> 0);
+    private static final Set<Path> JVM_HELD_LOCKS = ConcurrentHashMap.newKeySet();
 
     private AtomicFiles() {}
 
@@ -79,28 +91,117 @@ public final class AtomicFiles {
         throw last;
     }
 
-    public static Closeable acquireDataLock(Path dataDir) throws IOException {
-        Files.createDirectories(dataDir);
-        Path lockFile = dataDir.resolve("chick-pkg.lock");
-        FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        FileLock lock;
+    public static final class LockBusyException extends IOException {
+        private final boolean local;
+
+        private LockBusyException(Path file, boolean local) {
+            super("Another chick-pkg operation is already in progress" + (local ? " in this JVM" : " (" + file + ")"));
+            this.local = local;
+        }
+    }
+
+    public static Closeable acquireLock(Path lockFile, long maxWaitMs, long stepMs, BooleanSupplier cancelled)
+            throws IOException {
+        if (maxWaitMs < 0 || stepMs <= 0) throw new IllegalArgumentException("Invalid lock wait interval");
+        Path normalized = lockFile.toAbsolutePath().normalize();
+        Files.createDirectories(normalized.getParent());
+        long start = System.nanoTime();
+        // Guard in-JVM contention before opening a FileChannel: on POSIX/Linux, closing any FD
+        // to the same inode releases all fcntl locks held by this process on that file.
+        while (!JVM_HELD_LOCKS.add(normalized)) {
+            if (Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean()))
+                throw new InterruptedIOException("Cancelled waiting for " + lockFile.getFileName());
+            long remaining = maxWaitMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            if (remaining <= 0) throw new LockBusyException(lockFile, true);
+            try {
+                Thread.sleep(Math.min(stepMs, remaining));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Interrupted waiting for " + lockFile.getFileName());
+            }
+        }
+        FileChannel channel = null;
         try {
-            lock = ch.tryLock();
-        } catch (OverlappingFileLockException ex) {
-            ch.close();
-            DebugLog.log("lock.contention", "kind=in_jvm file=" + lockFile.getFileName());
-            throw new IOException("Another chick-pkg operation is already in progress in this JVM", ex);
-        } catch (IOException | RuntimeException ex) {
-            ch.close();
-            throw ex;
+            channel = FileChannel.open(normalized, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            final FileChannel ch = channel;
+            while (true) {
+                if (Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean()))
+                    throw new InterruptedIOException("Cancelled waiting for " + lockFile.getFileName());
+                boolean local = false;
+                try {
+                    FileLock lock = ch.tryLock();
+                    if (lock != null) return () -> {
+                        try {
+                            try { lock.release(); } finally { ch.close(); }
+                        } finally {
+                            JVM_HELD_LOCKS.remove(normalized);
+                        }
+                    };
+                } catch (OverlappingFileLockException busy) {
+                    local = true;
+                }
+                long remaining = maxWaitMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                if (remaining <= 0) throw new LockBusyException(lockFile, local);
+                try {
+                    Thread.sleep(Math.min(stepMs, remaining));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException("Interrupted waiting for " + lockFile.getFileName());
+                }
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            JVM_HELD_LOCKS.remove(normalized);
+            if (channel != null) {
+                try { channel.close(); } catch (IOException close) { failure.addSuppressed(close); }
+            }
+            throw failure;
         }
-        if (lock == null) {
-            ch.close();
-            DebugLog.log("lock.contention", "kind=cross_proc file=" + lockFile.getFileName());
-            throw new IOException("Another chick-pkg operation is already in progress (" + lockFile + ")");
+    }
+
+    public static Closeable acquireDataLock(Path dataDir) throws IOException {
+        return acquireDataLock(dataDir, DEFAULT_LOCK_WAIT_MS, null);
+    }
+
+    /** L0 must be closed on the acquiring thread. */
+    public static Closeable acquireDataLock(Path dataDir, long maxWaitMs, BooleanSupplier cancelled) throws IOException {
+        Closeable lock;
+        try {
+            lock = acquireLock(dataDir.resolve("chick-pkg.lock"), maxWaitMs, DEFAULT_LOCK_STEP_MS, cancelled);
+        } catch (LockBusyException busy) {
+            DebugLog.log("lock.contention", "kind=" + (busy.local ? "in_jvm" : "cross_proc") + " file=chick-pkg.lock");
+            throw busy;
         }
-        return () -> {
-            try { lock.release(); } finally { ch.close(); }
+        L0_HELD.set(L0_HELD.get() + 1);
+        return new Closeable() {
+            private boolean closed;
+
+            public void close() throws IOException {
+                if (closed) return;
+                closed = true;
+                try {
+                    lock.close();
+                } finally {
+                    int depth = L0_HELD.get() - 1;
+                    if (depth == 0) L0_HELD.remove();
+                    else L0_HELD.set(depth);
+                }
+            }
         };
+    }
+
+    public static Closeable acquireIpnsLock(Path dataDir, String ipnsId, BooleanSupplier cancelled) throws IOException {
+        if (L0_HELD.get() > 0)
+            throw new IllegalStateException("Lock hierarchy violation: cannot acquire L1 IPNS lock while holding L0 data lock");
+        String safeId = ipnsId;
+        if (!ipnsId.matches("[A-Za-z0-9_-]{1,80}")) {
+            try {
+                safeId = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                        .digest(ipnsId.getBytes(StandardCharsets.UTF_8)));
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new AssertionError(impossible);
+            }
+        }
+        Path file = dataDir.resolve("locks").resolve("ipns-" + safeId + ".lock");
+        return acquireLock(file, Long.MAX_VALUE / 2, 250L, cancelled);
     }
 }

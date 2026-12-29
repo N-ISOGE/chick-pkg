@@ -1,6 +1,7 @@
 package chickpkg.ui;
 
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.pkg.BgaClassifier;
@@ -9,14 +10,17 @@ import chickpkg.pkg.ChickPkgConfig.Seeding;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 
 import javax.swing.*;
 import javax.swing.border.CompoundBorder;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
+import javax.swing.border.MatteBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.table.AbstractTableModel;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
@@ -39,6 +43,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Standalone Swing settings and publishing window launched via {@code --gui}.
@@ -48,6 +53,7 @@ import java.util.function.Consumer;
  */
 public final class ChickPkgGui {
     private static final int LABEL_WIDTH = 112;
+    private static final Pattern PACKAGE_ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
 
     private Locale locale = Locale.ENGLISH;
     private Path dataDir;
@@ -66,20 +72,24 @@ public final class ChickPkgGui {
     private int busy;
     private final List<JComponent> actions = new ArrayList<>();
     private final List<JComponent> configInputs = new ArrayList<>();
-    private JButton syncBtn, unpinBtn, removeBtn;
-    private JLabel statusLabel;
+    private JButton syncBtn, unpinBtn, removeBtn, detachMfsBtn;
+    private JTextArea statusLabel;
 
     private Local local;
     private PackageService.ReconcileReport report;
-    private PackagePublisher.PublishResult lastPublish;
-    private PackagePublisher.PublishResult pendingIpnsPublish;
-    private PublishRequest lastPublishReq;
+    private PublishedInfo lastPublish;
     private final Set<String> expanded = new HashSet<>();
+    /** Optimistic-concurrency token and form snapshot captured when chick-pkg.toml was last scanned or saved. */
+    private String loadedSourceSha256 = "";
+    private FormSnapshot loadedFormSnapshot;
+    private boolean loadedExists;
 
     private JPanel frameRoot;
     private JLabel badge;
     private PlaceholderTextField rpcField;
     private JTextField tokenField, saveField;
+    private JButton saveBrowse;
+    private JPanel recoveryBar;
     private JLabel summaryLabel, policyHint;
     private JTextArea legacyHint;
     private PublishBanner publishBanner;
@@ -87,17 +97,61 @@ public final class ChickPkgGui {
     private PlaceholderTextField addName, addSource;
     private JComboBox<Seeding> seedingBox;
     private JCheckBox bgaBox, preserveBox, debugBox;
-    private JTextField folderField, idField, nameField, versionField, authorsField, eventField, cidField;
-    private JCheckBox stagefileBox, keepBox, ipnsBox;
-    private JComboBox<String> keyBox;
+    private JTextField folderField, idField, nameField, versionField, eventField, cidField;
+    private JTextArea authorsArea;
+    private JCheckBox stagefileBox, absorbNestedBox, keepBox, ipnsBox;
+    private JComboBox<PublisherProfileMeta> publisherKeyBox, ipnsKeyBox;
 
-    /** Snapshot of local files; collected off the Swing EDT. */
-    private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
-            Path ipfsRoot, Set<String> installedDirs) {}
+    /** Snapshot of local files; collected off the Swing EDT (public key metadata only). */
+    private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state,
+            List<PublisherProfileMeta> keys, Path ipfsRoot, Set<String> installedDirs, boolean recoveryPending) {}
 
-    private record PublishRequest(String folder, String keyName, boolean keep, boolean ipns) {}
+    private record PublishRequest(String folder, String publisherKeyId, String ipnsKeyId,
+            String ipnsKeyName, boolean keep, boolean ipns) {}
 
-    private record PublishOutcome(PackagePublisher.PublishResult result, Local local, Throwable ipnsError) {}
+    private record PublishedInfo(String id, String name, String cid, String ipnsId, boolean ipnsPublished,
+            String publisherKeyId, String ipnsKeyId, String ipnsKeyName) {
+        static PublishedInfo from(PackagePublisher.PublishResult res, String fallbackPublisherKeyId,
+                String fallbackIpnsKeyId, String fallbackIpnsKeyName) {
+            String pubKey = (res.keyId() != null && !res.keyId().isBlank())
+                    ? res.keyId() : Objects.toString(fallbackPublisherKeyId, "");
+            String ipnsKey = (res.ipnsKeyId() != null && !res.ipnsKeyId().isBlank())
+                    ? res.ipnsKeyId() : Objects.toString(fallbackIpnsKeyId, "");
+            String ipnsName = (res.ipnsKeyName() != null && !res.ipnsKeyName().isBlank())
+                    ? res.ipnsKeyName() : Objects.toString(fallbackIpnsKeyName, "");
+            return new PublishedInfo(res.id(), res.name(), res.cid(), Objects.toString(res.ipnsId(), ""),
+                    res.ipnsPublished(), pubKey, ipnsKey, ipnsName);
+        }
+
+        PublishedInfo withIpnsPublished(String newIpnsId) {
+            return new PublishedInfo(id, name, cid, Objects.toString(newIpnsId, ""), true,
+                    publisherKeyId, ipnsKeyId, ipnsKeyName);
+        }
+    }
+
+    private record PublishOutcome(PackagePublisher.PublishResult result, Local local, Throwable ipnsError,
+            PackagePublisher.PublishOutcomeReason reason) {}
+
+    private record RecoveryImportRequest(String code, char[] passphrase) {}
+
+    /** Metadata form values compared against what was last loaded from or saved to chick-pkg.toml. */
+    private record FormSnapshot(String folder, String id, String name, String version, List<String> authors,
+            String event, boolean stagefile, boolean absorbNested) {}
+
+    /** One publish attempt shown as a banner row; retries reuse the same job and row. */
+    private static final class PublishJob {
+        final PublishRequest req;
+        final String displayName;
+        PublishBanner.Row row;
+        PublishedInfo result;
+        volatile KuboClient.CancellationToken token;
+        volatile boolean cancelRequested;
+
+        PublishJob(PublishRequest req, String displayName) {
+            this.req = req;
+            this.displayName = displayName;
+        }
+    }
 
     private interface Job<T> { T run(KuboClient.CancellationToken token) throws Exception; }
 
@@ -140,7 +194,7 @@ public final class ChickPkgGui {
         });
     }
 
-    /** Builds the 4-card scrollable pane plus bottom status/Debug/Close bar. */
+    /** Builds the 4-card scrollable pane plus top recovery banner and 2-row bottom status/Debug/Close bar. */
     public JPanel createWindowRoot(Path dataDir, Path gameRoot, Locale locale) {
         this.locale = locale == null ? Locale.ENGLISH : locale;
         this.dataDir = dataDir == null ? ChickPkgConfig.defaultDataDir() : dataDir.toAbsolutePath().normalize();
@@ -192,7 +246,10 @@ public final class ChickPkgGui {
         debugBox.addActionListener(e -> autoSaveDebugLog());
         configInputs.add(debugBox);
 
-        statusLabel = hintLabel("");
+        statusLabel = wrappingHint("");
+        statusLabel.setRows(1);
+        statusLabel.setVisible(false);
+
         JButton closeBtn = new JButton(t("btn.close"));
         closeBtn.addActionListener(e -> {
             Window w = window();
@@ -201,17 +258,27 @@ public final class ChickPkgGui {
             }
         });
 
-        JPanel footerRow = new JPanel(new BorderLayout(10, 0));
-        footerRow.setBorder(new EmptyBorder(8, 12, 10, 12));
-        footerRow.add(debugBox, BorderLayout.WEST);
-        footerRow.add(statusLabel, BorderLayout.CENTER);
-        footerRow.add(closeBtn, BorderLayout.EAST);
+        // Row 1: status text (variable height, hidden when blank). Row 2: controls that are never crushed.
+        JPanel controlsRow = new JPanel(new BorderLayout(8, 0));
+        controlsRow.setOpaque(false);
+        controlsRow.add(debugBox, BorderLayout.WEST);
+        controlsRow.add(closeBtn, BorderLayout.EAST);
+
+        JPanel footer = new JPanel();
+        footer.setLayout(new BoxLayout(footer, BoxLayout.Y_AXIS));
+        footer.setBorder(new EmptyBorder(8, 12, 10, 12));
+        statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        controlsRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+        footer.add(statusLabel);
+        footer.add(Box.createVerticalStrut(4));
+        footer.add(controlsRow);
 
         JPanel bottom = new JPanel(new BorderLayout());
         bottom.add(new JSeparator(SwingConstants.HORIZONTAL), BorderLayout.NORTH);
-        bottom.add(footerRow, BorderLayout.CENTER);
+        bottom.add(footer, BorderLayout.CENTER);
 
         frameRoot = new JPanel(new BorderLayout());
+        frameRoot.add(recoveryBar(), BorderLayout.NORTH);
         frameRoot.add(scroll, BorderLayout.CENTER);
         frameRoot.add(bottom, BorderLayout.SOUTH);
 
@@ -265,31 +332,26 @@ public final class ChickPkgGui {
     private JPanel connectionCard() {
         badge = badgeLabel(t("badge.unchecked"));
         JButton check = action(t("btn.check"), this::checkKubo);
-
         rpcField = new PlaceholderTextField();
         tokenField = new JTextField();
         saveField = new JTextField();
-
-        DocumentListener connListener = new DocumentListener() {
-            @Override public void insertUpdate(DocumentEvent e) { connectionEdited(); }
-            @Override public void removeUpdate(DocumentEvent e) { connectionEdited(); }
-            @Override public void changedUpdate(DocumentEvent e) { connectionEdited(); }
-        };
+        DocumentListener connListener = onDocumentChange(this::connectionEdited);
         rpcField.getDocument().addDocumentListener(connListener);
         tokenField.getDocument().addDocumentListener(connListener);
-
         saveField.addActionListener(e -> autoSaveSaveFolder());
         saveField.addFocusListener(new FocusAdapter() {
-            @Override public void focusLost(FocusEvent e) { autoSaveSaveFolder(); }
+            @Override
+            public void focusLost(FocusEvent e) {
+                autoSaveSaveFolder();
+            }
         });
-
         JButton browse = new JButton(t("btn.browse"));
         browse.addActionListener(e -> {
             String before = saveField.getText();
             chooseDirectory(saveField, local == null ? gameRoot : local.ipfsRoot());
             if (!Objects.equals(before, saveField.getText())) autoSaveSaveFolder();
         });
-
+        saveBrowse = browse;
         configInputs.addAll(List.of(rpcField, tokenField, saveField, browse));
 
         JPanel saveRow = new JPanel(new BorderLayout(6, 0));
@@ -301,7 +363,6 @@ public final class ChickPkgGui {
         addFormRow(grid, 0, t("lbl.rpc"), rpcField);
         addFormRow(grid, 1, t("lbl.token"), tokenField);
         addFormRow(grid, 2, t("lbl.save"), saveRow);
-
         return card(header(t("title.conn"), badge, check), grid);
     }
 
@@ -312,6 +373,8 @@ public final class ChickPkgGui {
         syncBtn = action(t("btn.sync"), this::syncNow);
         unpinBtn = action(t("btn.unpin"), this::unpinSelected);
         unpinBtn.setToolTipText(t("tip.unpin"));
+        detachMfsBtn = action(t("btn.detachMfs"), this::detachMfsSelected);
+        detachMfsBtn.setToolTipText(t("tip.detachMfs"));
         removeBtn = action(t("btn.remove"), this::removeSelected);
         removeBtn.setToolTipText(t("tip.remove"));
 
@@ -322,41 +385,30 @@ public final class ChickPkgGui {
         toolbar.add(Box.createHorizontalStrut(6));
         toolbar.add(unpinBtn);
         toolbar.add(Box.createHorizontalStrut(6));
-        JSeparator vsep = new JSeparator(SwingConstants.VERTICAL);
-        vsep.setMaximumSize(new Dimension(2, 24));
-        toolbar.add(vsep);
-        toolbar.add(Box.createHorizontalStrut(6));
+        toolbar.add(detachMfsBtn);
+        toolbar.add(Box.createHorizontalStrut(8));
+        JSeparator sep = new JSeparator(SwingConstants.VERTICAL);
+        sep.setMaximumSize(new Dimension(2, 24));
+        toolbar.add(sep);
+        toolbar.add(Box.createHorizontalStrut(8));
         toolbar.add(removeBtn);
         toolbar.add(Box.createHorizontalGlue());
 
         legacyHint = wrappingHint(t("hint.legacy"));
         legacyHint.setVisible(false);
 
-        publishBanner = new PublishBanner(
-                locale,
-                this::cancelRunningPublish,
-                this::retryIpnsOnly,
-                () -> copyCidToClipboard(cidField == null ? "" : cidField.getText()),
-                this::addPublishedSubscription,
-                this::retryLastPublish);
-        actions.addAll(publishBanner.busyManagedButtons());
-
-        tree = new JTree(new DefaultMutableTreeNode(PackageTreeRow.group("")));
+        tree = new JTree(new DefaultTreeModel(new DefaultMutableTreeNode(PackageTreeRow.group(""))));
         tree.setRootVisible(false);
         tree.setShowsRootHandles(true);
         tree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
         tree.addTreeSelectionListener(e -> updateSelectionButtons());
-
         JScrollPane treeScroll = new JScrollPane(tree);
-        treeScroll.setPreferredSize(new Dimension(200, 220));
-        treeScroll.setMinimumSize(new Dimension(100, 140));
+        treeScroll.setPreferredSize(new Dimension(560, 220));
+        treeScroll.setMinimumSize(new Dimension(300, 140));
 
         addName = new PlaceholderTextField(t("lbl.name"));
-        addName.setPreferredSize(new Dimension(150, addName.getPreferredSize().height));
-        addName.setToolTipText(t("lbl.name"));
+        addName.setPreferredSize(new Dimension(140, addName.getPreferredSize().height));
         addSource = new PlaceholderTextField(t("lbl.source"));
-        addSource.setToolTipText(t("lbl.source"));
-        addSource.addActionListener(e -> addSubscription());
         JButton add = action(t("btn.add"), this::addSubscription);
 
         JPanel addBar = new JPanel(new GridBagLayout());
@@ -364,36 +416,29 @@ public final class ChickPkgGui {
         GridBagConstraints ac = new GridBagConstraints();
         ac.gridy = 0;
         ac.fill = GridBagConstraints.HORIZONTAL;
-        ac.gridx = 0; ac.weightx = 0.0; ac.insets = new Insets(0, 0, 0, 6);
+        ac.gridx = 0;
+        ac.weightx = 0.0;
+        ac.insets = new Insets(0, 0, 0, 6);
         addBar.add(addName, ac);
-        ac.gridx = 1; ac.weightx = 1.0; ac.insets = new Insets(0, 0, 0, 6);
+        ac.gridx = 1;
+        ac.weightx = 1.0;
         addBar.add(addSource, ac);
-        ac.gridx = 2; ac.weightx = 0.0; ac.insets = new Insets(0, 0, 0, 0);
+        ac.gridx = 2;
+        ac.weightx = 0.0;
+        ac.insets = new Insets(0, 0, 0, 0);
         addBar.add(add, ac);
 
-        JPanel topStack = new JPanel();
-        topStack.setLayout(new BoxLayout(topStack, BoxLayout.Y_AXIS));
-        topStack.setOpaque(false);
-        JPanel hdr = header(t("title.subs"), summaryLabel);
-        hdr.setAlignmentX(Component.LEFT_ALIGNMENT);
-        toolbar.setAlignmentX(Component.LEFT_ALIGNMENT);
-        legacyHint.setAlignmentX(Component.LEFT_ALIGNMENT);
-        publishBanner.node().setAlignmentX(Component.LEFT_ALIGNMENT);
+        JPanel top = new JPanel();
+        top.setLayout(new BoxLayout(top, BoxLayout.Y_AXIS));
+        top.setOpaque(false);
+        addVertical(top, header(t("title.subs"), summaryLabel), toolbar, legacyHint);
 
-        topStack.add(hdr);
-        topStack.add(Box.createVerticalStrut(8));
-        topStack.add(toolbar);
-        topStack.add(Box.createVerticalStrut(6));
-        topStack.add(legacyHint);
-        topStack.add(publishBanner.node());
-        topStack.add(Box.createVerticalStrut(6));
-
-        JPanel card = cardPanel();
-        card.setLayout(new BorderLayout(0, 6));
-        card.add(topStack, BorderLayout.NORTH);
-        card.add(treeScroll, BorderLayout.CENTER);
-        card.add(addBar, BorderLayout.SOUTH);
-        return card;
+        JPanel box = cardPanel();
+        box.setLayout(new BorderLayout(0, 8));
+        box.add(top, BorderLayout.NORTH);
+        box.add(treeScroll, BorderLayout.CENTER);
+        box.add(addBar, BorderLayout.SOUTH);
+        return box;
     }
 
     // ---- Card 3: policy ----
@@ -414,33 +459,29 @@ public final class ChickPkgGui {
             }
         });
         seedingBox.addActionListener(e -> {
-            if (populating || !initialLoaded) return;
             Seeding next = (Seeding) seedingBox.getSelectedItem();
             Seeding prev = lastSeeding;
-            if (next == prev) return;
-            lastSeeding = next;
+            lastSeeding = next == null ? Seeding.none : next;
             autoSavePolicy(prev, next, true);
         });
-
         bgaBox = new JCheckBox(t("chk.bga"));
-        bgaBox.setOpaque(false);
         preserveBox = new JCheckBox(t("chk.preserve"));
-        preserveBox.setOpaque(false);
         bgaBox.addActionListener(e -> autoSavePolicy(null, null, true));
         preserveBox.addActionListener(e -> autoSavePolicy(null, null, false));
-
         configInputs.addAll(List.of(seedingBox, bgaBox, preserveBox));
         updatePolicyHint();
 
-        JPanel checks = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        JPanel checks = new JPanel();
+        checks.setLayout(new BoxLayout(checks, BoxLayout.X_AXIS));
         checks.setOpaque(false);
         checks.add(bgaBox);
+        checks.add(Box.createHorizontalStrut(16));
         checks.add(preserveBox);
+        checks.add(Box.createHorizontalGlue());
 
         JPanel grid = formGrid();
         addFormRow(grid, 0, t("lbl.seeding"), seedingBox);
         addFormRow(grid, 1, "", checks);
-
         return card(header(t("title.policy"), policyHint), grid);
     }
 
@@ -450,14 +491,13 @@ public final class ChickPkgGui {
         policyHint.setText(PanelText.seedingHint(locale, s, bgaBox.isSelected()));
     }
 
-    // ---- Card 4: publish ----
+    // ---- Card 4: publish (collapsible) ----
 
     private JPanel publishCard() {
         folderField = new JTextField();
         JButton browse = new JButton(t("btn.browse"));
         browse.addActionListener(e -> chooseDirectory(folderField, gameRoot));
         JButton scan = action(t("btn.scan"), this::scanFolder);
-
         JPanel folderBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         folderBtns.setOpaque(false);
         folderBtns.add(browse);
@@ -468,69 +508,117 @@ public final class ChickPkgGui {
         folderRow.add(folderBtns, BorderLayout.EAST);
 
         idField = new JTextField();
+        idField.getDocument().addDocumentListener(onDocumentChange(() -> refreshIpnsKeyChoices(null)));
         nameField = new JTextField();
         versionField = new JTextField();
         versionField.setPreferredSize(new Dimension(160, versionField.getPreferredSize().height));
-        JPanel versionWrap = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        versionField.setMaximumSize(new Dimension(160, versionField.getPreferredSize().height));
+        JPanel versionWrap = new JPanel(new BorderLayout());
         versionWrap.setOpaque(false);
-        versionWrap.add(versionField);
-        authorsField = new JTextField();
-        eventField = new JTextField();
+        versionWrap.add(versionField, BorderLayout.WEST);
 
+        authorsArea = new JTextArea(2, 24);
+        authorsArea.setLineWrap(false);
+        authorsArea.setToolTipText(t("prompt.authors"));
+        JScrollPane authorsScroll = new JScrollPane(authorsArea,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+
+        eventField = new JTextField();
         stagefileBox = new JCheckBox(t("chk.stagefile"), true);
-        stagefileBox.setOpaque(false);
+        absorbNestedBox = new JCheckBox(t("chk.absorb"));
+        absorbNestedBox.setToolTipText(t("tip.absorb"));
         JButton saveToml = action(t("btn.saveToml"), this::saveToml);
-        JPanel metaActions = new JPanel(new BorderLayout(8, 0));
+        JPanel metaActions = new JPanel();
+        metaActions.setLayout(new BoxLayout(metaActions, BoxLayout.X_AXIS));
         metaActions.setOpaque(false);
-        metaActions.add(stagefileBox, BorderLayout.WEST);
-        metaActions.add(saveToml, BorderLayout.EAST);
+        metaActions.add(stagefileBox);
+        metaActions.add(Box.createHorizontalStrut(12));
+        metaActions.add(absorbNestedBox);
+        metaActions.add(Box.createHorizontalGlue());
+        metaActions.add(saveToml);
 
         JPanel step1 = formGrid();
         addFormRow(step1, 0, t("lbl.folder"), folderRow);
         addFormRow(step1, 1, t("lbl.id"), idField);
         addFormRow(step1, 2, t("lbl.name"), nameField);
         addFormRow(step1, 3, t("lbl.version"), versionWrap);
-        addFormRow(step1, 4, t("lbl.authors"), authorsField);
+        addFormRowTop(step1, 4, t("lbl.authors"), authorsScroll);
         addFormRow(step1, 5, t("lbl.event"), eventField);
         addFormRow(step1, 6, "", metaActions);
 
-        keyBox = new JComboBox<>();
-        keyBox.setPreferredSize(new Dimension(190, keyBox.getPreferredSize().height));
-        JButton newKey = action(t("btn.newKey"), this::newKey);
-        JButton importKey = action(t("btn.importKey"), this::importKey);
-        JPanel keyRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
-        keyRow.setOpaque(false);
-        keyRow.add(keyBox);
-        keyRow.add(newKey);
-        keyRow.add(importKey);
+        // Step 2: 2-tier Publisher key + conditional Pack IPNS key
+        publisherKeyBox = profileComboBox();
+        JButton newPublisherKeyBtn = action(t("btn.newPublisherKey"), this::newPublisherKey);
+        JButton manageKeysBtn = action(t("btn.manageKeys"), this::openKeyManagerDialog);
+        JPanel pubKeyBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        pubKeyBtns.setOpaque(false);
+        pubKeyBtns.add(newPublisherKeyBtn);
+        pubKeyBtns.add(manageKeysBtn);
+        JPanel publisherKeyRow = new JPanel(new BorderLayout(6, 0));
+        publisherKeyRow.setOpaque(false);
+        publisherKeyRow.add(publisherKeyBox, BorderLayout.CENTER);
+        publisherKeyRow.add(pubKeyBtns, BorderLayout.EAST);
+        JTextArea publisherKeyHint = wrappingHint(t("hint.publisherKey"));
+        publisherKeyHint.setRows(1);
+
+        JPanel publisherSection = new JPanel();
+        publisherSection.setLayout(new BoxLayout(publisherSection, BoxLayout.Y_AXIS));
+        publisherSection.setOpaque(false);
+        addVerticalTight(publisherSection, new JLabel(t("lbl.publisherKey")), publisherKeyRow, publisherKeyHint);
 
         keepBox = new JCheckBox(t("chk.keep"), true);
-        keepBox.setOpaque(false);
         ipnsBox = new JCheckBox(t("chk.ipns"));
-        ipnsBox.setOpaque(false);
         JButton publish = action(t("btn.publish"), this::publish);
-
-        JPanel publishChecks = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        publishChecks.setOpaque(false);
-        publishChecks.add(keepBox);
-        publishChecks.add(ipnsBox);
-        JPanel publishRow = new JPanel(new BorderLayout(8, 0));
+        JPanel publishRow = new JPanel();
+        publishRow.setLayout(new BoxLayout(publishRow, BoxLayout.X_AXIS));
         publishRow.setOpaque(false);
-        publishRow.add(publishChecks, BorderLayout.WEST);
-        publishRow.add(publish, BorderLayout.EAST);
+        publishRow.add(keepBox);
+        publishRow.add(Box.createHorizontalStrut(12));
+        publishRow.add(ipnsBox);
+        publishRow.add(Box.createHorizontalGlue());
+        publishRow.add(publish);
 
-        JTextArea keyBackupHint = wrappingHint(t("hint.keyBackup", dataDir.resolve("keys")));
+        ipnsKeyBox = profileComboBox();
+        JButton newPackIpnsKeyBtn = action(t("btn.newPackIpnsKey"), this::newPackIpnsKey);
+        JButton importKeyBtn = action(t("btn.importKey"), this::importKey);
+        JPanel ipnsKeyBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        ipnsKeyBtns.setOpaque(false);
+        ipnsKeyBtns.add(newPackIpnsKeyBtn);
+        ipnsKeyBtns.add(importKeyBtn);
+        JPanel ipnsKeyRow = new JPanel(new BorderLayout(6, 0));
+        ipnsKeyRow.setOpaque(false);
+        ipnsKeyRow.add(ipnsKeyBox, BorderLayout.CENTER);
+        ipnsKeyRow.add(ipnsKeyBtns, BorderLayout.EAST);
+        JTextArea ipnsKeyHint = wrappingHint(t("hint.packIpnsKey"));
+        ipnsKeyHint.setRows(2);
 
-        JPanel step2 = formGrid();
-        addFormRow(step2, 0, t("lbl.key"), keyRow);
-        addFormRow(step2, 1, "", keyBackupHint);
-        addFormRow(step2, 2, "", publishRow);
+        JPanel ipnsSection = new JPanel();
+        ipnsSection.setLayout(new BoxLayout(ipnsSection, BoxLayout.Y_AXIS));
+        ipnsSection.setOpaque(false);
+        addVerticalTight(ipnsSection, new JLabel(t("lbl.packIpnsKey")), ipnsKeyRow, ipnsKeyHint);
+        ipnsSection.setVisible(false);
 
+        ipnsBox.addActionListener(e -> {
+            ipnsSection.setVisible(ipnsBox.isSelected());
+            ipnsSection.revalidate();
+            if (frameRoot != null) {
+                frameRoot.revalidate();
+                frameRoot.repaint();
+            }
+        });
+
+        JPanel step2 = new JPanel();
+        step2.setLayout(new BoxLayout(step2, BoxLayout.Y_AXIS));
+        step2.setOpaque(false);
+        addVertical(step2, publisherSection, publishRow, ipnsSection);
+
+        // Step 3: result
         cidField = new JTextField();
         cidField.setEditable(false);
         JButton copy = new JButton(t("btn.copy"));
         copy.addActionListener(e -> copyCidToClipboard(cidField.getText()));
-        JButton addSub = action(t("btn.addSub"), this::addPublishedSubscription);
+        JButton addSub = action(t("btn.addSub"), () -> addPublishedSubscription(lastPublish));
         JPanel cidBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         cidBtns.setOpaque(false);
         cidBtns.add(copy);
@@ -539,31 +627,42 @@ public final class ChickPkgGui {
         cidRow.setOpaque(false);
         cidRow.add(cidField, BorderLayout.CENTER);
         cidRow.add(cidBtns, BorderLayout.EAST);
-
         JPanel step3 = formGrid();
         addFormRow(step3, 0, t("lbl.cid"), cidRow);
+
+        publishBanner = new PublishBanner(
+                locale,
+                this::cancelPublish,
+                this::retryIpnsOnly,
+                row -> {
+                    var res = jobOf(row).result;
+                    if (res != null) copyCidToClipboard(res.cid());
+                },
+                row -> addPublishedSubscription(jobOf(row).result),
+                this::retryPublish);
 
         JPanel body = new JPanel();
         body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
         body.setOpaque(false);
         body.setBorder(new EmptyBorder(8, 0, 0, 0));
-        addVertical(body, stepTitle("step.source"), step1, new JSeparator(),
-                stepTitle("step.sign"), step2, new JSeparator(),
+        addVertical(body,
+                publishBanner.node(),
+                stepTitle("step.source"), step1, new JSeparator(SwingConstants.HORIZONTAL),
+                stepTitle("step.sign"), step2, new JSeparator(SwingConstants.HORIZONTAL),
                 stepTitle("step.result"), step3);
         body.setVisible(false);
 
-        JToggleButton toggle = new JToggleButton("▶ " + t("title.publish"), false);
+        JToggleButton toggle = new JToggleButton("\u25B6 " + t("title.publish"), false);
+        toggle.setHorizontalAlignment(SwingConstants.LEFT);
         toggle.setFocusPainted(false);
         toggle.setBorderPainted(false);
         toggle.setContentAreaFilled(false);
-        toggle.setHorizontalAlignment(SwingConstants.LEFT);
-        toggle.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        Font base = toggle.getFont();
-        if (base != null) toggle.setFont(base.deriveFont(Font.BOLD, base.getSize2D() * 1.08f));
+        Font tf = toggle.getFont();
+        if (tf != null) toggle.setFont(tf.deriveFont(Font.BOLD, tf.getSize2D() * 1.08f));
         toggle.addActionListener(e -> {
-            boolean open = toggle.isSelected();
-            toggle.setText((open ? "▼ " : "▶ ") + t("title.publish"));
-            body.setVisible(open);
+            boolean exp = toggle.isSelected();
+            toggle.setText((exp ? "\u25BC " : "\u25B6 ") + t("title.publish"));
+            body.setVisible(exp);
             body.revalidate();
             if (frameRoot != null) {
                 frameRoot.revalidate();
@@ -571,20 +670,80 @@ public final class ChickPkgGui {
             }
         });
 
-        JPanel card = cardPanel();
-        card.setLayout(new BorderLayout());
-        card.add(toggle, BorderLayout.NORTH);
-        card.add(body, BorderLayout.CENTER);
-        return card;
+        JPanel container = cardPanel();
+        container.setLayout(new BorderLayout());
+        container.add(toggle, BorderLayout.NORTH);
+        container.add(body, BorderLayout.CENTER);
+        return container;
+    }
+
+    // ---- interrupted transaction recovery ----
+
+    /** Hidden until a pending tx.journal is seen; recovery runs only when the user asks for it. */
+    private JPanel recoveryBar() {
+        JTextArea text = new JTextArea(t("rec.banner"));
+        text.setLineWrap(true);
+        text.setWrapStyleWord(true);
+        text.setEditable(false);
+        text.setOpaque(false);
+        text.setFocusable(false);
+        text.setBorder(BorderFactory.createEmptyBorder());
+        Font baseFont = UIManager.getFont("Label.font");
+        if (baseFont != null) text.setFont(baseFont);
+
+        JButton recover = action(t("btn.recoverNow"), this::recoverNow);
+        recoveryBar = new JPanel(new BorderLayout(8, 0));
+        recoveryBar.setBackground(new Color(232, 242, 254));
+        recoveryBar.setOpaque(true);
+        recoveryBar.setBorder(new CompoundBorder(
+                new MatteBorder(0, 0, 1, 0, new Color(110, 160, 220)),
+                new EmptyBorder(8, 12, 8, 12)));
+        recoveryBar.add(text, BorderLayout.CENTER);
+        recoveryBar.add(recover, BorderLayout.EAST);
+        recoveryBar.setVisible(false);
+        return recoveryBar;
+    }
+
+    /** Changing ipfs_root while a journal is pending would strand the recovery, so the save folder is locked. */
+    private void updateRecoveryUi() {
+        boolean pending = local != null && local.recoveryPending();
+        recoveryBar.setVisible(pending);
+        if (initialLoaded) {
+            saveField.setEnabled(!pending);
+            saveBrowse.setEnabled(!pending);
+        }
+        if (frameRoot != null) {
+            frameRoot.revalidate();
+            frameRoot.repaint();
+        }
+    }
+
+    /** Offline journal recovery under the data lock on the background worker; Kubo is not contacted. */
+    private void recoverNow() {
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.recovering"), token -> {
+            try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+                var cfg = ChickPkgConfig.load(dataDir);
+                boolean recovered = new WalUpdater(dataDir, cfg.resolveIpfsRoot(gameRoot), null).recoverIfNeeded();
+                DebugLog.logElapsed("gui.recover", t0, "recovered=" + recovered);
+            }
+            return readLocal();
+        }, loaded -> {
+            applyLocal(loaded, false);
+            status(t("st.recovered"));
+        }, err -> {
+            status(t("st.error", PanelText.message(err)));
+            reloadLocal(false);
+        });
     }
 
     // ---- local state ----
 
+    /** Strictly read-only: no RPC, no data lock, no recovery. */
     private Local readLocal() throws IOException {
         var cfg = ChickPkgConfig.load(dataDir);
         var state = ChickPkgConfig.State.load(dataDir);
-        List<String> keys = new ArrayList<>();
-        for (var key : ChickPkgKeyStore.listKeys(dataDir)) keys.add(key.name());
+        List<PublisherProfileMeta> keys = ChickPkgKeyStore.listProfiles(dataDir);
         @SuppressWarnings("unchecked")
         var kubo = (Map<String, Object>) cfg.toMap(null).get("kubo");
         Path ipfsRoot = cfg.resolveIpfsRoot(gameRoot);
@@ -599,7 +758,8 @@ public final class ChickPkgGui {
                 // An unsafe name is reported as missing.
             }
         }
-        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed);
+        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed,
+                ChickPkgConfig.hasPendingJournal(dataDir));
     }
 
     private void reloadLocal(boolean fields) {
@@ -617,8 +777,8 @@ public final class ChickPkgGui {
                 tokenField.setText(cfg.authTokenEnv);
                 saveField.setText(cfg.ipfsRoot);
                 lastSubmittedSaveFolder = cfg.ipfsRoot;
-                seedingBox.setSelectedItem(cfg.seeding);
                 lastSeeding = cfg.seeding;
+                seedingBox.setSelectedItem(cfg.seeding);
                 bgaBox.setSelected(cfg.includeBga);
                 preserveBox.setSelected(cfg.preserveOrig);
                 debugBox.setSelected(cfg.debugLog);
@@ -632,13 +792,75 @@ public final class ChickPkgGui {
                 configInputs.forEach(c -> c.setEnabled(true));
             }
         }
-        String selectedKey = (String) keyBox.getSelectedItem();
-        DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>();
-        for (String k : loaded.keys()) model.addElement(k);
-        keyBox.setModel(model);
-        if (selectedKey != null && loaded.keys().contains(selectedKey)) keyBox.setSelectedItem(selectedKey);
-        else if (!loaded.keys().isEmpty()) keyBox.setSelectedItem(loaded.keys().get(0));
+        updateRecoveryUi();
+        refreshKeyCombos(null, null);
         rebuildTree();
+    }
+
+    private JComboBox<PublisherProfileMeta> profileComboBox() {
+        var box = new JComboBox<PublisherProfileMeta>();
+        box.setMinimumSize(new Dimension(140, box.getPreferredSize().height));
+        box.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value, int index,
+                    boolean isSelected, boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                setText(value instanceof PublisherProfileMeta meta ? meta.displayName() : "");
+                return this;
+            }
+        });
+        return box;
+    }
+
+    private void refreshKeyCombos(String preferPublisherKeyId, String preferIpnsKeyId) {
+        if (publisherKeyBox == null || ipnsKeyBox == null) return;
+        List<PublisherProfileMeta> all = local == null ? List.of() : local.keys();
+        List<PublisherProfileMeta> publishers = all.stream().filter(PublisherProfileMeta::isPublisher).toList();
+        PublisherProfileMeta currentPub = (PublisherProfileMeta) publisherKeyBox.getSelectedItem();
+        String prevPubId = currentPub == null ? null : currentPub.keyId();
+        String targetPubId = preferPublisherKeyId != null ? preferPublisherKeyId : prevPubId;
+
+        DefaultComboBoxModel<PublisherProfileMeta> pubModel = new DefaultComboBoxModel<>();
+        publishers.forEach(pubModel::addElement);
+        publisherKeyBox.setModel(pubModel);
+        PublisherProfileMeta selectedPub = targetPubId == null ? null
+                : publishers.stream().filter(p -> p.keyId().equals(targetPubId)).findFirst().orElse(null);
+        if (selectedPub == null && !publishers.isEmpty()) selectedPub = publishers.get(0);
+        publisherKeyBox.setSelectedItem(selectedPub);
+
+        refreshIpnsKeyChoices(preferIpnsKeyId);
+    }
+
+    private void refreshIpnsKeyChoices(String preferIpnsKeyId) {
+        if (ipnsKeyBox == null) return;
+        List<PublisherProfileMeta> all = local == null ? List.of() : local.keys();
+        String currentId = idField == null ? "" : idField.getText().trim();
+        List<PublisherProfileMeta> matching = all.stream()
+                .filter(PublisherProfileMeta::isPackageKey)
+                .filter(p -> p.boundPackageId().isBlank()
+                        || (!currentId.isEmpty() && p.boundPackageId().equals(currentId)))
+                .toList();
+        PublisherProfileMeta currentIpns = (PublisherProfileMeta) ipnsKeyBox.getSelectedItem();
+        String prevId = currentIpns == null ? null : currentIpns.keyId();
+
+        DefaultComboBoxModel<PublisherProfileMeta> ipnsModel = new DefaultComboBoxModel<>();
+        matching.forEach(ipnsModel::addElement);
+        ipnsKeyBox.setModel(ipnsModel);
+
+        PublisherProfileMeta selected = null;
+        if (preferIpnsKeyId != null) {
+            selected = matching.stream().filter(p -> p.keyId().equals(preferIpnsKeyId)).findFirst().orElse(null);
+        }
+        if (selected == null && !currentId.isEmpty()) {
+            selected = matching.stream().filter(p -> currentId.equals(p.boundPackageId())).findFirst().orElse(null);
+        }
+        if (selected == null && prevId != null) {
+            selected = matching.stream().filter(p -> p.keyId().equals(prevId)).findFirst().orElse(null);
+        }
+        if (selected == null && !matching.isEmpty()) {
+            selected = matching.get(0);
+        }
+        ipnsKeyBox.setSelectedItem(selected);
     }
 
     private void connectionEdited() {
@@ -679,7 +901,8 @@ public final class ChickPkgGui {
                 updateBadge();
             }
         }
-        Seeding seeding = seedingBox.getSelectedItem() instanceof Seeding s ? s : Seeding.none;
+        Seeding selectedSeeding = (Seeding) seedingBox.getSelectedItem();
+        Seeding seeding = selectedSeeding == null ? Seeding.none : selectedSeeding;
         boolean bga = bgaBox.isSelected();
         boolean preserve = preserveBox.isSelected();
         boolean showSyncHint = nextSeeding != null && nextSeeding != Seeding.none && previousSeeding != nextSeeding;
@@ -700,7 +923,7 @@ public final class ChickPkgGui {
     }
 
     private void autoSaveSaveFolder() {
-        if (populating || !initialLoaded) return;
+        if (populating || !initialLoaded || (local != null && local.recoveryPending())) return;
         String raw = saveField.getText().trim();
         String target = raw.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : raw;
         if (target.equals(lastSubmittedSaveFolder)) return;
@@ -755,8 +978,9 @@ public final class ChickPkgGui {
     private void rebuildTree() {
         updateBadge();
         if (local == null) return;
-        if (tree.getModel().getRoot() instanceof DefaultMutableTreeNode existingRoot) {
-            rememberExpanded(existingRoot);
+        DefaultTreeModel existingModel = (DefaultTreeModel) tree.getModel();
+        if (existingModel != null && existingModel.getRoot() instanceof DefaultMutableTreeNode prevRoot) {
+            rememberExpanded(prevRoot);
         }
         var state = local.state();
         var cfg = local.cfg();
@@ -772,9 +996,8 @@ public final class ChickPkgGui {
         String unchecked = t("badge.unchecked");
 
         DefaultMutableTreeNode rootNode = new DefaultMutableTreeNode(PackageTreeRow.group(""));
-        List<DefaultMutableTreeNode> nodesToExpand = new ArrayList<>();
+        List<DefaultMutableTreeNode> toExpand = new ArrayList<>();
         int seedingCount = 0;
-
         for (var sub : cfg.subscriptions) {
             var rec = state.packages.get(sub.id());
             var entry = checked.get(sub.id());
@@ -812,12 +1035,13 @@ public final class ChickPkgGui {
                     : drifts.isEmpty() ? t("none") : String.join(", ", drifts)));
             if (entry != null) entry.details().forEach(d -> row.accept("· " + d));
             rootNode.add(item);
-            if (expanded.contains(key(subRow))) nodesToExpand.add(item);
+            if (expanded.contains(key(subRow))) toExpand.add(item);
         }
 
         if (!state.published.isEmpty()) {
-            DefaultMutableTreeNode group = new DefaultMutableTreeNode(
-                    PackageTreeRow.group(t("grp.published") + " (" + state.published.size() + ")"));
+            PackageTreeRow grpRow = PackageTreeRow.group(t("grp.published") + " (" + state.published.size() + ")");
+            DefaultMutableTreeNode group = new DefaultMutableTreeNode(grpRow);
+            toExpand.add(group);
             for (var pub : state.published.values()) {
                 var entry = checkedPub.get(pub.id);
                 var pins = peer == null ? null : peer.published.get(pub.id);
@@ -835,18 +1059,17 @@ public final class ChickPkgGui {
                 if (pub.ipnsPublished) row.accept("IPNS: " + pub.ipnsId);
                 if (entry != null) entry.details().forEach(d -> row.accept("· " + d));
                 group.add(item);
-                if (expanded.contains(key(pubRow))) nodesToExpand.add(item);
+                if (expanded.contains(key(pubRow))) toExpand.add(item);
             }
             rootNode.add(group);
-            nodesToExpand.add(group);
         }
-
         tree.setModel(new DefaultTreeModel(rootNode));
-        for (DefaultMutableTreeNode node : nodesToExpand) {
+        for (DefaultMutableTreeNode node : toExpand) {
             tree.expandPath(new TreePath(node.getPath()));
         }
         summaryLabel.setText(PanelText.summaryLine(locale, cfg.subscriptions.size(), seedingCount, state.published.size()));
-        legacyHint.setVisible(!state.legacyUnattributed.isEmpty());
+        boolean legacy = !state.legacyUnattributed.isEmpty();
+        legacyHint.setVisible(legacy);
         updateSelectionButtons();
     }
 
@@ -860,6 +1083,18 @@ public final class ChickPkgGui {
         syncBtn.setEnabled(!disabled && !isPublished);
         unpinBtn.setEnabled(!disabled && hasTarget);
         removeBtn.setEnabled(!disabled && isSub);
+        detachMfsBtn.setEnabled(!disabled && hasMfsDrift(row));
+    }
+
+    /** True only when the last reconcile reported DRIFT_MFS for the selected package or publication. */
+    private boolean hasMfsDrift(PackageTreeRow row) {
+        if (report == null || row == null) return false;
+        if (row.subscriptionId() != null) {
+            return report.packages().stream().anyMatch(e -> e.id().equals(row.subscriptionId())
+                    && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
+        }
+        return row.publishedId() != null && report.published().stream().anyMatch(e -> e.id().equals(row.publishedId())
+                && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
     }
 
     private void rememberExpanded(DefaultMutableTreeNode parent) {
@@ -1040,7 +1275,9 @@ public final class ChickPkgGui {
             DebugLog.logElapsed("gui.unpin", t0, "id=" + id + " scope=" + scope
                     + " pinsRemoved=" + result.pinsRemoved() + " mfsRemoved=" + result.mfsRemoved()
                     + " driftBlocked=" + result.mfsDriftBlocked());
-            status(t("st.unpinned", id) + (result.warning().isBlank() ? "" : " · " + result.warning()));
+            boolean confirmed = !"UNKNOWN".equalsIgnoreCase(result.seedingState()) && result.verified();
+            status(t(confirmed ? "st.unpinned" : "st.unpinUnverified", id)
+                    + (result.warning().isBlank() ? "" : " · " + result.warning()));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
@@ -1066,16 +1303,30 @@ public final class ChickPkgGui {
                 previewPath = t("none");
             }
         }
-        if (!confirm(t("dlg.remove", name, previewPath))) return;
-        runRemove(id, name, previewPath, expectedDir, false);
+        JCheckBox releasePins = new JCheckBox(t("chk.removeReleasePins"), true);
+        JTextArea msgArea = dialogMessageArea(t("dlg.remove", name, previewPath));
+        JPanel panel = new JPanel();
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        msgArea.setAlignmentX(Component.LEFT_ALIGNMENT);
+        releasePins.setAlignmentX(Component.LEFT_ALIGNMENT);
+        panel.add(msgArea);
+        panel.add(Box.createVerticalStrut(10));
+        panel.add(releasePins);
+        int choice = JOptionPane.showConfirmDialog(window(), panel, t("win.title"),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) return;
+        runRemove(id, name, previewPath, expectedDir, false, releasePins.isSelected());
     }
 
-    private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline) {
+    private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline,
+            boolean releasePins) {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
             try {
-                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline, expectedDir);
-                DebugLog.logElapsed("gui.remove", t0, "id=" + id + " filesDeleted=" + res.filesDeleted()
+                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline, expectedDir,
+                        releasePins);
+                DebugLog.logElapsed("gui.remove", t0, "id=" + id + " releasePins=" + releasePins
+                        + " filesDeleted=" + res.filesDeleted()
                         + " pinsRemoved=" + res.pinsRemoved() + " offlineSkipped=" + res.kuboOfflineSkipped());
                 return new RemoveOutcome(res, readLocal());
             } catch (PackageService.KuboOfflineOnRemoveException offline) {
@@ -1086,13 +1337,29 @@ public final class ChickPkgGui {
             var res = done.result();
             if (res == null) {
                 if (confirm(t("dlg.removeOffline", previewPath, name))) {
-                    runRemove(id, name, previewPath, expectedDir, true);
+                    runRemove(id, name, previewPath, expectedDir, true, releasePins);
                 }
                 return;
             }
             applyLocal(done.local(), false);
             status(t("st.removed", name) + (res.warning().isBlank() ? "" : " · " + res.warning()));
         });
+    }
+
+    private void detachMfsSelected() {
+        var row = selected();
+        if (!hasMfsDrift(row)) return;
+        boolean isPublished = row.subscriptionId() == null;
+        String id = isPublished ? row.publishedId() : row.subscriptionId();
+        if (!confirm(t("dlg.detachMfs", id))) return;
+        long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.checking"), token -> {
+            new PackageService(dataDir, gameRoot).detachMfsDrift(id, isPublished);
+            DebugLog.logElapsed("gui.mfs.detach", t0, "id=" + id + " published=" + isPublished);
+            status(t("st.mfsDetached", id));
+            return reconcileAndRead(token);
+        }, result -> applyChecked(result, gen));
     }
 
     private void addSubscription() {
@@ -1137,36 +1404,585 @@ public final class ChickPkgGui {
             idField.setText(Objects.toString(meta.get("id"), ""));
             nameField.setText(Objects.toString(meta.get("name"), ""));
             versionField.setText(Objects.toString(meta.get("version"), ""));
-            authorsField.setText(meta.get("authors") instanceof List<?> l
-                    ? String.join(", ", l.stream().map(String::valueOf).toList()) : "");
+            authorsArea.setText(meta.get("authors") instanceof List<?> l
+                    ? String.join("\n", l.stream().map(String::valueOf).toList()) : "");
             eventField.setText(Objects.toString(meta.get("event"), ""));
             stagefileBox.setSelected(!Boolean.FALSE.equals(meta.get("preserve_stagefile")));
+            absorbNestedBox.setSelected(Boolean.TRUE.equals(meta.get("absorb_nested")));
+            markLoaded(folder, meta);
         });
+    }
+
+    private void markLoaded(String folder, Map<String, Object> meta) {
+        loadedSourceSha256 = Objects.toString(meta.get("source_sha256"), "");
+        loadedExists = Boolean.TRUE.equals(meta.get("exists"));
+        loadedFormSnapshot = new FormSnapshot(folder,
+                Objects.toString(meta.get("id"), "").trim(),
+                Objects.toString(meta.get("name"), "").trim(),
+                Objects.toString(meta.get("version"), "").trim(),
+                meta.get("authors") instanceof List<?> l ? l.stream().map(a -> String.valueOf(a).trim()).toList() : List.of(),
+                Objects.toString(meta.get("event"), "").trim(),
+                !Boolean.FALSE.equals(meta.get("preserve_stagefile")),
+                Boolean.TRUE.equals(meta.get("absorb_nested")));
+    }
+
+    /** One author per line; names may contain commas. */
+    private static List<String> parseAuthors(String text) {
+        return Arrays.stream(text.split("\\R")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+    }
+
+    private FormSnapshot currentForm() {
+        return new FormSnapshot(folderField.getText().trim(), idField.getText().trim(), nameField.getText().trim(),
+                versionField.getText().trim(), parseAuthors(authorsArea.getText()), eventField.getText().trim(),
+                stagefileBox.isSelected(), absorbNestedBox.isSelected());
+    }
+
+    /** True when the form differs from the loaded chick-pkg.toml, was never scanned, or the file does not exist yet. */
+    private boolean isMetadataFormDirty() {
+        return loadedFormSnapshot == null || !loadedExists || !loadedFormSnapshot.equals(currentForm());
     }
 
     private void saveToml() {
-        String folder = folderField.getText().trim();
-        String id = idField.getText().trim(), name = nameField.getText().trim(), version = versionField.getText().trim();
-        List<String> authors = Arrays.stream(authorsField.getText().split(","))
-                .map(String::trim).filter(s -> !s.isEmpty()).toList();
-        String event = eventField.getText().trim();
-        boolean stagefile = stagefileBox.isSelected();
+        var form = currentForm();
+        String folder = form.folder();
         if (folder.isEmpty()) return;
-        submit(null, token -> PackagePublisher.writeMetadataToml(Path.of(folder), id, name, version, authors, event, stagefile),
-                path -> status(t("st.saved") + ": " + path));
+        if (loadedFormSnapshot == null || !loadedFormSnapshot.folder().equals(folder)) {
+            status(t("st.scanFirst"));
+            return;
+        }
+        String expectedSha = loadedSourceSha256;
+        submit(null, token -> {
+            Path dir = Path.of(folder);
+            Path path = PackagePublisher.writeMetadataToml(dir, form.id(), form.name(), form.version(), form.authors(),
+                    form.event(), form.stagefile(), form.absorbNested(), expectedSha);
+            return Map.entry(path, PackagePublisher.readMetadata(dir));
+        }, saved -> {
+            markLoaded(folder, saved.getValue());
+            status(t("st.saved") + ": " + saved.getKey());
+        });
     }
 
-    private void newKey() {
-        String input = JOptionPane.showInputDialog(window(), t("dlg.newKey"), t("btn.newKey"), JOptionPane.PLAIN_MESSAGE);
-        String name = input == null ? null : input.trim();
-        if (name == null || name.isEmpty()) return;
+    private void newPublisherKey() {
+        String name = promptDisplayName(window(), t("btn.newPublisherKey"), t("dlg.newPublisherKey"),
+                "", t("prompt.publisherKeyName"));
+        if (name == null) return;
         submit(null, token -> {
-            ChickPkgKeyStore.generateKey(dataDir, name, ChickPkgToml.KeyScope.publisher);
-            return readLocal();
-        }, loaded -> {
-            applyLocal(loaded, false);
-            keyBox.setSelectedItem(name);
+            var created = ChickPkgKeyStore.generateKey(dataDir, name, ChickPkgToml.KeyScope.publisher, "");
+            return Map.entry(created.meta(), readLocal());
+        }, done -> {
+            local = done.getValue();
+            refreshKeyCombos(done.getKey().keyId(), null);
+            rebuildTree();
+            status(t("st.keyCreated", done.getKey().displayName()));
         });
+    }
+
+    private void newPackIpnsKey() {
+        String currentId = idField.getText().trim();
+        String suggested = currentId.isEmpty() ? "pack-ipns" : currentId + "-ipns";
+        String boundId = PACKAGE_ID_PATTERN.matcher(currentId).matches() ? currentId : "";
+        String name = promptDisplayName(window(), t("btn.newPackIpnsKey"), t("dlg.newPackIpnsKey"),
+                suggested, t("prompt.packIpnsKeyName"));
+        if (name == null) return;
+        submit(null, token -> {
+            var created = ChickPkgKeyStore.generateKey(dataDir, name, ChickPkgToml.KeyScope.package_scope, boundId);
+            return Map.entry(created.meta(), readLocal());
+        }, done -> {
+            local = done.getValue();
+            refreshKeyCombos(null, done.getKey().keyId());
+            rebuildTree();
+            status(t("st.keyCreated", done.getKey().displayName()));
+        });
+    }
+
+    private String promptDisplayName(Window owner, String title, String labelText, String initialValue,
+            String promptText) {
+        PlaceholderTextField nameInput = new PlaceholderTextField(promptText);
+        nameInput.setColumns(26);
+        nameInput.setText(Objects.toString(initialValue, ""));
+
+        JPanel form = formGrid();
+        addFormRow(form, 0, labelText, nameInput);
+
+        JDialog dialog = new JDialog(owner, title, Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+        JButton okBtn = new JButton(UIManager.getString("OptionPane.okButtonText"));
+        JButton cancelBtn = new JButton(t("btn.cancel"));
+        okBtn.setEnabled(!nameInput.getText().isBlank());
+        nameInput.getDocument().addDocumentListener(onDocumentChange(
+                () -> okBtn.setEnabled(!nameInput.getText().isBlank())));
+
+        final boolean[] accepted = { false };
+        okBtn.addActionListener(e -> {
+            accepted[0] = true;
+            dialog.dispose();
+        });
+        cancelBtn.addActionListener(e -> dialog.dispose());
+
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttons.add(okBtn);
+        buttons.add(cancelBtn);
+
+        JPanel content = new JPanel(new BorderLayout(0, 12));
+        content.setBorder(new EmptyBorder(12, 12, 12, 12));
+        content.add(form, BorderLayout.CENTER);
+        content.add(buttons, BorderLayout.SOUTH);
+
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(okBtn);
+        dialog.pack();
+        dialog.setLocationRelativeTo(owner);
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                nameInput.requestFocusInWindow();
+                if (!nameInput.getText().isEmpty()) nameInput.selectAll();
+            }
+        });
+        dialog.setVisible(true);
+        if (!accepted[0]) return null;
+        String clean = nameInput.getText().trim();
+        return clean.isEmpty() ? null : clean;
+    }
+
+    private final class KeyTableModel extends AbstractTableModel {
+        private final String[] columns = {
+                t("col.keyName"), t("col.keyRole"), t("col.keySync"), t("col.keyCreated"), t("col.keyLastUsed")
+        };
+        private List<PublisherProfileMeta> items = new ArrayList<>();
+
+        void setItems(List<PublisherProfileMeta> next) {
+            items = new ArrayList<>(next == null ? List.of() : next);
+            fireTableDataChanged();
+        }
+
+        PublisherProfileMeta getAt(int row) {
+            return row >= 0 && row < items.size() ? items.get(row) : null;
+        }
+
+        int indexOfKeyId(String keyId) {
+            if (keyId == null) return -1;
+            for (int i = 0; i < items.size(); i++) {
+                if (keyId.equals(items.get(i).keyId())) return i;
+            }
+            return -1;
+        }
+
+        @Override public int getRowCount() { return items.size(); }
+        @Override public int getColumnCount() { return columns.length; }
+        @Override public String getColumnName(int col) { return columns[col]; }
+
+        @Override
+        public Object getValueAt(int rowIndex, int columnIndex) {
+            PublisherProfileMeta m = items.get(rowIndex);
+            return switch (columnIndex) {
+                case 0 -> m.displayName();
+                case 1 -> PanelText.keyRoleLabel(locale, m);
+                case 2 -> PanelText.syncStateLabel(locale, m.syncState());
+                case 3 -> PanelText.compactDate(m.createdAtEpochMs());
+                case 4 -> PanelText.compactDate(m.lastUsedAtEpochMs());
+                default -> "";
+            };
+        }
+    }
+
+    private void openKeyManagerDialog() {
+        JDialog dialog = new JDialog(window(), t("dlg.keyManager"), Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        dialog.setResizable(true);
+
+        KeyTableModel model = new KeyTableModel();
+        if (local != null) model.setItems(local.keys());
+
+        JTable table = new JTable(model);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table.setFillsViewportHeight(true);
+        table.setRowHeight(22);
+        table.getColumnModel().getColumn(0).setPreferredWidth(190);
+        table.getColumnModel().getColumn(1).setPreferredWidth(175);
+        table.getColumnModel().getColumn(2).setPreferredWidth(120);
+        table.getColumnModel().getColumn(3).setPreferredWidth(125);
+        table.getColumnModel().getColumn(4).setPreferredWidth(125);
+
+        JScrollPane tableScroll = new JScrollPane(table);
+        tableScroll.setPreferredSize(new Dimension(740, 280));
+
+        JLabel emptyHint = hintLabel(t("hint.keyManagerEmpty"));
+        emptyHint.setVisible(model.getRowCount() == 0);
+
+        JTextArea dlgStatus = wrappingHint("");
+        dlgStatus.setRows(1);
+
+        JButton renameBtn = new JButton(t("btn.keyRename"));
+        JButton deleteBtn = new JButton(t("btn.keyDelete"));
+        JButton exportBtn = new JButton(t("btn.keyExportRecovery"));
+        JButton importBtn = new JButton(t("btn.keyImportRecovery"));
+        JButton closeBtn = new JButton(t("btn.close"));
+        closeBtn.addActionListener(e -> dialog.dispose());
+
+        var dlgBusy = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable updateButtons = () -> {
+            boolean isBusy = dlgBusy.get();
+            boolean hasSel = table.getSelectedRow() >= 0;
+            renameBtn.setEnabled(!isBusy && hasSel);
+            deleteBtn.setEnabled(!isBusy && hasSel);
+            exportBtn.setEnabled(!isBusy && hasSel);
+            importBtn.setEnabled(!isBusy);
+        };
+        table.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) updateButtons.run();
+        });
+        updateButtons.run();
+
+        Consumer<String> setDlgStatus = msg -> dlgStatus.setText(Objects.toString(msg, ""));
+        Consumer<String> refreshTable = selectKeyId -> {
+            if (local == null) return;
+            model.setItems(local.keys());
+            emptyHint.setVisible(model.getRowCount() == 0);
+            int idx = model.indexOfKeyId(selectKeyId);
+            if (idx >= 0) table.setRowSelectionInterval(idx, idx);
+            updateButtons.run();
+        };
+
+        renameBtn.addActionListener(e -> {
+            var sel = model.getAt(table.getSelectedRow());
+            if (sel == null) return;
+            String newName = promptDisplayName(dialog, t("btn.keyRename"), t("dlg.keyRename"),
+                    sel.displayName(), null);
+            if (newName == null || newName.equals(sel.displayName())) return;
+            dlgBusy.set(true);
+            updateButtons.run();
+            submit(null, token -> {
+                var renamed = ChickPkgKeyStore.renameProfile(dataDir, sel.keyId(), newName);
+                return Map.entry(renamed, readLocal());
+            }, done -> {
+                dlgBusy.set(false);
+                applyLocal(done.getValue(), false);
+                refreshTable.accept(done.getKey().keyId());
+                String msg = t("st.keyRenamed", done.getKey().displayName());
+                setDlgStatus.accept(msg);
+                status(msg);
+            }, err -> {
+                dlgBusy.set(false);
+                updateButtons.run();
+                setDlgStatus.accept(t("st.error", PanelText.message(err)));
+            });
+        });
+
+        deleteBtn.addActionListener(e -> {
+            var sel = model.getAt(table.getSelectedRow());
+            if (sel == null) return;
+            if (!confirmOn(dialog, t("dlg.keyDelete", sel.displayName(),
+                    PanelText.keyRoleLabel(locale, sel)))) return;
+            dlgBusy.set(true);
+            updateButtons.run();
+            submit(null, token -> {
+                ChickPkgKeyStore.deleteProfile(dataDir, sel.keyId());
+                return readLocal();
+            }, loaded -> {
+                dlgBusy.set(false);
+                applyLocal(loaded, false);
+                refreshTable.accept(null);
+                String msg = t("st.keyDeleted", sel.displayName());
+                setDlgStatus.accept(msg);
+                status(msg);
+            }, err -> {
+                dlgBusy.set(false);
+                updateButtons.run();
+                setDlgStatus.accept(t("st.error", PanelText.message(err)));
+            });
+        });
+
+        exportBtn.addActionListener(e -> {
+            var sel = model.getAt(table.getSelectedRow());
+            if (sel == null) return;
+            char[] pass = promptExportPassphrase(dialog, sel.displayName());
+            if (pass == null) return;
+            if (disposed) {
+                Arrays.fill(pass, '\0');
+                return;
+            }
+            dlgBusy.set(true);
+            updateButtons.run();
+            submit(null, token -> {
+                try {
+                    return ChickPkgKeyStore.exportRecoveryCode(dataDir, sel.keyId(), pass);
+                } finally {
+                    Arrays.fill(pass, '\0');
+                }
+            }, code -> {
+                dlgBusy.set(false);
+                updateButtons.run();
+                showRecoveryCodeDialog(dialog, code);
+            }, err -> {
+                dlgBusy.set(false);
+                updateButtons.run();
+                setDlgStatus.accept(t("st.error", PanelText.message(err)));
+            });
+        });
+
+        importBtn.addActionListener(e -> {
+            var req = promptImportRecovery(dialog);
+            if (req == null) return;
+            if (disposed) {
+                Arrays.fill(req.passphrase(), '\0');
+                return;
+            }
+            dlgBusy.set(true);
+            updateButtons.run();
+            submit(null, token -> {
+                try {
+                    var imported = ChickPkgKeyStore.importRecoveryCode(dataDir, req.code(), req.passphrase());
+                    return Map.entry(imported, readLocal());
+                } finally {
+                    Arrays.fill(req.passphrase(), '\0');
+                }
+            }, done -> {
+                dlgBusy.set(false);
+                applyLocal(done.getValue(), false);
+                refreshTable.accept(done.getKey().keyId());
+                String msg = t("st.keyRecovered", done.getKey().displayName());
+                setDlgStatus.accept(msg);
+                status(msg);
+            }, err -> {
+                dlgBusy.set(false);
+                updateButtons.run();
+                setDlgStatus.accept(t("st.error", PanelText.message(err)));
+            });
+        });
+
+        JPanel bar = new JPanel();
+        bar.setLayout(new BoxLayout(bar, BoxLayout.X_AXIS));
+        bar.add(renameBtn);
+        bar.add(Box.createHorizontalStrut(8));
+        bar.add(deleteBtn);
+        bar.add(Box.createHorizontalStrut(8));
+        JSeparator sep = new JSeparator(SwingConstants.VERTICAL);
+        sep.setMaximumSize(new Dimension(2, 24));
+        bar.add(sep);
+        bar.add(Box.createHorizontalStrut(8));
+        bar.add(exportBtn);
+        bar.add(Box.createHorizontalStrut(8));
+        bar.add(importBtn);
+        bar.add(Box.createHorizontalGlue());
+        bar.add(closeBtn);
+
+        JPanel south = new JPanel();
+        south.setLayout(new BoxLayout(south, BoxLayout.Y_AXIS));
+        bar.setAlignmentX(Component.LEFT_ALIGNMENT);
+        dlgStatus.setAlignmentX(Component.LEFT_ALIGNMENT);
+        emptyHint.setAlignmentX(Component.LEFT_ALIGNMENT);
+        south.add(emptyHint);
+        south.add(Box.createVerticalStrut(6));
+        south.add(bar);
+        south.add(Box.createVerticalStrut(6));
+        south.add(dlgStatus);
+
+        JPanel content = new JPanel(new BorderLayout(0, 10));
+        content.setBorder(new EmptyBorder(12, 12, 12, 12));
+        content.add(tableScroll, BorderLayout.CENTER);
+        content.add(south, BorderLayout.SOUTH);
+
+        dialog.setContentPane(content);
+        dialog.pack();
+        dialog.setLocationRelativeTo(window());
+        dialog.setVisible(true);
+        if (local != null) refreshKeyCombos(null, null);
+        else reloadLocal(false);
+    }
+
+    private char[] promptExportPassphrase(Window owner, String displayName) {
+        JTextArea prompt = dialogMessageArea(t("dlg.keyExportPrompt", displayName));
+        JPasswordField pass1 = new JPasswordField(24);
+        JPasswordField pass2 = new JPasswordField(24);
+        JTextArea errLabel = wrappingHint("");
+        errLabel.setRows(1);
+
+        JPanel form = formGrid();
+        addFormRow(form, 0, t("lbl.passphrase"), pass1);
+        addFormRow(form, 1, t("lbl.passphraseConfirm"), pass2);
+
+        JDialog dialog = new JDialog(owner, t("dlg.keyExportTitle"), Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+        JButton okBtn = new JButton(UIManager.getString("OptionPane.okButtonText"));
+        JButton cancelBtn = new JButton(t("btn.cancel"));
+        Runnable validate = () -> {
+            char[] c1 = pass1.getPassword();
+            char[] c2 = pass2.getPassword();
+            try {
+                if (c1.length < 8) {
+                    okBtn.setEnabled(false);
+                    errLabel.setText(c1.length == 0 ? "" : t("err.passphraseShort"));
+                } else if (!Arrays.equals(c1, c2)) {
+                    okBtn.setEnabled(false);
+                    errLabel.setText(c2.length == 0 ? "" : t("err.passphraseMismatch"));
+                } else {
+                    okBtn.setEnabled(true);
+                    errLabel.setText("");
+                }
+            } finally {
+                Arrays.fill(c1, '\0');
+                Arrays.fill(c2, '\0');
+            }
+        };
+        DocumentListener dl = onDocumentChange(validate);
+        pass1.getDocument().addDocumentListener(dl);
+        pass2.getDocument().addDocumentListener(dl);
+        validate.run();
+
+        final boolean[] accepted = { false };
+        okBtn.addActionListener(e -> {
+            accepted[0] = true;
+            dialog.dispose();
+        });
+        cancelBtn.addActionListener(e -> dialog.dispose());
+
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttons.add(okBtn);
+        buttons.add(cancelBtn);
+
+        JPanel body = new JPanel();
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        addVertical(body, prompt, form, errLabel);
+
+        JPanel content = new JPanel(new BorderLayout(0, 12));
+        content.setBorder(new EmptyBorder(12, 12, 12, 12));
+        content.add(body, BorderLayout.CENTER);
+        content.add(buttons, BorderLayout.SOUTH);
+
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(okBtn);
+        dialog.pack();
+        dialog.setLocationRelativeTo(owner);
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                pass1.requestFocusInWindow();
+            }
+        });
+        dialog.setVisible(true);
+
+        char[] out = accepted[0] ? pass1.getPassword() : null;
+        pass1.setText("");
+        pass2.setText("");
+        return out;
+    }
+
+    private void showRecoveryCodeDialog(Window owner, String code) {
+        JTextArea note = dialogMessageArea(t("dlg.keyExportResult"));
+        JTextField codeField = new JTextField(code, 42);
+        codeField.setEditable(false);
+        JLabel copiedLabel = hintLabel("");
+        JButton copyBtn = new JButton(t("btn.copy"));
+        copyBtn.addActionListener(e -> {
+            copyTextToClipboard(code);
+            copiedLabel.setText(t("st.copied"));
+        });
+        JPanel row = new JPanel(new BorderLayout(6, 0));
+        row.setOpaque(false);
+        row.add(codeField, BorderLayout.CENTER);
+        row.add(copyBtn, BorderLayout.EAST);
+
+        JDialog dialog = new JDialog(owner, t("dlg.keyExportTitle"), Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        JButton closeBtn = new JButton(t("btn.close"));
+        closeBtn.addActionListener(e -> dialog.dispose());
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttons.add(closeBtn);
+
+        JPanel body = new JPanel();
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        addVertical(body, note, row, copiedLabel);
+
+        JPanel content = new JPanel(new BorderLayout(0, 12));
+        content.setBorder(new EmptyBorder(12, 12, 12, 12));
+        content.add(body, BorderLayout.CENTER);
+        content.add(buttons, BorderLayout.SOUTH);
+
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(closeBtn);
+        dialog.pack();
+        dialog.setLocationRelativeTo(owner);
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                codeField.selectAll();
+            }
+        });
+        dialog.setVisible(true);
+    }
+
+    private RecoveryImportRequest promptImportRecovery(Window owner) {
+        PlaceholderTextField codeField = new PlaceholderTextField(ChickPkgKeyStore.RECOVERY_PREFIX + "...");
+        codeField.setColumns(36);
+        JPasswordField passField = new JPasswordField(24);
+        JTextArea errLabel = wrappingHint("");
+        errLabel.setRows(1);
+
+        JPanel form = formGrid();
+        addFormRow(form, 0, t("lbl.recoveryCode"), codeField);
+        addFormRow(form, 1, t("lbl.passphrase"), passField);
+
+        JDialog dialog = new JDialog(owner, t("dlg.keyImportTitle"), Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+        JButton okBtn = new JButton(UIManager.getString("OptionPane.okButtonText"));
+        JButton cancelBtn = new JButton(t("btn.cancel"));
+        Runnable validate = () -> {
+            String c = codeField.getText().trim();
+            char[] p = passField.getPassword();
+            try {
+                boolean okPass = p.length >= 8;
+                okBtn.setEnabled(!c.isEmpty() && okPass);
+                errLabel.setText(p.length > 0 && !okPass ? t("err.passphraseShort") : "");
+            } finally {
+                Arrays.fill(p, '\0');
+            }
+        };
+        DocumentListener dl = onDocumentChange(validate);
+        codeField.getDocument().addDocumentListener(dl);
+        passField.getDocument().addDocumentListener(dl);
+        validate.run();
+
+        final boolean[] accepted = { false };
+        okBtn.addActionListener(e -> {
+            accepted[0] = true;
+            dialog.dispose();
+        });
+        cancelBtn.addActionListener(e -> dialog.dispose());
+
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttons.add(okBtn);
+        buttons.add(cancelBtn);
+
+        JPanel body = new JPanel();
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        addVertical(body, form, errLabel);
+
+        JPanel content = new JPanel(new BorderLayout(0, 12));
+        content.setBorder(new EmptyBorder(12, 12, 12, 12));
+        content.add(body, BorderLayout.CENTER);
+        content.add(buttons, BorderLayout.SOUTH);
+
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(okBtn);
+        dialog.pack();
+        dialog.setLocationRelativeTo(owner);
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                codeField.requestFocusInWindow();
+            }
+        });
+        dialog.setVisible(true);
+
+        RecoveryImportRequest req = accepted[0]
+                ? new RecoveryImportRequest(codeField.getText().trim(), passField.getPassword())
+                : null;
+        passField.setText("");
+        return req;
     }
 
     private record Probe(String endpoint, String peerId, boolean remote, boolean peerChanged, boolean peerUnknown) {
@@ -1174,12 +1990,12 @@ public final class ChickPkgGui {
     }
 
     private Probe probeForKeyExport(boolean unconfirmedPeerChange) throws IOException {
+        var cfg = ChickPkgConfig.load(dataDir);
         var svc = new PackageService(dataDir, gameRoot);
         String peer;
-        try (var kubo = svc.openKubo()) {
+        try (var kubo = svc.openKubo(cfg)) {
             peer = kubo.tryPeerId().orElse("");
         }
-        var cfg = ChickPkgConfig.load(dataDir);
         var st = ChickPkgConfig.State.load(dataDir);
         String last = st.lastActivePeerId;
         boolean remote = PanelText.isRemoteRpc(cfg.kuboEndpoint);
@@ -1192,7 +2008,8 @@ public final class ChickPkgGui {
 
     private boolean confirmKeyExport(Probe probe) {
         if (!probe.needsConfirm()) return true;
-        StringBuilder msg = new StringBuilder(t("dlg.importKey", probe.endpoint()));
+        StringBuilder msg = new StringBuilder(t("dlg.importKey", orNone(probe.endpoint())));
+        msg.append('\n').append(t("lbl.peerId", probe.peerId().isBlank() ? t("peer.unknown") : probe.peerId()));
         if (probe.remote()) msg.append('\n').append(t("dlg.remote"));
         if (probe.peerChanged()) msg.append('\n').append(t("dlg.peer"));
         if (probe.peerUnknown()) msg.append('\n').append(t("dlg.peerUnknown"));
@@ -1200,45 +2017,93 @@ public final class ChickPkgGui {
     }
 
     private void importKey() {
-        String keyName = (String) keyBox.getSelectedItem();
-        if (keyName == null) return;
+        PublisherProfileMeta profile = (PublisherProfileMeta) ipnsKeyBox.getSelectedItem();
+        if (profile == null || !profile.isPackageKey()) {
+            status(t("err.selectPackIpnsKey"));
+            return;
+        }
         boolean unconfirmed = peerChangedUnconfirmed;
         submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
             var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
             submit(null, token -> {
-                var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
-                new PackageService(dataDir, gameRoot).importKeyToKubo(key, approval);
-                return key.ipnsId();
-            }, ipnsId -> {
+                new PackageService(dataDir, gameRoot).importKeyToKubo(profile.keyId(), approval);
+                return readLocal();
+            }, loaded -> {
                 peerChangedUnconfirmed = false;
-                status(t("st.keyImported", keyName + " " + ipnsId));
+                applyLocal(loaded, false);
+                status(t("st.keyImported", profile.displayName() + " " + profile.ipnsId()));
             });
         });
     }
 
     private void publish() {
         String folder = folderField.getText().trim();
-        String keyName = (String) keyBox.getSelectedItem();
+        if (folder.isEmpty()) return;
+        PublisherProfileMeta publisherKey = (PublisherProfileMeta) publisherKeyBox.getSelectedItem();
+        if (publisherKey == null || !publisherKey.isPublisher()) {
+            warnAlert(t("err.selectPublisherKey"));
+            return;
+        }
         boolean keep = keepBox.isSelected(), ipns = ipnsBox.isSelected();
-        if (folder.isEmpty() || keyName == null) return;
-        if (!ipns) {
-            runPublish(folder, keyName, keep, false, null);
+        PublisherProfileMeta ipnsKey = ipns ? (PublisherProfileMeta) ipnsKeyBox.getSelectedItem() : null;
+        if (ipns && (ipnsKey == null || !ipnsKey.isPackageKey())) {
+            warnAlert(t("err.selectPackIpnsKey"));
+            return;
+        }
+        if (isMetadataFormDirty()) {
+            warnAlert(t("st.saveTomlFirst"));
+            return;
+        }
+        String base = !nameField.getText().isBlank() ? nameField.getText().trim()
+                : Objects.toString(Path.of(folder).getFileName(), folder);
+        String id = idField.getText().trim();
+        String displayName = id.isEmpty() || id.equals(base) ? base : base + " (" + id + ")";
+        var req = new PublishRequest(folder, publisherKey.keyId(),
+                ipns ? ipnsKey.keyId() : null,
+                ipns ? ipnsKey.displayName() : "",
+                keep, ipns);
+        startPublish(new PublishJob(req, displayName));
+    }
+
+    private void warnAlert(String message) {
+        status(message);
+        JOptionPane.showMessageDialog(window(), dialogMessageArea(message), t("win.title"),
+                JOptionPane.WARNING_MESSAGE);
+    }
+
+    /** Confirms the key export target first when IPNS is requested, then runs the job. */
+    private void startPublish(PublishJob job) {
+        if (!job.req.ipns()) {
+            runPublish(job, null);
             return;
         }
         boolean unconfirmed = peerChangedUnconfirmed;
         submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
-            runPublish(folder, keyName, keep, true, probe);
+            runPublish(job, probe);
         });
     }
 
-    private void runPublish(String folder, String keyName, boolean keep, boolean ipns, Probe verifiedProbe) {
-        lastPublishReq = new PublishRequest(folder, keyName, keep, ipns);
-        pendingIpnsPublish = null;
-        String displayName = !nameField.getText().isBlank() ? nameField.getText().trim()
-                : Objects.toString(Path.of(folder).getFileName(), folder);
-        showPublishProgress(t("pub.signing", displayName), -1.0);
+    private void retryPublish(PublishBanner.Row row) {
+        startPublish(jobOf(row));
+    }
+
+    private static PublishJob jobOf(PublishBanner.Row row) {
+        return (PublishJob) row.tag();
+    }
+
+    private void runPublish(PublishJob job, Probe verifiedProbe) {
+        var req = job.req;
+        String folder = req.folder();
+        boolean keep = req.keep(), ipns = req.ipns();
+        String displayName = job.displayName;
+        job.result = null;
+        job.token = null;
+        job.cancelRequested = false;
+        if (job.row == null) job.row = publishBanner.addRow(displayName, job);
+        var row = job.row;
+        row.showProgress(PublishBanner.Stage.WAITING, "", -1.0);
         var lastUiMs = new java.util.concurrent.atomic.AtomicLong(0L);
         PackagePublisher.PublishProgress progress = (stage, done, total, bytes, totalBytes, detail) -> {
             long now = System.currentTimeMillis();
@@ -1247,145 +2112,171 @@ public final class ChickPkgGui {
             long prev = lastUiMs.get();
             if (!force && (now - prev < 180L || !lastUiMs.compareAndSet(prev, now))) return;
             if (force) lastUiMs.set(now);
+            PublishBanner.Stage rowStage;
+            String rowDetail;
             String label;
             double pct;
             switch (stage) {
-                case SIGNING -> { label = t("pub.signing", displayName); pct = -1.0; }
+                case SIGNING -> {
+                    rowStage = PublishBanner.Stage.SIGNING; rowDetail = "";
+                    label = t("pub.signing", displayName); pct = -1.0;
+                }
                 case UPLOADING -> {
+                    rowStage = PublishBanner.Stage.UPLOADING;
+                    rowDetail = t("pub.d.uploading", done, total, formatBytes(bytes), formatBytes(totalBytes));
                     label = t("pub.uploading", displayName, done, total, formatBytes(bytes), formatBytes(totalBytes));
                     double frac = totalBytes > 0 ? (double) bytes / totalBytes
                             : (total > 0 ? (double) done / total : 0.0);
                     pct = Math.max(0.05, Math.min(0.80, 0.05 + 0.75 * frac));
                 }
-                case MFS_LINKING -> { label = t("pub.mfs", displayName); pct = 0.85; }
-                case IPNS_PUBLISHING -> { label = t("pub.ipns", displayName); pct = -1.0; }
-                default -> { label = t("st.publishing"); pct = -1.0; }
+                case MFS_LINKING -> {
+                    rowStage = PublishBanner.Stage.MFS; rowDetail = "";
+                    label = t("pub.mfs", displayName); pct = 0.85;
+                }
+                case IPNS_PUBLISHING -> {
+                    rowStage = PublishBanner.Stage.IPNS; rowDetail = "";
+                    label = t("pub.ipns", displayName); pct = -1.0;
+                }
+                default -> {
+                    rowStage = PublishBanner.Stage.SIGNING; rowDetail = "";
+                    label = t("st.publishing"); pct = -1.0;
+                }
             }
-            edt(() -> showPublishProgress(label, pct));
+            edt(() -> row.showProgress(rowStage, rowDetail, pct));
             status(label);
         };
         submit(t("st.publishing"), token -> {
+            job.token = token;
+            if (job.cancelRequested) token.cancel();
+            token.throwIfCancelled();
             long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
             PackageService.KeyExportApproval approval = verifiedProbe == null ? null
                     : new PackageService.KeyExportApproval(
                             verifiedProbe.endpoint(), verifiedProbe.peerId(), verifiedProbe.peerUnknown());
             try {
-                var result = PackagePublisher.publish(dataDir, gameRoot, Path.of(folder), keyName, keep, ipns, null,
-                        approval, token, null, progress);
+                var result = PackagePublisher.publish(dataDir, gameRoot, Path.of(folder),
+                        req.publisherKeyId(), ipns ? req.ipnsKeyId() : null,
+                        keep, ipns, null, approval, token, null, progress, false);
                 DebugLog.logElapsed("gui.publish", t0, "id=" + result.id() + " cid=" + result.cid()
                         + " ipns=" + result.ipnsPublished() + " mfs=" + result.mfsPath()
                         + " warnings=" + result.warnings().size());
-                return new PublishOutcome(result, readLocal(), null);
+                return new PublishOutcome(result, readLocal(), null, PackagePublisher.PublishOutcomeReason.OK);
             } catch (PackagePublisher.PartialPublishException partial) {
                 DebugLog.logElapsed("gui.publish.partial", t0, "id=" + partial.partialResult().id()
                         + " cid=" + partial.partialResult().cid() + " err=" + PanelText.message(partial.getCause()));
                 return new PublishOutcome(partial.partialResult(), readLocal(),
-                        partial.getCause() == null ? partial : partial.getCause());
+                        partial.getCause() == null ? partial : partial.getCause(), partial.reason());
             }
         }, done -> {
             var res = done.result();
-            lastPublish = res;
+            var info = PublishedInfo.from(res, req.publisherKeyId(), req.ipnsKeyId(), req.ipnsKeyName());
+            job.result = info;
+            lastPublish = info;
             cidField.setText(res.cid());
             applyLocal(done.local(), false);
             if (done.ipnsError() != null) {
-                pendingIpnsPublish = res;
-                String msg = t("pub.partialIpns", shortCid(res.cid()), PanelText.message(done.ipnsError()));
-                showPublishOutcome(msg, true, true, false);
-                status(msg);
+                String detail = partialDetail(res.cid(), done.reason(), done.ipnsError());
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false);
+                status(displayName + " · " + detail);
+                return;
+            }
+            if (ipns && !res.ipnsPublished()) {
+                String detail = t("pub.ipnsStale", shortCid(res.cid()));
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false);
+                status(displayName + " · " + detail);
                 return;
             }
             if (ipns) peerChangedUnconfirmed = false;
-            pendingIpnsPublish = null;
             if (!res.warnings().isEmpty()) {
-                String msg = t("pub.warnMfs", res.name(), shortCid(res.cid()), String.join("; ", res.warnings()));
-                showPublishOutcome(msg, false, true, false);
-                status(msg);
+                String warnings = String.join("; ", res.warnings());
+                row.showOutcome(PublishBanner.Stage.DONE, t("pub.d.warnMfs", shortCid(res.cid()), warnings),
+                        false, true, false);
+                status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings));
             } else {
-                String msg = res.ipnsPublished()
-                        ? t("pub.okIpns", res.name(), shortCid(res.cid()))
-                        : t("pub.ok", res.name(), shortCid(res.cid()));
-                showPublishOutcome(msg, false, true, false);
+                row.showOutcome(PublishBanner.Stage.DONE,
+                        t(res.ipnsPublished() ? "pub.d.okIpns" : "pub.d.ok", shortCid(res.cid())), false, true, false);
                 status(t("st.published", res.cid()));
             }
         }, err -> {
             boolean cancelled = err instanceof KuboClient.CancelledException;
-            String msg = cancelled ? t("pub.cancelled") : t("pub.failed", PanelText.message(err));
-            showPublishOutcome(msg, false, false, true);
-            status(msg);
+            row.showOutcome(cancelled ? PublishBanner.Stage.CANCELLED : PublishBanner.Stage.FAILED,
+                    cancelled ? "" : PanelText.message(err), false, false, true);
+            status(displayName + " · " + (cancelled ? t("pub.cancelled") : t("pub.failed", PanelText.message(err))));
         });
     }
 
-    private void retryIpnsOnly() {
-        var pub = pendingIpnsPublish != null ? pendingIpnsPublish : lastPublish;
-        if (pub == null || pub.cid().isBlank() || pub.keyName().isBlank()) return;
+    private String partialDetail(String cid, PackagePublisher.PublishOutcomeReason reason, Throwable err) {
+        String shortCid = shortCid(cid);
+        return switch (reason) {
+            case CANCELLED -> t("pub.partialCancelled", shortCid);
+            case REMOTE_OUTCOME_UNKNOWN -> t("pub.partialUnknown", shortCid, PanelText.message(err));
+            default -> t("pub.partialIpns", shortCid, PanelText.message(err));
+        };
+    }
+
+    private static PackagePublisher.PublishOutcomeReason reasonOf(Throwable err) {
+        if (err instanceof KuboClient.CancelledException) return PackagePublisher.PublishOutcomeReason.CANCELLED;
+        if (err instanceof KuboClient.RemoteOutcomeUnknownException)
+            return PackagePublisher.PublishOutcomeReason.REMOTE_OUTCOME_UNKNOWN;
+        return PackagePublisher.PublishOutcomeReason.FAILED;
+    }
+
+    private void retryIpnsOnly(PublishBanner.Row row) {
+        var job = jobOf(row);
+        var pub = job.result;
+        if (pub == null || pub.cid().isBlank() || pub.ipnsKeyId().isBlank()) return;
+        String ipnsKeyRef = pub.ipnsKeyId();
         boolean unconfirmed = peerChangedUnconfirmed;
         submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
             if (!confirmKeyExport(probe)) return;
             var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
-            showPublishProgress(t("pub.ipns", pub.name()), -1.0);
+            job.token = null;
+            job.cancelRequested = false;
+            row.showProgress(PublishBanner.Stage.IPNS, "", -1.0);
             submit(t("pub.ipns", pub.name()), token -> {
+                job.token = token;
+                if (job.cancelRequested) token.cancel();
+                token.throwIfCancelled();
                 long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
                 String ipnsId = PackagePublisher.publishIpnsOnly(dataDir, gameRoot, pub.id(), pub.cid(),
-                        pub.keyName(), null, approval, token, null);
+                        ipnsKeyRef, null, approval, token, null);
                 DebugLog.logElapsed("gui.publish.ipns_retry", t0, "id=" + pub.id() + " cid=" + pub.cid() + " ipns=" + ipnsId);
                 return Map.entry(ipnsId, readLocal());
             }, done -> {
                 peerChangedUnconfirmed = false;
                 String ipnsId = done.getKey();
-                lastPublish = new PackagePublisher.PublishResult(pub.id(), pub.name(), pub.version(), pub.cid(),
-                        ipnsId, true, pub.fileCount(), pub.totalBytes(), pub.keyName(), pub.mfsPath(), pub.warnings());
-                pendingIpnsPublish = null;
+                var updated = pub.withIpnsPublished(ipnsId);
+                job.result = updated;
+                lastPublish = updated;
+                cidField.setText(updated.cid());
                 applyLocal(done.getValue(), false);
                 String msg = t("pub.ipnsRetried", ipnsId);
-                showPublishOutcome(msg, false, true, false);
+                row.showOutcome(PublishBanner.Stage.DONE, msg, false, true, false);
                 status(msg);
             }, err -> {
-                String msg = t("pub.partialIpns", shortCid(pub.cid()), PanelText.message(err));
-                showPublishOutcome(msg, true, true, false);
-                status(msg);
+                String detail = partialDetail(pub.cid(), reasonOf(err), err);
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, true, true, false);
+                status(job.displayName + " · " + detail);
             });
         });
     }
 
-    private void retryLastPublish() {
-        var req = lastPublishReq;
-        if (req == null) {
-            publish();
-            return;
-        }
-        if (!req.ipns()) {
-            runPublish(req.folder(), req.keyName(), req.keep(), false, null);
-            return;
-        }
-        boolean unconfirmed = peerChangedUnconfirmed;
-        submit(t("st.checking"), token -> probeForKeyExport(unconfirmed), probe -> {
-            if (!confirmKeyExport(probe)) return;
-            runPublish(req.folder(), req.keyName(), req.keep(), true, probe);
-        });
-    }
-
-    private void cancelRunningPublish() {
-        var token = running;
-        if (token != null) {
-            token.cancel();
-            if (publishBanner != null) publishBanner.markCancelling(t("pub.cancelling"));
-            status(t("pub.cancelling"));
-        }
-    }
-
-    private void showPublishProgress(String label, double progress) {
-        if (publishBanner != null) publishBanner.showProgress(label, progress);
-    }
-
-    private void showPublishOutcome(String label, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
-        if (publishBanner != null) publishBanner.showOutcome(label, canRetryIpns, hasCid, canRetry);
+    private void cancelPublish(PublishBanner.Row row) {
+        var job = jobOf(row);
+        job.cancelRequested = true;
+        var token = job.token;
+        if (token != null) token.cancel();
+        row.markCancelling(t("pub.cancelling"));
+        status(t("pub.cancelling"));
     }
 
     private void copyCidToClipboard(String cid) {
-        if (cid == null || cid.isBlank()) return;
-        try {
-            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(cid), null);
-        } catch (HeadlessException | IllegalStateException ignored) {}
+        copyTextToClipboard(cid);
+    }
+
+    private void copyTextToClipboard(String text) {
+        if (text == null || text.isBlank()) return;
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
     }
 
     private static String shortCid(String cid) {
@@ -1393,18 +2284,28 @@ public final class ChickPkgGui {
         return cid.substring(0, 10) + "…" + cid.substring(cid.length() - 6);
     }
 
-    private void addPublishedSubscription() {
-        var pub = lastPublish;
+    private void addPublishedSubscription(PublishedInfo pub) {
         if (pub == null) return;
         String source = pub.ipnsPublished() && !pub.ipnsId().isBlank() ? "ipns://" + pub.ipnsId() : pub.cid();
         boolean exists = local != null && local.cfg().subscriptions.stream().anyMatch(s -> s.id().equals(pub.id()));
         if (exists && !confirm(t("dlg.replaceSub", pub.id(), source))) return;
         submit(null, token -> {
-            ChickPkgConfig.update(dataDir, cfg -> {
-                cfg.subscriptions.removeIf(s -> s.id().equals(pub.id()));
-                cfg.subscriptions.add(new ChickPkgConfig.Subscription(pub.id(),
-                        PathSafety.validatePackageName(pub.name()), source, true));
-            });
+            var current = ChickPkgConfig.load(dataDir).subscriptions.stream()
+                    .filter(s -> s.id().equals(pub.id())).findFirst().orElse(null);
+            if (current != null) {
+                if (!exists) throw new IOException("Subscription '" + pub.id() + "' was added meanwhile; retry to confirm");
+                var kind = "cid".equals(KuboClient.parseAddress(source).kind())
+                        ? ChickPkgConfig.SourceKind.snapshot : ChickPkgConfig.SourceKind.subscription;
+                new PackageService(dataDir, gameRoot).convertSubscriptionSource(pub.id(), source, kind,
+                        current.mode(), true);
+            } else {
+                String name = PathSafety.validatePackageName(pub.name());
+                ChickPkgConfig.update(dataDir, cfg -> {
+                    if (cfg.subscriptions.stream().anyMatch(s -> s.id().equals(pub.id())))
+                        throw new IOException("Subscription '" + pub.id() + "' was added meanwhile; retry to confirm");
+                    cfg.subscriptions.add(new ChickPkgConfig.Subscription(pub.id(), name, source, true));
+                });
+            }
             return readLocal();
         }, loaded -> {
             applyLocal(loaded, false);
@@ -1457,6 +2358,7 @@ public final class ChickPkgGui {
         busy = Math.max(0, busy + delta);
         boolean now = busy > 0;
         actions.forEach(c -> c.setEnabled(!now));
+        if (publishBanner != null) publishBanner.setBusy(now);
         updateSelectionButtons();
     }
 
@@ -1472,7 +2374,18 @@ public final class ChickPkgGui {
     }
 
     private void status(String message) {
-        if (!disposed && statusLabel != null) edt(() -> statusLabel.setText(message));
+        if (!disposed && statusLabel != null) {
+            edt(() -> {
+                boolean has = message != null && !message.isBlank();
+                statusLabel.setText(has ? message : "");
+                statusLabel.setVisible(has);
+                Container parent = statusLabel.getParent();
+                if (parent != null) {
+                    parent.revalidate();
+                    parent.repaint();
+                }
+            });
+        }
     }
 
     // ---- layout helpers ----
@@ -1494,6 +2407,14 @@ public final class ChickPkgGui {
         b.addActionListener(e -> handler.run());
         actions.add(b);
         return b;
+    }
+
+    private static DocumentListener onDocumentChange(Runnable action) {
+        return new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { action.run(); }
+            @Override public void removeUpdate(DocumentEvent e) { action.run(); }
+            @Override public void changedUpdate(DocumentEvent e) { action.run(); }
+        };
     }
 
     private static Color borderColor() {
@@ -1521,6 +2442,17 @@ public final class ChickPkgGui {
             parent.add(c);
             if (i + 1 < children.length) {
                 parent.add(Box.createVerticalStrut(8));
+            }
+        }
+    }
+
+    private static void addVerticalTight(JPanel parent, JComponent... children) {
+        for (int i = 0; i < children.length; i++) {
+            JComponent c = children[i];
+            c.setAlignmentX(Component.LEFT_ALIGNMENT);
+            parent.add(c);
+            if (i + 1 < children.length) {
+                parent.add(Box.createVerticalStrut(4));
             }
         }
     }
@@ -1592,6 +2524,20 @@ public final class ChickPkgGui {
         return area;
     }
 
+    private static JTextArea dialogMessageArea(String text) {
+        JTextArea area = new JTextArea(text);
+        area.setColumns(44);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setEditable(false);
+        area.setOpaque(false);
+        area.setFocusable(false);
+        area.setBorder(BorderFactory.createEmptyBorder());
+        Font base = UIManager.getFont("Label.font");
+        if (base != null) area.setFont(base);
+        return area;
+    }
+
     private static JPanel formGrid() {
         JPanel grid = new JPanel(new GridBagLayout());
         grid.setOpaque(false);
@@ -1605,6 +2551,27 @@ public final class ChickPkgGui {
         lc.weightx = 0.0;
         lc.anchor = GridBagConstraints.EAST;
         lc.insets = new Insets(row == 0 ? 0 : 6, 0, 0, 8);
+        JLabel lbl = new JLabel(labelText, SwingConstants.RIGHT);
+        lbl.setPreferredSize(new Dimension(LABEL_WIDTH, lbl.getPreferredSize().height));
+        grid.add(lbl, lc);
+
+        GridBagConstraints vc = new GridBagConstraints();
+        vc.gridx = 1;
+        vc.gridy = row;
+        vc.weightx = 1.0;
+        vc.fill = GridBagConstraints.HORIZONTAL;
+        vc.anchor = GridBagConstraints.WEST;
+        vc.insets = new Insets(row == 0 ? 0 : 6, 0, 0, 0);
+        grid.add(value, vc);
+    }
+
+    private static void addFormRowTop(JPanel grid, int row, String labelText, JComponent value) {
+        GridBagConstraints lc = new GridBagConstraints();
+        lc.gridx = 0;
+        lc.gridy = row;
+        lc.weightx = 0.0;
+        lc.anchor = GridBagConstraints.NORTHEAST;
+        lc.insets = new Insets(row == 0 ? 4 : 10, 0, 0, 8);
         JLabel lbl = new JLabel(labelText, SwingConstants.RIGHT);
         lbl.setPreferredSize(new Dimension(LABEL_WIDTH, lbl.getPreferredSize().height));
         grid.add(lbl, lc);
@@ -1638,9 +2605,13 @@ public final class ChickPkgGui {
     }
 
     private boolean confirm(String message) {
+        return confirmOn(window(), message);
+    }
+
+    private boolean confirmOn(Component owner, String message) {
         return JOptionPane.showConfirmDialog(
-                window(),
-                message,
+                owner,
+                dialogMessageArea(message),
                 t("win.title"),
                 JOptionPane.OK_CANCEL_OPTION,
                 JOptionPane.QUESTION_MESSAGE) == JOptionPane.OK_OPTION;
