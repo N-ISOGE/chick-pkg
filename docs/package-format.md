@@ -12,9 +12,9 @@ Authors write ~7 lines of metadata once; chart discovery, video-only BGA classif
 
 ```toml
 schema = 1
-id = "sample-pack"            # lowercase letters, digits, hyphens [a-z0-9-]
-name = "Sample Pack"          # display and folder name under ipfs/<name>/
-version = "2026-12-28-r1"     # <year>-<month>-<day>-<tag> (no forced 0-padding, e.g. 2026-1-5-r1; label only; legacy YYYYMMDD-<tag> accepted)
+id = "sample-pack"            # lowercase [a-z0-9][a-z0-9-]{0,63}
+name = "Sample Pack"          # display name (subscription folder name is configured per subscription; on-demand uses cid-<prefix>)
+version = "2026-12-28-r1"     # <year>-<month>-<day>-<tag> (no forced 0-padding, e.g. 2026-1-5-r1; optional in parser, required by metadata writer; legacy YYYYMMDD-<tag> accepted)
 authors = ["Author / Team"]
 event = "Sample Event"
 preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP as normal files
@@ -84,7 +84,7 @@ Filenames are preserved exactly as authored (including valid special characters 
 - Case-insensitive (NTFS) path collisions
 
 ### 2-Tier Ignore
-Default built-in ignores always skip OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns`. Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
+Default built-in ignores always skip dot-directories (`.git/`, etc.), `chick-pkg.sig.json`, and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns`. Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
 
 ---
 
@@ -101,8 +101,8 @@ Default built-in ignores always skip OS/runtime clutter at packaging time: `.bea
 ## 4. Client Resolution Order, `chick-pkg.json` & Safety Limits
 
 Clients inspect a package root CID in order:
-1. **`chick-pkg.toml`** (standard case)
-2. **`chick-pkg.json`** (machine-generated explicit index, `schemaVersion: 1`)
+1. **`chick-pkg.toml`** (standard author metadata; standard publisher writes `chick-pkg.toml` + `chick-pkg.sig.json`)
+2. **`chick-pkg.json`** (optional explicit index, `schemaVersion: 1`, supported for external/pre-indexed packs)
 3. **Plain tree** (legacy difficulty-table fallback; see [Legacy Table IPFS Rules](legacy-table-ipfs.md))
 
 ```json
@@ -120,8 +120,8 @@ Clients inspect a package root CID in order:
     }
   ],
   "files": [
-    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123...", "category": "chart", "preserve": false },
-    { "path": "song01/bga.mp4", "fileSize": 12451840, "sha256": "aaaa...", "category": "bga", "preserve": false }
+    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "category": "chart", "preserve": false },
+    { "path": "song01/bga.mp4", "fileSize": 12451840, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "category": "bga", "preserve": false }
   ]
 }
 ```
