@@ -305,6 +305,19 @@ public final class PackagePublisher {
         token.throwIfCancelled();
         var key = ChickPkgKeyStore.loadKey(dataDir, keyName);
         var cfg = ChickPkgConfig.load(dataDir);
+        // Prevent a stale Retry IPNS action from rolling IPNS back to an older CID.
+        var preState = ChickPkgConfig.State.load(dataDir);
+        if (packageId != null && !packageId.isBlank()) {
+            var currentPub = preState.published.get(packageId);
+            if (currentPub != null && !currentPub.cid.isBlank() && !cid.equals(currentPub.cid)) {
+                throw new IOException("Refusing stale IPNS publish: latest published CID for '" + packageId
+                        + "' is " + currentPub.cid + ", not " + cid);
+            }
+            if (currentPub != null && !currentPub.keyName.isBlank() && !key.name().equals(currentPub.keyName)) {
+                throw new IOException("Refusing IPNS publish with mismatched key '" + key.name()
+                        + "' (expected '" + currentPub.keyName + "')");
+            }
+        }
         try (var kubo = new PackageService(dataDir, gameDir).openKubo(cfg)) {
             String ipnsId = publishIpnsWithKubo(dataDir, cfg, kubo, packageId, cid, key, ipnsLifetime, approval, token);
             report.accept("IPNS " + ipnsId);
@@ -347,6 +360,7 @@ public final class PackagePublisher {
             }
             if (!confirmedPeer.isBlank()) {
                 state.lastActivePeerId = confirmedPeer;
+                if (confirmedPeer.equals(state.keyExportPendingPeerId)) state.keyExportPendingPeerId = "";
             }
             state.save(dataDir);
         }

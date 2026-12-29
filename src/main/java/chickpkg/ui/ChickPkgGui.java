@@ -182,26 +182,22 @@ public final class ChickPkgGui {
     }
 
     private boolean confirmClose(Window owner) {
-        if (!connectionDirty || !initialLoaded) return true;
+        if (!initialLoaded) return true;
+        if (busy > 0) {
+            ButtonType close = new ButtonType(t("btn.close"), ButtonBar.ButtonData.YES);
+            ButtonType cancel = ButtonType.CANCEL;
+            var alert = new Alert(Alert.AlertType.CONFIRMATION, t("dlg.busyClose"), close, cancel);
+            alert.initOwner(owner);
+            alert.setHeaderText(null);
+            return alert.showAndWait().orElse(cancel) == close;
+        }
+        if (!connectionDirty) return true;
         ButtonType close = new ButtonType(t("btn.close"), ButtonBar.ButtonData.YES);
         ButtonType cancel = ButtonType.CANCEL;
         var alert = new Alert(Alert.AlertType.CONFIRMATION, t("dlg.unsavedConn"), close, cancel);
         alert.initOwner(owner);
         alert.setHeaderText(null);
         return alert.showAndWait().orElse(cancel) == close;
-    }
-
-    public boolean commit() {
-        if (disposed || root == null || !initialLoaded) return true;
-        try {
-            ChickPkgConfig.update(dataDir, fieldEdit());
-            connectionDirty = false;
-            status(t("st.saved"));
-            return true;
-        } catch (IOException | RuntimeException e) {
-            status(t("st.error", PanelText.message(e)));
-            return false;
-        }
     }
 
     public void dispose() {
@@ -535,16 +531,25 @@ public final class ChickPkgGui {
         String raw = saveField.getText().trim();
         String target = raw.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : raw;
         if (target.equals(lastSubmittedSaveFolder)) return;
-        lastSubmittedSaveFolder = target;
+        String previous = lastSubmittedSaveFolder;
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(null, token -> {
             ChickPkgConfig.update(dataDir, cfg -> cfg.ipfsRoot = target);
             DebugLog.logElapsed("gui.save_folder", t0, "ipfsRoot=" + target);
             return readLocal();
         }, loaded -> {
+            lastSubmittedSaveFolder = target;
             local = loaded;
             rebuildTree();
             status(t("st.saved"));
+        }, err -> {
+            populating = true;
+            try {
+                if (previous != null) saveField.setText(previous);
+            } finally {
+                populating = false;
+            }
+            status(t("st.error", PanelText.message(err)));
         });
     }
 
@@ -556,22 +561,6 @@ public final class ChickPkgGui {
         return cfg -> {
             cfg.kuboEndpoint = rpc;
             cfg.authTokenEnv = token;
-        };
-    }
-
-    private ChickPkgConfig.Edit fieldEdit() {
-        String rpc = rpcField.getText().trim();
-        String token = tokenField.getText().trim();
-        String save = saveField.getText().trim();
-        Seeding seeding = seedingBox.getValue() == null ? Seeding.none : seedingBox.getValue();
-        boolean bga = bgaBox.isSelected(), preserve = preserveBox.isSelected();
-        return cfg -> {
-            cfg.kuboEndpoint = rpc;
-            cfg.authTokenEnv = token;
-            cfg.ipfsRoot = save.isEmpty() ? ChickPkgConfig.DEFAULT_IPFS_ROOT : save;
-            cfg.seeding = seeding;
-            cfg.includeBga = bga;
-            cfg.preserveOrig = preserve;
         };
     }
 
@@ -757,16 +746,19 @@ public final class ChickPkgGui {
             var svc = new PackageService(dataDir, gameRoot);
             var rep = svc.reconcile(transientCfg, null, false, token);
             boolean applied = false;
-            if (edit != null && rep.nodeState() != PackageService.NodeReconcileState.KUBO_OFFLINE) {
+            boolean reachable = rep.nodeState() == PackageService.NodeReconcileState.ONLINE
+                    || (rep.nodeState() == PackageService.NodeReconcileState.DEGRADED
+                            && rep.kuboVersion() != null && !rep.kuboVersion().isBlank());
+            if (edit != null && reachable) {
                 savePending(edit);
                 applied = true;
                 // Record the explicitly applied node as the active peer so subsequent checks do not stick on PEER_CHANGED,
-                // while keeping peerChangedUnconfirmed armed for private key export confirmation.
+                // while keeping keyExportPendingPeerId armed in state.json for private key export confirmation.
                 if (rep.peerChanged() && !rep.peerId().isBlank()) {
                     svc.acknowledgePeer(rep.peerId());
                 }
             } else if (edit == null && alreadyPeerChanged && rep.peerChanged()
-                    && rep.nodeState() != PackageService.NodeReconcileState.KUBO_OFFLINE
+                    && reachable
                     && !rep.peerId().isBlank()) {
                 svc.acknowledgePeer(rep.peerId());
                 rep = svc.reconcile(null, false, token);
@@ -875,23 +867,25 @@ public final class ChickPkgGui {
         var rec = local.state().packages.get(id);
         boolean installed = rec != null && (!rec.lastCid.isBlank() || !rec.files.isEmpty());
         String previewPath = t("none");
+        Path expectedDir = null;
         if (installed && rec.name != null && !rec.name.isBlank()) {
             try {
-                previewPath = PathSafety.validateContainedChildDir(local.ipfsRoot(),
-                        PathSafety.validatePackageName(rec.name)).toString();
+                expectedDir = PathSafety.validateContainedChildDir(local.ipfsRoot(),
+                        PathSafety.validatePackageName(rec.name));
+                previewPath = expectedDir.toString();
             } catch (IOException | RuntimeException ignored) {
                 previewPath = t("none");
             }
         }
         if (!confirm(t("dlg.remove", name, previewPath))) return;
-        runRemove(id, name, previewPath, false);
+        runRemove(id, name, previewPath, expectedDir, false);
     }
 
-    private void runRemove(String id, String name, String previewPath, boolean allowOffline) {
+    private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline) {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
             try {
-                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline);
+                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline, expectedDir);
                 DebugLog.logElapsed("gui.remove", t0, "id=" + id + " filesDeleted=" + res.filesDeleted()
                         + " pinsRemoved=" + res.pinsRemoved() + " offlineSkipped=" + res.kuboOfflineSkipped());
                 return new RemoveOutcome(res, readLocal());
@@ -903,7 +897,7 @@ public final class ChickPkgGui {
             var res = done.result();
             if (res == null) {
                 if (confirm(t("dlg.removeOffline", previewPath, name))) {
-                    runRemove(id, name, previewPath, true);
+                    runRemove(id, name, previewPath, expectedDir, true);
                 }
                 return;
             }
@@ -1001,11 +995,13 @@ public final class ChickPkgGui {
             peer = kubo.tryPeerId().orElse("");
         }
         var cfg = ChickPkgConfig.load(dataDir);
-        String last = ChickPkgConfig.State.load(dataDir).lastActivePeerId;
+        var st = ChickPkgConfig.State.load(dataDir);
+        String last = st.lastActivePeerId;
         boolean remote = PanelText.isRemoteRpc(cfg.kuboEndpoint);
         boolean peerUnknown = peer.isBlank();
         boolean peerChanged = unconfirmedPeerChange
-                || (!last.isBlank() && !peerUnknown && !last.equals(peer));
+                || (!last.isBlank() && !peerUnknown && !last.equals(peer))
+                || (!peerUnknown && peer.equals(st.keyExportPendingPeerId));
         return new Probe(cfg.kuboEndpoint, peer, remote, peerChanged, peerUnknown);
     }
 
@@ -1061,7 +1057,8 @@ public final class ChickPkgGui {
         var lastUiMs = new java.util.concurrent.atomic.AtomicLong(0L);
         PackagePublisher.PublishProgress progress = (stage, done, total, bytes, totalBytes, detail) -> {
             long now = System.currentTimeMillis();
-            boolean force = stage != PackagePublisher.PublishStage.UPLOADING || (total > 0 && done >= total);
+            boolean force = stage != PackagePublisher.PublishStage.UPLOADING
+                    || (totalBytes > 0 ? bytes >= totalBytes : (total > 0 && done >= total));
             long prev = lastUiMs.get();
             if (!force && (now - prev < 180L || !lastUiMs.compareAndSet(prev, now))) return;
             if (force) lastUiMs.set(now);

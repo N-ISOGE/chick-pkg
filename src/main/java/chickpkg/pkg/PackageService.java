@@ -314,8 +314,15 @@ public final class PackageService {
     }
 
     public RemoveResult removeSubscription(String id, boolean allowOffline) throws IOException {
+        return removeSubscription(id, allowOffline, null);
+    }
+
+    public RemoveResult removeSubscription(String id, boolean allowOffline, Path expectedDir) throws IOException {
         if (id == null || id.isBlank()) throw new IOException("Subscription ID is required");
         try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Pending transaction journal exists; run sync or recovery before removing subscriptions");
+            }
             ChickPkgConfig.State.load(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var cfg = ChickPkgConfig.load(dataDir);
@@ -330,13 +337,25 @@ public final class PackageService {
             boolean installed = rec != null && (!rec.lastCid.isBlank() || !rec.files.isEmpty());
             Path pkgDir = null;
             String safeName = null;
+            List<String> warnings = new ArrayList<>();
             if (installed && rec.name != null && !rec.name.isBlank()) {
-                safeName = PathSafety.validatePackageName(rec.name);
-                pkgDir = PathSafety.validateContainedChildDir(ipfsRoot, safeName);
+                Path normCurrentRoot = ipfsRoot.toAbsolutePath().normalize();
+                if (rec.installRoot != null && !rec.installRoot.isBlank()
+                        && !Path.of(rec.installRoot).toAbsolutePath().normalize().equals(normCurrentRoot)) {
+                    warnings.add("Skipped deleting folder: installed under different root (" + rec.installRoot + ")");
+                } else {
+                    safeName = PathSafety.validatePackageName(rec.name);
+                    Path candidate = PathSafety.validateContainedChildDir(ipfsRoot, safeName);
+                    if (expectedDir != null
+                            && !expectedDir.toAbsolutePath().normalize().equals(candidate.toAbsolutePath().normalize())) {
+                        warnings.add("Skipped deleting folder: save folder changed before removal");
+                    } else {
+                        pkgDir = candidate;
+                    }
+                }
             }
 
             boolean pinsRemoved = false, mfsRemoved = false, mfsBlocked = false, offlineSkipped = false;
-            List<String> warnings = new ArrayList<>();
 
             // Check whether this subscription actually has any pin/MFS state to release on Kubo.
             boolean hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
@@ -380,11 +399,11 @@ public final class PackageService {
 
             boolean filesDeleted = false;
             if (pkgDir != null) {
-                Path normPkgDir = pkgDir.toAbsolutePath().normalize();
+                Path normPkgDir = resolveComparablePath(pkgDir);
                 boolean overlapsPublishedSource = state.published.values().stream()
                         .filter(p -> p.localDir != null && !p.localDir.isBlank())
                         .anyMatch(p -> {
-                            Path pubDir = Path.of(p.localDir).toAbsolutePath().normalize();
+                            Path pubDir = resolveComparablePath(Path.of(p.localDir));
                             return pubDir.equals(normPkgDir)
                                     || pubDir.startsWith(normPkgDir)
                                     || normPkgDir.startsWith(pubDir);
@@ -419,6 +438,14 @@ public final class PackageService {
         }
     }
 
+    private static Path resolveComparablePath(Path p) {
+        try {
+            return p.toRealPath();
+        } catch (IOException ignored) {
+            return p.toAbsolutePath().normalize();
+        }
+    }
+
     private static boolean isConnectivityFailure(IOException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
@@ -426,7 +453,7 @@ public final class PackageService {
                 return true;
             }
             String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
-            if (msg.contains("connect") || msg.contains("refused") || msg.contains("timed out")
+            if (msg.contains("connect") || msg.contains("connection refused") || msg.contains("timed out")
                     || msg.contains("unreachable") || msg.contains("stalled")) {
                 return true;
             }
@@ -482,6 +509,9 @@ public final class PackageService {
                 if (expectedPeerId != null && !expectedPeerId.isBlank() && !expectedPeerId.equals(peerId)) {
                     throw new IOException("Kubo PeerID mismatch: expected " + expectedPeerId + ", got " + peerId);
                 }
+                if (!state.lastActivePeerId.isBlank() && !state.lastActivePeerId.equals(peerId)) {
+                    state.keyExportPendingPeerId = peerId;
+                }
                 state.lastActivePeerId = peerId;
                 state.save(dataDir);
                 return peerId;
@@ -511,8 +541,9 @@ public final class PackageService {
         }
         boolean remote = !KuboClient.isLoopbackUri(kubo.endpoint());
         boolean peerUnknown = currentPeer.isBlank();
-        boolean peerChanged = !state.lastActivePeerId.isBlank() && !peerUnknown
-                && !state.lastActivePeerId.equals(currentPeer);
+        boolean peerChanged = (!state.lastActivePeerId.isBlank() && !peerUnknown
+                && !state.lastActivePeerId.equals(currentPeer))
+                || (!peerUnknown && currentPeer.equals(state.keyExportPendingPeerId));
         if (remote || peerChanged || peerUnknown) {
             throw new IOException("Key export requires explicit peer confirmation (--confirm-peer "
                     + (peerUnknown ? "<unknown>" : currentPeer) + ")");
@@ -536,6 +567,7 @@ public final class PackageService {
                 if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
                 if (!confirmedPeer.isBlank()) {
                     state.lastActivePeerId = confirmedPeer;
+                    if (confirmedPeer.equals(state.keyExportPendingPeerId)) state.keyExportPendingPeerId = "";
                     state.save(dataDir);
                 }
                 return false;
@@ -904,14 +936,23 @@ public final class PackageService {
                     String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
                     // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
                     String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
-                    ChickPkgManifest manifest = fetchOrSynthesizeManifest(kubo, cid, pkgId, pkgId, cancel);
-                    ChickPkgConfig.State.PackageRecord rec = state.packages.getOrDefault(pkgId, new ChickPkgConfig.State.PackageRecord());
-                    if (!state.packages.containsKey(pkgId) || rec.origin == null || rec.origin.isBlank()) {
+                    ChickPkgConfig.State.PackageRecord existingRec = state.packages.get(pkgId);
+                    ChickPkgConfig.State.PackageRecord rec = existingRec == null
+                            ? new ChickPkgConfig.State.PackageRecord()
+                            : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
+                    if (existingRec == null || rec.origin == null || rec.origin.isBlank()) {
                         rec.origin = "ON_DEMAND";
                     }
                     rec.id = pkgId;
                     rec.name = pkgId;
                     rec.address = resolvedIpfs;
+                    String trusted = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")
+                            ? parsed.target() : rec.trustedIpnsId;
+                    var topLinks = kubo.listDir(cid, false);
+                    boolean signed = topLinks.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
+                    if (!signed && !trusted.isBlank()) throw new IOException("Missing signature for trusted package");
+                    ChickPkgManifest manifest = readManifest(kubo, cid, pkgId, pkgId, cancel, topLinks,
+                            signed ? rec : null, trusted);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);

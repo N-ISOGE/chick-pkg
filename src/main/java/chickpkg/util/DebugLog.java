@@ -21,7 +21,7 @@ public final class DebugLog {
     private static final Pattern PEM_KEY = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*", Pattern.CASE_INSENSITIVE);
     private static final Pattern BEARER = Pattern.compile("(?i)\\bBearer\\s+[^\\s\"',}]+");
     private static final Pattern AUTH_HEADER = Pattern.compile("(?i)\"?Authorization\"?\\s*[:=]\\s*\"?[^\"\\s,}]*(?:\\s+[^\"\\s,}]*)?\"?");
-    private static final Pattern PRIV_FIELD = Pattern.compile("(?i)\"?(?:privateKeyPkcs8B64|private_key)\"?\\s*[:=]\\s*\"?[^\"\\s,}]+\"?");
+    private static final Pattern PRIV_FIELD = Pattern.compile("(?i)\"?(?:privateKeyPkcs8B64|private_key_pkcs8|private_key)\"?\\s*[:=]\\s*\"?[^\"\\s,}]+\"?");
 
     private static volatile boolean enabled;
     private static volatile Path logFile;
