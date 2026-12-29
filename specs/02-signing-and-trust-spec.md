@@ -4,14 +4,14 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-02` |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema Versions | `chick-pkg-sig.json` `schema = 1` (`SIG_SCHEMA = 1`) · signing payload v2 · generated key record `schema = 1` |
-| Reference Implementation | chick-pkg v0.1.0 (Java 17), [ChickPkgKeyStore](../src/main/java/chickpkg/crypto/ChickPkgKeyStore.java), [PackageSigner](../src/main/java/chickpkg/crypto/PackageSigner.java), [ChickPkgIndex](../src/main/java/chickpkg/pkg/ChickPkgIndex.java), [PackageIndexStore](../src/main/java/chickpkg/pkg/PackageIndexStore.java), [PackagePublisher](../src/main/java/chickpkg/pkg/PackagePublisher.java), [PackageService](../src/main/java/chickpkg/pkg/PackageService.java), [ChartDownloadService](../src/main/java/chickpkg/pkg/ChartDownloadService.java), [KuboClient](../src/main/java/chickpkg/ipfs/KuboClient.java) |
+| Schema Versions | `chick-pkg-sig.json` `schema = 1` (`SIG_SCHEMA = 1`) · signing payload v3 (`chick-pkg-sig-v3`) · generated key record `schema = 2` (reads `1`, `2`) |
+| Reference Implementation | chick-pkg v0.1.0 (Java 17), [ChickPkgKeyStore](../src/main/java/chickpkg/crypto/ChickPkgKeyStore.java), [PublisherIdentityStore](../src/main/java/chickpkg/crypto/PublisherIdentityStore.java), [PublisherProfileMeta](../src/main/java/chickpkg/crypto/PublisherProfileMeta.java), [PublisherSigner](../src/main/java/chickpkg/crypto/PublisherSigner.java), [KeySyncBackend](../src/main/java/chickpkg/crypto/KeySyncBackend.java), [PackageSigner](../src/main/java/chickpkg/crypto/PackageSigner.java), [ChickPkgIndex](../src/main/java/chickpkg/pkg/ChickPkgIndex.java), [PackageIndexStore](../src/main/java/chickpkg/pkg/PackageIndexStore.java), [PackagePublisher](../src/main/java/chickpkg/pkg/PackagePublisher.java), [PackageService](../src/main/java/chickpkg/pkg/PackageService.java), [ChartDownloadService](../src/main/java/chickpkg/pkg/ChartDownloadService.java), [KuboClient](../src/main/java/chickpkg/ipfs/KuboClient.java) |
 
 ## 1. Scope and threat model
 
 The uppercase keywords MUST, MUST NOT, SHOULD, SHOULD NOT and MAY have the RFC 2119 meanings defined in the [suite index](./README.md). This specification defines the bytes a Producer signs, the evidence a Client verifies and the conditions for sending a private key to Kubo.
 
-A valid signature binds a package ID, version, key descriptors, signer identity, file index digest, timestamp and subpackage declarations to an Ed25519 key. The [Package Format](./01-package-format-spec.md) defines the index. TOML bytes enter the digest as a file. For a derived `chick-pkg-index.json` ([Package Format section 6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)), the signature authenticates the `toml` and `files` descriptors through the reconstructed digest and does not cover the `charts` lookup, which is cross-checked against those descriptors. For an explicit JSON index, the signature covers the selected fields below. It does not independently authenticate the JSON serialization, display name, `subscription`, `charts` or unlisted files.
+A valid signature binds a package ID, version, key descriptors, signer identity, optional delegated package IPNS identity (`delegated_ipns`), file index digest, timestamp and subpackage declarations to an offline Ed25519 publisher key. The [Package Format](./01-package-format-spec.md) defines the index. TOML bytes enter the digest as a file. For a derived `chick-pkg-index.json` ([Package Format section 6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)), the signature authenticates the `toml` and `files` descriptors through the reconstructed digest and does not cover the `charts` lookup, which is cross-checked against those descriptors. For an explicit JSON index, the signature covers the selected fields below. It does not independently authenticate the JSON serialization, display name, `subscription`, `charts` or unlisted files.
 
 Clients MUST distinguish signature validity from trust in the signer. A first signature without an external key establishes trust on first use (TOFU). It cannot establish who controls that key. Continuity depends on retaining the corresponding local state. A signature supplies neither confidentiality nor proof of availability, wall-clock accuracy or publication to IPNS.
 
@@ -19,27 +19,44 @@ An unsigned legacy plain tree has **no verified package signer**. The same appli
 
 ## 2. Cryptographic identity
 
-### 2.1 Generation, storage and scope
+### 2.1 Generation, storage and 2-tier key separation
 
-A Producer MUST generate an Ed25519 key pair. The reference takes the last 32 bytes of the generated X.509 public-key encoding as the raw public key `P`. For verification it constructs the X.509 encoding by prefixing `P` with hexadecimal `30 2a 30 05 06 03 2b 65 70 03 21 00`. Public keys and signatures use standard basic Base64, with padding on output and no line wrapping.
+A Producer MUST generate Ed25519 key pairs. The reference takes the last 32 bytes of the generated X.509 public-key encoding as the raw public key `P`. For verification it constructs the X.509 encoding by prefixing `P` with hexadecimal `30 2a 30 05 06 03 2b 65 70 03 21 00`. Public keys and signatures use standard basic Base64, with padding on output and no line wrapping.
 
-The reference stores UTF-8 JSON in `<dataDir>/keys/<name>.json`. Trim the name and require a full match of `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`. The name `self`, in any letter case, is reserved because Kubo uses it for the node's own identity. It MUST be rejected at generation, load, signing and import. Apply the package path containment and link checks to the key directory and entry. Generation MUST hold the data lock and MUST NOT replace an existing entry. The reference creates a new temporary file, requests owner-only read/write permissions where POSIX permissions are supported, forces the data and moves it without replacement.
+`chick-pkg` enforces **2-tier TUF-lite key separation** so that long-lived signing authority never leaves the local machine:
 
-| Generated member | Value |
+- **Tier 1 — Offline `publisher` key (signing authority):** Stored 100% locally under `<dataDir>/keys/`. Signs `chick-pkg-sig.json` for any number of packages and optionally signs a `delegated_ipns` statement authorizing a Tier 2 key. A `publisher` key MUST NEVER be exported as PEM or imported into Kubo (`Publisher keys are offline-only and cannot be imported to Kubo`), and its `sync_state` is always `LOCAL_ONLY`.
+- **Tier 2 — Online `package` key (optional IPNS pointer):** Bound 1:1 to a single package ID via `bound_package_id`. Used solely for Kubo `/api/v0/key/import` and `/api/v0/name/publish` to publish mutable IPNS pointers. A `package` key MUST NEVER sign `chick-pkg-sig.json` (`Package signing requires an offline publisher key`). Compromise of a Kubo node exposes at most the online IPNS pointer, never the offline signing key.
+
+Each profile separates its immutable ASCII identifier (`key_id` and Kubo-safe `kubo_key_name`, matching `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, never `self` in any case) from its mutable human-readable `display_name` (trimmed, 1–80 characters, spaces and Unicode allowed, no ISO control characters or U+2028/U+2029, never `self`). When the requested `display_name` already matches the slug grammar and is unused, `key_id` equals `display_name`; otherwise the reference allocates `<slug>-<8hex>`.
+
+The reference splits storage under `<dataDir>/keys/` into two UTF-8 JSON files per key:
+
+- **`<keyId>.meta.json` (public-only metadata):** Contains all public fields below and NEVER contains `private_key_pkcs8`. Listing profiles (`listProfiles`) reads only `.meta.json` files (falling back to legacy single-file `<name>.json` entries when `.meta.json` is absent) without reading private keys, constructing `PrivateKey` objects, or probe-signing.
+- **`<keyId>.json` (secret record):** Contains the public fields plus `private_key_pkcs8`.
+
+Apply package path containment and symlink/reparse-point checks to `<dataDir>/keys/` and every entry. Generation MUST hold the data lock (`L0`) and MUST NOT overwrite an existing key or duplicate `display_name` (case-insensitive). The reference writes to a new temporary file created exclusively, requests owner-only permissions best-effort (POSIX `0600` on files and `0700` on `<dataDir>/keys/`, falling back to Windows `AclFileAttributeView` owner-only ACLs with `FILE_INHERIT`/`DIRECTORY_INHERIT` on the directory), forces the data to disk, and moves without replacement.
+
+| Generated member (`schema = 2`) | Value |
 | --- | --- |
-| `schema`, `name` | Integer `1` and the validated key name. |
+| `schema` | Integer `2` (readers also accept legacy `schema = 1` single-file records). |
+| `key_id`, `display_name` | Immutable slug identifier and human-readable display name. |
+| `name`, `kubo_key_name` | Validated Kubo-safe key name (equal to `key_id` on generation; `name` is emitted for compatibility). |
 | `key_algo`, `key_format` | `"ed25519"` and `"pem-pkcs8-cleartext"`. |
 | `key_scope` | `"publisher"` by default, or `"package"`. |
 | `public_key`, `ipns_id` | Base64 of `P` and the identity from section 2.2. |
-| `private_key_pkcs8` | Base64 of unencrypted PKCS#8 DER. This field MUST stay out of public records and envelopes. |
-| `created_at_epoch_ms` | Creation time in milliseconds since the Unix epoch. |
-| `bound_package_id` | Optional. Present only on a `package` key after its first signature or publication (section 6.4). It matches `[a-z0-9][a-z0-9-]{0,63}`. |
+| `created_at_epoch_ms`, `last_used_at_epoch_ms` | Creation and most recent usage timestamps in Unix epoch milliseconds (`0` before first use). |
+| `sync_state` | `"LOCAL_ONLY"` (always for `publisher` keys), `"PENDING_SYNC"`, `"SYNCED_KUBO"`, or `"DRIFT"` (for `package` keys). |
+| `bound_package_id` | Optional. Present only on a `package` key (either pre-bound at generation or bound on first IPNS publication, section 6.4). Matches `[a-z0-9][a-z0-9-]{0,63}`. |
+| `private_key_pkcs8` | Secret file (`<keyId>.json`) **only**. Base64 of unencrypted PKCS#8 DER. MUST NEVER appear in `.meta.json`, public maps, CLI/RPC listings, or signature envelopes. |
 
-On load, the reference obtains the name from the lookup, accepts legacy `algorithm` as fallback for `key_algo`, defaults the algorithm and format as above, and defaults a missing creation time to zero. It rejects unsupported algorithms and requires `public_key`, `private_key_pkcs8` and `ipns_id`. Loading performs a **key-pair consistency check** (`verifyKeyPair`) and rejects the entry with `Ed25519 key pair mismatch` unless all of the following hold: the format is `pem-pkcs8-cleartext`, the `k51...` CIDv1 recomputed from the decoded public key (section 2.2) exactly equals the stored `ipns_id`, and a signature that the private key produces over a fixed probe message verifies under the stored public key. The same check MUST run before every signature is created, before a private key is exported to Kubo and when a key is bound to a package.
+On load (`loadKey`), the reference resolves `key_id`, `kubo_key_name`, or `display_name` (rejecting ambiguous references), reads the public metadata and secret record, rejects any discrepancy between their `public_key` or `ipns_id` (`Keystore metadata/secret mismatch`), accepts legacy `algorithm` as fallback for `key_algo`, rejects unsupported algorithms, and requires `public_key`, `private_key_pkcs8` and `ipns_id`. Loading performs a **key-pair consistency check** (`verifyKeyPair`) and rejects the entry with `Ed25519 key pair mismatch` unless all of the following hold: the format is `pem-pkcs8-cleartext`, the `k51...` CIDv1 recomputed from the decoded public key (section 2.2) exactly equals the stored `ipns_id`, and a signature that the private key produces over a fixed probe message verifies under the stored public key. The same check MUST run before every signature is created, before a `package` private key is exported to Kubo, when a key is bound to a package, and before a recovery import is persisted.
 
 The loader requires `key_scope`. A missing, blank or unrecognized value is rejected with `Invalid keystore key_scope`. It trims and lowercases the value and accepts `publisher` or `package`. A present `bound_package_id` MUST be a string, MUST match the package ID regex and is accepted only on a `package` key. Anything else is rejected with `Invalid bound_package_id`. Signing decodes the private DER and uses an Ed25519 PKCS#8 key factory.
 
-A `publisher` key signs any number of packages. A `package` key serves exactly one package: the first signature or publication under that key records the package ID in `bound_package_id` (section 6.4), and every later use with a different `id` MUST fail with `Key already bound to <id>`. An omitted TOML `key_scope` inherits the chosen key's scope. Signing MUST fail if an explicit scope differs.
+A `publisher` key signs any number of packages. A `package` key serves exactly one package as its IPNS pointer: it may be pre-bound at generation or bound on first IPNS publication (section 6.4), and every later use with a different `id` MUST fail with `Key already bound to <id>`. An explicit TOML `key_scope` other than `publisher` MUST fail at signing with `Package signing requires an offline publisher key`.
+
+**Encrypted recovery code (`chickpkg-key-v1:`).** For offline backup and cross-device transfer, a Producer MAY export any local profile as a single-line encrypted recovery string prefixed with `chickpkg-key-v1:` followed by unpadded URL-safe Base64 of `salt (16 B) || iv (12 B) || ciphertext+tag`. The plaintext is the compact UTF-8 JSON object containing the profile's public fields, `schema = 2`, and `private_key_pkcs8`. The key is derived from a user passphrase of at least 8 characters (`Recovery passphrase must be at least 8 characters`) via `PBKDF2WithHmacSHA256` (210,000 iterations, 256-bit key) and encrypted with `AES/GCM/NoPadding` (128-bit authentication tag). Importing a recovery code verifies the decrypted key pair, rejects duplicate `ipns_id` or `display_name` entries without overwriting existing keys, and writes the `<keyId>.json` / `<keyId>.meta.json` pair under `L0`.
 
 ### 2.2 IPNS identity
 
@@ -55,9 +72,9 @@ The protobuf encodes field 1 (Ed25519 type 1) and field 2 (32 data bytes). The i
 
 To resolve a trusted key, reject null or blank input, trim, then strip a leading `ipns://` and then a leading `/ipns/` if present. For a `k51` prefix, decode the portion after `k` as a base-36 integer. The reference requires at least 50 characters including `k`, allows a leading zero sign byte in a 41-byte integer representation, then requires exactly 40 bytes and the eight-byte prefix above. Return the final 32 bytes. Otherwise decode the input as basic Base64 and require exactly 32 bytes. Compare trusted keys as bytes.
 
-### 2.3 PEM export
+### 2.3 PEM export (package keys only)
 
-For Kubo import, decode `private_key_pkcs8` to DER and use the PEM label `PRIVATE KEY`. Emit the ASCII line `-----BEGIN PRIVATE KEY-----`, the Base64 body wrapped at 64 characters, and the line `-----END PRIVATE KEY-----`. Terminate every line, including the final line, with one LF. The export is cleartext. The key-pair consistency check of section 2.1 MUST pass immediately before the PEM is produced. Section 6 governs delivery.
+PEM export is restricted exclusively to Tier 2 `package` keys. Attempting to export a Tier 1 `publisher` key MUST fail with `Publisher keys are offline-only and cannot be imported to Kubo`. For Kubo import of a `package` key, decode `private_key_pkcs8` to DER and use the PEM label `PRIVATE KEY`. Emit the ASCII line `-----BEGIN PRIVATE KEY-----`, the Base64 body wrapped at 64 characters, and the line `-----END PRIVATE KEY-----`. Terminate every line, including the final line, with one LF. The export is cleartext. The key-pair consistency check of section 2.1 MUST pass immediately before the PEM is produced. Section 6 governs delivery.
 
 ## 3. Signature envelope — `chick-pkg-sig.json`
 
@@ -72,9 +89,10 @@ Apply the [strict JSON and integer rules](./01-package-format-spec.md#31-json-pr
 | `version` | string | Required string member, which MAY be empty. A missing or non-string value is rejected with `Invalid signed version`. Preserve exactly. |
 | `key_algo` | string | Required text, exactly `ed25519`. Verification MUST reject other values. No trimming or case folding applies. |
 | `key_format` | string | Required text, exactly `pem-pkcs8-cleartext`. Verification MUST reject other values. |
-| `key_scope` | string | Required text, exactly `publisher` or `package`. Another spelling is rejected with `Invalid signed key_scope`. |
+| `key_scope` | string | Required text, parsed as `publisher` or `package` (another spelling is rejected with `Invalid signed key_scope`). Under 2-tier key separation, verification MUST require `publisher` and reject `package` with `Package signing requires an offline publisher key`. |
 | `public_key` | string | Required text. Basic Base64 of the 32-byte raw Ed25519 key. |
-| `ipns_id` | string | Required text. Derived identity from section 2.2. |
+| `ipns_id` | string | Required text. Derived identity from section 2.2 (the offline publisher's `k51...` identity). |
+| `delegated_ipns` | string | Optional. Omitted on CID-only releases. When present, MUST be a trimmed, non-empty valid Ed25519 `k51...` libp2p-key CIDv1 (otherwise rejected with `Invalid delegated_ipns`) and MUST NOT equal `ipns_id` (`Delegated IPNS must not equal publisher signer key`). Binds this release to the authorized Tier 2 package IPNS pointer. |
 | `files_digest` | string | Required text. Producers emit the 64 lowercase hex digits from section 4.1. Verification compares the computed digest ignoring case. |
 | `subpackages` | array | Required, MAY be empty. Emit the child objects below. A missing or non-array value is rejected with `Invalid signed subpackages`. |
 | `signed_at_epoch_ms` | integer | Signing time in Unix epoch milliseconds. MUST be a positive integer. A missing, non-integer, zero or negative value is rejected with `Invalid signature timestamp`. |
@@ -100,17 +118,17 @@ ASCII(preserve) || LF
 
 `fileSize` is the decimal byte count with no leading zeros except `0` itself. `sha256` is the hexadecimal SHA-256 of the file bytes. `category` is exactly `chart`, `audio`, `bga` or `other`. `preserve` is `true` or `false`. Include the last LF. Finalize once and encode the 32 digest bytes as lowercase hexadecimal. An empty set hashes the empty byte string.
 
-### 4.2 Canonical signing payload v2
+### 4.2 Canonical signing payload v3 (`chick-pkg-sig-v3`)
 
 Signers MUST sign the values exactly as they appear in the envelope. Because section 3 admits only `ed25519` and `pem-pkcs8-cleartext`, no normalization step precedes framing.
 
-Begin with the ASCII bytes of `chick-pkg-sig-v2` followed by one LF. For each field below, emit exactly
+Begin with the ASCII bytes of `chick-pkg-sig-v3` followed by one LF. For each field below, emit exactly
 
 ```text
 ASCII(name) || "=" || ASCII(decimal(length(UTF8(value)))) || ":" || UTF8(value) || LF
 ```
 
-The quotes denote literal ASCII delimiters. Map null to the empty string. Count only value bytes. Use decimal integers without padding or a plus sign. Do not escape, quote, trim or otherwise transform values during framing. An empty version produces the line `version=0:` followed by LF.
+The quotes denote literal ASCII delimiters. Map null to the empty string. Count only value bytes. Use decimal integers without padding or a plus sign. Do not escape, quote, trim or otherwise transform values during framing. An empty version produces the line `version=0:` followed by LF, and a CID-only release without IPNS delegation produces `delegated_ipns=0:` followed by LF.
 
 Emit the following names **in order**, taking each value from the same-named parsed field except where indicated.
 
@@ -122,12 +140,13 @@ key_format
 key_scope
 public_key
 ipns_id
+delegated_ipns
 files_digest
 signed_at
 sub_count
 ```
 
-`key_scope` uses the wire string. `signed_at` is the decimal signed 64-bit `signed_at_epoch_ms`. `sub_count` is the decimal number of parsed references, including unresolved ones. Stable-sort references by `id` using the same string order as in section 4.1. For **each** child append all five frames in order, including empty selectors.
+`key_scope` uses the wire string (`publisher`). `delegated_ipns` is emitted unconditionally between `ipns_id` and `files_digest` (`delegated_ipns=0:` when omitted from the JSON envelope, or the exact delegated package `k51...` string when present). `signed_at` is the decimal signed 64-bit `signed_at_epoch_ms`. `sub_count` is the decimal number of parsed references, including unresolved ones. Stable-sort references by `id` using the same string order as in section 4.1. For **each** child append all five frames in order, including empty selectors.
 
 ```text
 sub.id
@@ -143,9 +162,9 @@ Use the corresponding child member without the `sub.` prefix as the value. The f
 
 ### 5.1 Envelope checks and local states
 
-Verification MUST reject unsupported algorithms, invalid Base64, incorrect key or signature lengths, a derived identity mismatch, a mismatch with any nonblank trusted key, or an invalid Ed25519 signature over section 4.2. Malformed input MAY raise an error instead of returning an invalid result. Neither outcome permits acceptance.
+Verification MUST reject unsupported algorithms, non-`publisher` `key_scope` (`Package signing requires an offline publisher key`), invalid Base64, incorrect key or signature lengths, a derived identity mismatch, an invalid `delegated_ipns` or self-delegation (`Delegated IPNS must not equal publisher signer key`), a mismatch with any expected `delegated_ipns` (`Delegated IPNS mismatch`), a mismatch with any nonblank trusted key, or an invalid Ed25519 signature over section 4.2 (`chick-pkg-sig-v3`). Malformed input MAY raise an error instead of returning an invalid result. Neither outcome permits acceptance.
 
-For each supplied expectation, `verifyEnvelope` MUST also check the package ID exactly, the signed `version` exactly, the signed `key_scope` exactly, the recomputed file digest ignoring case and the complete child list. Compare equal-length child lists after stable sorting by ID, with exact equality of all five child fields. A null expectation omits that comparison. **Local and remote verification are unified.** Both supply `id`, `version`, an explicit `key_scope`, `files_digest` and the `subpackages` derived from the TOML. The version and scope expectations apply when the TOML declares them. A TOML that omits `key_scope` supplies no scope expectation, and the envelope's scope then comes from the signing key. A mismatch is reported as `Signed version mismatch`, `Signed key_scope mismatch` or `Package id mismatch`. A JSON-manifest package supplies its manifest ID and version and no scope or child list.
+For each supplied expectation, `verifyEnvelope` MUST also check the package ID exactly, the signed `version` exactly, the signed `key_scope` exactly, the expected `delegated_ipns` exactly (and distinct from `ipns_id`), the recomputed file digest ignoring case and the complete child list. Compare equal-length child lists after stable sorting by ID, with exact equality of all five child fields. A null expectation omits that comparison. **Local and remote verification are unified.** Both supply `id`, `version`, an explicit `key_scope`, `files_digest` and the `subpackages` derived from the TOML, plus `expectedDelegatedIpns` when verifying an `ipns://<package-k51>` subscription. The version and scope expectations apply when the TOML declares them. A TOML that omits `key_scope` supplies no scope expectation beyond the mandatory `publisher` signer requirement. A mismatch is reported as `Signed version mismatch`, `Signed key_scope mismatch`, `Delegated IPNS mismatch` or `Package id mismatch`. A JSON-manifest package supplies its manifest ID and version and no scope or child list.
 
 The local authoring state is the first axis of the two-axis lifecycle model (section 6.5).
 
@@ -163,7 +182,10 @@ The local authoring state is the first axis of the two-axis lifecycle model (sec
 
 A Client MUST evaluate a candidate record separately from the installed state.
 
-1. Select the parsed IPNS target as the trusted key when its kind is `ipns` and it begins with `k51`. Otherwise use the record's `trustedIpnsId`. Reject a selected `k51` identity that conflicts with a nonblank existing pin. A CID or DNSLink address alone supplies no signer key.
+1. **Two-layer trust selection for `ipns://<package-k51>`.** When the parsed IPNS target has kind `ipns` and begins with `k51`, treat that `k51...` as the **delegated package IPNS pointer** (`expectedDelegatedIpns`), NOT as the offline publisher signer:
+   - **Layer 1 (delegation match):** `envelope.delegated_ipns` MUST equal `<package-k51>` AND `envelope.ipns_id` MUST NOT equal `<package-k51>` (rejecting self-delegation and replayed signatures signed for a different IPNS pointer).
+   - **Layer 2 (publisher signature & TOFU):** `envelope.key_scope` MUST be `publisher`, the Ed25519 signature over `chick-pkg-sig-v3` MUST verify under `envelope.public_key` / `envelope.ipns_id`, and `trustedSigner` comes from the record's `trustedIpnsId`. On the first valid sync (`trustedIpnsId` blank), TOFU pins `rec.trustedIpnsId = envelope.ipns_id`; every subsequent sync MUST reject any signer whose `ipns_id` differs from `rec.trustedIpnsId` (`Signer key changed from previously trusted IPNS ID`).
+   A CID or DNSLink address supplies no `expectedDelegatedIpns` and uses `rec.trustedIpnsId` alone for Layer 2 TOFU continuity.
 2. Inspect the root listing. Subscription sync recognizes the exact lowercase names `chick-pkg-index.json` and `chick-pkg-sig.json`. A nonblank trust anchor requires a signature, even at an unchanged CID. Signed roots MUST be verified even on a cache hit. A signed root without an index, TOML or an explicit JSON manifest MUST fail.
 3. For a derived index, read only `chick-pkg-index.json`, `chick-pkg.toml` and the signature, reconstruct the file index from the `toml` and `files` descriptors, and supply the child list parsed from the TOML (Package Format sections 6.2 and 6.3). Installed files are fetched later and verified against the same descriptors during staging, so verification transfers no payload byte twice. For TOML without an index, classify the remote tree, stream and hash **every retained file**, including policy-excluded BGA, and use actual byte counts and SHA-256 values. Supply the TOML child list. For JSON, use the normalized declared file entries and an empty child list. Reject any manifest, signed or not, that lists a reserved metadata path (`chick-pkg.toml`, `chick-pkg-index.json` or `chick-pkg-sig.json` in any letter case) as payload, and reject a remote root that contains a reserved name in a non-canonical spelling or as a directory ([Package Format](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)). During staging, verify the expected sizes and SHA-256 values of downloaded files. JSON signature verification alone does not fetch every listed file.
 4. Verify the envelope against the manifest ID, version, explicit TOML `key_scope` (when declared), computed digest, child list and selected key, as in section 5.1. With an empty anchor, the first valid signature establishes the candidate pin. The envelope version MUST equal the manifest version exactly. If `chick-pkg.json` omits `version`, the manifest defaults to `"0.0.0"`, so the envelope MUST then specify `version` as `"0.0.0"`.
@@ -198,7 +220,7 @@ The explicit conversion (`PackageService.convertSubscriptionSource(id, newSource
 
 1. A missing index, an unsigned generation or a missing signature file reports `INCOMPLETE` (`Missing signed generation`).
 2. A stored `signedFilesDigest` that differs from the stored signature's `files_digest` is a generation pair mismatch and reports `INCOMPLETE` (`Index/signature generation mismatch`). This is the state that an interrupted generation swap leaves behind ([Spec 04 section 3.6](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)).
-3. The envelope MUST verify against the index `id` and `version`, the digest recomputed from the index and the stored signer IPNS ID. A failure reports `FAIL` with the verification reason. Unparsable metadata reports `FAIL` (`Invalid signed metadata: …`).
+3. The envelope MUST verify against the index `id` and `version`, the digest recomputed from the index, the stored publisher signer IPNS ID (`stored.signerIpnsId`), and — when the subscription's configured `source` in `config.toml` is `ipns://<package-k51>` (or `k51...`) — `expectedDelegatedIpns = <package-k51>`. A failure reports `FAIL` with the verification reason. Unparsable metadata reports `FAIL` (`Invalid signed metadata: …`).
 4. A stored `signedAtEpochMs` or signer that differs from the envelope reports `INCOMPLETE` (`Signer metadata mismatch`). A missing package record, or a record whose nonblank `resolvedCid` differs from the stored root CID, reports `INCOMPLETE` (`Missing matching package state`).
 5. A record whose trusted IPNS ID, authenticated package ID or signed digest differs from the envelope, or whose `signedAtEpochMs` is greater than the envelope's, reports `FAIL` (`Generation disagrees with trusted state`).
 
@@ -227,13 +249,15 @@ An existing local chart match can satisfy the request without a remote fetch. Re
 
 ## 6. Private key export and publication
 
+Only Tier 2 `package` keys are eligible for Kubo private-key export and IPNS name publication. Tier 1 `publisher` keys MUST NEVER leave `<dataDir>/keys/` (`Publisher keys are offline-only and cannot be imported to Kubo`).
+
 ### 6.1 Transport and target approval
 
-The Kubo **PeerID** identifies the receiving node. It is distinct from the signing key's **IPNS ID**. A Producer MUST check both identities at their respective steps. The following rules apply to direct key import and automatic import for IPNS publication.
+The Kubo **PeerID** identifies the receiving node. It is distinct from both the offline publisher's **signer IPNS ID** and the online package key's **delegated IPNS ID**. A Producer MUST check both identities at their respective steps. The following rules apply to direct `package`-key import (`key-import-kubo`) and automatic `package`-key import for IPNS publication.
 
 1. Use an HTTP or HTTPS endpoint with a host and no URI credentials. Automatic local-only configuration rejects non-loopback endpoints. Loopback means case-insensitive `localhost` or a numeric IP literal recognized as loopback by the reference. Other hostnames do not qualify by resolving to a local address.
 2. For non-loopback private-key transfer, require **HTTPS and a nonempty Bearer token**. The TOML setting `[kubo].auth_token_env` names the environment variable containing the token. Never send a Bearer token over remote plain HTTP. The import transport MUST enforce this restriction even with explicit approval. The reference HTTP client does not follow redirects.
-3. Query Kubo's key list by name. If the existing ID matches the local `ipns_id`, reuse that key without exporting private material. A different ID under the same name MUST stop publication or import.
+3. Query Kubo's key list by the package key's Kubo-safe `kuboKeyName`. If the existing ID matches the local package key's `ipns_id`, reuse that key without exporting private material. A different ID under the same name MUST stop publication or import.
 4. For an absent key, invoke `verifyKeyExportTarget` on the **active Kubo client** with current state immediately before sending. Probe `/api/v0/id` again. HTTP 404, 405 or 501 yields an unknown peer. A malformed successful response or other request failure MUST NOT be converted into an approval.
 5. Apply the decision table below. A mismatch requires fresh confirmation. An earlier display or cached probe alone MUST NOT authorize the transfer.
 
@@ -250,9 +274,9 @@ The GUI binds approval to the probed endpoint and peer state. CLI `--confirm-pee
 
 `acknowledgePeer` MUST require a known PeerID and match any supplied nonblank expectation. When replacing a different nonblank `lastActivePeerId`, it stores the new ID in `keyExportPendingPeerId` as well as `lastActivePeerId`. The pending ID persists in `state.json` across restarts. Acknowledging the node change alone MUST NOT clear the export gate.
 
-After approval, send the section 2.3 PEM as multipart field `file` with filename `key.pem` to `/api/v0/key/import` with `arg` set to the key name and `format=pem-pkcs8-cleartext`. Require HTTP 200 and a nonblank JSON `Id` exactly matching the expected signing IPNS ID. Errors MUST NOT echo the response body, which could contain private material.
+After approval, send the section 2.3 PEM of the `package` key as multipart field `file` with filename `key.pem` to `/api/v0/key/import` with `arg` set to the key's `kuboKeyName` and `format=pem-pkcs8-cleartext`. Require HTTP 200 and a nonblank JSON `Id` exactly matching the package key's `ipns_id`. Errors MUST NOT echo the response body, which could contain private material.
 
-For direct import, after success with a known confirmed peer, save it as `lastActivePeerId` and clear `keyExportPendingPeerId` only if equal to that peer. For automatic import the same update occurs after successful name publication. Unknown-peer approval and reuse of an existing key do not clear a pending ID.
+For direct import, after success with a known confirmed peer, save it as `lastActivePeerId` and clear `keyExportPendingPeerId` only if equal to that peer. For automatic import the same update occurs after successful name publication. In both cases the reference records `sync_state = SYNCED_KUBO` and updates `last_used_at_epoch_ms` in `<keyId>.meta.json`. Unknown-peer approval and reuse of an existing key do not clear a pending ID.
 
 ### 6.3 Upload consistency and partial success
 
@@ -269,24 +293,24 @@ This closes the time-of-check/time-of-use gap between signing and upload: the si
 
 After verification the publisher takes the data lock and, inside it, re-reads the state and applies the republication guard (section 6.6). It then commits, as one critical section, the recursive `pin/add` of the new root, release of the previous root's pin, the MFS link and the `state.json` record. A failure of any step is compensated: the previous pin and link are restored and a pin the failed attempt newly created is removed, without touching pins that existed before or that another owner holds. An upload that fails or is cancelled therefore leaves no unreferenced pin. Disabling seeding and MFS (`--no-mfs`) skips the pin and the link but still records the CID.
 
-The CID and publication record are committed **before** any optional IPNS publication. An IPNS error after upload leaves a partial result whose reason is one of `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` (the request was sent and the response was lost, so the name may or may not be updated) or `FAILED` (section 6.5). A retry via `publishIpnsOnly` MUST validate the CID, require that the stored publication record for the package ID has exactly that CID, the same key name and the same IPNS ID, and require a `package` key bound to that package ID. A stale CID or mismatched key is refused with `Refusing stale IPNS publish for <id>` or `Refusing IPNS publish with mismatched key`. The retry uses the same export boundary.
+The CID and publication record are committed **before** any optional IPNS publication. An IPNS error after upload leaves a partial result whose reason is one of `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` (the request was sent and the response was lost, so the name may or may not be updated) or `FAILED` (section 6.5). A retry via `publishIpnsOnly` MUST validate the CID, require that the stored publication record for the package ID has exactly that CID, matching `ipnsId` and `ipnsKeyId`/`ipnsKeyName`, and require a Tier 2 `package` key bound to that package ID. A stale CID or mismatched key is refused with `Refusing stale IPNS publish for <id>` or `Refusing IPNS publish with mismatched key`. The retry uses the same export boundary.
 
-**Lock ordering and pending IPNS.** IPNS publication takes the per-IPNS-ID lock `L1` before any data-lock (`L0`) section, and `name/publish` runs outside `L0`; two publications of one IPNS ID are serialized while different IDs proceed in parallel ([Sync, WAL and State section 2.6](./04-sync-wal-and-state-spec.md#26-data-locks-l1--l0) and [section 4.4](./04-sync-wal-and-state-spec.md#44-seeding-policies-and-pin-replacement)). A publication whose CID is committed but not yet published to IPNS keeps `ipnsPublished = false`, including after a transient `name/publish` failure or a lost response, and a reconcile reports it as `IPNS_PENDING` ([section 5.1](./04-sync-wal-and-state-spec.md#51-planes)). The Client records `ipnsPublished = true` only if the stored publication still carries the CID that was published. If a newer CID was committed meanwhile, the older attempt leaves the newer record pending and emits the warning `IPNS_STALE`.
+**Lock ordering and pending IPNS.** IPNS publication takes the per-IPNS-ID lock `L1` (keyed by the delegated package key's `ipns_id`) before any data-lock (`L0`) section, and `name/publish` runs outside `L0`; two publications of one IPNS ID are serialized while different IDs proceed in parallel ([Sync, WAL and State section 2.6](./04-sync-wal-and-state-spec.md#26-data-locks-l1--l0) and [section 4.4](./04-sync-wal-and-state-spec.md#44-seeding-policies-and-pin-replacement)). A publication whose CID is committed with a delegated `ipnsId` (`!ipnsId.isBlank()`) but not yet published to IPNS keeps `ipnsPublished = false`, including after a transient `name/publish` failure or a lost response, and a reconcile reports it as `IPNS_PENDING` ([section 5.1](./04-sync-wal-and-state-spec.md#51-planes)). CID-only publications (`ipnsId = ""`) are never reported as `IPNS_PENDING`. The Client records `ipnsPublished = true` only if the stored publication still carries the CID and delegated IPNS key that were published. If a newer CID was committed meanwhile, the older attempt leaves the newer record pending and emits the warning `IPNS_STALE`.
 
-### 6.4 Key scope and IPNS eligibility
+### 6.4 Key scope and 2-tier delegation eligibility
 
-The two key scopes have different publication rights.
+The two key tiers have strictly disjoint duties:
 
-| Key scope | Signing | CID-only publication | Direct package IPNS publication |
+| Key tier (`key_scope`) | Sign `chick-pkg-sig.json` | Export/import to Kubo | Direct package IPNS publication |
 | --- | --- | --- | --- |
-| `publisher` | Any number of packages. | Allowed. | **Rejected** with `IPNS publishing requires a package key`. One shared name would let one package overwrite another. |
-| `package` | One package ID. | Allowed. | Allowed, for the bound package only. |
+| Tier 1 `publisher` (offline) | **Allowed** for any number of packages (CID-only or delegating to a Tier 2 `package` key via `delegated_ipns`). | **Rejected** (`Publisher keys are offline-only and cannot be imported to Kubo`). | **Rejected** (`IPNS publishing requires a package key`). |
+| Tier 2 `package` (online) | **Rejected** (`Package signing requires an offline publisher key`). | **Allowed** (with section 6.1 transport & peer gates). | **Allowed**, for the single bound package only (`--ipns --ipns-key <pkg>` or `publish-ipns-only --ipns-key <pkg>`). |
 
-The first signature or publication of a package under a `package` key MUST bind the key to the package ID. Binding holds the data lock, reloads and re-verifies the key pair, requires scope `package`, and rewrites the key file atomically with `bound_package_id`. It MUST fail with `Key already bound to <id>` when a different ID is already recorded, and MUST fail with `Keystore key changed` if the reloaded key's IPNS ID differs. Reusing an existing signature under a key bound to a different ID is refused. The bound ID appears as `bound_package_id` in public key records and is never a secret.
+A `package` key may be bound to a package ID at generation (`--bind-package <id>`) or automatically on its first IPNS publication. Binding holds the data lock (`L0`), reloads and re-verifies the key pair, requires scope `package`, and rewrites `<keyId>.json` and `<keyId>.meta.json` atomically with `bound_package_id`. It MUST fail with `Key already bound to <id>` when a different ID is already recorded, and MUST fail with `Keystore key changed` if the reloaded key's IPNS ID differs. The bound ID appears as `bound_package_id` in public key records and is never a secret.
 
 ### 6.5 Signature reuse, monotonic time and lifecycle states
 
-**Reuse.** A publish MUST NOT re-sign an unchanged package. It MAY reuse the existing `chick-pkg-sig.json` only when that envelope parses, was made by the selected key (same `public_key`, `ipns_id`, `key_algo`, `key_format` and `key_scope`), is not blocked by a key binding to a different ID, and verifies as `SIGNED` against the current scan, that is, the same `id`, `version`, scope, `files_digest` and `subpackages` ([section 5.1](#51-envelope-checks-and-local-states)). Reuse keeps `signed_at` and therefore the CID stable. The publisher re-signs instead when the reused `signed_at` is older than the last recorded publication's `signedAtEpochMs`, or equals it while the digest differs from the recorded `publishedFilesDigest`.
+**Reuse.** A publish MUST NOT re-sign an unchanged package. It MAY reuse the existing `chick-pkg-sig.json` only when that envelope parses, was made by the selected offline `publisher` key (same `public_key`, `ipns_id`, `key_algo`, `key_format`, `key_scope = publisher`, and matching `delegated_ipns` — empty for CID-only or equal to the selected `package` key's `ipns_id` for IPNS-delegated publish), and verifies as `SIGNED` against the current scan, that is, the same `id`, `version`, scope, `delegated_ipns`, `files_digest` and `subpackages` ([section 5.1](#51-envelope-checks-and-local-states)). Reuse keeps `signed_at` and therefore the CID stable. Switching between CID-only and IPNS-delegated publishing, or changing the delegated `package` key, changes `delegated_ipns` and therefore produces a new signature. The publisher re-signs instead when the reused `signed_at` is older than the last recorded publication's `signedAtEpochMs`, or equals it while the digest differs from the recorded `publishedFilesDigest`.
 
 **Monotonic `signed_at`.** When a new signature is made, `signed_at_epoch_ms` MUST be `max(now, previous + 1)`, where `now` is the current wall-clock time in milliseconds and `previous` is the larger of the last recorded publication's `signedAtEpochMs` and the timestamp of any readable existing signature file (an unreadable file is ignored and repaired by signing again). The signer MUST fail with `Signature timestamp overflow` if `previous` is the maximum 64-bit value. A clock that moves backwards therefore cannot make a legitimate update look like a rollback, and two signatures of one package never share a timestamp.
 
@@ -305,13 +329,15 @@ A partial failure carries a `PublishOutcomeReason`. `OK` is the success value. `
 
 ### 6.6 Republication guard and IPNS publication
 
-**Change protection.** Republishing a package ID that already has a publication record MUST be refused with `Changing publication key or folder requires --allow-republish-change` when the selected key name or the local directory differs from the record. The explicit flag (`--allow-republish-change`) overrides the guard. The guard is evaluated before signing and again under the data lock. While holding the lock, the publisher also MUST refuse with `A newer publication was committed during upload` if another publication of the same package ID has since recorded a later `signedAtEpochMs`, or the same one with a different digest.
+**Change protection.** Republishing a package ID that already has a publication record MUST be refused with `Changing publication key or folder requires --allow-republish-change` when the selected publisher key (`keyId`), the delegated package IPNS key (`ipnsKeyId` / `ipnsKeyName`), or the local directory differs from the record. The explicit flag (`--allow-republish-change`) overrides the guard. The guard is evaluated before signing and again under the data lock. While holding the lock, the publisher also MUST refuse with `A newer publication was committed during upload` if another publication of the same package ID has since recorded a later `signedAtEpochMs`, or the same one with a different digest.
 
-**Publication record.** The record stores, in addition to the CID and IPNS fields, the `publishedFilesDigest` and `signedAtEpochMs` of the signature that was uploaded and a `cidProfile` string (`kubo-v0-rawleaves-cidv1-1m`) identifying how the CID was built, so a later reader can reproduce or compare it. These are additive fields ([State](./04-sync-wal-and-state-spec.md)).
+**Publication record.** The record stores, in addition to the CID and delegated `ipnsId` (empty for CID-only releases), the publisher's `keyId`, `keyName` (display name), and `signerIpnsId`, the delegated package key's `ipnsKeyId` and `ipnsKeyName`, plus `publishedFilesDigest`, `signedAtEpochMs`, and `cidProfile` (`kubo-v0-rawleaves-cidv1-1m`). These are additive fields ([State](./04-sync-wal-and-state-spec.md)).
 
-**IPNS publication.** Publication to a name MUST be serialized per IPNS ID, within one process and under the data lock when the record is updated. The publisher first lists Kubo's keys. A key of the same name with a different ID MUST stop publication (`Kubo already has a different key named '<name>'`). An absent key is imported under section 6.1. It then publishes `/ipfs/<cid>` with the lifetime option (default `8760h`). A request that fails before a response arrives is reported as `REMOTE_OUTCOME_UNKNOWN` (section 6.5). The response MUST contain a nonblank `Name` (`Missing published IPNS name`), and that name MUST equal the signing key's IPNS ID (`Published IPNS name does not match signing key`). A response that contains a `Value` MUST report exactly `/ipfs/<cid>` (`Published IPNS value does not match requested CID`). Only then is the record marked `ipnsPublished`.
+**IPNS publication.** Publication to a delegated package IPNS name MUST be serialized per package IPNS ID (`L1`), across processes and under `L0` when the record is updated. The publisher first lists Kubo's keys. A key named `ipnsKey.kuboKeyName()` with a different ID MUST stop publication (`Kubo already has a different key named '<kuboKeyName>'`). An absent `package` key is imported under section 6.1. It then publishes `/ipfs/<cid>` with the lifetime option (default `8760h`). A request that fails before a response arrives is reported as `REMOTE_OUTCOME_UNKNOWN` (section 6.5). The response MUST contain a nonblank `Name` (`Missing published IPNS name`), and that name MUST equal the package key's `ipns_id` (`Published IPNS name does not match signing key`). A response that contains a `Value` MUST report exactly `/ipfs/<cid>` (`Published IPNS value does not match requested CID`). Only then is the record marked `ipnsPublished`.
 
 ## 7. Interoperability vector
+
+Use the deterministic RFC 8032 test vector 1 Ed25519 key pair for the offline `publisher` signer (32-byte seed `9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60`, 32-byte raw public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`, Base64 `11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=`, derived `ipns_id` `k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq`).
 
 Use exactly two indexed files, both `other` with `preserve = false`. File `a.txt` consists of ASCII `abc` without a newline. File `chick-pkg.toml` consists of the following six UTF-8 lines, each terminated by LF, with no BOM or blank lines. The child directory need not exist to compute the parent signature.
 
@@ -321,15 +347,15 @@ id = "demo"
 [[subpackages]]
 id = "art"
 path = "絵"
-public_key = "mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE="
+public_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 ```
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `a.txt` | 3 | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |
-| `chick-pkg.toml` | 123 | `0c9a9dcba4408f8027f8643656a2e440b17987512e61263caa9c1c44611c6826` |
+| `chick-pkg.toml` | 123 | `a99fe9b1c67f28ccff0590dc09453facea120d3b54829b73cfbc89868b606c93` |
 
-The envelope is stored as `chick-pkg-sig.json`. The file name is not an input to the signed payload (section 4.2), so the 482-byte payload, its SHA-256 and the signature below are independent of it. The following envelope MUST verify against that index and the TOML child list, and local verification of a package that matches it reports `authoring_state = SIGNED` (never the retired `PUBLISHED`). The TOML declares neither `version` nor `key_scope`, so the signed empty version matches the empty parsed version and the envelope's `publisher` scope imposes no expectation. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
+The envelope is stored as `chick-pkg-sig.json`. The file name is not an input to the signed payload (section 4.2), so the **500-byte** CID-only `chick-pkg-sig-v3` payload, its SHA-256 and the signature below are independent of it. The following CID-only envelope (`delegated_ipns` omitted → `delegated_ipns=0:` in the payload) MUST verify against that index and the TOML child list, and local verification of a package that matches it reports `valid = true`, `reason = OK`, `authoring_state = SIGNED` (never the retired `PUBLISHED`). The TOML declares neither `version` nor `key_scope`, so the signed empty version matches the empty parsed version and the mandatory `publisher` scope holds. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
 
 ```json
 {
@@ -339,38 +365,41 @@ The envelope is stored as `chick-pkg-sig.json`. The file name is not an input to
   "key_algo": "ed25519",
   "key_format": "pem-pkcs8-cleartext",
   "key_scope": "publisher",
-  "public_key": "mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE=",
-  "ipns_id": "k51qzi5uqu5djz6ybq203q0mqmy6fn08sb9znr7ms0ctajo2692d6chroddpgx",
-  "files_digest": "91a59b5a70cab57b5f0b5c4e4069a2da24fd5f1a04dda223812c34e30eeb65ef",
+  "public_key": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+  "ipns_id": "k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq",
+  "files_digest": "a58c51c0e9e21db99a12c4ea76456328ae34ee886aaef28070561bdf91fba0d3",
   "subpackages": [
-    {"id":"art","path":"絵","mode":"dynamic","public_key":"mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE="}
+    {"id":"art","path":"絵","mode":"dynamic","public_key":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}
   ],
   "signed_at_epoch_ms": 1700000000000,
-  "signature": "KenO4eiXnkEqOdNjVomnYUd3BvkQm96jeGDDtOzlfTu/YrqoiioL48cMz3sMadTrzqckWAx15zHT0GHA0KHkBA=="
+  "signature": "o6MniwZ3UIFqy4Q+EzbQAcMMkrdj/2vJ0ADTcyKQY0ls3tBQDqpDeEZmnirb0XGRXH8djfcR4qdazE/jlSX7Ag=="
 }
 ```
 
-The canonical payload is **482 bytes**, including the LF after the last line. Its SHA-256 for diagnostics is `6728b4f8b7a91bce0220d90596df247ee252066232b7c48b20b57a642cac1b91`. Verify the signature over the following payload itself.
+The canonical CID-only `chick-pkg-sig-v3` payload is **500 bytes**, including the LF after the last line. Its SHA-256 for diagnostics is `db96e9c7ba868538b80c9624434e316b42dfc3c4bef9c7e18c10fc0cf8cbfe02`. Verify the signature over the following payload itself.
 
 ```text
-chick-pkg-sig-v2
+chick-pkg-sig-v3
 id=4:demo
 version=0:
 key_algo=7:ed25519
 key_format=19:pem-pkcs8-cleartext
 key_scope=9:publisher
-public_key=44:mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE=
-ipns_id=62:k51qzi5uqu5djz6ybq203q0mqmy6fn08sb9znr7ms0ctajo2692d6chroddpgx
-files_digest=64:91a59b5a70cab57b5f0b5c4e4069a2da24fd5f1a04dda223812c34e30eeb65ef
+public_key=44:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+ipns_id=62:k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq
+delegated_ipns=0:
+files_digest=64:a58c51c0e9e21db99a12c4ea76456328ae34ee886aaef28070561bdf91fba0d3
 signed_at=13:1700000000000
 sub_count=1:1
 sub.id=3:art
 sub.path=3:絵
 sub.cid=0:
 sub.ipns=0:
-sub.public_key=44:mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE=
+sub.public_key=44:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
 ```
 
-Changing `sub.path=3:絵` to `sub.path=1:絵` MUST fail signature verification. Changing only `a.txt` to `abc` followed by LF MUST fail the current-digest check. An installed timestamp of `1700000000001` MUST cause remote rollback rejection even though the original signature remains valid.
+**Delegated IPNS variant.** Replacing `delegated_ipns=0:` with a distinct Tier 2 package IPNS key (RFC 8032 test vector 2 public key `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`, derived `delegated_ipns` `k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw`) yields a **563-byte** payload (`delegated_ipns=62:k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw`) with SHA-256 `13b0af2cc2d1f6791525f795ad768004fa427b38db4531de35b262a7f39b98f4` and Ed25519 signature `Qf7GFcMzscCjzAbc9ZuUVHXunK+ZfNf9TN7ShHZP3V/ZKWdDoJmjhPXnuhWGTHn9oXqT452/Ta+DmTjCMrB8Aw==`. Verifying with `expectedDelegatedIpns = k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw` MUST succeed, while supplying `expectedDelegatedIpns = ipns_id` (`k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq`) MUST fail with `Delegated IPNS must not equal publisher signer key`.
+
+**Negative checks.** Changing `sub.path=3:絵` to `sub.path=1:絵` MUST fail signature verification. Changing only `a.txt` to `abc` followed by LF MUST fail the current-digest check (`authoring_state = DIRTY`). An installed timestamp of `1700000000001` MUST cause remote rollback rejection even though the original signature remains valid.
 
 See also the [publishing guide](../docs/publishing.md).

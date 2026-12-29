@@ -4,10 +4,10 @@
 
 1. Open **External Tools → chick-pkg → Open settings** (or run `chickpkg.Main --gui`) and expand the **Publish package** section (collapsed by default).
 2. **Step 1 — Source & Metadata:** Choose the package folder, review or edit `id`, `name`, `version`, `authors` (one author per line so names containing commas roundtrip losslessly), `event` (omitted when blank), `preserve_stagefile`, and `absorb_nested`, and click **Save chick-pkg.toml** (writes `chick-pkg.toml` atomically via TomlJ with `source_sha256` optimistic concurrency; existing `#` comments, blank lines, and unknown keys/tables are preserved). Unsaved metadata changes block **Publish** until saved.
-3. **Step 2 — Signing & Distribution:**
-   - Select or generate an Ed25519 signing key (`<dataDir>/keys/`, choosing `publisher` or `package` scope in the New Key dialog).
+3. **Step 2 — Signing & Distribution (2-Tier Keys):**
+   - Select or create an offline **Publisher key (local signing)** via **+ New publisher key** (`<dataDir>/keys/`). Click **Manage keys...** to open the **Key Management** dialog (shows Display name, Role, Kubo sync, Created, and Last used; supports **Rename...**, **Delete...**, **Export recovery code...**, and **Import recovery code...** without touching private keys during listing). Publisher keys never leave your machine and are never uploaded to Kubo.
    - Toggle **Keep seeding / Expose in MFS** (enabled = pins uploaded root on Kubo and links `/chick-pkg/pub/<id>` with CID guard; disabled = uploads without keeping pin/MFS).
-   - Optionally check **Also publish to IPNS** (prompts for explicit confirmation showing the probed endpoint and PeerID snapshot whenever the Kubo endpoint is non-loopback, unverified, or has a changed/pending PeerID). IPNS publication needs a `package`-scope key (see [Key scope](#3-signing-keys--security-boundaries)). With a `publisher` key the publish stops before signing with `IPNS publishing requires a package key`. A `publisher` key can still publish the CID alone.
+   - Optionally check **Also publish to IPNS**: this reveals the **Pack IPNS key (online pointer)** row (**+ New pack IPNS key**, **Import to Kubo**), filtered to unbound `package` keys or the key already bound to the current package `id`. The offline publisher key signs a delegation (`delegated_ipns`) to that pack IPNS key, and only the pack IPNS key is imported to Kubo (prompting for explicit confirmation showing the probed endpoint and PeerID snapshot whenever the Kubo endpoint is non-loopback, unverified, or has a changed/pending PeerID). CID-only publishing needs only a publisher key.
 4. **Step 3 — Live Progress & Published Output:** While publishing (`Signing → Uploading → MFS → IPNS`), a scrollable multi-job `PublishBanner` at the top of the **Publish package** section (right above Step 1) tracks each in-session publish attempt with its own progress bar and state-specific actions (**Cancel**, **Retry IPNS only**, **Copy CID**, **Add to subscriptions**, **Retry**, and `×` to dismiss). CID, pins, and MFS are saved to `state.json` **before** IPNS publishing — if IPNS fails or is cancelled, the uploaded CID is preserved and can be completed without re-uploading via **Retry IPNS only** (which refuses stale CID rollbacks).
 
 ---
@@ -24,52 +24,84 @@ java -cp "lib/*" chickpkg.Main --cli meta-save --dir "<dir>" < metadata.json
 # 2. Dry-run classification (required sanity check before publishing)
 java -cp "lib/*" chickpkg.Main --cli scan-local --dir "<dir>"
 
-# 3. Sign and upload to Kubo (pins + links /chick-pkg/pub/<id> by default)
+# 3. Sign with an offline publisher key and upload to Kubo (pins + links /chick-pkg/pub/<id> by default)
 java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher
 
-# Optional: upload without seeding/MFS, or also publish to IPNS (needs a package-scope key; --confirm-peer required on remote/changed peers)
-java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --no-mfs
-java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-package-key --ipns --lifetime 8760h --confirm-peer <peerId>
+# Optional: upload without seeding/MFS (--no-seeding or --no-mfs), or delegate & publish to IPNS using a separate Tier 2 package key
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --no-seeding
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key my-publisher --ipns --ipns-key my-pack-ipns --lifetime 8760h --confirm-peer <peerId>
 
 # Optional: finish IPNS for a CID that is already uploaded and recorded (no re-upload)
-java -cp "lib/*" chickpkg.Main --cli publish-ipns-only --id <id> --cid <cid> --key my-package-key --lifetime 8760h --confirm-peer <peerId>
+java -cp "lib/*" chickpkg.Main --cli publish-ipns-only --id <id> --cid <cid> --ipns-key my-pack-ipns --lifetime 8760h --confirm-peer <peerId>
 
 # Optional: republish an already published id with a different key or folder (refused without this flag)
-java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key other-key --allow-republish-change
+java -cp "lib/*" chickpkg.Main --cli publish --dir "<dir>" --key other-publisher --allow-republish-change
 ```
 
 - `publish` first writes the derived package index `chick-pkg-index.json` into the package folder (see [Derived Index](package-format.md#derived-index-chick-pkg-indexjson)), then signs, then streams classified files plus `chick-pkg-index.json` and `chick-pkg-sig.json` to Kubo `/api/v0/add` via a single 256 KiB buffered multipart stream with `cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, `wrap-with-directory=true` and **`pin=false`**. Nothing is pinned until the upload has been verified, so a failed or cancelled upload leaves no orphan pin.
 - While streaming, the sender hashes (SHA-256) and counts every file and compares the result with the signed index, with the `chick-pkg-sig.json` text and with the generated `chick-pkg-index.json` text (hash and byte count). A file, signature or index that changed between signing and upload stops the publish (`Package changed while uploading: <path>` / `Signature changed while uploading` / `Index changed while uploading`) before anything is recorded. An index larger than 16 MiB is refused (`Package index exceeds size limit`). Only then are the pin, the previous-pin release, the MFS link and the `state.json` record committed together in one short data-lock section, with rollback if a step fails. If replacing an existing MFS link fails midway, the rollback re-checks the actual MFS path and restores the previous link only when the path is empty or holds the CID of this attempt; a different CID is never overwritten. When seeding is kept, the Kubo PeerID is checked before the upload starts, so a long upload cannot fail at its end for that reason.
-- Keep the package folder unchanged during upload; stdout returns a single JSON result containing `cid`, `ipnsId`, `ipnsPublished`, `mfsPath`, and optional `warnings`, while progress logs go to stderr.
-- **Partial results.** If IPNS fails after upload, CID/pin/MFS are already persisted in `state.json`. The CLI exits `1` with `{"ok":false,"partial":true,"reason":"…","partialResult":{…},"error":"…"}`. `partialResult` carries the committed `cid` and `reason` is `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` (the request went out but the answer was lost, so the name may already be updated) or `FAILED`. Complete it with `publish-ipns-only`, which refuses a CID, key or key binding that no longer matches the recorded publication.
-- When `Keep seeding / Expose in MFS` is active (default on CLI unless `--no-mfs`), `chick-pkg` links `/chick-pkg/pub/<id>` after checking `/api/v0/files/stat` against the previous recorded `mfsCid` for that PeerID (and re-verifying before replacement). If another CID occupies that path, overwrite is refused and `DRIFT_MFS` is reported.
-- **Unchanged republish.** If the package, `id`, `version`, scope and subpackages are unchanged and the existing `chick-pkg-sig.json` still verifies against the same key, it is reused as is, so the signature and CID stay identical. Otherwise a new signature is made with `signed_at = max(now, previous + 1)`, so a clock that jumped backwards cannot produce a release that clients treat as a rollback.
-- **Republish guard.** Publishing an already published `id` with a different key name or a different folder is refused with `Changing publication key or folder requires --allow-republish-change` unless you pass that flag. A concurrent publication that committed a newer signature during your upload also stops yours.
-- **Two-phase publish.** Phase 1 uploads and commits the CID, pin and MFS link (with `ipnsPublished = false`). Phase 2 publishes to IPNS. Publications to the same IPNS name are serialized across processes by a per-IPNS-ID lock (`L1`, taken before the short data lock `L0`), while different names run in parallel. The IPNS call itself (up to 5 minutes) runs **outside** the data lock, so syncs, downloads and `reconcile` are not blocked while it waits. Kubo's answer must report the expected IPNS ID (`Name`) and, when present, the published `/ipfs/<cid>` (`Value`), or the publish fails.
-- **Pending and stale IPNS.** A committed CID that has not reached IPNS keeps `ipnsPublished = false`, and `reconcile` reports it as `IPNS_PENDING` until `publish-ipns-only` (or **Retry IPNS only**) succeeds. If you publish a newer CID while an older IPNS publish is still in flight, the older one never marks the newer release as published; it emits an `IPNS_STALE` warning and leaves the newer release pending.
+- Keep the package folder unchanged during upload; stdout returns a single JSON result containing `cid`, `ipnsId` (the delegated package `k51...`, or `""` for CID-only), `ipnsPublished`, `keyName`, optional `keyId`, `signerIpnsId`, `ipnsKeyId`, `ipnsKeyName`, `mfsPath`, and optional `warnings`, while progress logs go to stderr.
+- **Partial results.** If IPNS fails after upload, CID/pin/MFS are already persisted in `state.json`. The CLI exits `1` with `{"ok":false,"partial":true,"reason":"…","partialResult":{…},"error":"…"}`. `partialResult` carries the committed `cid` and `reason` is `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` (the request went out but the answer was lost, so the name may already be updated) or `FAILED`. Complete it with `publish-ipns-only --ipns-key <packageKey>`, which refuses a CID, key or key binding that no longer matches the recorded publication.
+- When `Keep seeding / Expose in MFS` is active (default on CLI unless `--no-seeding` / `--no-mfs`), `chick-pkg` links `/chick-pkg/pub/<id>` after checking `/api/v0/files/stat` against the previous recorded `mfsCid` for that PeerID (and re-verifying before replacement). If another CID occupies that path, overwrite is refused and `DRIFT_MFS` is reported.
+- **Unchanged republish.** If the package, `id`, `version`, scope, `delegated_ipns`, and subpackages are unchanged and the existing `chick-pkg-sig.json` still verifies against the same offline `publisher` key, it is reused as is, so the signature and CID stay identical. Otherwise a new signature is made with `signed_at = max(now, previous + 1)`, so a clock that jumped backwards cannot produce a release that clients treat as a rollback.
+- **Republish guard.** Publishing an already published `id` with a different publisher key, delegated package IPNS key, or folder is refused with `Changing publication key or folder requires --allow-republish-change` unless you pass that flag. A concurrent publication that committed a newer signature during your upload also stops yours.
+- **Two-phase publish.** Phase 1 signs with the offline `publisher` key, uploads, and commits the CID, pin and MFS link (with `ipnsPublished = false`). Phase 2 publishes to IPNS using the delegated Tier 2 `package` key. Publications to the same package IPNS name are serialized across processes by a per-IPNS-ID lock (`L1`, taken before the short data lock `L0`), while different names run in parallel. The IPNS call itself (up to 5 minutes) runs **outside** the data lock, so syncs, downloads and `reconcile` are not blocked while it waits. Kubo's answer must report the expected package IPNS ID (`Name`) and, when present, the published `/ipfs/<cid>` (`Value`), or the publish fails.
+- **Pending and stale IPNS.** A committed IPNS-delegated CID (`!ipnsId.isBlank()`) that has not reached IPNS keeps `ipnsPublished = false`, and `reconcile` reports it as `IPNS_PENDING` until `publish-ipns-only` (or **Retry IPNS only**) succeeds; CID-only publications (`ipnsId = ""`) never raise `IPNS_PENDING`. If you publish a newer CID while an older IPNS publish is still in flight, the older one never marks the newer release as published; it emits an `IPNS_STALE` warning and leaves the newer release pending.
 - A package that still has an unresolved `[[subpackages]]` entry (no `cid`, `ipns` or `public_key`) cannot be published.
 
 ---
 
-## 3. Signing Keys & Security Boundaries
+## 3. Signing Keys & 2-Tier TUF-Lite Delegation
 
-Ed25519 signing keys are generated and stored in the plugin keystore (`<dataDir>/keys/`, outside package folders) so your publishing identity survives deleting or reinstalling Kubo.
+Ed25519 keys are stored in the portable plugin keystore (`<dataDir>/keys/`, outside package folders) so your publishing identity survives deleting or reinstalling Kubo. `chick-pkg` enforces **2-tier TUF-lite key separation** so that long-lived signing authority never leaves your computer:
 
-- **Crypto agility:** Both keystore records and `chick-pkg-sig.json` explicitly record `key_algo = "ed25519"` and `key_format = "pem-pkcs8-cleartext"` inside the signed payload. Unsupported algorithms are rejected rather than guessed.
-- **Key scope (`key_scope`):** `"publisher"` (default — one key signs multiple packs) or `"package"` (one key per package). Omitting `key_scope` in `chick-pkg.toml` inherits the key's scope; an explicit mismatch is rejected at signing time.
-  - A **`package`** key is bound 1:1 to a package: the first signature or publication records the package `id` in the key file as `bound_package_id`, and any other `id` is refused afterwards (`Key already bound to <id>`). Only a `package` key can publish that package directly to IPNS.
-  - A **`publisher`** key proves the author's identity across many packages. It can sign and publish CIDs but cannot publish a single package to IPNS, so one name can never be overwritten by a different package.
-- **Key integrity:** On every load, signing and export, the key's public half, its `k51...` IPNS ID and its private half must agree (a probe signature must verify); otherwise the key is refused with `Ed25519 key pair mismatch`. Right after writing a signature the signer verifies it again and checks that the file on disk is the signature it created.
-- **Reserved names:** The key name `self` (any case) is Kubo's own identity and is rejected when generating, loading or importing keys.
-- **Private key transfer protection:** `--cli key-import-kubo` (and IPNS publish auto-import) generates PKCS#8 PEM on the fly and sends it to `/api/v0/key/import?format=pem-pkcs8-cleartext`. It is **idempotent** when Kubo already holds the same `k51...` key, fails on name collision with a different key, requires `--confirm-peer <peerId>` on remote/changed peers, and is **strictly refused over plain remote HTTP** (only loopback or `https://` + `auth_token_env` is allowed).
+```mermaid
+flowchart LR
+    subgraph Local["Local Machine (<dataDir>/keys/ — owner-only permissions)"]
+        PUB["Tier 1: Offline publisher key<br/>NEVER imported to Kubo"]
+        PKG["Tier 2: Optional package IPNS key<br/>bound_package_id (1:1) · NEVER signs"]
+    end
+
+    subgraph Release["Signed Release (chick-pkg-sig.json, v3)"]
+        SIG["Signed by publisher key<br/>ipns_id = publisher k51<br/>delegated_ipns = package k51 (optional)"]
+    end
+
+    subgraph Kubo["Kubo Node (Local or Remote HTTPS)"]
+        IPNS["/api/v0/key/import + /api/v0/name/publish<br/>ipns://<package-k51> -> /ipfs/<cid>"]
+    end
+
+    subgraph Consumer["Subscriber Verification (2 Layers)"]
+        V1["Layer 1: delegated_ipns == package k51<br/>AND ipns_id != package k51"]
+        V2["Layer 2: Valid Ed25519 v3 sig<br/>key_scope == publisher · TOFU pin on ipns_id"]
+    end
+
+    PUB -->|"signs chick-pkg-sig-v3"| SIG
+    PKG -.->|"delegated_ipns k51"| SIG
+    PKG -->|"key-import-kubo (loopback / HTTPS+Bearer)"| IPNS
+    IPNS --> V1
+    SIG --> V1
+    V1 --> V2
+```
+
+- **Tier 1 — Offline `publisher` key:** Signs `chick-pkg-sig.json` (`chick-pkg-sig-v3`) for any number of packages and optionally delegates to a Tier 2 key via `delegated_ipns`. Strictly **offline-only**: exporting or importing a `publisher` key to Kubo is refused (`Publisher keys are offline-only and cannot be imported to Kubo`), and `reconcile` never expects publisher keys on Kubo.
+- **Tier 2 — Online `package` key (optional):** Bound 1:1 to a single package ID via `bound_package_id` (either at creation with `--bind-package` or on first IPNS publication; any other `id` is refused with `Key already bound to <id>`). Used exclusively for Kubo IPNS import/publishing and **cannot sign packages** (`Package signing requires an offline publisher key`).
+- **Separated metadata & hardened storage:** Each key is stored as two files — `<keyId>.meta.json` (public metadata only: `key_id`, mutable Unicode `display_name`, Kubo-safe `kubo_key_name`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms`, `last_used_at_epoch_ms`, `sync_state`, optional `bound_package_id`) and `<keyId>.json` (adds `private_key_pkcs8`). Listing keys (`key-list`, GUI open, `reconcile`) reads only `.meta.json` with zero private-key access. Key files are created atomically under `L0` with best-effort owner-only permissions (POSIX `0600` / `0700` on `keys/`, or Windows `AclFileAttributeView` owner-only ACLs on NTFS).
+- **Crypto agility & key integrity:** Keystore records and `chick-pkg-sig.json` record `key_algo = "ed25519"` and `key_format = "pem-pkcs8-cleartext"` inside the signed payload. On every load, signing, and Kubo import, the public key, `k51...` IPNS ID, `.meta.json`/`.json` pair, and private key must agree (probe signature must verify); otherwise load fails with `Ed25519 key pair mismatch`. After writing `chick-pkg-sig.json`, the signer self-verifies the written file.
+- **Reserved names:** The name `self` (any case) is reserved by Kubo and rejected for `key_id`, `kubo_key_name`, and `display_name`.
+- **Encrypted recovery codes (`chickpkg-key-v1:`):** Export any key into a single-line encrypted string (`PBKDF2WithHmacSHA256` 210,000 iterations + `AES-256-GCM`, passphrase ≥ 8 characters) via **Manage keys... → Export recovery code...** or `--cli key-export-recovery` for safe offline backup or device migration. Importing (`key-import-recovery`) verifies the key pair and never overwrites an existing key.
+- **Private key transfer protection (package keys only):** `--cli key-import-kubo` (and IPNS publish auto-import) accepts only Tier 2 `package` keys, generates PKCS#8 PEM on the fly, and sends it to `/api/v0/key/import?format=pem-pkcs8-cleartext` under `kubo_key_name`. It is **idempotent** when Kubo already holds the same `k51...` key, fails on name collision with a different key, requires `--confirm-peer <peerId>` on remote/changed peers, and is **strictly refused over plain remote HTTP** (only loopback or `https://` + `auth_token_env` is allowed).
 
 | Command | Purpose |
 | --- | --- |
-| `--cli key-gen --name <name> [--scope publisher\|package]` | Generates a new Ed25519 key in `<dataDir>/keys/`. |
-| `--cli key-list` | Lists keys (`key_algo`, `key_format`, `key_scope`, public key, `k51...` IPNS ID). |
-| `--cli key-import-kubo --name <name> [--confirm-peer <peerId>]` | Imports the key into Kubo under the exact same `k51...` ID (loopback or HTTPS+Bearer only). |
-| `--cli sign --dir <path> --key <name>` | Signs the package offline and writes `chick-pkg-sig.json`. Reports `authoring_state: "SIGNED"`. |
-| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg-sig.json` locally against the current files, `id`, `version`, `key_scope` and subpackages. Reports `authoring_state`: `SIGNED`, `DIRTY` (genuine signature, but files or subpackages changed since signing), `INVALID` (corrupt, unsupported, untrusted or mismatching signature) or `INDEXED` (not signed yet). |
+| `--cli key-gen --name <displayName> [--scope publisher\|package] [--bind-package <id>]` | Generates a new Ed25519 key pair (`<keyId>.meta.json` + `<keyId>.json`) in `<dataDir>/keys/`. |
+| `--cli key-list` | Lists public key profiles from `.meta.json` (`key_id`, `display_name`, `kubo_key_name`, `key_scope`, `public_key`, `ipns_id`, `sync_state`, `bound_package_id`) without touching private keys. |
+| `--cli key-rename --id <keyIdOrName> --name <newDisplayName>` | Renames a key's human-readable `display_name` while keeping `key_id` and `kubo_key_name` immutable. |
+| `--cli key-delete --id <keyIdOrName>` | Deletes both `<keyId>.meta.json` and `<keyId>.json` from `<dataDir>/keys/`. |
+| `--cli key-export-recovery --id <keyIdOrName> --passphrase-env <ENV>` | Encrypts a key into a 1-line `chickpkg-key-v1:` recovery code using the passphrase in `<ENV>` (≥ 8 chars). |
+| `--cli key-import-recovery --code <code> --passphrase-env <ENV>` | Decrypts, verifies, and imports a `chickpkg-key-v1:` recovery code without overwriting existing keys. |
+| `--cli key-import-kubo --name <packageKeyOrId> [--confirm-peer <peerId>]` | Imports a Tier 2 `package` key into Kubo under `kubo_key_name` (loopback or HTTPS+Bearer only; refuses offline `publisher` keys). |
+| `--cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>]` | Signs the package offline with a `publisher` key (optionally embedding `delegated_ipns` from a `package` key) and writes `chick-pkg-sig.json`. Reports `authoring_state: "SIGNED"`. |
+| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg-sig.json` locally against the current files, `id`, `version`, `key_scope` (`publisher`), `delegated_ipns`, and subpackages. Reports `authoring_state`: `SIGNED`, `DIRTY`, `INVALID`, or `INDEXED`. |
 
 ### Authoring vs. Publication State
 
@@ -80,13 +112,14 @@ Two states are tracked independently, so a package can be locally modified while
 | Local authoring (`authoring_state`) | `DRAFT` (no `chick-pkg.toml`) → `INDEXED` (no signature) → `SIGNED` → `DIRTY` after an indexed file or the metadata changes, or `INVALID` for a broken signature. Re-signing returns `DIRTY` and `INVALID` to `SIGNED`. Files excluded by ignore rules never cause `DIRTY`. |
 | Publication | `UNPUBLISHED` → `UPLOADING` → `CID_COMMITTED` → `PUBLISHED_CID` (CID only), `PARTIAL_CID_ONLY` (IPNS failed or was cancelled) or `PUBLISHED_IPNS`. `PARTIAL_CID_ONLY` becomes `PUBLISHED_IPNS` through `publish-ipns-only`. |
 
-The saved publication record keeps, besides `cid` and the key, the `publishedFilesDigest`, the `signedAtEpochMs` of the uploaded signature and a `cidProfile` marker.
+The saved publication record keeps, besides `cid`, `keyId`, `keyName`, `signerIpnsId`, optional `ipnsKeyId`, `ipnsKeyName`, and `ipnsId`, the `publishedFilesDigest`, the `signedAtEpochMs` of the uploaded signature and a `cidProfile` marker.
 
-Back up `<dataDir>/keys/` securely: keys are stored on disk as JSON containing Base64-encoded cleartext PKCS#8 DER (`private_key_pkcs8`, exported as `pem-pkcs8-cleartext` on Kubo import), and losing a key breaks update continuity for subscribers.
+Back up your keys securely (using encrypted `chickpkg-key-v1:` recovery codes or an offline backup of `<dataDir>/keys/`): secret files `<keyId>.json` store Base64-encoded cleartext PKCS#8 DER (`private_key_pkcs8`), and losing a publisher key breaks update continuity for subscribers.
 
 ### Rollback, Downgrade & Subpackage Chain Protection
-- `chick-pkg-sig.json` (`SIG_SCHEMA = 1`, v2 length-prefixed payload) covers `signed_at_epoch_ms`, package `id`, file digest, and all `[[subpackages]]` declarations. The file digest covers `chick-pkg.toml` and every payload file, but never `chick-pkg-index.json` or `chick-pkg-sig.json` themselves.
-- Clients reject unsigned downgrades of previously signed packages, package `id` swaps, releases whose `signed_at_epoch_ms` moves backwards, and a different release signed at exactly the same `signed_at_epoch_ms` as the installed one (enforced on subscribed sync and on-demand packages containing `chick-pkg-sig.json`). The same checks cover the signed `version` and an explicit `key_scope`, which must equal the metadata in the package. The signer never reuses or lowers a timestamp for the same package, but sign on a machine with an accurate clock anyway.
+- `chick-pkg-sig.json` (`SIG_SCHEMA = 1`, `chick-pkg-sig-v3` length-prefixed payload) covers `signed_at_epoch_ms`, package `id`, `key_scope` (`publisher`), `ipns_id`, optional `delegated_ipns`, file digest, and all `[[subpackages]]` declarations. The file digest covers `chick-pkg.toml` and every payload file, but never `chick-pkg-index.json` or `chick-pkg-sig.json` themselves.
+- **2-layer verification for `ipns://<package-k51>` subscriptions:** Layer 1 verifies `envelope.delegated_ipns == <package-k51>` and `envelope.ipns_id != <package-k51>`; Layer 2 verifies the offline `publisher` Ed25519 signature over `chick-pkg-sig-v3` and pins `rec.trustedIpnsId = envelope.ipns_id` via TOFU on first sync, rejecting any subsequent signer swap. The same 2-layer check runs during `--cli verify-offline`.
+- Clients reject unsigned downgrades of previously signed packages, package `id` swaps, releases whose `signed_at_epoch_ms` moves backwards, and a different release signed at exactly the same `signed_at_epoch_ms` as the installed one (enforced on subscribed sync and on-demand packages containing `chick-pkg-sig.json`). The same checks cover the signed `version` and `key_scope`. The signer never reuses or lowers a timestamp for the same package, but sign on a machine with an accurate clock anyway.
 - **Snapshot vs. subscription trust:** Each subscription in `config.toml` has a `source_kind`. A **`snapshot`** (a literal CID) is self-certifying: the signature is optional, and a different CID is a different snapshot, so no rollback or signer history is carried between snapshots. A **`subscription`** (IPNS, `k51...` key or DNSLink) follows a mutable name, so an indexed release **must** be signed, the first valid signature pins the signer (TOFU), and the rollback, same-timestamp and package-ID checks above apply to every update. A configured kind that disagrees with the address, or that differs from the kind recorded at install time, is refused (`Source kind does not match address` / `Source kind changed; use explicit source conversion`). The explicit service operation `convertSubscriptionSource` changes the source, kind or mode. Changing the kind or the signer resets the stored trust (it deletes the stored index, signature and stat cache and clears the pinned signer, but keeps installed files and pins) and requires explicit confirmation (`Source kind or signer change requires confirmation`). A DNSLink or CID never counts as the same signer as a `k51...` key.
 - **Offline self-verification:** `--cli verify-offline --id <id> [--mode full|non_bga|installed_only]` re-checks an installed package against its stored index and signature with no Kubo and no network, in two stages. First the stored generation (index, signature, signer and recorded trust) must agree. Then every installed file is read and hashed (the stat cache is never used). `full` checks all indexed files, `non_bga` skips BGA files and `installed_only` checks only files recorded as installed (`MANAGED`) and reports installed files that the index does not list. Result `status`: `PASS` (everything matches, exit `0`), `DRIFT` (files you modified or deleted, recorded as `MODIFIED_BY_USER` / `USER_DELETED`), `INCOMPLETE` (files missing, an index/signature pair from different generations, a pending transaction or a changed `ipfs_root`) or `FAIL` (a tampered file, a bad signature, or a stored generation that disagrees with the pinned signer). Anything but `PASS` exits `1`. The lists `driftFiles`, `missingFiles` and `tamperedFiles` name the affected paths.
 - **Subpackages:** Fixed `cid` children are pinned by the parent signature; dynamic `ipns` / `public_key` child chain verification is provided via `PackageSigner.verifySubpackageChain` (Stage 1 library/local verification; automatic recursive remote sync is planned for Stage 2).

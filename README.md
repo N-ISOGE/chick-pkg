@@ -12,7 +12,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 | **Sync & Safety** | 3-way OSTree diff, 4-stage WAL (`tx.journal` v3) with idempotent `ROLLED_BACK` cleanup, pre-commit zero-trace hash verification, junction-safe `deleteTree`, NTFS backoff |
 | **Kubo & Seeding** | Per-PeerID `state.json` v2 (unknown nested fields preserved), `OwnerKey` + resolved leaf-CID pin isolation with `legacyUnattributed` protection, 64-arg batched `pin/ls`, CID-guarded `/chick-pkg/{sub,pub,ondemand}/<id>` MFS, `index_only` subscriptions with 0 pins and 0 MFS, accumulating `PARTIAL` song pins under `installed_only`, keep-or-release pins on removal |
 | **Operator & Concurrency** | 2-tier `L1` (per-IPNS-ID) → `L0` (data) lock hierarchy with 2 s backoff, 2-phase publish (CID commit, then IPNS outside `L0` with stale-CID guard), snapshot-based lock-free `reconcile` (`IPNS_PENDING`, `RECHECK`), separate `download` and maintenance workers in the `--stdio` daemon, asynchronous honest `ipfs.pinControl` `unpin`, `--cli remove --keep-pins` / `mfs-detach` / `journal-quarantine` recovery, multi-process-safe redacted `debug.log` with job correlation IDs |
-| **Publishing** | Offline Ed25519 signing (key-pair self-check, `publisher` / `package` key scopes, signature reuse and monotonic `signed_at`), portable OS-independent globs for ignore/BGA/preserve rules, single-stream 256 KiB buffered multipart upload (`pin=false`, 1 MiB UnixFS chunks) verified against per-file SHA-256 before an atomic pin/MFS/state commit, live progress & cancel, CID preservation + `Retry IPNS only` (`publish-ipns-only`) |
+| **Publishing** | 2-tier TUF-lite Ed25519 signing (`chick-pkg-sig-v3`, offline `publisher` keys never exported to Kubo + optional 1:1 `package` IPNS pointer keys via `delegated_ipns`, separated `.meta.json`/`.json` with owner-only permissions, `chickpkg-key-v1:` PBKDF2+AES-256-GCM recovery codes, signature reuse and monotonic `signed_at`), portable OS-independent globs for ignore/BGA/preserve rules, single-stream 256 KiB buffered multipart upload (`pin=false`, 1 MiB UnixFS chunks) verified against per-file SHA-256 before an atomic pin/MFS/state commit, live progress & cancel, CID preservation + `Retry IPNS only` (`publish-ipns-only`) |
 | **Consumer & Indexed Sync** | Derived `chick-pkg-index.json` (`schemaVersion: 1`) published next to `chick-pkg-sig.json`; subscriptions are resolved from index + TOML + signature only and install changed files once (`full_install`) or just store the verified index (`index_only`); `snapshot` (CID) vs `subscription` (IPNS / DNSLink) trust models; 4-step on-demand `download` (local index → stored indexes with lazy song-unit `PARTIAL_APPLY` → legacy hints → `-32001`); lock-free read-only `chart.resolve` / `--cli lookup`; offline-first `stale` tracking and two-stage `--cli verify-offline` |
 | **Portability & Ops** | Portable `tools/chick-pkg/data/` storage, auto-save settings, persistent key-export peer gate, opt-in redacted `debug.log` (zero I/O when off) |
 
@@ -26,7 +26,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 - `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
 - `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`tool.json` capabilities `song.download`, `library.notify`, `chart.resolve`; RPC methods `download`, `chart.resolve`, `initialize`, `shutdown`, and async control extensions).
-- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `remove`, `mfs-detach`, `journal-quarantine`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`, `publish-ipns-only`, `lookup`, `verify-offline`).
+- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `remove`, `mfs-detach`, `journal-quarantine`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-recovery`, `key-import-kubo`, `sign`, `verify-sig`, `publish`, `publish-ipns-only`, `lookup`, `verify-offline`).
 
 ## Data Layout
 
@@ -44,13 +44,15 @@ Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg
     licenses/
       THIRD_PARTY_NOTICES.md  # Gson / TomlJ / ANTLR license notices
     docs/                     # Bundled documentation
-    data/                     # Portable config.toml, state.json, tx.journal, keys/, locks/, debug.log (opt-in)
+    data/                     # Portable config.toml, state.json, tx.journal, locks/, debug.log (opt-in)
+      keys/<keyId>.meta.json  # Public-only key profile metadata (read without touching secrets)
+      keys/<keyId>.json       # Secret Ed25519 key record (owner-only permissions; publisher keys stay offline)
       indexes/<id>.json       # Verified per-subscription package index (chick-pkg-index.json + metadata)
       signatures/<id>.json    # Matching chick-pkg-sig.json (never stored inside ipfs/<package-name>/)
       cache/<id>.json         # Volatile stat cache (acceleration hint only; safe to delete)
 ```
 
-> Back up `tools/chick-pkg/data/keys/` before deleting `tools/chick-pkg/`.
+> Back up `tools/chick-pkg/data/keys/` (or export encrypted `chickpkg-key-v1:` recovery codes) before deleting `tools/chick-pkg/`.
 
 ## Documentation
 
@@ -72,5 +74,5 @@ Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `j
 ./gradlew --no-daemon check distZip
 ```
 
-- Runs all **33 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
+- Runs all **34 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
 - Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.

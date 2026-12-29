@@ -502,18 +502,22 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
-| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline` |
+| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-kubo` (fallback when `--name` is omitted) |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
-| `--name <name>` | value | `key-gen`, `key-import-kubo` |
-| `--key <name>` | value | `sign`, `publish`, `publish-ipns-only` |
+| `--name <name>` | value | `key-gen` (display name), `key-rename` (new display name), `key-import-kubo` (package key ID or name) |
+| `--key <name>` | value | `sign` (offline publisher key), `publish` (offline publisher key), `publish-ipns-only` (legacy fallback for `--ipns-key`) |
+| `--ipns-key <key>` | value | `sign` (optional Tier 2 package key to embed `delegated_ipns`), `publish` (required with `--ipns`), `publish-ipns-only` (Tier 2 package key) |
 | `--cid <cid>` | value | `publish-ipns-only` |
 | `--scope <scope>` | value | `key-gen` (`publisher`\|`package`), `unpin` (`both`\|`subscription_only`\|`published_only`; also `subscription` and `published`, case-insensitive after trimming; a blank scope defaults to `both`) |
+| `--bind-package <id>` | value | `key-gen` (optional 1:1 package binding for `package`-scope keys) |
+| `--passphrase-env <env>` | value | `key-export-recovery`, `key-import-recovery` (environment variable name matching `[A-Za-z_][A-Za-z0-9_]{0,127}` whose value is ≥ 8 characters) |
+| `--code <code>` | value | `key-import-recovery` (`chickpkg-key-v1:...` encrypted recovery string) |
 | `--trusted <key\|k51…>` | value | `verify-sig` |
 | `--sha256 <64 hex>`, `--md5 <32 hex>` | value | `lookup` |
 | `--mode <mode>` | value | `verify-offline` (`full`\|`non_bga`\|`installed_only`, case-insensitive after trimming; default `full`) |
 | `--lifetime <dur>` | value | `publish`, `publish-ipns-only` (IPNS record lifetime, default `8760h`) |
 | `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `publish-ipns-only`, `peer-ack` |
-| `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish`, `publish`, `publish`, `reconcile`, `lookup` |
+| `--ipns`, `--no-seeding`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish` (`--no-seeding` and `--no-mfs` are equivalent), `reconcile`, `lookup` |
 | `--keep-pins`, `--allow-offline` | flag | `remove` |
 | `--published` | flag | `mfs-detach` |
 
@@ -548,13 +552,17 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
 | `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `source_sha256` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`, in which case `source_sha256` is `""`) |
 | `meta-save --dir` | JSON | `path` |
-| `key-gen --name [--scope]` | — | public key record: `name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms` |
-| `key-list` | — | `keys[]` (public key records) |
-| `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public key record |
-| `sign --dir --key` | — | signature envelope fields, `authoring_state: "SIGNED"` |
+| `key-gen --name [--scope] [--bind-package]` | — | public profile metadata: `key_id`, `display_name`, `name`, `kubo_key_name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms`, `last_used_at_epoch_ms`, `sync_state`, optional `bound_package_id` |
+| `key-list` | — | `keys[]` (public profile metadata from `<keyId>.meta.json`; never reads private keys) |
+| `key-rename --id --name` | — | `key` (updated public profile metadata; changes `display_name` while keeping `key_id` and `kubo_key_name` immutable) |
+| `key-delete --id` | — | `id` (deleted `key_id`; removes both `<keyId>.meta.json` and `<keyId>.json`) |
+| `key-export-recovery --id --passphrase-env` | — | `recoveryCode` (`chickpkg-key-v1:...` PBKDF2-HMAC-SHA256 + AES-256-GCM encrypted backup) |
+| `key-import-recovery --code --passphrase-env` | — | `key` (imported public profile metadata; never overwrites an existing key) |
+| `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public profile metadata (`package` keys only; offline `publisher` keys are rejected) |
+| `sign --dir --key [--ipns-key]` | — | signature envelope fields (including optional `delegated_ipns` when `--ipns-key` is supplied), `authoring_state: "SIGNED"` |
 | `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` (`SIGNED`, `DIRTY`, `INVALID` or `INDEXED`) |
-| `publish --dir --key [--no-mfs] [--ipns] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
-| `publish-ipns-only --id --cid --key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
+| `publish --dir --key [--ipns --ipns-key] [--no-seeding\|--no-mfs] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId` (delegated package `k51…` or `""`), `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, optional `keyId`, `signerIpnsId`, `ipnsKeyId`, `ipnsKeyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
+| `publish-ipns-only --id --cid --ipns-key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
 | `lookup [--sha256] [--md5] [--include-parent]` | — | `status`, `candidates[]`, optional `truncated` (§2.10.3) |
 | `verify-offline --id [--mode]` | — | `id`, `mode` (lowercase), `status` (`PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`), `detail`, `driftFiles[]`, `missingFiles[]`, `tamperedFiles[]` (Spec 02 §5.2.2) |
 
@@ -568,7 +576,7 @@ At the parser level, a value option whose next argument is missing or begins wit
 
 `meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
 
-`key-gen` defaults `--scope` to `publisher`. A key name of `self` (any case) is rejected. `sign` and `publish` load the key with a full key-pair consistency check and bind a `package` key to the package ID on first use (Spec 02 §6.4). `publish --ipns` MUST fail before signing unless `--key` names a `package` key (`IPNS publishing requires a package key`). A `publisher` key can still publish the CID without `--ipns`. `publish` refuses to move a recorded publication to a different key name or folder unless `--allow-republish-change` is given (Spec 02 §6.6). `publish-ipns-only` requires the stored publication record for `--id` to carry exactly `--cid`, the same key name and the same IPNS ID (`Refusing stale IPNS publish`, `Refusing IPNS publish with mismatched key`) and a `package` key bound to `--id`.
+`key-gen` defaults `--scope` to `publisher`; `--bind-package <id>` is valid only with `--scope package`. Display names allow spaces and Unicode (1–80 chars, no control characters); `self` (any case) is rejected. `key-import-kubo` accepts only Tier 2 `package` keys (`Publisher keys are offline-only and cannot be imported to Kubo`). `sign` and `publish` require an offline `publisher` key for `--key` (`Package signing requires an offline publisher key`), perform a full key-pair consistency check, and optionally embed `delegated_ipns` from a Tier 2 `package` key (`--ipns-key`). `publish --ipns` MUST fail before signing unless `--ipns-key` names a `package` key (`IPNS publishing requires a package key (--ipns-key)` / `IPNS publishing requires a package key`), binding the package key to the package ID on first use (Spec 02 §6.4). A `publisher` key publishes the CID alone without `--ipns`. `publish` refuses to change the recorded publisher key (`keyId`), delegated IPNS key (`ipnsKeyId`/`ipnsKeyName`), or local folder of an already published ID unless `--allow-republish-change` is given (Spec 02 §6.6). `publish-ipns-only` requires `--ipns-key` (accepting `--key` as a legacy fallback) naming a `package` key bound to `--id` whose `ipnsId` and key ID/name match the stored publication (`Refusing stale IPNS publish`, `Refusing IPNS publish with mismatched key`).
 
 ### 5.4 `config-get` / `config-set`
 
