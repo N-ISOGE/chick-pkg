@@ -34,11 +34,15 @@ public final class PackagePublisher {
 
         /** The CID is durable and callers can offer an independent IPNS retry. */
         default void onCidCommitted(PublishResult result) {}
+
+        /** Structured progress/warning event for localized UIs. */
+        default void onMessage(LocalizedMessage message) {}
     }
 
     public record PublishResult(String id, String name, String version, String cid, String ipnsId,
             boolean ipnsPublished, int fileCount, long totalBytes, String keyName, String mfsPath,
-            List<String> warnings, String keyId, String signerIpnsId, String ipnsKeyId, String ipnsKeyName) {
+            List<String> warnings, String keyId, String signerIpnsId, String ipnsKeyId, String ipnsKeyName,
+            List<LocalizedMessage> warningMessages) {
         public PublishResult {
             ipnsId = ipnsId == null ? "" : ipnsId;
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
@@ -46,19 +50,27 @@ public final class PackagePublisher {
             signerIpnsId = signerIpnsId == null ? "" : signerIpnsId;
             ipnsKeyId = ipnsKeyId == null ? "" : ipnsKeyId;
             ipnsKeyName = ipnsKeyName == null ? "" : ipnsKeyName;
+            warningMessages = warningMessages == null ? List.of() : List.copyOf(warningMessages);
+        }
+
+        public PublishResult(String id, String name, String version, String cid, String ipnsId,
+                boolean ipnsPublished, int fileCount, long totalBytes, String keyName, String mfsPath,
+                List<String> warnings, String keyId, String signerIpnsId, String ipnsKeyId, String ipnsKeyName) {
+            this(id, name, version, cid, ipnsId, ipnsPublished, fileCount, totalBytes, keyName, mfsPath,
+                    warnings, keyId, signerIpnsId, ipnsKeyId, ipnsKeyName, List.of());
         }
 
         public PublishResult(String id, String name, String version, String cid, String ipnsId,
                 boolean ipnsPublished, int fileCount, long totalBytes, String keyName, String mfsPath,
                 List<String> warnings) {
             this(id, name, version, cid, ipnsId, ipnsPublished, fileCount, totalBytes, keyName, mfsPath,
-                    warnings, "", "", "", "");
+                    warnings, "", "", "", "", List.of());
         }
 
         public PublishResult(String id, String name, String version, String cid, String ipnsId,
                 boolean ipnsPublished, int fileCount, long totalBytes, String keyName, String mfsPath) {
             this(id, name, version, cid, ipnsId, ipnsPublished, fileCount, totalBytes, keyName, mfsPath,
-                    List.of(), "", "", "", "");
+                    List.of(), "", "", "", "", List.of());
         }
 
         public Map<String, Object> toMap() {
@@ -254,8 +266,11 @@ public final class PackagePublisher {
             requestedDelegatedIpns = ipnsKey.ipnsId();
         }
         var initial = ChickPkgConfig.State.load(dataDir);
-        stage.onStage(PublishStage.SIGNING, 0, 0, 0L, 0L, String.valueOf(packageDir.getFileName()));
-        report.accept("Signing " + packageDir.getFileName());
+        String dirName = String.valueOf(packageDir.getFileName());
+        stage.onStage(PublishStage.SIGNING, 0, 0, 0L, 0L, dirName);
+        String signingMsg = "Signing " + dirName;
+        stage.onMessage(LocalizedMessage.of("msg.publish.signing", signingMsg, dirName));
+        report.accept(signingMsg);
         var scan = BgaClassifier.scanLocalPackage(packageDir, dataDir);
         var meta = scan.metadata();
         if (meta.hasUnresolvedSubpackages()) throw new IOException("Cannot publish unresolved subpackages");
@@ -299,7 +314,9 @@ public final class PackagePublisher {
             if (keepSeedingAndMfs && expectedPeer.isBlank())
                 throw new IOException("Cannot identify Kubo peer for pin ownership");
             stage.onStage(PublishStage.UPLOADING, 0, paths.size(), 0L, finalTotalBytes, "");
-            report.accept("Uploading " + paths.size() + " files (" + totalBytes + " bytes)");
+            String uploadMsg = "Uploading " + paths.size() + " files (" + totalBytes + " bytes)";
+            stage.onMessage(LocalizedMessage.of("msg.publish.uploading", uploadMsg, paths.size(), totalBytes));
+            report.accept(uploadMsg);
             var upload = kubo.addDirectoryMeasured(packageDir, paths, false, token,
                     (index, path) -> report.accept(index + " " + path),
                     (fileIdx, totalFiles, sent, path) -> stage.onStage(
@@ -317,12 +334,15 @@ public final class PackagePublisher {
             if (!ThreeWayDiff.sha256OfText(indexText).equals(upload.streamedDigests().get(ChickPkgIndex.FILE_NAME))
                     || !Objects.equals((long) indexBytes, upload.streamedSizes().get(ChickPkgIndex.FILE_NAME)))
                 throw new IOException("Index changed while uploading");
-            report.accept("CID " + cid);
+            String cidMsg = "CID " + cid;
+            stage.onMessage(LocalizedMessage.of("msg.publish.cid", cidMsg, cid));
+            report.accept(cidMsg);
             String ipnsId = requestedDelegatedIpns;
             String ipnsKeyId = ipnsKey == null ? "" : ipnsKey.keyId();
             String ipnsKeyName = ipnsKey == null ? "" : ipnsKey.kuboKeyName();
             String mfsPath = "";
             List<String> warnings = new ArrayList<>();
+            List<LocalizedMessage> warningMessages = new ArrayList<>();
 
             // Persist CID, pins, and MFS BEFORE IPNS publish so an IPNS failure never loses the uploaded CID.
             stage.onStage(PublishStage.MFS_LINKING, paths.size(), paths.size(), finalTotalBytes, finalTotalBytes, cid);
@@ -361,16 +381,23 @@ public final class PackagePublisher {
                 pub.cidProfile = "kubo-v0-rawleaves-cidv1-1m";
                 state.published.put(meta.id, pub);
                 if (peerId.isBlank()) state.save(dataDir);
-                else mfsPath = commitPins(dataDir, kubo, state, peerId, pub, keepSeedingAndMfs, token, warnings);
+                else mfsPath = commitPins(dataDir, kubo, state, peerId, pub, keepSeedingAndMfs, token, warnings, warningMessages);
             }
-            if (!mfsPath.isBlank()) report.accept("MFS " + mfsPath);
+            if (!mfsPath.isBlank()) {
+                String mfsMsg = "MFS " + mfsPath;
+                stage.onMessage(LocalizedMessage.of("msg.publish.mfs", mfsMsg, mfsPath));
+                report.accept(mfsMsg);
+            }
+            warningMessages.forEach(stage::onMessage);
             warnings.forEach(report);
 
             var partial = new PublishResult(meta.id, meta.name, meta.version, cid, ipnsId, false,
                     paths.size(), totalBytes, publisherKey.displayName(), mfsPath, warnings,
-                    publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName);
+                    publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName, warningMessages);
             stage.onCidCommitted(partial);
-            report.accept("CID_COMMITTED " + cid);
+            String committedMsg = "CID_COMMITTED " + cid;
+            stage.onMessage(LocalizedMessage.of("msg.publish.cidCommitted", committedMsg, cid));
+            report.accept(committedMsg);
             if (!publishIpns) {
                 DebugLog.logElapsed("publish.done", t0, "id=" + meta.id + " cid=" + cid
                         + " files=" + paths.size() + " bytes=" + totalBytes
@@ -383,13 +410,18 @@ public final class PackagePublisher {
             try {
                 if (!publishIpnsWithKubo(dataDir, cfg, kubo, meta.id, cid, ipnsKey, ipnsLifetime, approval, token)) {
                     String warning = "IPNS_STALE: publication changed during name/publish for " + meta.id;
+                    LocalizedMessage staleMsg = LocalizedMessage.of("msg.publish.ipnsStale", warning, meta.id);
+                    stage.onMessage(staleMsg);
                     report.accept(warning);
                     warnings.add(warning);
+                    warningMessages.add(staleMsg);
                     return new PublishResult(meta.id, meta.name, meta.version, cid, ipnsId, false,
                             paths.size(), totalBytes, publisherKey.displayName(), mfsPath, warnings,
-                            publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName);
+                            publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName, warningMessages);
                 }
-                report.accept("IPNS " + ipnsId);
+                String ipnsMsg = "IPNS " + ipnsId;
+                stage.onMessage(LocalizedMessage.of("msg.publish.ipns", ipnsMsg, ipnsId));
+                report.accept(ipnsMsg);
             } catch (IOException e) {
                 DebugLog.logElapsed("publish.partial", t0, "id=" + meta.id + " cid=" + cid
                         + " stage=IPNS_PUBLISHING err=" + e.getClass().getSimpleName() + ":" + e.getMessage());
@@ -398,7 +430,7 @@ public final class PackagePublisher {
             }
             var full = new PublishResult(meta.id, meta.name, meta.version, cid, ipnsId, true,
                     paths.size(), totalBytes, publisherKey.displayName(), mfsPath, warnings,
-                    publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName);
+                    publisherKey.keyId(), publisherKey.ipnsId(), ipnsKeyId, ipnsKeyName, warningMessages);
             DebugLog.logElapsed("publish.done", t0, "id=" + meta.id + " cid=" + cid
                     + " files=" + paths.size() + " bytes=" + totalBytes
                     + " ipns=true mfs=" + mfsPath + " warnings=" + warnings.size());
@@ -431,7 +463,7 @@ public final class PackagePublisher {
     /** Called under the data lock. Compensate failed commits without removing pre-existing or shared pins. */
     private static String commitPins(Path dataDir, KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.PublishedRecord pub, boolean keep, KuboClient.CancellationToken token,
-            List<String> warnings) throws IOException {
+            List<String> warnings, List<LocalizedMessage> warningMessages) throws IOException {
         if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, pub.id);
         var pins = state.peerState(peerId).published.computeIfAbsent(pub.id, k -> new ChickPkgConfig.State.PeerPinRecord());
@@ -453,10 +485,14 @@ public final class PackagePublisher {
                 } else {
                     pins.mfsPath = path;
                     pins.mfsCid = "";
-                    warnings.add("DRIFT_MFS: refused to replace " + path);
+                    String warning = "DRIFT_MFS: refused to replace " + path;
+                    warnings.add(warning);
+                    warningMessages.add(LocalizedMessage.of("msg.publish.mfsRefusedReplace", warning, path));
                 }
             } else if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
-                warnings.add("DRIFT_MFS: refused to remove " + oldPath);
+                String warning = "DRIFT_MFS: refused to remove " + oldPath;
+                warnings.add(warning);
+                warningMessages.add(LocalizedMessage.of("msg.publish.mfsRefusedRemove", warning, oldPath));
             }
             state.save(dataDir);
             return keep && pub.cid.equals(pins.mfsCid) ? path : "";
@@ -474,6 +510,7 @@ public final class PackagePublisher {
                     } else if (!oldLink.equals(actual.get())) {
                         String warning = "DRIFT_MFS: preserved foreign entry during rollback at " + oldPath;
                         warnings.add(warning);
+                        warningMessages.add(LocalizedMessage.of("msg.publish.mfsPreservedRollback", warning, oldPath));
                         DebugLog.log("publish.rollback", warning);
                         failure.addSuppressed(new IOException(warning));
                     }

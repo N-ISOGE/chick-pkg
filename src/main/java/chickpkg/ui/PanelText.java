@@ -3,6 +3,8 @@ package chickpkg.ui;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.ChickPkgConfig;
+import chickpkg.pkg.LocalizedMessage;
+import chickpkg.pkg.PackageService;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -326,6 +328,135 @@ public final class PanelText {
         put("row.version", "Version", "バージョン", "버전");
         put("none", "(none)", "(なし)", "(없음)");
         put("never", "never", "未実施", "없음");
+
+        // Node states & badges
+        put("badge.checking", "CHECKING", "確認中", "확인 중");
+        put("badge.online", "ONLINE", "オンライン", "온라인");
+        put("badge.degraded", "DEGRADED", "機能低下", "성능 저하");
+        put("badge.offline", "KUBO_OFFLINE", "Kubo オフライン", "Kubo 오프라인");
+        put("badge.peerChanged", "PEER_CHANGED", "ピア変更", "피어 변경");
+        put("badge.peer", "Kubo v%s · Peer %s", "Kubo v%s · ピア %s", "Kubo v%s · 피어 %s");
+
+        // Status & lifecycle states
+        put("status.synced", "SYNCED", "同期済み", "동기화됨");
+        put("lifecycle.UNINSTALLED", "UNINSTALLED", "未インストール", "미설치");
+        put("lifecycle.SYNCING", "SYNCING", "同期中", "동기화 중");
+        put("lifecycle.APPLYING", "APPLYING", "適用中", "적용 중");
+        put("lifecycle.INSTALLED", "INSTALLED", "インストール済み", "설치됨");
+        put("lifecycle.UPDATE_AVAILABLE", "UPDATE_AVAILABLE", "更新あり", "업데이트 있음");
+        put("lifecycle.CLEANUP_PENDING", "CLEANUP_PENDING", "クリーンアップ待ち", "정리 대기");
+        put("lifecycle.RECOVERY_PENDING", "RECOVERY_PENDING", "復旧待ち", "복구 대기");
+        put("lifecycle.DISABLED", "DISABLED", "無効", "비활성");
+        put("lifecycle.PUBLISHED", "PUBLISHED", "公開済み", "게시됨");
+
+        // Local states
+        put("local.unsynced", "unsynced", "未同期", "미동기화");
+        put("local.local_missing", "local_missing", "ローカル欠損", "로컬 누락");
+        put("local.installed", "installed", "インストール済み", "설치됨");
+        put("local.OK", "OK", "正常", "정상");
+        put("local.DRIFT", "DRIFT", "ドリフト", "드리프트");
+        put("local.MISSING", "MISSING", "欠損", "누락");
+
+        // Seeding states
+        put("seedState.UNPINNED", "UNPINNED", "ピンなし", "핀 없음");
+        put("seedState.PINNED_INSTALLED", "PINNED_INSTALLED", "インストール済みピン", "설치 파일 핀");
+        put("seedState.PINNED_FULL", "PINNED_FULL", "全体ピン", "전체 핀");
+        put("seedState.SHARED", "SHARED", "共有ピン", "공유 핀");
+        put("seedState.UNKNOWN", "UNKNOWN", "不明", "알 수 없음");
+        put("seedState.DRIFT_MFS", "DRIFT_MFS", "MFS ずれ", "MFS 어긋남");
+
+        // Drift kinds (all 7 values, never masked)
+        put("drift.DRIFT_PIN", "DRIFT_PIN", "ピンずれ", "핀 어긋남");
+        put("drift.DRIFT_MFS", "DRIFT_MFS", "MFS ずれ", "MFS 어긋남");
+        put("drift.DRIFT_KEY", "DRIFT_KEY", "鍵なし", "키 누락");
+        put("drift.KEY_MISMATCH", "KEY_MISMATCH", "鍵不一致", "키 불일치");
+        put("drift.PEER_CHANGED", "PEER_CHANGED", "ピア変更", "피어 변경");
+        put("drift.RECHECK", "RECHECK", "再確認", "재확인");
+        put("drift.IPNS_PENDING", "IPNS_PENDING", "IPNS 未公開", "IPNS 미발행");
+
+        // Scan file counts & warnings
+        put("st.scanFiles", "%d files", "%d ファイル", "%d개 파일");
+        put("warn.cp932", "CP932: %s", "CP932 警告: %s", "CP932 경고: %s");
+
+        // Structured backend messages (all placeholders use %s)
+        put("msg.sync.nonCp932", "Non-CP932 path (LR2 compatibility warning): %s",
+                "非 CP932 パス (LR2 互換性警告): %s", "비-CP932 경로 (LR2 호환성 경고): %s");
+        put("msg.sync.indexOnlySkippedFullPack", "Index-only sync skipped full_pack seeding and MFS",
+                "インデックスのみ同期のため、パッケージ全体のシードと MFS をスキップしました",
+                "인덱스 전용 동기화이므로 전체 패키지 시딩과 MFS를 건너뛰었습니다");
+        put("msg.sync.offlineFallback", "Resolution failed; keeping cached CID %s: %s",
+                "名前解決に失敗したため、キャッシュ済み CID %s を維持します: %s",
+                "이름 확인에 실패하여 캐시된 CID %s을(를) 유지합니다: %s");
+        put("msg.sync.mfsSkipped", "MFS skipped: %s", "MFS をスキップしました: %s", "MFS 건너뜀: %s");
+        put("msg.sync.fullPackIncludesBga", "full_pack pins all content including excluded BGA.",
+                "パッケージ全体シードでは除外された BGA を含む全コンテンツがピン留めされます。",
+                "전체 패키지 시딩은 제외된 BGA를 포함한 모든 콘텐츠를 핀 고정합니다.");
+
+        put("msg.unpin.unknownTarget", "Unknown target", "対象が見つかりません", "대상을 찾을 수 없습니다");
+        put("msg.unpin.peerUnavailableDetail", "Peer unavailable: %s", "ピアに接続できません: %s", "피어를 사용할 수 없습니다: %s");
+        put("msg.unpin.peerUnavailableRetained", "Peer unavailable, scoped records retained",
+                "ピアに接続できないため、対象レコードを保持しました", "피어를 사용할 수 없어 대상 기록을 유지했습니다");
+        put("msg.unpin.peerUnavailable", "Peer unavailable.", "ピアに接続できません。", "피어를 사용할 수 없습니다.");
+        put("msg.unpin.mfsRemoveFailed", "MFS removal failed: %s", "MFS の削除に失敗しました: %s", "MFS 제거 실패: %s");
+        put("msg.unpin.mfsDriftRetained", "DRIFT_MFS: foreign entry retained.",
+                "MFS ずれ: 外部の MFS 項目を保持しました。", "MFS 어긋남: 외부 MFS 항목을 유지했습니다.");
+
+        put("msg.remove.unknownSubscription", "Unknown subscription", "不明な購読です", "알 수 없는 구독입니다");
+        put("msg.remove.skippedDifferentRoot", "Skipped deleting folder: installed under different root (%s)",
+                "フォルダー削除をスキップしました: 別のルートにインストールされています (%s)",
+                "폴더 삭제를 건너뛰었습니다: 다른 루트에 설치되어 있습니다 (%s)");
+        put("msg.remove.skippedSaveFolderChanged", "Skipped deleting folder: save folder changed before removal",
+                "フォルダー削除をスキップしました: 削除前に保存フォルダーが変更されました",
+                "폴더 삭제를 건너뛰었습니다: 제거 전에 저장 폴더가 변경되었습니다");
+        put("msg.remove.mfsDriftRetained", "DRIFT_MFS: foreign entry retained",
+                "MFS ずれ: 外部の MFS 項目を保持しました", "MFS 어긋남: 외부 MFS 항목을 유지했습니다");
+        put("msg.remove.kuboOfflineSkipped", "Kubo offline: pins/MFS on node were not released",
+                "Kubo がオフラインのため、ノード上のピン・MFS は解除されませんでした",
+                "Kubo 오프라인: 노드의 핀·MFS가 해제되지 않았습니다");
+        put("msg.remove.skippedPublishedOverlap", "Skipped deleting folder overlapping published source directory",
+                "公開元のフォルダーと重複するため、フォルダー削除をスキップしました",
+                "게시 원본 폴더와 겹쳐 폴더 삭제를 건너뛰었습니다");
+
+        put("msg.reconcile.missingKuboKey", "Missing Kubo key: %s", "Kubo 鍵が見つかりません: %s", "Kubo 키가 없습니다: %s");
+        put("msg.reconcile.differentKuboKeyId", "Different Kubo key ID: %s",
+                "Kubo 鍵の ID が異なります: %s", "Kubo 키 ID가 다릅니다: %s");
+        put("msg.reconcile.missingPin", "Missing pin: %s", "ピンが見つかりません: %s", "핀이 없습니다: %s");
+        put("msg.reconcile.pinCheckFailed", "Pin check failed: %s", "ピン確認に失敗しました: %s", "핀 확인 실패: %s");
+        put("msg.reconcile.missingOrDifferentMfs", "Missing or different MFS entry: %s",
+                "MFS 項目がないか内容が異なります: %s", "MFS 항목이 없거나 내용이 다릅니다: %s");
+        put("msg.reconcile.mfsCheckFailed", "MFS check failed: %s", "MFS 確認に失敗しました: %s", "MFS 확인 실패: %s");
+        put("msg.reconcile.missingOrChangedFile", "Missing or changed file: %s",
+                "ファイルが欠損または変更されています: %s", "파일이 누락되었거나 변경되었습니다: %s");
+        put("msg.reconcile.cannotInspectFile", "Cannot inspect %s: %s", "%s を確認できません: %s", "%s을(를) 검사할 수 없습니다: %s");
+        put("msg.reconcile.peerCheckFailed", "Peer check failed: %s", "ピア確認に失敗しました: %s", "피어 확인 실패: %s");
+        put("msg.reconcile.keyCheckFailed", "Key check failed: %s", "鍵確認に失敗しました: %s", "키 확인 실패: %s");
+        put("msg.reconcile.missingPubDir", "Missing publication directory",
+                "公開元フォルダーが見つかりません", "게시 원본 폴더가 없습니다");
+        put("msg.reconcile.ipnsPending", "IPNS_PENDING: current CID has not been published to IPNS",
+                "IPNS 未公開: 現在の CID はまだ IPNS に公開されていません",
+                "IPNS 미발행: 현재 CID가 아직 IPNS에 발행되지 않았습니다");
+        put("msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit",
+                "再確認: 検査中にパッケージまたは処理が変更されました",
+                "재확인: 검사 중 패키지 또는 트랜잭션이 변경되었습니다");
+        put("msg.reconcile.recheckPublication", "RECHECK: publication changed during audit",
+                "再確認: 検査中に公開内容が変更されました", "재확인: 검사 중 게시 내용이 변경되었습니다");
+
+        put("msg.publish.signing", "Signing %s", "%s に署名中", "%s 서명 중");
+        put("msg.publish.uploading", "Uploading %s files (%s bytes)",
+                "%s ファイルをアップロード中 (%s バイト)", "%s개 파일 업로드 중 (%s바이트)");
+        put("msg.publish.cid", "CID %s", "CID %s", "CID %s");
+        put("msg.publish.mfs", "MFS %s", "MFS %s", "MFS %s");
+        put("msg.publish.cidCommitted", "CID_COMMITTED %s", "CID 確定 %s", "CID 확정 %s");
+        put("msg.publish.ipns", "IPNS %s", "IPNS %s", "IPNS %s");
+        put("msg.publish.ipnsStale", "IPNS_STALE: publication changed during name/publish for %s",
+                "IPNS 未更新: %s の公開中に内容が変更されました", "IPNS 미갱신: %s 발행 중 게시 내용이 변경되었습니다");
+        put("msg.publish.mfsRefusedReplace", "DRIFT_MFS: refused to replace %s",
+                "MFS ずれ: %s の上書きを拒否しました", "MFS 어긋남: %s 덮어쓰기를 거부했습니다");
+        put("msg.publish.mfsRefusedRemove", "DRIFT_MFS: refused to remove %s",
+                "MFS ずれ: %s の削除を拒否しました", "MFS 어긋남: %s 제거를 거부했습니다");
+        put("msg.publish.mfsPreservedRollback", "DRIFT_MFS: preserved foreign entry during rollback at %s",
+                "MFS ずれ: ロールバック中に %s の外部項目を保持しました",
+                "MFS 어긋남: 롤백 중 %s의 외부 항목을 유지했습니다");
     }
 
     private static int lang(Locale locale) {
@@ -361,9 +492,15 @@ public final class PanelText {
     public static String subscriptionSummary(Locale locale, String name, String lifecycle, boolean checked,
             Collection<String> drifts, String seeding) {
         String status;
-        if (drifts != null && !drifts.isEmpty()) status = String.join(", ", drifts);
-        else if (!checked) status = t(locale, "badge.unchecked");
-        else status = "INSTALLED".equals(lifecycle) ? "SYNCED" : lifecycle;
+        if (drifts != null && !drifts.isEmpty()) {
+            List<String> translated = new ArrayList<>(drifts.size());
+            for (String d : drifts) translated.add(driftLabel(locale, d));
+            status = String.join(", ", translated);
+        } else if (!checked) {
+            status = t(locale, "badge.unchecked");
+        } else {
+            status = "INSTALLED".equals(lifecycle) ? t(locale, "status.synced") : lifecycleLabel(locale, lifecycle);
+        }
         return name + " [" + status + " · " + seeding + "]";
     }
 
@@ -374,10 +511,98 @@ public final class PanelText {
 
     public static String badge(Locale locale, String nodeState, String version, String peerId, boolean peerChanged) {
         if (nodeState == null || "UNCHECKED".equals(nodeState)) return t(locale, "badge.unchecked");
-        if ("KUBO_OFFLINE".equals(nodeState)) return "KUBO_OFFLINE";
-        if (peerChanged) return "PEER_CHANGED";
-        String text = "Kubo v" + version + " · Peer " + shortPeer(peerId);
-        return "DEGRADED".equals(nodeState) ? text + " · DEGRADED" : text;
+        if ("KUBO_OFFLINE".equals(nodeState)) return t(locale, "badge.offline");
+        if ("CHECKING".equals(nodeState)) return t(locale, "badge.checking");
+        if (peerChanged) return t(locale, "badge.peerChanged");
+        String text = t(locale, "badge.peer", Objects.toString(version, ""), shortPeer(peerId));
+        return "DEGRADED".equals(nodeState) ? text + " · " + t(locale, "badge.degraded") : text;
+    }
+
+    public static String nodeStateLabel(Locale locale, PackageService.NodeReconcileState state) {
+        return state == null ? t(locale, "badge.unchecked") : nodeStateLabel(locale, state.name());
+    }
+
+    public static String nodeStateLabel(Locale locale, String nodeState) {
+        if (nodeState == null || nodeState.isBlank()) return t(locale, "badge.unchecked");
+        return switch (nodeState) {
+            case "UNCHECKED" -> t(locale, "badge.unchecked");
+            case "CHECKING" -> t(locale, "badge.checking");
+            case "ONLINE" -> t(locale, "badge.online");
+            case "DEGRADED" -> t(locale, "badge.degraded");
+            case "KUBO_OFFLINE" -> t(locale, "badge.offline");
+            case "PEER_CHANGED" -> t(locale, "badge.peerChanged");
+            default -> nodeState;
+        };
+    }
+
+    public static String lifecycleLabel(Locale locale, ChickPkgConfig.PackageLifecycle lifecycle) {
+        return lifecycle == null ? "" : lifecycleLabel(locale, lifecycle.name());
+    }
+
+    public static String lifecycleLabel(Locale locale, String lifecycle) {
+        if (lifecycle == null || lifecycle.isBlank()) return "";
+        String key = "lifecycle." + lifecycle;
+        return TEXT.containsKey(key) ? t(locale, key) : lifecycle;
+    }
+
+    public static String localStatusLabel(Locale locale, String localStatus) {
+        if (localStatus == null || localStatus.isBlank()) return "";
+        String key = "local." + localStatus;
+        if (TEXT.containsKey(key)) return t(locale, key);
+        String lcKey = "lifecycle." + localStatus;
+        return TEXT.containsKey(lcKey) ? t(locale, lcKey) : localStatus;
+    }
+
+    public static String seedingStateLabel(Locale locale, ChickPkgConfig.SeedingState state) {
+        return state == null ? t(locale, "seedState.UNKNOWN") : seedingStateLabel(locale, state.name());
+    }
+
+    public static String seedingStateLabel(Locale locale, String seedingState) {
+        if (seedingState == null || seedingState.isBlank()) return t(locale, "seedState.UNKNOWN");
+        String key = "seedState." + seedingState;
+        return TEXT.containsKey(key) ? t(locale, key) : seedingState;
+    }
+
+    public static String driftLabel(Locale locale, PackageService.DriftKind drift) {
+        return drift == null ? "" : driftLabel(locale, drift.name());
+    }
+
+    public static String driftLabel(Locale locale, String drift) {
+        if (drift == null || drift.isBlank()) return "";
+        String key = "drift." + drift;
+        return TEXT.containsKey(key) ? t(locale, key) : drift;
+    }
+
+    public static String driftLabels(Locale locale, Collection<PackageService.DriftKind> drifts) {
+        if (drifts == null || drifts.isEmpty()) return t(locale, "none");
+        List<String> parts = new ArrayList<>(drifts.size());
+        for (var d : drifts) parts.add(driftLabel(locale, d));
+        return String.join(", ", parts);
+    }
+
+    public static String formatMessage(Locale locale, LocalizedMessage msg) {
+        if (msg == null) return "";
+        String[] values = TEXT.get(msg.key());
+        if (values == null) return msg.fallback().isEmpty() ? msg.key() : msg.fallback();
+        String template = values[lang(locale)];
+        if (msg.args().isEmpty()) return template;
+        try {
+            return String.format(locale == null ? Locale.ROOT : locale, template, msg.args().toArray());
+        } catch (IllegalFormatException e) {
+            return msg.fallback().isEmpty() ? template : msg.fallback();
+        }
+    }
+
+    public static String formatMessages(Locale locale, List<LocalizedMessage> messages, String fallbackText, String delimiter) {
+        if (messages != null && !messages.isEmpty()) {
+            List<String> formatted = new ArrayList<>(messages.size());
+            for (LocalizedMessage m : messages) {
+                String text = formatMessage(locale, m);
+                if (!text.isBlank()) formatted.add(text);
+            }
+            if (!formatted.isEmpty()) return String.join(delimiter, formatted);
+        }
+        return Objects.toString(fallbackText, "");
     }
 
     public static String shortPeer(String peerId) {

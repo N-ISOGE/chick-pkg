@@ -35,8 +35,29 @@ public final class PackageService {
             int deletedFiles,
             int origBackups,
             List<Path> addedCharts,
-            List<String> warnings
+            List<String> warnings,
+            List<LocalizedMessage> warningMessages
     ) {
+        public SyncSummary {
+            addedCharts = addedCharts == null ? List.of() : List.copyOf(addedCharts);
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            warningMessages = warningMessages == null ? List.of() : List.copyOf(warningMessages);
+        }
+
+        public SyncSummary(
+                String id,
+                String name,
+                String resolvedCid,
+                boolean upToDate,
+                int downloadedFiles,
+                int deletedFiles,
+                int origBackups,
+                List<Path> addedCharts,
+                List<String> warnings
+        ) {
+            this(id, name, resolvedCid, upToDate, downloadedFiles, deletedFiles, origBackups, addedCharts, warnings, List.of());
+        }
+
         public Map<String, Object> toMap() {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", id);
@@ -330,6 +351,7 @@ public final class PackageService {
             throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
 
         var extraWarnings = new ArrayList<String>();
+        var extraWarningMessages = new ArrayList<LocalizedMessage>();
         ChickPkgManifest manifest;
         RemoteGeneration generation = null;
         if (!indexed && !signed && same && (rec.includeBga || rec.tracksExclusions)) {
@@ -350,8 +372,11 @@ public final class PackageService {
             }
         }
         if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
-        extraWarnings.addAll(manifest.cp932Warnings.stream()
-                .map(p -> "Non-CP932 path (LR2 compatibility warning): " + p).toList());
+        for (String p : manifest.cp932Warnings) {
+            String msg = "Non-CP932 path (LR2 compatibility warning): " + p;
+            extraWarnings.add(msg);
+            extraWarningMessages.add(LocalizedMessage.of("msg.sync.nonCp932", msg, p));
+        }
         if (cancel != null) cancel.throwIfCancelled();
         boolean sameIndex = resolvedCid.equals(rec.resolvedCid);
         String previousCid = rec.resolvedCid;
@@ -360,8 +385,11 @@ public final class PackageService {
         rec.stale = false;
         if (sub.mode() == SubscriptionMode.index_only) {
             // Metadata-only updates retain installed files and existing pin/MFS ownership.
-            if (cfg.seeding == ChickPkgConfig.Seeding.full_pack)
-                extraWarnings.add("Index-only sync skipped full_pack seeding and MFS");
+            if (cfg.seeding == ChickPkgConfig.Seeding.full_pack) {
+                String msg = "Index-only sync skipped full_pack seeding and MFS";
+                extraWarnings.add(msg);
+                extraWarningMessages.add(LocalizedMessage.of("msg.sync.indexOnlySkippedFullPack", msg));
+            }
             rec.pendingIndexCid = resolvedCid;
             rec.lifecycle = rec.lastCid == null || rec.lastCid.isBlank() ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
                     : same || "PARTIAL".equals(rec.installedScope) ? ChickPkgConfig.PackageLifecycle.INSTALLED
@@ -369,7 +397,8 @@ public final class PackageService {
             saveGeneration(rec, generation);
             state.packages.put(rec.id, rec);
             state.save(dataDir);
-            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(), extraWarnings);
+            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(),
+                    extraWarnings, extraWarningMessages);
         }
 
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
@@ -401,6 +430,10 @@ public final class PackageService {
         }
         List<String> allWarnings = new ArrayList<>(extraWarnings);
         allWarnings.addAll(applied.warnings());
+        List<LocalizedMessage> allWarningMessages = new ArrayList<>(extraWarningMessages);
+        for (String w : applied.warnings()) {
+            allWarningMessages.add(classifySyncWarning(w));
+        }
         return new SyncSummary(
                 sub.id(),
                 rec.name,
@@ -410,8 +443,29 @@ public final class PackageService {
                 applied.deletedFiles(),
                 applied.origBackups(),
                 applied.addedOrUpdatedCharts(),
-                allWarnings
+                allWarnings,
+                allWarningMessages
         );
+    }
+
+    private static LocalizedMessage classifySyncWarning(String warning) {
+        if (warning == null) return LocalizedMessage.fallbackOnly("");
+        if (warning.startsWith("DRIFT_MFS: refused to replace ")) {
+            return LocalizedMessage.of("msg.publish.mfsRefusedReplace", warning,
+                    warning.substring("DRIFT_MFS: refused to replace ".length()));
+        }
+        if (warning.startsWith("DRIFT_MFS: refused to remove ")) {
+            return LocalizedMessage.of("msg.publish.mfsRefusedRemove", warning,
+                    warning.substring("DRIFT_MFS: refused to remove ".length()));
+        }
+        if (warning.startsWith("MFS skipped: ")) {
+            return LocalizedMessage.of("msg.sync.mfsSkipped", warning,
+                    warning.substring("MFS skipped: ".length()));
+        }
+        if ("full_pack pins all content including excluded BGA.".equals(warning)) {
+            return LocalizedMessage.of("msg.sync.fullPackIncludesBga", warning);
+        }
+        return LocalizedMessage.fallbackOnly(warning);
     }
 
     private SyncSummary offlineFallback(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
@@ -425,8 +479,10 @@ public final class PackageService {
         PackageIndexStore.markStale(dataDir, prior.id);
         prior.stale = true;
         state.save(dataDir);
+        String msg = "Resolution failed; keeping cached CID " + cid + ": " + failure.getMessage();
         return new SyncSummary(prior.id, prior.name, cid, true, 0, 0, 0, List.of(),
-                List.of("Resolution failed; keeping cached CID " + cid + ": " + failure.getMessage()));
+                List.of(msg),
+                List.of(LocalizedMessage.of("msg.sync.offlineFallback", msg, cid, Objects.toString(failure.getMessage(), ""))));
     }
 
     private static void clearTrust(ChickPkgConfig.State.PackageRecord rec) {
@@ -714,14 +770,38 @@ public final class PackageService {
 
     public record UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved,
             boolean mfsDriftBlocked, String warning, boolean verified, boolean ownershipReleased,
-            boolean peerKnown, String seedingState) {
+            boolean peerKnown, String seedingState, List<LocalizedMessage> warningMessages) {
+        public UnpinResult {
+            warning = Objects.toString(warning, "");
+            warningMessages = warningMessages == null ? List.of() : List.copyOf(warningMessages);
+        }
+
+        public UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved,
+                boolean mfsDriftBlocked, String warning, boolean verified, boolean ownershipReleased,
+                boolean peerKnown, String seedingState) {
+            this(id, pinsRemoved, mfsRemoved, mfsDriftBlocked, warning, verified, ownershipReleased,
+                    peerKnown, seedingState, List.of());
+        }
+
         public UnpinResult(String id, boolean pinsRemoved, boolean mfsRemoved, boolean mfsDriftBlocked, String warning) {
-            this(id, pinsRemoved, mfsRemoved, mfsDriftBlocked, warning, false, false, false, "UNKNOWN");
+            this(id, pinsRemoved, mfsRemoved, mfsDriftBlocked, warning, false, false, false, "UNKNOWN", List.of());
         }
     }
 
     public record RemoveResult(String id, Path deletedDir, boolean filesDeleted, boolean pinsRemoved,
-            boolean mfsRemoved, boolean mfsDriftBlocked, boolean kuboOfflineSkipped, String warning) {}
+            boolean mfsRemoved, boolean mfsDriftBlocked, boolean kuboOfflineSkipped, String warning,
+            List<LocalizedMessage> warningMessages) {
+        public RemoveResult {
+            warning = Objects.toString(warning, "");
+            warningMessages = warningMessages == null ? List.of() : List.copyOf(warningMessages);
+        }
+
+        public RemoveResult(String id, Path deletedDir, boolean filesDeleted, boolean pinsRemoved,
+                boolean mfsRemoved, boolean mfsDriftBlocked, boolean kuboOfflineSkipped, String warning) {
+            this(id, deletedDir, filesDeleted, pinsRemoved, mfsRemoved, mfsDriftBlocked, kuboOfflineSkipped,
+                    warning, List.of());
+        }
+    }
 
     public static final class KuboOfflineOnRemoveException extends IOException {
         public KuboOfflineOnRemoveException(String message, Throwable cause) { super(message, cause); }
@@ -744,21 +824,29 @@ public final class PackageService {
             boolean hasPub = includePub && state.published.containsKey(id);
             if (rec == null && !hasPub && (!includeSub
                     || state.kuboPeers.values().stream().noneMatch(p -> p.packages.containsKey(id))))
-                return new UnpinResult(id, false, false, false, "Unknown target");
+                return new UnpinResult(id, false, false, false, "Unknown target", false, false, false, "UNKNOWN",
+                        List.of(LocalizedMessage.of("msg.unpin.unknownTarget", "Unknown target")));
             try (var kubo = openKubo(config())) {
                 String peerId;
                 try {
                     peerId = kubo.tryPeerId().orElse("");
                 } catch (IOException unavailable) {
-                    return new UnpinResult(id, false, false, false, "Peer unavailable: " + unavailable.getMessage());
+                    String err = Objects.toString(unavailable.getMessage(), "");
+                    String msg = "Peer unavailable: " + err;
+                    return new UnpinResult(id, false, false, false, msg, false, false, false, "UNKNOWN",
+                            List.of(LocalizedMessage.of("msg.unpin.peerUnavailableDetail", msg, err)));
                 }
                 boolean known = !peerId.isBlank();
                 if (!known && (!state.kuboPeers.isEmpty() || rec == null))
-                    return new UnpinResult(id, false, false, false, "Peer unavailable, scoped records retained");
+                    return new UnpinResult(id, false, false, false, "Peer unavailable, scoped records retained",
+                            false, false, false, "UNKNOWN",
+                            List.of(LocalizedMessage.of("msg.unpin.peerUnavailableRetained",
+                                    "Peer unavailable, scoped records retained")));
                 var peer = state.peerState(peerId);
                 var orphan = includeSub && rec == null && known ? peer.packages.get(id) : null;
                 if (rec == null && !hasPub && orphan == null)
-                    return new UnpinResult(id, false, false, false, "Unknown target", false, false, known, "UNKNOWN");
+                    return new UnpinResult(id, false, false, false, "Unknown target", false, false, known, "UNKNOWN",
+                            List.of(LocalizedMessage.of("msg.unpin.unknownTarget", "Unknown target")));
                 record UnpinTargetEntry(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins) {}
                 var targets = new ArrayList<UnpinTargetEntry>();
                 if (rec != null) {
@@ -785,6 +873,7 @@ public final class PackageService {
                 boolean removed = false, unlinked = false, blocked = false;
                 var previousPins = new LinkedHashSet<String>();
                 String warning = "";
+                LocalizedMessage mfsFailureMsg = null;
                 for (var entry : targets) {
                     var pins = entry.pins();
                     if (!pins.pinnedCid.isBlank()) previousPins.add(pins.pinnedCid);
@@ -797,7 +886,9 @@ public final class PackageService {
                             if (PinOwnership.removeLink(kubo, state, peerId, entry.owner(), pins)) unlinked = true;
                             else blocked = true;
                         } catch (IOException e) {
-                            warning = "MFS removal failed: " + e.getMessage();
+                            String err = Objects.toString(e.getMessage(), "");
+                            warning = "MFS removal failed: " + err;
+                            mfsFailureMsg = LocalizedMessage.of("msg.unpin.mfsRemoveFailed", warning, err);
                         }
                     }
                 }
@@ -805,13 +896,18 @@ public final class PackageService {
                 if (known && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
                 state.save(dataDir);
                 boolean released = !targets.isEmpty() && targets.stream().allMatch(entry -> entry.pins().isEmpty());
+                List<LocalizedMessage> warningMessages = new ArrayList<>();
+                if (!known) warningMessages.add(LocalizedMessage.of("msg.unpin.peerUnavailable", "Peer unavailable."));
+                if (blocked) warningMessages.add(LocalizedMessage.of("msg.unpin.mfsDriftRetained",
+                        "DRIFT_MFS: foreign entry retained."));
+                if (mfsFailureMsg != null) warningMessages.add(mfsFailureMsg);
                 if (blocked) warning = "DRIFT_MFS: foreign entry retained. " + warning;
                 if (!known) warning = "Peer unavailable. " + warning;
                 boolean shared = previousPins.stream().anyMatch(cid -> state.isCidPinnedByOther(peerId, null, cid));
                 String seeding = blocked ? "DRIFT_MFS" : !known || !released ? "UNKNOWN"
                         : shared ? "SHARED" : "UNPINNED";
                 return new UnpinResult(id, removed, unlinked, blocked, warning.trim(),
-                        known && released && warning.isBlank(), known && released, known, seeding);
+                        known && released && warning.isBlank(), known && released, known, seeding, warningMessages);
             }
         }
     }
@@ -837,7 +933,8 @@ public final class PackageService {
             var sub = cfg.subscriptions.stream().filter(s -> id.equals(s.id())).findFirst().orElse(null);
             var rec = state.packages.get(id);
             if (sub == null && rec == null) {
-                return new RemoveResult(id, null, false, false, false, false, false, "Unknown subscription");
+                return new RemoveResult(id, null, false, false, false, false, false, "Unknown subscription",
+                        List.of(LocalizedMessage.of("msg.remove.unknownSubscription", "Unknown subscription")));
             }
 
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
@@ -846,17 +943,22 @@ public final class PackageService {
             Path pkgDir = null;
             String safeName = null;
             List<String> warnings = new ArrayList<>();
+            List<LocalizedMessage> warningMessages = new ArrayList<>();
             if (installed && rec.name != null && !rec.name.isBlank()) {
                 Path normCurrentRoot = ipfsRoot.toAbsolutePath().normalize();
                 if (rec.installRoot != null && !rec.installRoot.isBlank()
                         && !Path.of(rec.installRoot).toAbsolutePath().normalize().equals(normCurrentRoot)) {
-                    warnings.add("Skipped deleting folder: installed under different root (" + rec.installRoot + ")");
+                    String msg = "Skipped deleting folder: installed under different root (" + rec.installRoot + ")";
+                    warnings.add(msg);
+                    warningMessages.add(LocalizedMessage.of("msg.remove.skippedDifferentRoot", msg, rec.installRoot));
                 } else {
                     safeName = PathSafety.validatePackageName(rec.name);
                     Path candidate = PathSafety.validateContainedChildDir(ipfsRoot, safeName);
                     if (expectedDir != null
                             && !expectedDir.toAbsolutePath().normalize().equals(candidate.toAbsolutePath().normalize())) {
-                        warnings.add("Skipped deleting folder: save folder changed before removal");
+                        String msg = "Skipped deleting folder: save folder changed before removal";
+                        warnings.add(msg);
+                        warningMessages.add(LocalizedMessage.of("msg.remove.skippedSaveFolderChanged", msg));
                     } else {
                         pkgDir = candidate;
                     }
@@ -887,7 +989,9 @@ public final class PackageService {
                         if (PinOwnership.removeLink(kubo, state, peerId, owner, pins)) mfsRemoved = true;
                         else {
                             mfsBlocked = true;
-                            warnings.add("DRIFT_MFS: foreign entry retained");
+                            String msg = "DRIFT_MFS: foreign entry retained";
+                            warnings.add(msg);
+                            warningMessages.add(LocalizedMessage.of("msg.remove.mfsDriftRetained", msg));
                         }
                     }
                     var peer = peerId.isBlank() ? null : state.kuboPeers.get(peerId);
@@ -901,7 +1005,9 @@ public final class PackageService {
                                 "Kubo unreachable; pins/MFS could not be released: " + e.getMessage(), e);
                     }
                     offlineSkipped = true;
-                    warnings.add("Kubo offline: pins/MFS on node were not released");
+                    String msg = "Kubo offline: pins/MFS on node were not released";
+                    warnings.add(msg);
+                    warningMessages.add(LocalizedMessage.of("msg.remove.kuboOfflineSkipped", msg));
                 }
             }
 
@@ -918,7 +1024,9 @@ public final class PackageService {
                                     || normPkgDir.startsWith(pubDir);
                         });
                 if (overlapsPublishedSource) {
-                    warnings.add("Skipped deleting folder overlapping published source directory");
+                    String msg = "Skipped deleting folder overlapping published source directory";
+                    warnings.add(msg);
+                    warningMessages.add(LocalizedMessage.of("msg.remove.skippedPublishedOverlap", msg));
                 } else if (Files.exists(pkgDir, LinkOption.NOFOLLOW_LINKS)) {
                     PathSafety.rejectSymlinkOrReparsePoint(pkgDir);
                     WalUpdater.deleteTree(pkgDir);
@@ -944,7 +1052,7 @@ public final class PackageService {
             state.save(dataDir);
             cfg.saveLocked(dataDir);
             return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
-                    offlineSkipped, String.join("; ", warnings));
+                    offlineSkipped, String.join("; ", warnings), warningMessages);
         }
     }
 
@@ -1129,13 +1237,26 @@ public final class PackageService {
             String id, String name, String origin, String lifecycle,
             String localStatus, boolean localDrift, String seedingState, String lastCid,
             String pinnedCid, String mfsPath, String mfsCid, String actualMfsCid,
-            EnumSet<DriftKind> drifts, List<String> details, String installedScope) {
+            EnumSet<DriftKind> drifts, List<String> details, String installedScope,
+            List<LocalizedMessage> detailMessages) {
+        public PackageReconcileEntry {
+            detailMessages = detailMessages == null ? new ArrayList<>() : detailMessages;
+        }
+
+        public PackageReconcileEntry(String id, String name, String origin, String lifecycle,
+                String localStatus, boolean localDrift, String seedingState, String lastCid,
+                String pinnedCid, String mfsPath, String mfsCid, String actualMfsCid,
+                EnumSet<DriftKind> drifts, List<String> details, String installedScope) {
+            this(id, name, origin, lifecycle, localStatus, localDrift, seedingState, lastCid,
+                    pinnedCid, mfsPath, mfsCid, actualMfsCid, drifts, details, installedScope, new ArrayList<>());
+        }
+
         public PackageReconcileEntry(String id, String name, String origin, String lifecycle,
                 String localStatus, boolean localDrift, String seedingState, String lastCid,
                 String pinnedCid, String mfsPath, String mfsCid, String actualMfsCid,
                 EnumSet<DriftKind> drifts, List<String> details) {
             this(id, name, origin, lifecycle, localStatus, localDrift, seedingState, lastCid,
-                    pinnedCid, mfsPath, mfsCid, actualMfsCid, drifts, details, "");
+                    pinnedCid, mfsPath, mfsCid, actualMfsCid, drifts, details, "", new ArrayList<>());
         }
 
         public Map<String, Object> toMap() {
@@ -1171,7 +1292,21 @@ public final class PackageService {
             String id, String name, String version, String localDir,
             String localStatus, boolean localDrift, String cid, String pinnedCid,
             String mfsPath, String actualMfsCid, String keyName, String ipnsId,
-            EnumSet<DriftKind> drifts, List<String> details) {
+            EnumSet<DriftKind> drifts, List<String> details,
+            List<LocalizedMessage> detailMessages) {
+        public PublishedReconcileEntry {
+            detailMessages = detailMessages == null ? new ArrayList<>() : detailMessages;
+        }
+
+        public PublishedReconcileEntry(
+                String id, String name, String version, String localDir,
+                String localStatus, boolean localDrift, String cid, String pinnedCid,
+                String mfsPath, String actualMfsCid, String keyName, String ipnsId,
+                EnumSet<DriftKind> drifts, List<String> details) {
+            this(id, name, version, localDir, localStatus, localDrift, cid, pinnedCid,
+                    mfsPath, actualMfsCid, keyName, ipnsId, drifts, details, new ArrayList<>());
+        }
+
         public Map<String, Object> toMap() {
             var result = new LinkedHashMap<String, Object>();
             result.put("id", id);
@@ -1196,7 +1331,21 @@ public final class PackageService {
             NodeReconcileState nodeState, String kuboVersion, String endpoint, String peerId,
             String previousPeerId, boolean peerChanged, long checkedAtEpochMs, boolean hasLegacyUnattributed,
             List<PackageReconcileEntry> packages, List<PublishedReconcileEntry> published,
-            EnumSet<DriftKind> keyDrifts, List<String> keyDetails) {
+            EnumSet<DriftKind> keyDrifts, List<String> keyDetails,
+            List<LocalizedMessage> keyDetailMessages) {
+        public ReconcileReport {
+            keyDetailMessages = keyDetailMessages == null ? List.of() : List.copyOf(keyDetailMessages);
+        }
+
+        public ReconcileReport(
+                NodeReconcileState nodeState, String kuboVersion, String endpoint, String peerId,
+                String previousPeerId, boolean peerChanged, long checkedAtEpochMs, boolean hasLegacyUnattributed,
+                List<PackageReconcileEntry> packages, List<PublishedReconcileEntry> published,
+                EnumSet<DriftKind> keyDrifts, List<String> keyDetails) {
+            this(nodeState, kuboVersion, endpoint, peerId, previousPeerId, peerChanged, checkedAtEpochMs,
+                    hasLegacyUnattributed, packages, published, keyDrifts, keyDetails, List.of());
+        }
+
         public Map<String, Object> toMap() {
             var result = new LinkedHashMap<String, Object>();
             result.put("nodeState", nodeState.name());
@@ -1218,18 +1367,24 @@ public final class PackageService {
     private static final class Audit {
         final EnumSet<DriftKind> drifts = EnumSet.noneOf(DriftKind.class);
         final List<String> details = new ArrayList<>();
+        final List<LocalizedMessage> detailMessages = new ArrayList<>();
         String actual = "";
         boolean incomplete;
         int pinsChecked;
+
+        void addDetail(String key, String fallback, Object... args) {
+            details.add(fallback);
+            detailMessages.add(LocalizedMessage.of(key, fallback, args));
+        }
 
         void checkKey(Map<String, String> keys, String name, String expected) {
             if (keys == null || name.isBlank()) return;
             if (!keys.containsKey(name)) {
                 drifts.add(DriftKind.DRIFT_KEY);
-                details.add("Missing Kubo key: " + name);
+                addDetail("msg.reconcile.missingKuboKey", "Missing Kubo key: " + name, name);
             } else if (!expected.equals(keys.get(name))) {
                 drifts.add(DriftKind.KEY_MISMATCH);
-                details.add("Different Kubo key ID: " + name);
+                addDetail("msg.reconcile.differentKuboKeyId", "Different Kubo key ID: " + name, name);
             }
         }
 
@@ -1249,33 +1404,36 @@ public final class PackageService {
             try {
                 for (String missing : kubo.findMissingPins(recursiveTargets, true, token)) {
                     drifts.add(DriftKind.DRIFT_PIN);
-                    details.add("Missing pin: " + missing);
+                    addDetail("msg.reconcile.missingPin", "Missing pin: " + missing, missing);
                 }
                 for (String missing : kubo.findMissingPins(anyTargets, false, token)) {
                     drifts.add(DriftKind.DRIFT_PIN);
-                    details.add("Missing pin: " + missing);
+                    addDetail("msg.reconcile.missingPin", "Missing pin: " + missing, missing);
                 }
             } catch (IOException e) {
                 incomplete = true;
-                details.add("Pin check failed: " + e.getMessage());
+                String err = Objects.toString(e.getMessage(), "");
+                addDetail("msg.reconcile.pinCheckFailed", "Pin check failed: " + err, err);
             }
             if (!pins.mfsPath.isBlank()) {
                 try {
                     actual = kubo.filesStat(pins.mfsPath).orElse("");
                     if (actual.isEmpty() || !actual.equals(pins.mfsCid)) {
                         drifts.add(DriftKind.DRIFT_MFS);
-                        details.add("Missing or different MFS entry: " + pins.mfsPath);
+                        addDetail("msg.reconcile.missingOrDifferentMfs",
+                                "Missing or different MFS entry: " + pins.mfsPath, pins.mfsPath);
                     }
                 } catch (IOException e) {
                     incomplete = true;
-                    details.add("MFS check failed: " + e.getMessage());
+                    String err = Objects.toString(e.getMessage(), "");
+                    addDetail("msg.reconcile.mfsCheckFailed", "MFS check failed: " + err, err);
                 }
             }
         }
     }
 
     private static String localStatus(ChickPkgConfig.State.PackageRecord rec, Path root,
-            boolean verify, KuboClient.CancellationToken token, List<String> details) throws IOException {
+            boolean verify, KuboClient.CancellationToken token, Audit audit) throws IOException {
         switch (rec.lifecycle) {
             case RECOVERY_PENDING, CLEANUP_PENDING -> { return rec.lifecycle.name(); }
             default -> {}
@@ -1291,9 +1449,12 @@ public final class PackageService {
                 if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                         && Files.size(path) == file.fileSize()
                         && (!verify || ThreeWayDiff.sha256OfFile(path).equalsIgnoreCase(file.sha256()))) continue;
-                details.add("Missing or changed file: " + entry.getKey());
+                audit.addDetail("msg.reconcile.missingOrChangedFile",
+                        "Missing or changed file: " + entry.getKey(), entry.getKey());
             } catch (IOException e) {
-                details.add("Cannot inspect " + entry.getKey() + ": " + e.getMessage());
+                String err = Objects.toString(e.getMessage(), "");
+                audit.addDetail("msg.reconcile.cannotInspectFile",
+                        "Cannot inspect " + entry.getKey() + ": " + err, entry.getKey(), err);
             }
             drift = true;
         }
@@ -1340,14 +1501,16 @@ public final class PackageService {
                     peerId = kubo.tryPeerId().orElse("");
                 } catch (IOException e) {
                     node = NodeReconcileState.DEGRADED;
-                    keys.details.add("Peer check failed: " + e.getMessage());
+                    String err = Objects.toString(e.getMessage(), "");
+                    keys.addDetail("msg.reconcile.peerCheckFailed", "Peer check failed: " + err, err);
                 }
                 token.throwIfCancelled();
                 try {
                     remote = kubo.keyList();
                 } catch (IOException e) {
                     node = NodeReconcileState.DEGRADED;
-                    keys.details.add("Key check failed: " + e.getMessage());
+                    String err = Objects.toString(e.getMessage(), "");
+                    keys.addDetail("msg.reconcile.keyCheckFailed", "Key check failed: " + err, err);
                 }
                 if (remote != null) {
                     for (var profile : ChickPkgKeyStore.listProfiles(dataDir)) {
@@ -1369,7 +1532,7 @@ public final class PackageService {
                 token.throwIfCancelled();
                 if (targetIdOrNull != null && !targetIdOrNull.equals(rec.id)) continue;
                 var audit = new Audit();
-                String status = localStatus(rec, root, verifyHashes, token, audit.details);
+                String status = localStatus(rec, root, verifyHashes, token, audit);
                 var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
                 if (peerId.isBlank() && state.kuboPeers.isEmpty())
                     pins = PinOwnership.packagePins(state, "", rec);
@@ -1380,7 +1543,8 @@ public final class PackageService {
                         ? "PINNED_FULL" : pins.directPins.isEmpty() ? "UNPINNED" : "PINNED_INSTALLED";
                 packages.add(new PackageReconcileEntry(rec.id, rec.name, rec.origin, rec.lifecycle.name(),
                         status, !"OK".equals(status), seeding, rec.lastCid, pins.pinnedCid, pins.mfsPath,
-                        pins.mfsCid, audit.actual, audit.drifts, audit.details, rec.installedScope));
+                        pins.mfsCid, audit.actual, audit.drifts, audit.details, rec.installedScope,
+                        audit.detailMessages));
             }
             for (var pub : state.published.values()) {
                 token.throwIfCancelled();
@@ -1389,9 +1553,10 @@ public final class PackageService {
                 var pins = peer.published.getOrDefault(pub.id, new PeerPinRecord());
                 boolean present = !pub.localDir.isBlank()
                         && Files.isDirectory(Path.of(pub.localDir), LinkOption.NOFOLLOW_LINKS);
-                if (!present) audit.details.add("Missing publication directory");
+                if (!present) audit.addDetail("msg.reconcile.missingPubDir", "Missing publication directory");
                 if (!pub.ipnsPublished && !pub.ipnsId.isBlank()) {
-                    audit.details.add("IPNS_PENDING: current CID has not been published to IPNS");
+                    audit.addDetail("msg.reconcile.ipnsPending",
+                            "IPNS_PENDING: current CID has not been published to IPNS");
                     if (reachable) audit.drifts.add(DriftKind.IPNS_PENDING);
                 }
                 if (reachable) {
@@ -1405,7 +1570,8 @@ public final class PackageService {
                 if (audit.incomplete) node = NodeReconcileState.DEGRADED;
                 published.add(new PublishedReconcileEntry(pub.id, pub.name, pub.version, pub.localDir,
                         present ? "OK" : "MISSING", !present, pub.cid, pins.pinnedCid, pins.mfsPath,
-                        audit.actual, pub.keyName, pub.ipnsId, audit.drifts, audit.details));
+                        audit.actual, pub.keyName, pub.ipnsId, audit.drifts, audit.details,
+                        audit.detailMessages));
             }
             token.throwIfCancelled();
             long checkedAt = System.currentTimeMillis();
@@ -1419,7 +1585,9 @@ public final class PackageService {
                             || !Objects.equals(entry.installedScope(), latest.installedScope)
                             || !Objects.equals(state.packages.get(entry.id()).resolvedCid, latest.resolvedCid)) {
                         entry.drifts().add(DriftKind.RECHECK);
-                        entry.details().add("RECHECK: package or transaction changed during audit");
+                        String msg = "RECHECK: package or transaction changed during audit";
+                        entry.details().add(msg);
+                        entry.detailMessages().add(LocalizedMessage.of("msg.reconcile.recheckPackage", msg));
                     }
                 }
                 for (var entry : published) {
@@ -1427,7 +1595,9 @@ public final class PackageService {
                     if (latest == null || !entry.cid().equals(latest.cid)
                             || latest.ipnsPublished != state.published.get(entry.id()).ipnsPublished) {
                         entry.drifts().add(DriftKind.RECHECK);
-                        entry.details().add("RECHECK: publication changed during audit");
+                        String msg = "RECHECK: publication changed during audit";
+                        entry.details().add(msg);
+                        entry.detailMessages().add(LocalizedMessage.of("msg.reconcile.recheckPublication", msg));
                     }
                 }
                 if (overrideCfg == null) {
@@ -1450,7 +1620,7 @@ public final class PackageService {
             }
             return new ReconcileReport(node, health.get("version").toString(), kubo.endpoint().toString(),
                     peerId, previous, changed, checkedAt, !state.legacyUnattributed.isEmpty(),
-                    packages, published, keys.drifts, keys.details);
+                    packages, published, keys.drifts, keys.details, keys.detailMessages);
         }
     }
 

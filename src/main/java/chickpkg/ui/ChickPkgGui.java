@@ -809,7 +809,7 @@ public final class ChickPkgGui {
             row.accept(t("row.source") + ": " + sub.source());
             row.accept(t("row.root") + ": " + orNone(rec == null ? "" : rec.lastCid));
             row.accept(t("row.pin") + ": " + (entry == null ? unchecked
-                    : orNone(entry.pinnedCid()) + " (" + entry.seedingState() + ")"));
+                    : orNone(entry.pinnedCid()) + " (" + PanelText.seedingStateLabel(locale, entry.seedingState()) + ")"));
             String mfsPath = entry != null ? entry.mfsPath() : pins == null ? "" : pins.mfsPath;
             if (cfg.seeding != Seeding.full_pack && mfsPath.isBlank()) {
                 row.accept(t("row.mfs") + ": " + t("none"));
@@ -822,12 +822,19 @@ public final class ChickPkgGui {
             String localStatus = rec == null || rec.lastCid == null || rec.lastCid.isBlank() ? "unsynced"
                     : (entry != null && entry.localDrift()) || !local.installedDirs().contains(sub.id())
                     ? "local_missing" : "installed";
-            row.accept(t("row.local") + ": " + local.ipfsRoot().resolve(name) + " · " + localStatus);
+            row.accept(t("row.local") + ": " + local.ipfsRoot().resolve(name) + " · "
+                    + PanelText.localStatusLabel(locale, localStatus));
             row.accept(t("row.peer") + ": " + orNone(peerId) + " · " + t("row.checked") + ": "
                     + PanelText.time(locale, checkedAt));
             row.accept(t("row.drift") + ": " + (entry == null ? unchecked
-                    : drifts.isEmpty() ? t("none") : String.join(", ", drifts)));
-            if (entry != null) entry.details().forEach(d -> row.accept("· " + d));
+                    : PanelText.driftLabels(locale, entry.drifts())));
+            if (entry != null) {
+                if (!entry.detailMessages().isEmpty()) {
+                    entry.detailMessages().forEach(m -> row.accept("· " + PanelText.formatMessage(locale, m)));
+                } else {
+                    entry.details().forEach(d -> row.accept("· " + d));
+                }
+            }
             item.setExpanded(expanded.contains(key(item.getValue())));
             rootItem.getChildren().add(item);
         }
@@ -849,7 +856,13 @@ public final class ChickPkgGui {
                         + (mfsPath.isBlank() ? "" : " → " + (entry == null ? unchecked : orNone(entry.actualMfsCid()))));
                 row.accept(t("row.pin") + ": " + (entry == null ? unchecked : orNone(entry.pinnedCid())));
                 if (pub.ipnsPublished) row.accept("IPNS: " + pub.ipnsId);
-                if (entry != null) entry.details().forEach(d -> row.accept("· " + d));
+                if (entry != null) {
+                    if (!entry.detailMessages().isEmpty()) {
+                        entry.detailMessages().forEach(m -> row.accept("· " + PanelText.formatMessage(locale, m)));
+                    } else {
+                        entry.details().forEach(d -> row.accept("· " + d));
+                    }
+                }
                 item.setExpanded(expanded.contains(key(item.getValue())));
                 group.getChildren().add(item);
             }
@@ -1026,7 +1039,13 @@ public final class ChickPkgGui {
         submit(t("st.syncing"), token -> {
             var results = new PackageService(dataDir, gameRoot).syncSubscriptions(target, token, progress);
             DebugLog.logElapsed("gui.sync", t0, "target=" + Objects.toString(target, "*") + " count=" + results.size());
-            for (var s : results) s.warnings().forEach(w -> status(s.name() + ": " + w));
+            for (var s : results) {
+                if (!s.warningMessages().isEmpty()) {
+                    s.warningMessages().forEach(m -> status(s.name() + ": " + PanelText.formatMessage(locale, m)));
+                } else {
+                    s.warnings().forEach(w -> status(s.name() + ": " + w));
+                }
+            }
             status(t("st.synced", results.size()));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
@@ -1059,8 +1078,9 @@ public final class ChickPkgGui {
                     + " pinsRemoved=" + result.pinsRemoved() + " mfsRemoved=" + result.mfsRemoved()
                     + " driftBlocked=" + result.mfsDriftBlocked());
             boolean confirmed = !"UNKNOWN".equalsIgnoreCase(result.seedingState()) && result.verified();
+            String warnText = PanelText.formatMessages(locale, result.warningMessages(), result.warning(), " ");
             status(t(confirmed ? "st.unpinned" : "st.unpinUnverified", id)
-                    + (result.warning().isBlank() ? "" : " · " + result.warning()));
+                    + (warnText.isBlank() ? "" : " · " + warnText));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
@@ -1122,7 +1142,8 @@ public final class ChickPkgGui {
                 return;
             }
             applyLocal(done.local(), false);
-            status(t("st.removed", name) + (res.warning().isBlank() ? "" : " · " + res.warning()));
+            String warnText = PanelText.formatMessages(locale, res.warningMessages(), res.warning(), "; ");
+            status(t("st.removed", name) + (warnText.isBlank() ? "" : " · " + warnText));
         });
     }
 
@@ -1175,8 +1196,8 @@ public final class ChickPkgGui {
             String files = "";
             if (Boolean.TRUE.equals(meta.get("exists"))) {
                 var scan = BgaClassifier.scanLocalPackage(dir);
-                files = " · " + scan.files().size() + " files";
-                scan.cp932Warnings().forEach(w -> status("CP932: " + w));
+                files = " · " + t("st.scanFiles", scan.files().size());
+                scan.cp932Warnings().forEach(w -> status(t("warn.cp932", w)));
             }
             status(t("st.scanned", dir.getFileName()) + files);
             return meta;
@@ -1849,8 +1870,9 @@ public final class ChickPkgGui {
                 return;
             }
             if (ipns) peerChangedUnconfirmed = false;
-            if (!res.warnings().isEmpty()) {
-                String warnings = String.join("; ", res.warnings());
+            if (!res.warnings().isEmpty() || !res.warningMessages().isEmpty()) {
+                String warnings = PanelText.formatMessages(locale, res.warningMessages(),
+                        String.join("; ", res.warnings()), "; ");
                 row.showOutcome(PublishBanner.Stage.DONE, t("pub.d.warnMfs", shortCid(res.cid()), warnings),
                         false, true, false);
                 status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings));

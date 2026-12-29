@@ -3597,6 +3597,109 @@ public final class ChickPkgTestSuite {
         check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("PEER_CHANGED"), "peer badge");
         check(PanelText.badge(en, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false).equals("Kubo v0.43.0 · Peer 12D3…efgh"),
                 "online badge");
+        check(PanelText.badge(en, "DEGRADED", "0.43.0", "12D3KooWabcdefgh", false)
+                .equals("Kubo v0.43.0 · Peer 12D3…efgh · DEGRADED"), "degraded badge EN");
+
+        // Multilingual badge() regression checks (JA & KO)
+        check(PanelText.badge(ja, null, "", "", false).equals("未確認"), "initial badge JA");
+        check(PanelText.badge(ko, null, "", "", false).equals("미확인"), "initial badge KO");
+        check(PanelText.badge(ja, "KUBO_OFFLINE", "", "", false).equals("Kubo オフライン"), "offline badge JA");
+        check(PanelText.badge(ko, "KUBO_OFFLINE", "", "", false).equals("Kubo 오프라인"), "offline badge KO");
+        check(PanelText.badge(ja, "CHECKING", "", "", false).equals("確認中"), "checking badge JA");
+        check(PanelText.badge(ko, "CHECKING", "", "", false).equals("확인 중"), "checking badge KO");
+        check(PanelText.badge(ja, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("ピア変更"), "peer badge JA");
+        check(PanelText.badge(ko, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("피어 변경"), "peer badge KO");
+        check(PanelText.badge(ja, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false)
+                .equals("Kubo v0.43.0 · ピア 12D3…efgh"), "online badge JA");
+        check(PanelText.badge(ko, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false)
+                .equals("Kubo v0.43.0 · 피어 12D3…efgh"), "online badge KO");
+        check(PanelText.badge(ja, "DEGRADED", "0.43.0", "12D3KooWabcdefgh", false)
+                .equals("Kubo v0.43.0 · ピア 12D3…efgh · 機能低下"), "degraded badge JA");
+        check(PanelText.badge(ko, "DEGRADED", "0.43.0", "12D3KooWabcdefgh", false)
+                .equals("Kubo v0.43.0 · 피어 12D3…efgh · 성능 저하"), "degraded badge KO");
+
+        // Multilingual subscriptionSummary() regression checks (JA & KO, non-masking concurrent drifts)
+        check(PanelText.subscriptionSummary(ja, "a", "INSTALLED", true, List.of(),
+                PanelText.seedingLabel(ja, ChickPkgConfig.Seeding.full_pack))
+                .equals("a [同期済み · パッケージ全体]"), "synced summary JA");
+        check(PanelText.subscriptionSummary(ko, "a", "INSTALLED", true, List.of(),
+                PanelText.seedingLabel(ko, ChickPkgConfig.Seeding.full_pack))
+                .equals("a [동기화됨 · 전체 패키지]"), "synced summary KO");
+        check(PanelText.subscriptionSummary(ja, "pub", "PUBLISHED", true, List.of(), "v1.0")
+                .equals("pub [公開済み · v1.0]"), "published summary JA");
+        check(PanelText.subscriptionSummary(ko, "pub", "PUBLISHED", true, List.of(), "v1.0")
+                .equals("pub [게시됨 · v1.0]"), "published summary KO");
+        check(PanelText.subscriptionSummary(ja, "a", "UPDATE_AVAILABLE", true, List.of(),
+                PanelText.seedingLabel(ja, ChickPkgConfig.Seeding.none))
+                .equals("a [更新あり · なし]"), "update available summary JA");
+        check(PanelText.subscriptionSummary(ko, "a", "UPDATE_AVAILABLE", true, List.of(),
+                PanelText.seedingLabel(ko, ChickPkgConfig.Seeding.none))
+                .equals("a [업데이트 있음 · 없음]"), "update available summary KO");
+        List<String> allDrifts = Arrays.stream(PackageService.DriftKind.values()).map(Enum::name).toList();
+        String jaDrifts = PanelText.subscriptionSummary(ja, "a", "INSTALLED", true, allDrifts, "none");
+        String koDrifts = PanelText.subscriptionSummary(ko, "a", "INSTALLED", true, allDrifts, "none");
+        for (var dk : PackageService.DriftKind.values()) {
+            String jaLabel = PanelText.driftLabel(ja, dk);
+            String koLabel = PanelText.driftLabel(ko, dk);
+            check(!jaLabel.equals(dk.name()) && jaDrifts.contains(jaLabel), "JA drift localized & non-masked: " + dk);
+            check(!koLabel.equals(dk.name()) && koDrifts.contains(koLabel), "KO drift localized & non-masked: " + dk);
+        }
+
+        // Enum & local state label parity across EN, JA, KO + safe fallback for unknown values
+        for (var lc : ChickPkgConfig.PackageLifecycle.values()) {
+            check(!PanelText.lifecycleLabel(ja, lc).equals(lc.name()), "JA lifecycle localized: " + lc);
+            check(!PanelText.lifecycleLabel(ko, lc).equals(lc.name()), "KO lifecycle localized: " + lc);
+        }
+        for (var ss : ChickPkgConfig.SeedingState.values()) {
+            check(!PanelText.seedingStateLabel(ja, ss).equals(ss.name()), "JA seedingState localized: " + ss);
+            check(!PanelText.seedingStateLabel(ko, ss).equals(ss.name()), "KO seedingState localized: " + ss);
+        }
+        for (var ns : PackageService.NodeReconcileState.values()) {
+            check(!PanelText.nodeStateLabel(ja, ns).equals(ns.name()), "JA nodeState localized: " + ns);
+            check(!PanelText.nodeStateLabel(ko, ns).equals(ns.name()), "KO nodeState localized: " + ns);
+        }
+        for (String localState : List.of("unsynced", "local_missing", "installed")) {
+            check(PanelText.localStatusLabel(en, localState).equals(localState), "EN local state: " + localState);
+            check(!PanelText.localStatusLabel(ja, localState).equals(localState), "JA local state: " + localState);
+            check(!PanelText.localStatusLabel(ko, localState).equals(localState), "KO local state: " + localState);
+        }
+        check(PanelText.t(en, "st.scanFiles", 12).equals("12 files"), "scan files EN");
+        check(PanelText.t(ja, "st.scanFiles", 12).equals("12 ファイル"), "scan files JA");
+        check(PanelText.t(ko, "st.scanFiles", 12).equals("12개 파일"), "scan files KO");
+        check(PanelText.driftLabel(ja, "FUTURE_DRIFT").equals("FUTURE_DRIFT"), "unknown drift fallback");
+        check(PanelText.lifecycleLabel(ko, "FUTURE_STATE").equals("FUTURE_STATE"), "unknown lifecycle fallback");
+        check(PanelText.localStatusLabel(ja, "future_local").equals("future_local"), "unknown local status fallback");
+
+        // Structured backend message formatting across EN, JA, KO + unknown-key fallback
+        LocalizedMessage pinMsg = LocalizedMessage.of("msg.reconcile.missingPin", "Missing pin: bafy123", "bafy123");
+        check(PanelText.formatMessage(en, pinMsg).equals("Missing pin: bafy123"), "reconcile msg EN");
+        check(PanelText.formatMessage(ja, pinMsg).equals("ピンが見つかりません: bafy123"), "reconcile msg JA");
+        check(PanelText.formatMessage(ko, pinMsg).equals("핀이 없습니다: bafy123"), "reconcile msg KO");
+        LocalizedMessage ioMsg = LocalizedMessage.of("msg.reconcile.cannotInspectFile",
+                "Cannot inspect a.bms: AccessDenied", "a.bms", "AccessDenied");
+        check(PanelText.formatMessage(ja, ioMsg).equals("a.bms を確認できません: AccessDenied"), "reconcile IO suffix JA");
+        check(PanelText.formatMessage(ko, ioMsg).equals("a.bms을(를) 검사할 수 없습니다: AccessDenied"), "reconcile IO suffix KO");
+        LocalizedMessage pubMsg = LocalizedMessage.of("msg.publish.uploading",
+                "Uploading 4 files (1024 bytes)", 4, 1024);
+        check(PanelText.formatMessage(en, pubMsg).equals("Uploading 4 files (1024 bytes)"), "publish msg EN");
+        check(PanelText.formatMessage(ja, pubMsg).equals("4 ファイルをアップロード中 (1024 バイト)"), "publish msg JA");
+        check(PanelText.formatMessage(ko, pubMsg).equals("4개 파일 업로드 중 (1024바이트)"), "publish msg KO");
+        LocalizedMessage unpinMsg = LocalizedMessage.of("msg.unpin.mfsDriftRetained",
+                "DRIFT_MFS: foreign entry retained.");
+        check(PanelText.formatMessage(ja, unpinMsg).contains("外部の MFS 項目"), "unpin msg JA");
+        check(PanelText.formatMessage(ko, unpinMsg).contains("외부 MFS 항목"), "unpin msg KO");
+        LocalizedMessage unknownMsg = LocalizedMessage.of("msg.unknown.future", "English fallback text");
+        check(PanelText.formatMessage(ja, unknownMsg).equals("English fallback text"), "unknown msg fallback JA");
+        check(PanelText.formatMessage(ko, unknownMsg).equals("English fallback text"), "unknown msg fallback KO");
+
+        // Verify PackageService emits structured warningMessages while keeping CLI JSON toMap() unchanged
+        var sampleSync = new PackageService.SyncSummary("id1", "Pack", "bafy123", true, 0, 0, 0, List.of(),
+                List.of("Index-only sync skipped full_pack seeding and MFS"),
+                List.of(LocalizedMessage.of("msg.sync.indexOnlySkippedFullPack",
+                        "Index-only sync skipped full_pack seeding and MFS")));
+        check(!sampleSync.toMap().containsKey("warningMessages"), "SyncSummary CLI JSON stays backward-compatible");
+        check(PanelText.formatMessage(ja, sampleSync.warningMessages().get(0)).contains("スキップ"), "sync msg JA");
+        check(PanelText.formatMessage(ko, sampleSync.warningMessages().get(0)).contains("건너뛰었습니다"), "sync msg KO");
 
         check(!PanelText.isRemoteRpc(""), "blank RPC is local discovery");
         check(!PanelText.isRemoteRpc("http://127.0.0.1:5001"), "loopback RPC");
