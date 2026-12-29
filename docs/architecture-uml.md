@@ -11,11 +11,11 @@ The codebase is organized into **6 cohesive modules** across two strictly separa
 | Module | Location | Responsibility | Public Interface / Boundary |
 | --- | --- | --- | --- |
 | **M1. Host Launcher & Select UI** | `src/bms/player/beatoraja/launcher/` (`ExternalToolsView`, `ChickPkgLauncherBridge`), `select/` (`MusicSelector` notices) | 5-section integrated `chick-pkg` panel (Kubo + Save folder, Subscriptions, Sync/Unpin, Policy, Publish) & music-select download unavailability notices. | JSON-only CLI calls (`--cli ...`) and Kubo health probes (`/api/v0/version`, `/diag/healthy`). Zero TOML parsing. |
-| **M2. Protocol & Entrypoint** | `plugins/chick-pkg/.../chickpkg/Main.java`, `rpc/StdioDaemon.java`, `json/MiniJson.java` | Process entrypoint (`--stdio` persistent NDJSON daemon + `--cli` one-shot JSON commands), `song.download` v1, chunked `library/added`, async job cancellation. | JSON-RPC 2.0 on stdin/stdout (`--stdio`) and single-line JSON on stdout (`--cli`). |
-| **M3. Package Metadata & Classifier** | `plugins/chick-pkg/.../toml/MiniToml.java`, `pkg/ChickPkgToml.java`, `pkg/ChickPkgManifest.java`, `pkg/BgaClassifier.java` | `./chick-pkg.toml` parsing, leaf chart reverse-tracing, video-only BGA classification, 2-tier ignore rules, nested package boundaries, CP932 warnings. | `BgaClassifier.scanLocalPackage(...)`, `ChickPkgToml.parse(...)`, `ChickPkgManifest.parse(...)`. |
-| **M4. Identity & Trust (Crypto)** | `plugins/chick-pkg/.../crypto/ChickPkgKeyStore.java`, `crypto/PackageSigner.java` | Plugin-owned Ed25519 keystore (`<dataDir>/keys/`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` v2 length-prefixed signing, rollback & subpackage chain verification. | `ChickPkgKeyStore`, `PackageSigner.signLocalPackage`, `PackageSigner.verifyEnvelope`. |
-| **M5. Sync, Diff, WAL & Publishing Engine** | `plugins/chick-pkg/.../pkg/ChickPkgConfig.java`, `pkg/PackageService.java`, `pkg/PackagePublisher.java`, `pkg/ThreeWayDiff.java`, `pkg/WalUpdater.java` | Config/state persistence & file locking, 3-way SHA-256 diff (`.orig` preservation), 4-stage atomic WAL sync, on-demand `appendIpfs`, and end-to-end package publishing. | `PackageService` (consumer side) & `PackagePublisher` (author side). |
-| **M6. IPFS / Kubo Transport & Path Safety** | `plugins/chick-pkg/.../ipfs/KuboClient.java`, `ipfs/PathSafety.java` | POST-only Kubo RPC v0 client (loopback discovery, streaming `addDirectory`, `mfsLink` under `/chick-pkg/<name>`, `namePublish`, pin/key RPCs, watchdog) and containment/filename guards. | `KuboClient`, `PathSafety`. |
+| **M2. Protocol & Entrypoint** | `src/main/java/chickpkg/Main.java`, `rpc/StdioDaemon.java`, `json/MiniJson.java` | Process entrypoint (`--stdio` persistent NDJSON daemon + `--cli` one-shot JSON commands), `song.download` v1, chunked `library/added`, async job cancellation. | JSON-RPC 2.0 on stdin/stdout (`--stdio`) and single-line JSON on stdout (`--cli`). |
+| **M3. Package Metadata & Classifier** | `src/main/java/toml/MiniToml.java`, `pkg/ChickPkgToml.java`, `pkg/ChickPkgManifest.java`, `pkg/BgaClassifier.java` | `./chick-pkg.toml` parsing, leaf chart reverse-tracing, video-only BGA classification, 2-tier ignore rules, nested package boundaries, CP932 warnings. | `BgaClassifier.scanLocalPackage(...)`, `ChickPkgToml.parse(...)`, `ChickPkgManifest.parse(...)`. |
+| **M4. Identity & Trust (Crypto)** | `src/main/java/crypto/ChickPkgKeyStore.java`, `crypto/PackageSigner.java` | Plugin-owned Ed25519 keystore (`<dataDir>/keys/`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` v2 length-prefixed signing, rollback & subpackage chain verification. | `ChickPkgKeyStore`, `PackageSigner.signLocalPackage`, `PackageSigner.verifyEnvelope`. |
+| **M5. Sync, Diff, WAL & Publishing Engine** | `src/main/java/pkg/ChickPkgConfig.java`, `pkg/PackageService.java`, `pkg/PackagePublisher.java`, `pkg/ThreeWayDiff.java`, `pkg/WalUpdater.java` | Config/state persistence & file locking, 3-way SHA-256 diff (`.orig` preservation), 4-stage atomic WAL sync, on-demand `appendIpfs`, and end-to-end package publishing. | `PackageService` (consumer side) & `PackagePublisher` (author side). |
+| **M6. IPFS / Kubo Transport & Path Safety** | `src/main/java/ipfs/KuboClient.java`, `ipfs/PathSafety.java` | POST-only Kubo RPC v0 client (loopback discovery, streaming `addDirectory`, `mfsLink` under `/chick-pkg/<name>`, `namePublish`, pin/key RPCs, watchdog) and containment/filename guards. | `KuboClient`, `PathSafety`. |
 
 ```mermaid
 flowchart TB
@@ -49,7 +49,7 @@ flowchart LR
         SDB["SQLiteSongDatabaseAccessor (songdata.db)"]
     end
 
-    subgraph Plugin["plugins/chick-pkg (Pure Java 17, 0 External Deps)"]
+    subgraph Plugin["chick-pkg (Pure Java 17, 0 External Deps)"]
         MAIN["Main (--stdio / --cli)"]
         STDIO["StdioDaemon (NDJSON + Async Jobs)"]
         SVC["PackageService (Sync, On-Demand, Verify)"]
