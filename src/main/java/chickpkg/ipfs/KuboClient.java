@@ -845,23 +845,78 @@ public final class KuboClient implements AutoCloseable {
         pinAddResolved(cidOrPath, recursive, cancel);
     }
 
-    /** Pins a CID or IPFS path and returns the resolved CIDs reported in Kubo's {@code Pins[]} array. */
+    /** Pins a CID or IPFS path using streaming progress with idle-watchdog protection and returns resolved CIDs. */
     public List<String> pinAddResolved(String cidOrPath, boolean recursive, CancellationToken cancel) throws IOException {
-        HttpRequest req = buildPost("/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive,
-                DEFAULT_RESOLVE_TIMEOUT);
-        var res = cancel == null ? sendRaw(req) : sendRawCancellable(req, cancel, DEFAULT_RESOLVE_TIMEOUT);
-        if (res.statusCode() == 500 && res.body().toLowerCase(Locale.ROOT).contains("already pinned")) {
-            return isValidCid(cidOrPath) ? List.of(cidOrPath) : List.of();
+        Duration headerTimeout = streamIdleTimeout.compareTo(controlTimeout) > 0 ? streamIdleTimeout : controlTimeout;
+        HttpRequest req = buildPost(
+                "/api/v0/pin/add?arg=" + enc(cidOrPath) + "&recursive=" + recursive + "&progress=true",
+                headerTimeout);
+        HttpResponse<InputStream> res = sendStreamAllowError(req, cancel, headerTimeout);
+        if (res.statusCode() != 200) {
+            String errBody = readErrorBody(res, cancel);
+            if (res.statusCode() == 500 && errBody.toLowerCase(Locale.ROOT).contains("already pinned")) {
+                return isValidCid(cidOrPath) ? List.of(cidOrPath) : List.of();
+            }
+            throw new KuboHttpException("Kubo HTTP " + res.statusCode() + " at pin/add: " + truncate(errBody));
         }
-        Map<String, Object> obj = responseJson(res, "pin/add");
-        List<Object> rawPins = JsonCodec.asList(obj, "Pins");
-        List<String> resolved = new ArrayList<>();
-        if (rawPins != null) {
-            for (Object item : rawPins) {
-                if (item instanceof String s && isValidCid(s)) resolved.add(s);
+        try (InputStream body = res.body()) {
+            PinAddResponse lines = new PinAddResponse();
+            streamWithWatchdog(body, cancel, lines::accept);
+            lines.finishLine();
+            checkStreamErrorHeaders(res);
+            if (cancel != null) cancel.throwIfCancelled();
+            if (lines.alreadyPinned && lines.resolved.isEmpty()) {
+                return isValidCid(cidOrPath) ? List.of(cidOrPath) : List.of();
+            }
+            return lines.resolved;
+        } catch (ProtocolException e) {
+            if (isTrailerProtocolError(e)) {
+                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + e.getMessage(), e);
+            }
+            throw e;
+        }
+    }
+
+    private static final class PinAddResponse {
+        private final ByteArrayOutputStream line = new ByteArrayOutputStream();
+        private final List<String> resolved = new ArrayList<>();
+        private boolean alreadyPinned;
+
+        void accept(byte[] bytes, int length) throws IOException {
+            for (int i = 0; i < length; i++) {
+                if (bytes[i] == '\n') finishLine();
+                else if (line.size() >= 1024 * 1024) throw new IOException("Oversized Kubo pin/add response line");
+                else line.write(bytes[i]);
             }
         }
-        return resolved;
+
+        void finishLine() throws IOException {
+            String json = line.toString(StandardCharsets.UTF_8);
+            line.reset();
+            if (json.isBlank()) return;
+            Map<String, Object> obj;
+            try {
+                obj = JsonCodec.parseObject(json);
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Invalid JSON at pin/add", e);
+            }
+            String type = JsonCodec.asString(obj, "Type");
+            String message = JsonCodec.asString(obj, "Message");
+            if ("error".equalsIgnoreCase(type)
+                    || (message != null && !message.isBlank() && !obj.containsKey("Pins") && !obj.containsKey("Progress"))) {
+                if (message != null && message.toLowerCase(Locale.ROOT).contains("already pinned")) {
+                    alreadyPinned = true;
+                    return;
+                }
+                throw new IOException("Kubo pin/add stream error: " + truncate(message));
+            }
+            List<Object> rawPins = JsonCodec.asList(obj, "Pins");
+            if (rawPins != null) {
+                for (Object item : rawPins) {
+                    if (item instanceof String s && isValidCid(s) && !resolved.contains(s)) resolved.add(s);
+                }
+            }
+        }
     }
 
     public void pinRemove(String cid) throws IOException {
@@ -1030,6 +1085,25 @@ public final class KuboClient implements AutoCloseable {
     }
 
     private HttpResponse<InputStream> sendStream(HttpRequest req, CancellationToken cancel, Duration headerTimeout) throws IOException {
+        HttpResponse<InputStream> res = sendStreamAllowError(req, cancel, headerTimeout);
+        if (res.statusCode() != 200) {
+            throw new IOException("Kubo HTTP " + res.statusCode() + ": " + truncate(readErrorBody(res, cancel)));
+        }
+        return res;
+    }
+
+    private String readErrorBody(HttpResponse<InputStream> res, CancellationToken cancel) {
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        try (InputStream body = res.body()) {
+            streamWithWatchdog(body, cancel, (buf, n) -> {
+                int allow = Math.min(n, 512 - errBuf.size());
+                if (allow > 0) errBuf.write(buf, 0, allow);
+            });
+        } catch (IOException ignored) {}
+        return errBuf.toString(StandardCharsets.UTF_8);
+    }
+
+    private HttpResponse<InputStream> sendStreamAllowError(HttpRequest req, CancellationToken cancel, Duration headerTimeout) throws IOException {
         if (cancel != null) cancel.throwIfCancelled();
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         String path = req.uri().getPath();
@@ -1038,16 +1112,6 @@ public final class KuboClient implements AutoCloseable {
         try {
             HttpResponse<InputStream> res = fut.get(headerTimeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
             logKuboResponse("kubo.stream", t0, path, res.statusCode());
-            if (res.statusCode() != 200) {
-                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
-                try (InputStream body = res.body()) {
-                    streamWithWatchdog(body, cancel, (buf, n) -> {
-                        int allow = Math.min(n, 512 - errBuf.size());
-                        if (allow > 0) errBuf.write(buf, 0, allow);
-                    });
-                } catch (IOException ignored) {}
-                throw new IOException("Kubo HTTP " + res.statusCode() + ": " + truncate(errBuf.toString(StandardCharsets.UTF_8)));
-            }
             return res;
         } catch (CancellationException e) {
             DebugLog.logElapsed("kubo.stream.cancelled", t0, "host=" + hostPort + " path=" + path);

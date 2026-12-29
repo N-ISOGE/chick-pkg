@@ -171,6 +171,9 @@ public final class WalUpdater {
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);
+                for (var peer : st.kuboPeers.values()) {
+                    peer.packages.remove(pkgId);
+                }
             } else {
                 var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
                 // Pin ownership can change independently of the local file transaction.
@@ -437,17 +440,6 @@ public final class WalUpdater {
             }
         }
 
-        Set<String> desired = new LinkedHashSet<>();
-        if (seeding == ChickPkgConfig.Seeding.installed_only) {
-            desired.add(targetCid);
-            for (var entry : record.files.entrySet()) {
-                if (entry.getValue().state() == ChickPkgConfig.FileState.MANAGED && !preserved.contains(entry.getKey()))
-                    desired.add(targetCid + "/" + entry.getKey());
-            }
-        }
-        if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
-            warnings.add("full_pack pins all content including excluded BGA.");
-        PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
         record.installRoot = ipfsRoot.toString();
         state.packages.put(record.id, record);
         state.save(dataDir);
@@ -461,7 +453,34 @@ public final class WalUpdater {
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
         ChickPkgConfig.deleteWithBackoff(journalFile());
-        int pinCount = seeding == ChickPkgConfig.Seeding.none ? 0
+
+        // Post-commit pinning: local install is durable; Kubo IOExceptions record warnings instead of rolling back.
+        Set<String> desired = new LinkedHashSet<>();
+        if (seeding == ChickPkgConfig.Seeding.installed_only) {
+            desired.add(targetCid);
+            for (var entry : record.files.entrySet()) {
+                if (entry.getValue().state() == ChickPkgConfig.FileState.MANAGED && !preserved.contains(entry.getKey()))
+                    desired.add(targetCid + "/" + entry.getKey());
+            }
+        }
+        if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
+            warnings.add("full_pack pins all content including excluded BGA.");
+        boolean pinsReconciled = false;
+        try {
+            checkCancelled(cancel);
+            PinOwnership.reconcilePins(kubo, state, record,
+                    seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
+            pinsReconciled = true;
+            state.save(dataDir);
+        } catch (KuboClient.CancelledException e) {
+            throw e;
+        } catch (IOException e) {
+            warnings.add("Pinning failed after local install committed (run reconcile or re-sync to repair pins): "
+                    + e.getMessage());
+            DebugLog.log("sync.pin", "pkg=" + record.id + " outcome=err err="
+                    + e.getClass().getSimpleName() + ":" + e.getMessage());
+        }
+        int pinCount = (!pinsReconciled || seeding == ChickPkgConfig.Seeding.none) ? 0
                 : (desired.isEmpty() ? 1 : desired.size());
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);

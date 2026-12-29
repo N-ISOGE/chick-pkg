@@ -92,25 +92,44 @@ final class PinOwnership {
         Map<String, String> nextResolved = new LinkedHashMap<>();
         boolean downgrade = !direct.isEmpty() && root.equals(old) && pins.directPins.isEmpty();
         boolean sharedRoot = !root.isBlank() && state.isCidPinnedByOther(peerId, owner, root);
-        if (downgrade && !sharedRoot) {
-            KuboClient.PinKind actualOld = kubo.pinType(old);
-            if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN) {
-                kubo.pinRemove(old, true);
+        if (downgrade) {
+            for (String path : direct) {
+                if (cancel != null) cancel.throwIfCancelled();
+                if (!path.equals(root)) {
+                    List<String> added = kubo.pinAddResolved(path, true, cancel);
+                    if (!added.isEmpty()) nextResolved.put(path, added.get(0));
+                    else if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+                }
             }
-        }
-        if (!root.isBlank() && !rootAlreadyPinned) {
-            List<String> added = kubo.pinAddResolved(root, direct.isEmpty(), cancel);
-            if (!added.isEmpty()) nextResolved.put(root, added.get(0));
-            else if (KuboClient.isValidCid(root)) nextResolved.put(root, root);
-        } else if (!root.isBlank() && KuboClient.isValidCid(root)) {
-            nextResolved.put(root, root);
-        }
-        for (String path : direct) {
-            if (cancel != null) cancel.throwIfCancelled();
-            if (!path.equals(root)) {
-                List<String> added = kubo.pinAddResolved(path, true, cancel);
-                if (!added.isEmpty()) nextResolved.put(path, added.get(0));
-                else if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+            if (!sharedRoot) {
+                if (cancel != null) cancel.throwIfCancelled();
+                KuboClient.PinKind actualOld = kubo.pinType(old);
+                if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN) {
+                    kubo.pinRemove(old, true);
+                }
+            }
+            if (!root.isBlank() && !rootAlreadyPinned) {
+                List<String> added = kubo.pinAddResolved(root, false, cancel);
+                if (!added.isEmpty()) nextResolved.put(root, added.get(0));
+                else if (KuboClient.isValidCid(root)) nextResolved.put(root, root);
+            } else if (!root.isBlank() && KuboClient.isValidCid(root)) {
+                nextResolved.put(root, root);
+            }
+        } else {
+            if (!root.isBlank() && !rootAlreadyPinned) {
+                List<String> added = kubo.pinAddResolved(root, direct.isEmpty(), cancel);
+                if (!added.isEmpty()) nextResolved.put(root, added.get(0));
+                else if (KuboClient.isValidCid(root)) nextResolved.put(root, root);
+            } else if (!root.isBlank() && KuboClient.isValidCid(root)) {
+                nextResolved.put(root, root);
+            }
+            for (String path : direct) {
+                if (cancel != null) cancel.throwIfCancelled();
+                if (!path.equals(root)) {
+                    List<String> added = kubo.pinAddResolved(path, true, cancel);
+                    if (!added.isEmpty()) nextResolved.put(path, added.get(0));
+                    else if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
+                }
             }
         }
         Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());

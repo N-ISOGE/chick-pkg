@@ -69,6 +69,8 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Post-commit pinning, streaming progress watchdog, downgrade safety & kuboPeers rollback (Group 31)",
+                ChickPkgTestSuite::testPostCommitPinningAndStreamingWatchdog);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1299,8 +1301,8 @@ public final class ChickPkgTestSuite {
                 JsonCodec.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
         replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=recursive", 500, "not pinned"));
         replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=all", 200, "{\"Keys\":{}}"));
-        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=true", 500, "already pinned"));
-        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=false", 500, "already pinned"));
+        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=true&progress=true", 500, "already pinned"));
+        replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=false&progress=true", 500, "already pinned"));
         replies.add(new Reply("pin/rm?arg=" + source + "&recursive=false", 500, "not pinned"));
         replies.add(new Reply("id", 200, "{\"ID\":\"peer\"}"));
         for (int status : List.of(404, 405, 501, 500)) replies.add(new Reply("id", status, "unavailable"));
@@ -3389,6 +3391,318 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testPostCommitPinningAndStreamingWatchdog() throws Exception {
+        String cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String cidV2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+        String cidChildA = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lca";
+        String cidChildB = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lcb";
+        String chartA1 = "#TITLE A-v1\n";
+        String chartB1 = "#TITLE B-v1\n";
+        String chartA2 = "#TITLE A-v2\n";
+
+        Path root = Files.createTempDirectory("chickpkg-postcommit-");
+        try {
+            // 1. Streaming /api/v0/pin/add?progress=true with idle watchdog, single JSON, already-pinned, stall & cancel
+            AtomicBoolean sawProgressTrue = new AtomicBoolean(true);
+            CountDownLatch cancelStreamStarted = new CountDownLatch(1);
+            HttpServer streamSrv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            streamSrv.setExecutor(Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "chickpkg-pin-stream-test");
+                t.setDaemon(true);
+                return t;
+            }));
+            streamSrv.createContext("/api/v0/pin/add", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                if (!"true".equals(first(q, "progress"))) sawProgressTrue.set(false);
+                String arg = first(q, "arg");
+                if ("slow-ndjson".equals(arg)) {
+                    ex.sendResponseHeaders(200, 0);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        for (int i = 1; i <= 10; i++) {
+                            os.write(("{\"Pins\":null,\"Progress\":" + (i * 10) + "}\n").getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                        }
+                        os.write(("{\"Pins\":[\"" + cidV1 + "\"]}\n").getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                    }
+                } else if ("single-json".equals(arg)) {
+                    sendText(ex, 200, "{\"Pins\":[\"" + cidV2 + "\"]}");
+                } else if (cidV1.equals(arg)) {
+                    sendText(ex, 500, "{\"Message\":\"already pinned recursively\"}");
+                } else if ("stall-pin".equals(arg)) {
+                    ex.sendResponseHeaders(200, 0);
+                    OutputStream os = ex.getResponseBody();
+                    os.write("{\"Pins\":null,\"Progress\":1}\n".getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+                    ex.close();
+                } else if ("cancel-pin".equals(arg)) {
+                    ex.sendResponseHeaders(200, 0);
+                    OutputStream os = ex.getResponseBody();
+                    os.write("{\"Pins\":null,\"Progress\":1}\n".getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    cancelStreamStarted.countDown();
+                    try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
+                    ex.close();
+                } else {
+                    sendText(ex, 500, "unexpected arg");
+                }
+            });
+            streamSrv.start();
+            try (KuboClient kubo = new KuboClient(
+                    URI.create("http://127.0.0.1:" + streamSrv.getAddress().getPort()),
+                    "",
+                    Duration.ofMillis(250),
+                    Duration.ofMillis(350))) {
+                // Slow NDJSON streaming (~1000ms total > controlTimeout 250ms & streamIdleTimeout 350ms) succeeds
+                List<String> slowPins = kubo.pinAddResolved("slow-ndjson", true, null);
+                check(slowPins.equals(List.of(cidV1)), "streaming NDJSON pin/add succeeded: " + slowPins);
+
+                // Single JSON object without trailing newline
+                List<String> singlePins = kubo.pinAddResolved("single-json", false, null);
+                check(singlePins.equals(List.of(cidV2)), "single JSON pin/add succeeded: " + singlePins);
+
+                // HTTP 500 already pinned
+                List<String> alreadyPins = kubo.pinAddResolved(cidV1, true, null);
+                check(alreadyPins.equals(List.of(cidV1)), "already-pinned HTTP 500 handled: " + alreadyPins);
+
+                // Stalled stream fails after idle timeout
+                IOException stallErr = expectThrows(IOException.class, "stalled pin/add watchdog",
+                        () -> kubo.pinAddResolved("stall-pin", true, null));
+                check(stallErr.getMessage().contains("stalled"), "stall error message: " + stallErr.getMessage());
+
+                // Cancellation during streaming pin/add throws CancelledException
+                var cancelToken = new KuboClient.CancellationToken();
+                Thread canceller = new Thread(() -> {
+                    try {
+                        if (cancelStreamStarted.await(2, TimeUnit.SECONDS)) cancelToken.cancel();
+                    } catch (InterruptedException ignored) {}
+                });
+                canceller.start();
+                expectThrows(KuboClient.CancelledException.class, "cancelled streaming pin/add",
+                        () -> kubo.pinAddResolved("cancel-pin", true, cancelToken));
+                canceller.join(2000);
+
+                check(sawProgressTrue.get(), "all pin/add requests included progress=true");
+            } finally {
+                streamSrv.stop(0);
+            }
+
+            // 2. Post-commit pinning fault & cancellation + 3. Recursive-to-direct downgrade safety
+            Path dataDir = Files.createDirectories(root.resolve("svc-data"));
+            Path gameDir = Files.createDirectories(root.resolve("svc-game"));
+            var pinMode = new java.util.concurrent.atomic.AtomicReference<>("FAIL_ALL");
+            var pinState = new ConcurrentHashMap<String, String>(); // arg -> "recursive" | "direct"
+            var pinOps = Collections.synchronizedList(new ArrayList<String>());
+            CountDownLatch postCommitPinEntered = new CountDownLatch(1);
+
+            HttpServer pkgSrv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            pkgSrv.setExecutor(Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "chickpkg-postcommit-http");
+                t.setDaemon(true);
+                return t;
+            }));
+            pkgSrv.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                String arg = first(q, "arg");
+                switch (op) {
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"PeerPostCommit\"}");
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "diag/healthy" -> sendText(ex, 200, "ok");
+                    case "ls" -> {
+                        if (cidV1.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "a.bms", "Hash", cidChildA, "Type", 2, "Size", chartA1.length()),
+                                    Map.of("Name", "b.bms", "Hash", cidChildB, "Type", 2, "Size", chartB1.length())))))));
+                        } else {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "a.bms", "Hash", cidChildA, "Type", 2, "Size", chartA2.length()),
+                                    Map.of("Name", "b.bms", "Hash", cidChildB, "Type", 2, "Size", chartB1.length())))))));
+                        }
+                    }
+                    case "cat" -> {
+                        if ((cidV1 + "/a.bms").equals(arg)) sendText(ex, 200, chartA1);
+                        else if ((cidV1 + "/b.bms").equals(arg)) sendText(ex, 200, chartB1);
+                        else if ((cidV2 + "/a.bms").equals(arg)) sendText(ex, 200, chartA2);
+                        else if ((cidV2 + "/b.bms").equals(arg)) sendText(ex, 200, chartB1);
+                        else sendText(ex, 404, "not found");
+                    }
+                    case "pin/ls" -> {
+                        String kind = arg == null ? null : pinState.get(arg);
+                        if (kind == null) sendText(ex, 500, "not pinned");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", kind)))));
+                    }
+                    case "pin/add" -> {
+                        String mode = pinMode.get();
+                        String recFlag = first(q, "recursive");
+                        pinOps.add("add:" + arg + ":rec=" + recFlag);
+                        if ("FAIL_ALL".equals(mode)) {
+                            sendText(ex, 500, "kubo pin/add simulated failure");
+                            return;
+                        }
+                        if ("BLOCK_FOR_CANCEL".equals(mode)) {
+                            ex.sendResponseHeaders(200, 0);
+                            OutputStream os = ex.getResponseBody();
+                            os.write("{\"Pins\":null,\"Progress\":1}\n".getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                            postCommitPinEntered.countDown();
+                            try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
+                            ex.close();
+                            return;
+                        }
+                        if ("FAIL_SECOND_CHILD".equals(mode) && arg != null && arg.endsWith("/b.bms")) {
+                            sendText(ex, 500, "simulated mid-downgrade child pin error");
+                            return;
+                        }
+                        pinState.put(arg, "true".equals(recFlag) ? "recursive" : "direct");
+                        String resolved = arg != null && arg.endsWith("/a.bms") ? cidChildA
+                                : arg != null && arg.endsWith("/b.bms") ? cidChildB : arg;
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
+                    }
+                    case "pin/rm" -> {
+                        pinOps.add("rm:" + arg + ":rec=" + first(q, "recursive"));
+                        pinState.remove(arg);
+                        sendText(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                    }
+                    case "files/stat" -> sendText(ex, 500, "file does not exist");
+                    case "files/mkdir", "files/cp", "files/rm" -> sendText(ex, 200, "{}");
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            pkgSrv.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + pkgSrv.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("p-post", "PostPack", cidV1, true));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+                // 2a. Fault during PinOwnership.reconcilePins -> local install stays committed, journal removed, warning returned
+                List<PackageService.SyncSummary> summaries = svc.syncSubscriptions(null, null, null);
+                check(summaries.size() == 1, "one sync summary");
+                var sum = summaries.get(0);
+                check(chartA1.equals(Files.readString(gameDir.resolve("ipfs/PostPack/a.bms"))),
+                        "local files remain installed after post-commit pin failure");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "tx.journal removed after post-commit pin failure");
+                var stAfterPinFail = ChickPkgConfig.State.load(dataDir);
+                check(stAfterPinFail.packages.get("p-post").lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED
+                        && cidV1.equals(stAfterPinFail.packages.get("p-post").lastCid),
+                        "state.json committed as INSTALLED despite pin failure");
+                check(sum.warnings().stream().anyMatch(w -> w.contains("Pinning failed after local install committed")),
+                        "SyncSummary.warnings includes actionable pinning warning: " + sum.warnings());
+
+                // 2b. Succeed full_pack pin on re-sync so cidV1 is recursively pinned
+                pinMode.set("OK");
+                pinOps.clear();
+                svc.syncSubscriptions(null, null, null);
+                check("recursive".equals(pinState.get(cidV1)), "cidV1 recursively pinned");
+
+                // 3a. Recursive-to-direct downgrade with mid-way child pin failure leaves original recursive pin intact
+                cfg.seeding = ChickPkgConfig.Seeding.installed_only;
+                cfg.save(dataDir);
+                pinMode.set("FAIL_SECOND_CHILD");
+                pinOps.clear();
+                var downgradeFail = svc.syncSubscriptions(null, null, null).get(0);
+                check(downgradeFail.warnings().stream().anyMatch(w -> w.contains("simulated mid-downgrade child pin error")),
+                        "downgrade failure reported as warning: " + downgradeFail.warnings());
+                check("recursive".equals(pinState.get(cidV1)),
+                        "original recursive root pin remains intact on Kubo after mid-downgrade failure");
+                check(pinOps.stream().noneMatch(op -> op.startsWith("rm:" + cidV1)),
+                        "pin/rm was NOT called on root before all child pins succeeded: " + pinOps);
+
+                // 3b. Successful recursive-to-direct downgrade pins children BEFORE removing recursive root & pinning direct root
+                pinMode.set("OK");
+                pinOps.clear();
+                svc.syncSubscriptions(null, null, null);
+                int idxChildA = pinOps.indexOf("add:" + cidV1 + "/a.bms:rec=true");
+                int idxChildB = pinOps.indexOf("add:" + cidV1 + "/b.bms:rec=true");
+                int idxRmRoot = pinOps.indexOf("rm:" + cidV1 + ":rec=true");
+                int idxDirectRoot = pinOps.indexOf("add:" + cidV1 + ":rec=false");
+                check(idxChildA >= 0 && idxChildB >= 0 && idxRmRoot >= 0 && idxDirectRoot >= 0,
+                        "expected downgrade ops present: " + pinOps);
+                check(idxChildA < idxRmRoot && idxChildB < idxRmRoot && idxRmRoot < idxDirectRoot,
+                        "downgrade added child pins before removing recursive root and adding direct root: " + pinOps);
+                check("direct".equals(pinState.get(cidV1)), "root downgraded to direct pin");
+
+                // 2c. Cancellation during post-commit pinning propagates CancelledException without rolling back local files
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.clear();
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("p-post", "PostPack", cidV2, true));
+                cfg.save(dataDir);
+                pinMode.set("BLOCK_FOR_CANCEL");
+                var postCancel = new KuboClient.CancellationToken();
+                Thread cancelWorker = new Thread(() -> {
+                    try {
+                        if (postCommitPinEntered.await(3, TimeUnit.SECONDS)) postCancel.cancel();
+                    } catch (InterruptedException ignored) {}
+                });
+                cancelWorker.start();
+                expectThrows(KuboClient.CancelledException.class, "post-commit pin cancel propagates",
+                        () -> svc.syncSubscriptions(null, postCancel, null));
+                cancelWorker.join(2000);
+                check(chartA2.equals(Files.readString(gameDir.resolve("ipfs/PostPack/a.bms"))),
+                        "committed v2 local files NOT rolled back when post-commit pinning is cancelled");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "tx.journal remains absent on post-commit cancel");
+                check(cidV2.equals(ChickPkgConfig.State.load(dataDir).packages.get("p-post").lastCid),
+                        "state.json retains committed v2 CID on post-commit cancel");
+            } finally {
+                pkgSrv.stop(0);
+            }
+
+            // 4. WAL crash before Stage.COMMITTED leaves no kuboPeers mutations and recoverIfNeeded prunes orphaned kuboPeers
+            Path walData = Files.createDirectories(root.resolve("wal-peers-data"));
+            Path walIpfs = Files.createDirectories(root.resolve("wal-peers-ipfs"));
+            HttpServer walSrv = startContentServer(Map.of(cidV1 + "/s/a.bms", chartA1));
+            try (KuboClient walKubo = new KuboClient(URI.create("http://127.0.0.1:" + walSrv.getAddress().getPort()), "")) {
+                ChickPkgConfig.State st = new ChickPkgConfig.State();
+                ChickPkgConfig.State.PackageRecord rec = new ChickPkgConfig.State.PackageRecord();
+                rec.id = "new-pkg";
+                rec.name = "NewPkg";
+                rec.address = cidV1;
+                ChickPkgManifest m = new ChickPkgManifest(1, "new-pkg", "NewPkg", "1", "", List.of(),
+                        Map.of("s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", chartA1.length(), sha256(chartA1),
+                                ChickPkgManifest.Category.CHART, false)),
+                        List.of());
+                WalUpdater crashing = new WalUpdater(walData, walIpfs, walKubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+                    if (next == WalUpdater.Stage.COMMITTED) throw new IOException("crash before COMMITTED");
+                });
+                ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, m.files, walIpfs.resolve("NewPkg"), true, true);
+                expectThrows(IOException.class, "new install crash before COMMITTED",
+                        () -> crashing.apply(st, rec, cidV1, m, plan, ChickPkgConfig.Seeding.full_pack, true, null, null));
+                check(st.kuboPeers.isEmpty() && ChickPkgConfig.State.load(walData).kuboPeers.isEmpty(),
+                        "kuboPeers not mutated before Stage.COMMITTED");
+
+                // Inject an orphaned kuboPeers entry (e.g. from pre-fix crash) and verify recoverIfNeeded prunes it
+                ChickPkgConfig.State preRecover = ChickPkgConfig.State.load(walData);
+                var orphan = new ChickPkgConfig.State.PeerPinRecord();
+                orphan.pinnedCid = cidV1;
+                orphan.mfsPath = "/chick-pkg/sub/new-pkg";
+                orphan.mfsCid = cidV1;
+                preRecover.peerState("PeerWal").packages.put("new-pkg", orphan);
+                preRecover.save(walData);
+
+                WalUpdater recoverer = new WalUpdater(walData, walIpfs, walKubo);
+                check(recoverer.recoverIfNeeded(), "WAL rollback executed");
+                ChickPkgConfig.State afterRecover = ChickPkgConfig.State.load(walData);
+                check(!afterRecover.packages.containsKey("new-pkg"), "rolled-back new install removed from packages");
+                check(!afterRecover.peerState("PeerWal").packages.containsKey("new-pkg"),
+                        "rolled-back new install pruned from kuboPeers");
+                var otherOwner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "other-pkg");
+                check(!afterRecover.isCidPinnedByOther("PeerWal", otherOwner, cidV1),
+                        "shared CID check unblocked after kuboPeers prune");
+                check(!afterRecover.isMfsPathUsedByOther("PeerWal", otherOwner, "/chick-pkg/sub/new-pkg"),
+                        "shared MFS check unblocked after kuboPeers prune");
+            } finally {
+                walSrv.stop(0);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }
