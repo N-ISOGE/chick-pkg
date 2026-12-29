@@ -57,6 +57,7 @@ Full user and developer documentation lives under [`docs/`](docs/README.md):
 - [Package Format (`chick-pkg.toml`)](docs/package-format.md)
 - [Publishing & Signing Guide](docs/publishing.md)
 - [Legacy Difficulty-Table IPFS Rules](docs/legacy-table-ipfs.md)
+- [Open Specifications](specs/README.md) — implementation-independent normative specs (package format, signing & trust, host protocol, sync WAL & state). Repository-only; not bundled in the distribution ZIP.
 
 ## Build & Test
 

@@ -57,6 +57,7 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 - [Package Format (`chick-pkg.toml`)](package-format.md)
 - [Publishing & Signing Guide](publishing.md)
 - [Legacy Difficulty-Table IPFS Rules](legacy-table-ipfs.md)
+- [Open Specifications](https://github.com/N-ISOGE/chick-pkg/tree/main/specs) (repository-only; not part of the bundled docs)
 
 ---
 

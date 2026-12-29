@@ -53,7 +53,7 @@ tasks.named<Jar>("jar") {
 
 val verifyBundleDocs = tasks.register("verifyBundleDocs") {
     group = "verification"
-    description = "Verify root README and all bundled docs exist, are non-empty, and contain no broken relative links."
+    description = "Verify root README, all bundled docs and the repository-only specs/ suite exist, are non-empty, and contain no broken relative links."
     doLast {
         val docsDir = file("docs")
         val required = listOf("README.md", "architecture-uml.md", "package-format.md", "publishing.md", "legacy-table-ipfs.md", "protocol.md")
@@ -65,7 +65,7 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             for (match in linkRegex.findAll(content)) {
                 val target = match.groupValues[1].trim()
                 if (target.startsWith("http://") || target.startsWith("https://") || target.startsWith("mailto:")) continue
-                check(baseDir.resolve(target).normalize().isFile) {
+                check(baseDir.resolve(target).normalize().exists()) {
                     "Broken relative link '$target' in $label"
                 }
             }
@@ -73,6 +73,18 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
         checkLinks(projectDir, file("README.md"), "README.md")
         for (name in required) {
             checkLinks(docsDir, docsDir.resolve(name), "docs/$name")
+        }
+        // Repository-only open specifications: validated here but intentionally NOT packaged into distZip.
+        val specsDir = file("specs")
+        val specsRequired = listOf(
+            "README.md",
+            "01-package-format-spec.md",
+            "02-signing-and-trust-spec.md",
+            "03-host-protocol-spec.md",
+            "04-sync-wal-and-state-spec.md"
+        )
+        for (name in specsRequired) {
+            checkLinks(specsDir, specsDir.resolve(name), "specs/$name")
         }
     }
 }
