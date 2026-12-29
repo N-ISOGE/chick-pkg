@@ -45,7 +45,7 @@ public final class Main {
             String option = args[i];
             switch (option) {
                 case "--stdio" -> stdio = true;
-                case "--ipns" -> options.put(option, "true");
+                case "--ipns", "--no-mfs", "--verify-hashes" -> options.put(option, "true");
                 case "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(MiniJson.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
@@ -77,8 +77,9 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --cli <version-check|status|sync|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
-            System.err.println("  --cli publish --dir <path> --key <name> [--ipns] [--lifetime 8760h]");
+            System.err.println("Usage: chickpkg.Main --stdio | --cli <version-check|status|sync|reconcile|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
+            System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h]");
             System.exit(2);
         } catch (Exception e) {
             Map<String, Object> err = new LinkedHashMap<>();
@@ -183,7 +184,7 @@ public final class Main {
                 if (scanDir == null || options.getOrDefault("--key", "").isBlank())
                     throw new IOException("--dir and --key are required for publish");
                 var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir, options.get("--key"),
-                        options.containsKey("--ipns"), options.get("--lifetime"),
+                        !options.containsKey("--no-mfs"), options.containsKey("--ipns"), options.get("--lifetime"),
                         new KuboClient.CancellationToken(), System.err::println);
                 resp.put("ok", true);
                 resp.putAll(result.toMap());
@@ -267,11 +268,20 @@ public final class Main {
                 resp.put("ok", true);
                 resp.put("results", summaries.stream().map(PackageService.SyncSummary::toMap).toList());
             }
+            case "reconcile" -> {
+                resp.put("ok", true);
+                resp.putAll(svc.reconcile(targetId, options.containsKey("--verify-hashes"),
+                        new KuboClient.CancellationToken()).toMap());
+            }
             case "unpin" -> {
                 if (targetId == null || targetId.isBlank()) {
                     throw new IOException("--id is required for unpin");
                 }
-                svc.unpinSubscription(targetId);
+                var result = svc.unpinSubscription(targetId);
+                resp.put("pinsRemoved", result.pinsRemoved());
+                resp.put("mfsRemoved", result.mfsRemoved());
+                resp.put("mfsDriftBlocked", result.mfsDriftBlocked());
+                resp.put("warning", result.warning());
                 resp.put("ok", true);
                 resp.put("id", targetId);
             }

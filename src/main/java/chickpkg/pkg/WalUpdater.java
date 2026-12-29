@@ -389,7 +389,7 @@ public final class WalUpdater {
         }
         if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
             warnings.add("full_pack pins all content including excluded BGA.");
-        reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel);
+        reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
         state.packages.put(record.id, record);
         state.save(dataDir);
 
@@ -406,28 +406,99 @@ public final class WalUpdater {
         return new ApplyResult(List.copyOf(addedCharts), downloaded, deleted, origBackups, List.copyOf(warnings));
     }
 
-    static void reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
-            ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
+    static boolean safeMfsLink(KuboClient kubo, String targetPath, String expectedPrevCid, String newCid)
+            throws IOException {
+        var current = kubo.filesStat(targetPath);
+        if (current.isPresent() && !current.get().equals(newCid) && !current.get().equals(expectedPrevCid))
+            return false;
+        kubo.mfsLinkPath(targetPath, newCid);
+        return true;
+    }
+
+    static boolean safeMfsRemove(KuboClient kubo, String mfsPath, String expectedCid) throws IOException {
+        var current = kubo.filesStat(mfsPath);
+        if (current.isEmpty()) return true;
+        if (!current.get().equals(expectedCid)) return false;
+        kubo.filesRm(mfsPath);
+        return true;
+    }
+
+    static ChickPkgConfig.State.PeerPinRecord packagePins(ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.PackageRecord record) {
+        var peer = state.peerState(peerId);
+        if (peer != null)
+            return peer.packages.computeIfAbsent(record.id, id -> new ChickPkgConfig.State.PeerPinRecord());
+        var pins = new ChickPkgConfig.State.PeerPinRecord();
+        if (state.kuboPeers.isEmpty() && !state.legacyUnattributed.containsKey(record.id)) {
+            pins.pinnedCid = Objects.toString(record.pinnedCid, "");
+            pins.directPins.addAll(record.directPins);
+        }
+        return pins;
+    }
+
+    static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId, String id,
+            ChickPkgConfig.State.PeerPinRecord pins, String root, Set<String> direct,
             KuboClient.CancellationToken cancel) throws IOException {
-        String old = record.pinnedCid;
-        Set<String> obsolete = new LinkedHashSet<>(record.directPins);
-        if (old != null && !old.isBlank()) obsolete.add(old);
-        if (!root.isBlank() && root.equals(old) && obsolete.equals(direct)) return;
-        boolean downgrade = !direct.isEmpty() && root.equals(old) && record.directPins.isEmpty();
-        if (downgrade && !state.isCidPinnedByOther(record.id, old)) kubo.pinRemove(old);
-        if (!root.isBlank() && direct.isEmpty()) kubo.pinAdd(root);
+        String old = pins.pinnedCid;
+        Set<String> obsolete = new LinkedHashSet<>(pins.directPins);
+        if (!old.isBlank()) obsolete.add(old);
+        boolean downgrade = !direct.isEmpty() && root.equals(old) && pins.directPins.isEmpty();
+        // A publication and a subscription can share both their ID and CID.
+        var peer = state.kuboPeers.get(peerId);
+        var publication = peer == null ? null : peer.published.get(id);
+        String publishedRoot = publication == null || publication == pins ? "" : publication.pinnedCid;
+        boolean shared = !root.isBlank() && (root.equals(publishedRoot) || state.isCidPinnedByOther(peerId, id, root));
+        if (downgrade && !shared) kubo.pinRemove(old, true);
+        if (!root.isBlank()) kubo.pinAdd(root, direct.isEmpty());
         for (String path : direct) {
             checkCancelled(cancel);
-            kubo.pinAddFile(path);
+            if (!path.equals(root)) kubo.pinAdd(path, true);
         }
         obsolete.remove(root);
         obsolete.removeAll(direct);
         for (String path : obsolete) {
             checkCancelled(cancel);
-            if (!state.isCidPinnedByOther(record.id, path)) kubo.pinRemove(path);
+            if (!path.equals(publishedRoot) && !state.isCidPinnedByOther(peerId, id, path))
+                kubo.pinRemove(path, !path.equals(old) || pins.directPins.isEmpty());
         }
+        pins.pinnedCid = root;
+        pins.directPins = new ArrayList<>(direct);
+    }
+
+    static boolean removeLink(KuboClient kubo, ChickPkgConfig.State state, String peerId, String id,
+            ChickPkgConfig.State.PeerPinRecord pins) throws IOException {
+        if (pins.mfsPath.isBlank()) return true;
+        if (!state.isMfsPathUsedByOther(peerId, id, pins.mfsPath)
+                && !safeMfsRemove(kubo, pins.mfsPath, pins.mfsCid)) return false;
+        pins.mfsPath = "";
+        pins.mfsCid = "";
+        return true;
+    }
+
+    private static void reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
+            ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
+            KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
+        String peerId = kubo.tryPeerId().orElse("");
+        var pins = packagePins(state, peerId, record);
+        replacePins(kubo, state, peerId, record.id, pins, root, direct, cancel);
         record.pinnedCid = root;
         record.directPins = new ArrayList<>(direct);
+        if (!peerId.isBlank()) state.lastActivePeerId = peerId;
+        try {
+            if (!root.isBlank() && direct.isEmpty()) {
+                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
+                String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
+                if (!state.isMfsPathUsedByOther(peerId, record.id, path)
+                        && safeMfsLink(kubo, path, previous, root)) {
+                    pins.mfsPath = path;
+                    pins.mfsCid = root;
+                } else warnings.add("DRIFT_MFS: refused to replace " + path);
+            } else if (!removeLink(kubo, state, peerId, record.id, pins)) {
+                warnings.add("DRIFT_MFS: refused to remove " + pins.mfsPath);
+            }
+        } catch (IOException e) {
+            warnings.add("MFS skipped: " + e.getMessage());
+        }
     }
 
     private void writeJournal(

@@ -66,6 +66,12 @@ public final class PackagePublisher {
     public static PublishResult publish(Path dataDir, Path gameDir, Path packageDir, String keyName,
             boolean publishIpns, String ipnsLifetime, KuboClient.CancellationToken cancel,
             Consumer<String> log) throws IOException {
+        return publish(dataDir, gameDir, packageDir, keyName, true, publishIpns, ipnsLifetime, cancel, log);
+    }
+
+    public static PublishResult publish(Path dataDir, Path gameDir, Path packageDir, String keyName,
+            boolean keepSeedingAndMfs, boolean publishIpns, String ipnsLifetime,
+            KuboClient.CancellationToken cancel, Consumer<String> log) throws IOException {
         var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
         Consumer<String> report = log == null ? ignored -> {} : log;
         token.throwIfCancelled();
@@ -88,17 +94,27 @@ public final class PackagePublisher {
         }
         report.accept("Uploading " + paths.size() + " files (" + totalBytes + " bytes)");
         try (var kubo = new PackageService(dataDir, gameDir).openKubo()) {
-            String cid = kubo.addDirectory(packageDir, paths, true, token,
+            String cid = kubo.addDirectory(packageDir, paths, keepSeedingAndMfs, token,
                     (index, path) -> report.accept(index + " " + path));
             report.accept("CID " + cid);
             var meta = scan.metadata();
+            String peerId = kubo.tryPeerId().orElse("");
             String mfsPath = "";
-            try {
-                mfsPath = kubo.mfsLink(DEFAULT_MFS_DIR, meta.name, cid);
-                report.accept("MFS " + mfsPath);
-            } catch (IOException mfsErr) {
-                // Best-effort: MFS exposure makes the package visible in IPFS Desktop Files tab without blocking publish.
-                report.accept("MFS skipped: " + mfsErr.getMessage());
+            if (keepSeedingAndMfs) {
+                String path = DEFAULT_MFS_DIR + "/pub/" + meta.id;
+                try {
+                    var snapshot = ChickPkgConfig.State.load(dataDir);
+                    var peer = snapshot.kuboPeers.get(peerId);
+                    var previous = peer == null ? null : peer.published.get(meta.id);
+                    String expected = previous != null && path.equals(previous.mfsPath) ? previous.mfsCid : "";
+                    if (!snapshot.isMfsPathUsedByOther(peerId, meta.id, path)
+                            && WalUpdater.safeMfsLink(kubo, path, expected, cid)) {
+                        mfsPath = path;
+                        report.accept("MFS " + path);
+                    } else report.accept("DRIFT_MFS: refused to replace " + path);
+                } catch (IOException e) {
+                    report.accept("MFS skipped: " + e.getMessage());
+                }
             }
             String ipnsId = key.ipnsId();
             if (publishIpns) {
@@ -117,9 +133,32 @@ public final class PackagePublisher {
                 try {
                     ipnsId = kubo.namePublish(cid, key.name(), lifetime);
                 } catch (IOException e) {
-                    throw new IOException("IPNS publish failed (CID already uploaded & pinned: " + cid + "): " + e.getMessage(), e);
+                    throw new IOException("IPNS publish failed (CID already uploaded: " + cid + "): " + e.getMessage(), e);
                 }
                 report.accept("IPNS " + ipnsId);
+            }
+            try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+                var state = ChickPkgConfig.State.load(dataDir);
+                var pub = new ChickPkgConfig.State.PublishedRecord();
+                pub.id = meta.id;
+                pub.name = meta.name;
+                pub.version = meta.version;
+                pub.localDir = packageDir.toAbsolutePath().normalize().toString();
+                pub.cid = cid;
+                pub.keyName = key.name();
+                pub.ipnsId = ipnsId;
+                pub.ipnsPublished = publishIpns;
+                pub.publishedAtEpochMs = System.currentTimeMillis();
+                state.published.put(meta.id, pub);
+                if (!peerId.isBlank()) {
+                    state.lastActivePeerId = peerId;
+                    var pins = new ChickPkgConfig.State.PeerPinRecord();
+                    pins.pinnedCid = keepSeedingAndMfs ? cid : "";
+                    pins.mfsPath = mfsPath;
+                    pins.mfsCid = mfsPath.isEmpty() ? "" : cid;
+                    state.peerState(peerId).published.put(meta.id, pins);
+                }
+                state.save(dataDir);
             }
             return new PublishResult(meta.id, meta.name, meta.version, cid, ipnsId, publishIpns,
                     paths.size(), totalBytes, key.name(), mfsPath);

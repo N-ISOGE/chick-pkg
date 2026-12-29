@@ -685,7 +685,7 @@ public final class ChickPkgConfig {
             return state;
         }
 
-        private static State loadSnapshot(Path dataDir) throws IOException {
+        static State loadSnapshot(Path dataDir) throws IOException {
             Path file = dataDir.resolve("state.json");
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;

@@ -109,7 +109,7 @@ public final class StdioDaemon {
 
         switch (method) {
             case "initialize" -> handleInitialize(id, params);
-            case "ipfs.healthCheck", "pack.syncNow", "ipfs.pinControl" ->
+            case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "ipfs.pinControl" ->
                     handleControl(id, method, params == null ? Map.of() : params);
             case "download" -> handleDownload(id, params);
             case "$/cancelRequest" -> handleCancel(params);
@@ -129,13 +129,17 @@ public final class StdioDaemon {
         final String subscription = target;
         String action = MiniJson.asString(params, "action");
         String cid = MiniJson.asString(params, "cid");
-        if ("pack.syncNow".equals(method)
+        if (("pack.syncNow".equals(method) || "pack.reconcile".equals(method))
                 && (params.containsKey("id") || params.containsKey("subscriptionId"))
                 && (subscription == null || subscription.isBlank())) {
             sendError(id, ERR_INVALID_PARAMS, "Invalid subscription id", null);
             return;
         }
-        if ("pack.syncNow".equals(method)) {
+        if ("pack.reconcile".equals(method)) {
+            var token = new KuboClient.CancellationToken();
+            boolean verify = Boolean.TRUE.equals(params.get("verifyHashes"));
+            acceptJob(id, token, () -> service.reconcile(subscription, verify, token).toMap());
+        } else if ("pack.syncNow".equals(method)) {
             var token = new KuboClient.CancellationToken();
             acceptJob(id, token, () -> {
                 var results = service.syncSubscriptions(subscription, token, null);
