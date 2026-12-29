@@ -78,11 +78,7 @@ public final class ChickPkgGui {
     private Label badge;
     private TextField rpcField, tokenField, saveField;
     private Label summaryLabel, legacyHint, policyHint;
-    private VBox publishBanner;
-    private Label publishBannerLabel;
-    private ProgressBar publishProgress;
-    private HBox publishActionsRow;
-    private Button publishCancelBtn, publishRetryIpnsBtn, publishCopyCidBtn, publishAddSubBtn, publishRetryBtn, publishDismissBtn;
+    private PublishBanner publishBanner;
     private TreeView<PackageTreeRow> tree;
     private TextField addName, addSource;
     private ComboBox<Seeding> seedingBox;
@@ -265,28 +261,14 @@ public final class ChickPkgGui {
         legacyHint.setVisible(false);
         legacyHint.setManaged(false);
 
-        publishBannerLabel = new Label();
-        publishBannerLabel.setWrapText(true);
-        publishProgress = new ProgressBar(0);
-        publishProgress.setMaxWidth(Double.MAX_VALUE);
-        publishCancelBtn = new Button(t("btn.cancel"));
-        publishCancelBtn.setOnAction(e -> cancelRunningPublish());
-        publishRetryIpnsBtn = action(t("btn.retryIpns"), this::retryIpnsOnly);
-        publishCopyCidBtn = new Button(t("btn.copy"));
-        publishCopyCidBtn.setOnAction(e -> copyCidToClipboard(cidField == null ? "" : cidField.getText()));
-        publishAddSubBtn = action(t("btn.addSub"), this::addPublishedSubscription);
-        publishRetryBtn = action(t("btn.retry"), this::retryLastPublish);
-        publishDismissBtn = new Button(t("btn.dismiss"));
-        publishDismissBtn.setOnAction(e -> hidePublishBanner());
-        publishActionsRow = new HBox(6);
-        publishActionsRow.setAlignment(Pos.CENTER_LEFT);
-        HBox bannerTop = new HBox(8, publishBannerLabel, spacer(), publishCancelBtn);
-        bannerTop.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(publishBannerLabel, Priority.ALWAYS);
-        publishBanner = new VBox(6, bannerTop, publishProgress, publishActionsRow);
-        publishBanner.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 8;");
-        publishBanner.setVisible(false);
-        publishBanner.setManaged(false);
+        publishBanner = new PublishBanner(
+                locale,
+                this::cancelRunningPublish,
+                this::retryIpnsOnly,
+                () -> copyCidToClipboard(cidField == null ? "" : cidField.getText()),
+                this::addPublishedSubscription,
+                this::retryLastPublish);
+        actions.addAll(publishBanner.busyManagedButtons());
 
         tree = new TreeView<>();
         tree.setShowRoot(false);
@@ -304,7 +286,7 @@ public final class ChickPkgGui {
         HBox addBar = new HBox(6, addName, addSource, add);
         addBar.setAlignment(Pos.CENTER_LEFT);
 
-        VBox card = card(header(t("title.subs"), summaryLabel), toolbar, legacyHint, publishBanner, tree, addBar);
+        VBox card = card(header(t("title.subs"), summaryLabel), toolbar, legacyHint, publishBanner.node(), tree, addBar);
         return card;
     }
 
@@ -1183,50 +1165,17 @@ public final class ChickPkgGui {
         var token = running;
         if (token != null) {
             token.cancel();
-            publishCancelBtn.setDisable(true);
-            publishBannerLabel.setText(t("pub.cancelling"));
+            if (publishBanner != null) publishBanner.markCancelling(t("pub.cancelling"));
             status(t("pub.cancelling"));
         }
     }
 
     private void showPublishProgress(String label, double progress) {
-        if (publishBanner == null) return;
-        publishBannerLabel.setText(label);
-        publishProgress.setProgress(progress);
-        publishProgress.setVisible(true);
-        publishProgress.setManaged(true);
-        publishCancelBtn.setVisible(true);
-        publishCancelBtn.setManaged(true);
-        publishCancelBtn.setDisable(false);
-        publishActionsRow.getChildren().clear();
-        publishActionsRow.setVisible(false);
-        publishActionsRow.setManaged(false);
-        publishBanner.setVisible(true);
-        publishBanner.setManaged(true);
+        if (publishBanner != null) publishBanner.showProgress(label, progress);
     }
 
     private void showPublishOutcome(String label, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
-        if (publishBanner == null) return;
-        publishBannerLabel.setText(label);
-        publishProgress.setVisible(false);
-        publishProgress.setManaged(false);
-        publishCancelBtn.setVisible(false);
-        publishCancelBtn.setManaged(false);
-        publishActionsRow.getChildren().clear();
-        if (canRetryIpns) publishActionsRow.getChildren().add(publishRetryIpnsBtn);
-        if (hasCid) publishActionsRow.getChildren().addAll(publishCopyCidBtn, publishAddSubBtn);
-        if (canRetry) publishActionsRow.getChildren().add(publishRetryBtn);
-        publishActionsRow.getChildren().addAll(spacer(), publishDismissBtn);
-        publishActionsRow.setVisible(true);
-        publishActionsRow.setManaged(true);
-        publishBanner.setVisible(true);
-        publishBanner.setManaged(true);
-    }
-
-    private void hidePublishBanner() {
-        if (publishBanner == null) return;
-        publishBanner.setVisible(false);
-        publishBanner.setManaged(false);
+        if (publishBanner != null) publishBanner.showOutcome(label, canRetryIpns, hasCid, canRetry);
     }
 
     private void copyCidToClipboard(String cid) {
