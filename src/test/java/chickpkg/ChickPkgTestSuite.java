@@ -9,6 +9,7 @@ import chickpkg.toml.TomlCodec;
 import chickpkg.pkg.*;
 import chickpkg.rpc.StdioDaemon;
 import chickpkg.ui.PanelText;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -30,6 +31,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Self-contained unit, fake-Kubo v0.43, 3-way diff, 4-stage WAL crash-recovery,
@@ -39,6 +41,10 @@ public final class ChickPkgTestSuite {
     private static int passed = 0;
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            childHelper(args);
+            return;
+        }
         run("TOML syntax, metadata and config migration", ChickPkgTestSuite::testToml);
         run("Kubo RPC endpoint policy", ChickPkgTestSuite::testRpcEndpoints);
         run("Song-scoped BGA and nested packages", ChickPkgTestSuite::testClassifier);
@@ -72,6 +78,8 @@ public final class ChickPkgTestSuite {
         run("Author and publisher lifecycle (Group 31)", ChickPkgTestSuite::testAuthorPublisherEpic);
         run("Consumer index, lazy install, offline verification and lock-free lookup (Group 32)",
                 ChickPkgTestSuite::testConsumerEpic);
+        run("Operator and seeder lock hierarchy, pin ownership, recovery and diagnostics (Group 33)",
+                ChickPkgTestSuite::testOperatorSeederEpic);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -415,6 +423,7 @@ public final class ChickPkgTestSuite {
         private final PipedOutputStream stdin = new PipedOutputStream();
         private final LinkedBlockingQueue<String> lines = new LinkedBlockingQueue<>();
         private final Map<Object, Map<String, Object>> responses = new HashMap<>();
+        private final List<Map<String, Object>> jobStatuses = new ArrayList<>();
         private final Thread thread;
 
         DaemonSession(Path data, Path game) throws IOException {
@@ -451,14 +460,41 @@ public final class ChickPkgTestSuite {
         Map<String, Object> await(long id, long timeoutMs) throws Exception {
             long deadline = System.currentTimeMillis() + timeoutMs;
             while (!responses.containsKey(id)) {
-                long left = deadline - System.currentTimeMillis();
-                String line = left <= 0 ? null : lines.poll(left, TimeUnit.MILLISECONDS);
-                if (line == null) throw new AssertionError("No response for request " + id);
-                var msg = JsonCodec.parseObject(line);
-                if (msg.get("id") != null && (msg.containsKey("result") || msg.containsKey("error")))
-                    responses.put(msg.get("id"), msg);
+                if (!pump(deadline - System.currentTimeMillis()))
+                    throw new AssertionError("No response for request " + id);
             }
             return responses.get(id);
+        }
+
+        /** Waits for a chickpkg/jobStatus notification with the given terminal or running jobState. */
+        Map<String, Object> awaitJob(String jobId, String jobState, long timeoutMs) throws Exception {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (jobStatus(jobId, jobState) == null) {
+                if (!pump(deadline - System.currentTimeMillis()))
+                    throw new AssertionError("No " + jobState + " status for job " + jobId);
+            }
+            return jobStatus(jobId, jobState);
+        }
+
+        /** Non-blocking: the latest matching status already received, or null. */
+        Map<String, Object> jobStatus(String jobId, String jobState) throws Exception {
+            while (pump(0)) {
+                // drain lines that already arrived
+            }
+            for (var status : jobStatuses) {
+                if (jobId.equals(status.get("jobId")) && jobState.equals(status.get("jobState"))) return status;
+            }
+            return null;
+        }
+
+        private boolean pump(long timeoutMs) throws InterruptedException {
+            String line = timeoutMs <= 0 ? lines.poll() : lines.poll(timeoutMs, TimeUnit.MILLISECONDS);
+            if (line == null) return false;
+            var msg = JsonCodec.parseObject(line);
+            if (msg.get("id") != null && (msg.containsKey("result") || msg.containsKey("error")))
+                responses.put(msg.get("id"), msg);
+            if ("chickpkg/jobStatus".equals(msg.get("method"))) jobStatuses.add(JsonCodec.asObject(msg, "params"));
+            return true;
         }
 
         @Override
@@ -686,7 +722,13 @@ public final class ChickPkgTestSuite {
                             "control lane answers while a download waits");
                     long t = System.nanoTime();
                     expectIOException("already in progress", () -> svc.syncSubscriptions(null, null, null));
-                    check(System.nanoTime() - t < 1_000_000_000L, "in-process writes fail without waiting");
+                    long syncWaitNs = System.nanoTime() - t;
+                    check(syncWaitNs >= 1_500_000_000L && syncWaitNs < 5_000_000_000L,
+                            "sync waits up to bounded 2s L0 backoff: " + (syncWaitNs / 1_000_000L) + "ms");
+                    long tImmediate = System.nanoTime();
+                    expectIOException("already in progress",
+                            () -> ChickPkgConfig.appendPendingAddedCharts(data, List.of(gammaB)));
+                    check(System.nanoTime() - tImmediate < 1_000_000_000L, "outbox writes fail without waiting");
                     var cliSync = JsonCodec.parseObject(cli(data, 1, "sync"));
                     check(cliSync.get("error").toString().contains("already in progress"), "CLI writes fail immediately");
                     var cliLookup = JsonCodec.parseObject(cli(data, 0, "lookup", "--game-dir", root.toString(),
@@ -903,6 +945,813 @@ public final class ChickPkgTestSuite {
         } finally {
             server.stop(0);
             WalUpdater.deleteTree(root);
+        }
+    }
+
+    // ---- Group 33: operator / seeder ----
+
+    private static void testOperatorSeederEpic() throws Exception {
+        Path root = Files.createTempDirectory("operator-epic");
+        try {
+            operatorStateAndRecovery(root.resolve("state"));
+            operatorLockHierarchy(root.resolve("locks"));
+            operatorPublisher(root.resolve("publish"));
+            operatorSeeding(root.resolve("seeding"));
+            operatorDaemon(root.resolve("daemon"));
+            operatorDebugLogRotation(root.resolve("debuglog"));
+        } finally {
+            DebugLog.clearContext();
+            DebugLog.configure(null, "cli", false);
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    /** #2 legacy protection, #7 nested extraFields and corrupt journal quarantine. */
+    private static void operatorStateAndRecovery(Path data) throws Exception {
+        Files.createDirectories(data);
+        String legacy = "b" + "l".repeat(58);
+        String legacyLeaf = "b" + "o".repeat(58);
+        var state = ChickPkgConfig.State.load(data);
+        state.legacyUnattributed.put("v1", new ChickPkgConfig.State.LegacyPinRecord(legacy, List.of(legacyLeaf)));
+        var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "v1");
+        check(state.isCidPinnedByOther("peer-op", owner, legacy) && state.isCidPinnedByOther("peer-op", owner, legacyLeaf)
+                && state.isCidPinnedByOther("", owner, legacy) && state.isCidPinnedByOther(owner, legacyLeaf)
+                && !state.isCidPinnedByOther("peer-op", owner, "b" + "z".repeat(58))
+                && !state.isCidPinnedByOther(owner, "b" + "z".repeat(58)),
+                "#2 legacyUnattributed protected for known and unknown peers");
+
+        var rec = new ChickPkgConfig.State.PackageRecord();
+        rec.id = rec.name = "fx";
+        state.packages.put("fx", rec);
+        var pub = new ChickPkgConfig.State.PublishedRecord();
+        pub.id = "fxp";
+        pub.cid = legacy;
+        state.published.put("fxp", pub);
+        state.peerState("peer-x").packages.put("fx", new ChickPkgConfig.State.PeerPinRecord());
+        state.peerState("peer-x").published.put("fxp", new ChickPkgConfig.State.PeerPinRecord());
+        state.save(data);
+        Path stateFile = data.resolve("state.json");
+        var json = JsonCodec.parseObject(Files.readString(stateFile));
+        var future = Map.of("nodes", List.of("a", "b"));
+        for (var target : extraFieldTargets(json)) {
+            target.put("futureField", 1);
+            target.put("futureObject", future);
+        }
+        Files.writeString(stateFile, JsonCodec.stringify(json));
+        var reloaded = ChickPkgConfig.State.load(data);
+        reloaded.lastReconciledEpochMs = 77;
+        reloaded.packages.get("fx").name = "fx-renamed";
+        reloaded.save(data);
+        var saved = JsonCodec.parseObject(Files.readString(stateFile));
+        for (var target : extraFieldTargets(saved))
+            check(Long.valueOf(1).equals(JsonCodec.asLong(target, "futureField")) && future.equals(target.get("futureObject")),
+                    "#7 nested unknown fields survive load/save: " + target);
+        check("fx-renamed".equals(JsonCodec.asObject(JsonCodec.asObject(saved, "packages"), "fx").get("name")),
+                "known fields still update");
+
+        Path journal = data.resolve("tx.journal");
+        String truncated = "{\"stage\":\"STAGING\"";
+        Files.writeString(journal, truncated);
+        expectIOException("Corrupt tx.journal", () -> ChickPkgConfig.State.load(data));
+        var quarantined = JsonCodec.parseObject(cli(data, 0, "journal-quarantine"));
+        Path moved = Path.of(quarantined.get("quarantinedPath").toString());
+        check(Boolean.TRUE.equals(quarantined.get("ok")) && Files.notExists(journal)
+                && moved.getFileName().toString().startsWith("tx.journal.corrupt-")
+                && truncated.equals(Files.readString(moved)), "#7 CLI quarantines a corrupt journal");
+        check(ChickPkgConfig.State.load(data).packages.containsKey("fx"), "#7 state loads after quarantine");
+        Files.writeString(journal, "{\"stage\":\"STAGING\",\"packageId\":\"fx\",\"packageName\":\"fx\"}");
+        expectIOException("Corrupt tx.journal", () -> ChickPkgConfig.State.load(data));
+        Path second = PackageService.quarantineCorruptJournal(data);
+        check(!second.equals(moved) && Files.notExists(journal) && Files.isRegularFile(moved),
+                "#7 missing schemaVersion is quarantined without deleting earlier evidence");
+        String valid = JsonCodec.stringify(Map.of("schemaVersion", 3, "stage", "STAGING",
+                "packageId", "fx", "packageName", "fx"));
+        Files.writeString(journal, valid);
+        expectIOException("Refusing to quarantine valid tx.journal", () -> PackageService.quarantineCorruptJournal(data));
+        var refused = JsonCodec.parseObject(cli(data, 1, "journal-quarantine"));
+        check(Boolean.FALSE.equals(refused.get("ok")) && valid.equals(Files.readString(journal)),
+                "#7 valid journal is never moved");
+        Files.delete(journal);
+    }
+
+    private static List<Map<String, Object>> extraFieldTargets(Map<String, Object> json) {
+        var peer = JsonCodec.asObject(JsonCodec.asObject(json, "kuboPeers"), "peer-x");
+        return List.of(JsonCodec.asObject(JsonCodec.asObject(json, "packages"), "fx"),
+                JsonCodec.asObject(JsonCodec.asObject(json, "published"), "fxp"),
+                JsonCodec.asObject(JsonCodec.asObject(peer, "packages"), "fx"),
+                JsonCodec.asObject(JsonCodec.asObject(peer, "published"), "fxp"));
+    }
+
+    /** #3 L1 -> L0 order, per-IPNS file locks across two JVMs, and L0 independence. */
+    private static void operatorLockHierarchy(Path data) throws Exception {
+        Files.createDirectories(data);
+        String same = "k51opsame";
+        String other = "k51opother";
+        try (var l0 = AtomicFiles.acquireDataLock(data)) {
+            expectThrows(IllegalStateException.class, "L0 -> L1 is refused",
+                    () -> AtomicFiles.acquireIpnsLock(data, same, null).close());
+        }
+        try (var l1 = AtomicFiles.acquireIpnsLock(data, same, null);
+             var l0 = AtomicFiles.acquireDataLock(data, 0L, null)) {
+            check(Files.isRegularFile(data.resolve("locks/ipns-" + same + ".lock")), "L1 -> L0 order is allowed");
+        }
+        check(Files.isRegularFile(data.resolve("locks/ipns-" + same + ".lock")), "IPNS lock files are kept");
+
+        Path holderMarker = data.resolve("holder.marker");
+        Path sameMarker = data.resolve("same.marker");
+        Path otherMarker = data.resolve("other.marker");
+        long holdMs = 8000;
+        var holder = childJvm("--hold-ipns-lock", data.toString(), same, String.valueOf(holdMs), holderMarker.toString());
+        Process serialized = null;
+        Process parallel = null;
+        try {
+            awaitFile(holderMarker, 60_000);
+            serialized = childJvm("--hold-ipns-lock", data.toString(), same, "100", sameMarker.toString());
+            parallel = childJvm("--hold-ipns-lock", data.toString(), other, "100", otherMarker.toString());
+            long t = System.nanoTime();
+            try (var l0 = AtomicFiles.acquireDataLock(data, 0L, null)) {
+                check(System.nanoTime() - t < TimeUnit.MILLISECONDS.toNanos(500), "L0 is free while another JVM holds L1");
+            }
+            awaitExit(parallel);
+            awaitExit(serialized);
+            awaitExit(holder);
+        } finally {
+            holder.destroyForcibly();
+            if (serialized != null) serialized.destroyForcibly();
+            if (parallel != null) parallel.destroyForcibly();
+        }
+        long holderAcquired = markerValue(holderMarker, "acquired");
+        check(markerValue(otherMarker, "acquired") < markerValue(holderMarker, "released"),
+                "#3 different IPNS IDs run in parallel across JVMs");
+        check(markerValue(sameMarker, "acquired") >= holderAcquired + holdMs - 100,
+                "#3 the same IPNS ID serializes across JVMs");
+    }
+
+    /** #3 L0 backoff and stale name/publish guard, #5 commitPins MFS rollback. */
+    private static void operatorPublisher(Path root) throws Exception {
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path pack = Files.createDirectories(root.resolve("pack"));
+        Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME), "schema=1\nid='op-pub'\nname='Op'\nversion='2026-1-1'\n");
+        Files.createDirectories(pack.resolve("song"));
+        Files.writeString(pack.resolve("song/a.bms"), "#TITLE Op\n");
+        var key = ChickPkgKeyStore.generateKey(data, "op-key", ChickPkgToml.KeyScope.package_scope);
+        String cidA = "b" + "c".repeat(58);
+        String cidB = "b" + "d".repeat(58);
+        String cidNewer = "b" + "e".repeat(58);
+        String third = "b" + "f".repeat(58);
+        String mfsPath = "/chick-pkg/pub/op-pub";
+        try (var kubo = new OpKubo()) {
+            kubo.keys.put("op-key", key.ipnsId());
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = kubo.endpoint();
+            cfg.save(data);
+            kubo.nextAddCid.set(cidA);
+            var first = PackagePublisher.publish(data, data, pack, "op-key", true, true, null, null, null);
+            check(first.ipnsPublished() && cidA.equals(kubo.mfs.get(mfsPath)) && "recursive".equals(kubo.pins.get(cidA)),
+                    "baseline publish");
+
+            var uploaded = new CountDownLatch(1);
+            var held = new CountDownLatch(1);
+            kubo.hooks.put("add", (ex, q) -> {
+                uploaded.countDown();
+                return false;
+            });
+            var holder = new Thread(() -> {
+                try (var l0 = AtomicFiles.acquireDataLock(data)) {
+                    held.countDown();
+                    uploaded.await(20, TimeUnit.SECONDS);
+                    Thread.sleep(500);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }, "op-l0-holder");
+            holder.start();
+            check(held.await(10, TimeUnit.SECONDS), "holder owns L0");
+            kubo.nextAddCid.set(cidB);
+            long t0 = System.nanoTime();
+            var contended = PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null);
+            long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            holder.join(10_000);
+            kubo.hooks.remove("add");
+            check(cidB.equals(contended.cid()) && cidB.equals(ChickPkgConfig.State.load(data).published.get("op-pub").cid)
+                    && waitedMs >= 400, "#3 publish commits after 500 ms of L0 contention (" + waitedMs + " ms)");
+
+            var entered = new CountDownLatch(1);
+            var gate = new CountDownLatch(1);
+            kubo.hooks.put("name/publish", (ex, q) -> {
+                entered.countDown();
+                try {
+                    gate.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return false;
+            });
+            kubo.nextAddCid.set(cidA);
+            var pool = Executors.newSingleThreadExecutor();
+            try {
+                var pending = pool.submit(() -> PackagePublisher.publish(data, data, pack, "op-key", true, true,
+                        null, null, null));
+                check(entered.await(30, TimeUnit.SECONDS), "name/publish in flight");
+                try (var l0 = AtomicFiles.acquireDataLock(data, 0L, null)) {
+                    var st = ChickPkgConfig.State.load(data);
+                    check(cidA.equals(st.published.get("op-pub").cid) && !st.published.get("op-pub").ipnsPublished,
+                            "CID committed before name/publish");
+                    st.published.get("op-pub").cid = cidNewer;
+                    st.save(data);
+                }
+                gate.countDown();
+                var stale = pending.get(60, TimeUnit.SECONDS);
+                var after = ChickPkgConfig.State.load(data).published.get("op-pub");
+                check(!stale.ipnsPublished() && stale.warnings().stream().anyMatch(w -> w.startsWith("IPNS_STALE"))
+                        && cidNewer.equals(after.cid) && !after.ipnsPublished,
+                        "#3 a stale name/publish never marks a newer CID published");
+            } finally {
+                gate.countDown();
+                pool.shutdownNow();
+                kubo.hooks.remove("name/publish");
+            }
+
+            // files/rm succeeded, files/cp failed: restore the previous link only into an empty path.
+            var foreign = new AtomicReference<String>();
+            kubo.hooks.put("files/cp", (ex, q) -> {
+                var args = q.getOrDefault("arg", List.of());
+                if (!("/ipfs/" + cidB).equals(args.get(0))) return false;
+                if (foreign.get() != null) kubo.mfs.put(args.get(1), foreign.get());
+                sendText(ex, 500, "cp failed");
+                return true;
+            });
+            kubo.nextAddCid.set(cidB);
+            check(cidA.equals(kubo.mfs.get(mfsPath)), "MFS points at the previous CID");
+            expectThrows(IOException.class, "cp failure",
+                    () -> PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null));
+            check(cidA.equals(kubo.mfs.get(mfsPath)) && "recursive".equals(kubo.pins.get(cidA)) && !kubo.pins.containsKey(cidB),
+                    "#5 rollback restores the old MFS link and pins after files/rm");
+            foreign.set(third);
+            var failure = expectThrows(IOException.class, "cp failure with a third writer",
+                    () -> PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null));
+            check(third.equals(kubo.mfs.get(mfsPath)) && Arrays.stream(failure.getSuppressed())
+                    .anyMatch(s -> String.valueOf(s.getMessage()).contains("DRIFT_MFS: preserved foreign entry")),
+                    "#5 rollback preserves a third CID");
+            kubo.hooks.remove("files/cp");
+        }
+    }
+
+    /** #4 pin order and release choice, #5 IDs and orphans, #6 seeding matrix, #7 MFS detach. */
+    private static void operatorSeeding(Path root) throws Exception {
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path keyHome = Files.createDirectories(root.resolve("keys"));
+        var signer = ChickPkgKeyStore.generateKey(keyHome, "seed", ChickPkgToml.KeyScope.publisher);
+        var snapshot = ChickPkgConfig.SourceKind.snapshot;
+        var indexOnly = ChickPkgConfig.SubscriptionMode.index_only;
+        var fullInstall = ChickPkgConfig.SubscriptionMode.full_install;
+        try (var kubo = new OpKubo()) {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = kubo.endpoint();
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+
+            for (String bad : List.of("cid-foo", "CID-Foo", "a/b", "a\\b", "..", " padded"))
+                expectIOException("Invalid or reserved subscription ID", () -> ChickPkgConfig.validateNewSubscriptionId(bad));
+            ChickPkgConfig.validateNewSubscriptionId("ok-id");
+            expectThrows(IOException.class, "config refuses cid- IDs", () -> ChickPkgConfig.update(data,
+                    c -> c.subscriptions.add(new ChickPkgConfig.Subscription("cid-new", "x", "b" + "a".repeat(58), true))));
+            expectIOException("Invalid or reserved subscription ID",
+                    () -> PackagePublisher.addCidSubscription(data, "a/b", "x", "b" + "a".repeat(58)));
+            check(ChickPkgConfig.load(data).subscriptions.isEmpty(), "#5 rejected IDs are not saved");
+
+            var seedings = List.of(ChickPkgConfig.Seeding.none, ChickPkgConfig.Seeding.installed_only,
+                    ChickPkgConfig.Seeding.full_pack);
+            for (int i = 0; i < seedings.size(); i++) {
+                String id = "idx" + i;
+                String cid = "b" + String.valueOf("npq".charAt(i)).repeat(58);
+                var seeding = seedings.get(i);
+                consumerPack(root.resolve(id), id, cid, "", Map.of("s/i.bms", "#TITLE I" + i + "\n"), signer, keyHome,
+                        kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data, c -> {
+                    c.seeding = seeding;
+                    c.subscriptions.add(new ChickPkgConfig.Subscription(id, id, cid, true, snapshot, indexOnly));
+                });
+                var result = svc.syncSubscriptions(id, null, null).get(0);
+                check(kubo.callsOf("pin/add").isEmpty() && kubo.pins.isEmpty() && kubo.mfs.isEmpty()
+                        && kubo.callsOf("files/cp").isEmpty() && (seeding != ChickPkgConfig.Seeding.full_pack
+                        || result.warnings().stream().anyMatch(w -> w.contains("Index-only sync skipped"))),
+                        "#6 new index_only sync creates no pins or MFS: " + seeding);
+            }
+
+            // installed_only lazy installs accumulate song pins across generations, never MFS.
+            String cid1 = "b" + "g".repeat(58);
+            String cid2 = "b" + "h".repeat(58);
+            String chartA = "#TITLE SeedA\n";
+            String chartB2 = "#TITLE SeedB2\n";
+            var gen1 = new LinkedHashMap<String, String>();
+            gen1.put("songA/a.bms", chartA);
+            gen1.put("songA/a.wav", "wav-a");
+            gen1.put("songB/b.bms", "#TITLE SeedB1\n");
+            var gen2 = new LinkedHashMap<>(gen1);
+            gen2.put("songB/b.bms", chartB2);
+            consumerPack(root.resolve("gen1"), "gen", cid1, "", gen1, signer, keyHome, kubo.bodies, kubo.ls);
+            consumerPack(root.resolve("gen2"), "gen", cid2, "", gen2, signer, keyHome, kubo.bodies, kubo.ls);
+            ChickPkgConfig.update(data, c -> {
+                c.seeding = ChickPkgConfig.Seeding.installed_only;
+                c.subscriptions.add(new ChickPkgConfig.Subscription("gen", "gen", cid1, true, snapshot, indexOnly));
+            });
+            svc.syncSubscriptions("gen", null, null);
+            svc.downloadByRequest(sha256(chartA), null, null, null, List.of(), null, null);
+            svc.convertSubscriptionSource("gen", cid2, snapshot, indexOnly, true);
+            svc.syncSubscriptions("gen", null, null);
+            svc.downloadByRequest(sha256(chartB2), null, null, null, List.of(), null, null);
+            var genState = ChickPkgConfig.State.load(data);
+            var genRec = genState.packages.get("gen");
+            var genPins = genState.kuboPeers.get(kubo.peerId).packages.get("gen");
+            check(genPins.directPins.containsAll(List.of(cid1 + "/songA/a.bms", cid1 + "/songA/a.wav", cid2 + "/songB/b.bms"))
+                    && genPins.pinnedCid.isBlank() && genPins.mfsPath.isBlank()
+                    && "recursive".equals(kubo.pins.get(cid1 + "/songA/a.bms"))
+                    && "recursive".equals(kubo.pins.get(cid2 + "/songB/b.bms"))
+                    && !kubo.pins.containsKey(cid1) && !kubo.pins.containsKey(cid2) && kubo.mfs.isEmpty(),
+                    "#6 PARTIAL installed_only pins accumulate across generations without MFS: " + genPins.directPins);
+            var genEntry = svc.reconcile("gen", false, null).packages().get(0);
+            var genSub = ChickPkgConfig.load(data).subscriptions.stream().filter(s -> s.id().equals("gen"))
+                    .findFirst().orElseThrow();
+            check("PARTIAL".equals(genRec.installedScope) && "PARTIAL".equals(genEntry.installedScope())
+                    && "PARTIAL".equals(genEntry.toMap().get("installedScope"))
+                    && ChickPkgConfig.lifecycleOf(genSub, genRec) != ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE,
+                    "#6 reconcile reports PARTIAL without a stuck UPDATE_AVAILABLE");
+
+            // full_install + full_pack, then index_only keeps pins and MFS.
+            String cidF = "b" + "i".repeat(58);
+            String fullMfs = "/chick-pkg/sub/full";
+            consumerPack(root.resolve("full"), "full", cidF, "", Map.of("song/f.bms", "#TITLE F\n", "song/f.wav", "wav-f"),
+                    signer, keyHome, kubo.bodies, kubo.ls);
+            ChickPkgConfig.update(data, c -> {
+                c.seeding = ChickPkgConfig.Seeding.full_pack;
+                c.subscriptions.add(new ChickPkgConfig.Subscription("full", "full", cidF, true, snapshot, fullInstall));
+            });
+            svc.syncSubscriptions("full", null, null);
+            check("recursive".equals(kubo.pins.get(cidF)) && cidF.equals(kubo.mfs.get(fullMfs)), "full_pack pins root and links MFS");
+            svc.convertSubscriptionSource("full", cidF, snapshot, indexOnly, false);
+            int removals = kubo.callsOf("pin/rm").size() + kubo.callsOf("files/rm").size();
+            svc.syncSubscriptions("full", null, null);
+            var fullPins = ChickPkgConfig.State.load(data).kuboPeers.get(kubo.peerId).packages.get("full");
+            check("recursive".equals(kubo.pins.get(cidF)) && cidF.equals(kubo.mfs.get(fullMfs))
+                    && cidF.equals(fullPins.pinnedCid) && fullMfs.equals(fullPins.mfsPath)
+                    && removals == kubo.callsOf("pin/rm").size() + kubo.callsOf("files/rm").size(),
+                    "#6 full_install -> index_only keeps pins and MFS");
+
+            // Legacy "" installedScope with non-blank lastCid normalizes to FULL; empty lastCid normalizes to NONE.
+            var legacyInstalled = new PackageService.PackageReconcileEntry("leg", "leg", "SUBSCRIPTION", "INSTALLED",
+                    "OK", false, "UNPINNED", cidF, "", "", "", "", EnumSet.noneOf(PackageService.DriftKind.class), List.of(), "");
+            var emptyIndexOnly = new PackageService.PackageReconcileEntry("idx", "idx", "SUBSCRIPTION", "UNINSTALLED",
+                    "MISSING", false, "UNPINNED", "", "", "", "", "", EnumSet.noneOf(PackageService.DriftKind.class), List.of(), "");
+            check("FULL".equals(legacyInstalled.toMap().get("installedScope"))
+                    && "NONE".equals(emptyIndexOnly.toMap().get("installedScope")),
+                    "wire installedScope normalizes legacy empty scope using lastCid");
+
+            // P1: addPartialPins with unavailable Kubo peer must NOT roll back a verified lazy install or leave unattributed pins.
+            String cidNoPeer = "b" + "q".repeat(58);
+            String chartNoPeer = "#TITLE NoPeer\n";
+            consumerPack(root.resolve("nopeer"), "nopeer", cidNoPeer, "", Map.of("song/np.bms", chartNoPeer),
+                    signer, keyHome, kubo.bodies, kubo.ls);
+            ChickPkgConfig.update(data, c -> {
+                c.seeding = ChickPkgConfig.Seeding.installed_only;
+                c.subscriptions.add(new ChickPkgConfig.Subscription("nopeer", "nopeer", cidNoPeer, true, snapshot, indexOnly));
+            });
+            svc.syncSubscriptions("nopeer", null, null);
+            int pinsBeforeNoPeer = kubo.callsOf("pin/add").size();
+            kubo.hooks.put("id", (ex, q) -> {
+                sendText(ex, 500, "{\"Message\":\"offline peer\"}");
+                return true;
+            });
+            try {
+                var outNoPeer = svc.downloadByRequest(sha256(chartNoPeer), null, null, null, List.of(), null, null);
+                check(!outNoPeer.matchedCharts().isEmpty()
+                        && Files.isRegularFile(root.resolve("ipfs/nopeer/song/np.bms"))
+                        && kubo.callsOf("pin/add").size() == pinsBeforeNoPeer,
+                        "#4/#6 unavailable peer in addPartialPins preserves verified lazy install with zero unattributed pins");
+            } finally {
+                kubo.hooks.remove("id");
+                ChickPkgConfig.update(data, c -> c.seeding = ChickPkgConfig.Seeding.full_pack);
+            }
+
+            // P1: CLI unpin of unknown target reports ok=false (never fabricated ok=true).
+            var cliUnknownUnpin = JsonCodec.parseObject(cli(data, 0, "unpin", "--id", "does-not-exist", "--game-dir", root.toString()));
+            check(Boolean.FALSE.equals(cliUnknownUnpin.get("ok")) && "UNKNOWN".equals(cliUnknownUnpin.get("seedingState")),
+                    "#5 CLI unpin of unknown target reports ok=false and UNKNOWN: " + cliUnknownUnpin);
+
+            // DRIFT_MFS detach forgets local tracking only.
+            String foreign = "b" + "u".repeat(58);
+            kubo.mfs.put(fullMfs, foreign);
+            var fullDriftRec = svc.reconcile("full", false, null).packages().get(0);
+            check(fullDriftRec.drifts().contains(PackageService.DriftKind.DRIFT_MFS),
+                    "foreign MFS entry is DRIFT_MFS: " + fullDriftRec);
+            int mfsWrites = kubo.callsOf("files/rm").size() + kubo.callsOf("files/cp").size();
+            svc.detachMfsDrift("full", false);
+            fullPins = ChickPkgConfig.State.load(data).kuboPeers.get(kubo.peerId).packages.get("full");
+            check(fullPins.mfsPath.isEmpty() && fullPins.mfsCid.isEmpty() && cidF.equals(fullPins.pinnedCid)
+                    && foreign.equals(kubo.mfs.get(fullMfs))
+                    && mfsWrites == kubo.callsOf("files/rm").size() + kubo.callsOf("files/cp").size()
+                    && !svc.reconcile("full", false, null).packages().get(0).drifts()
+                            .contains(PackageService.DriftKind.DRIFT_MFS), "#7 detach leaves remote MFS untouched");
+            expectIOException("Unknown target on current peer", () -> svc.detachMfsDrift("nope", false));
+            var cliDetach = JsonCodec.parseObject(cli(data, 1, "mfs-detach", "--id", "nope", "--game-dir", root.toString()));
+            check(Boolean.FALSE.equals(cliDetach.get("ok")), "CLI mfs-detach reports unknown targets");
+
+            // Remove with releasePins=false keeps the pin; the orphan record can still be released by ID.
+            var kept = svc.removeSubscription("full", false, null, false);
+            var afterKeep = ChickPkgConfig.State.load(data);
+            check(!kept.pinsRemoved() && "recursive".equals(kubo.pins.get(cidF)) && foreign.equals(kubo.mfs.get(fullMfs))
+                    && !afterKeep.packages.containsKey("full")
+                    && afterKeep.kuboPeers.get(kubo.peerId).packages.containsKey("full")
+                    && ChickPkgConfig.load(data).subscriptions.stream().noneMatch(s -> s.id().equals("full")),
+                    "#4 releasePins=false keeps Kubo pins");
+            var orphan = svc.unpinTarget("full", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+            check(orphan.ownershipReleased() && orphan.verified() && orphan.peerKnown()
+                    && "UNPINNED".equals(orphan.seedingState()) && !kubo.pins.containsKey(cidF)
+                    && foreign.equals(kubo.mfs.get(fullMfs))
+                    && !ChickPkgConfig.State.load(data).kuboPeers.get(kubo.peerId).packages.containsKey("full"),
+                    "#5 orphan peer pins are released by ID");
+            var unknown = svc.unpinTarget("full", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+            check(!unknown.ownershipReleased() && !unknown.verified() && "UNKNOWN".equals(unknown.seedingState())
+                    && unknown.warning().contains("Unknown target"), "#5 unknown target is not UNPINNED");
+
+            // full_pack -> installed_only adds child pins before removing the recursive root.
+            String cidD = "b" + "k".repeat(58);
+            consumerPack(root.resolve("down"), "down", cidD, "", Map.of("song/d.bms", "#TITLE D\n", "song/d.wav", "wav-d"),
+                    signer, keyHome, kubo.bodies, kubo.ls);
+            ChickPkgConfig.update(data, c -> c.subscriptions.add(
+                    new ChickPkgConfig.Subscription("down", "down", cidD, true, snapshot, fullInstall)));
+            svc.syncSubscriptions("down", null, null);
+            check("recursive".equals(kubo.pins.get(cidD)), "full_pack root pin");
+            ChickPkgConfig.update(data, c -> c.seeding = ChickPkgConfig.Seeding.installed_only);
+            int mark = kubo.calls.size();
+            svc.syncSubscriptions("down", null, null);
+            var downCalls = List.copyOf(kubo.calls.subList(mark, kubo.calls.size()));
+            int childAdd = indexOf(downCalls, c -> c.startsWith("pin/add " + cidD + "/"));
+            int rootRm = indexOf(downCalls, c -> c.startsWith("pin/rm " + cidD + " "));
+            check(childAdd >= 0 && rootRm > childAdd && "direct".equals(kubo.pins.get(cidD))
+                    && "recursive".equals(kubo.pins.get(cidD + "/song/d.bms")),
+                    "#4 downgrade pins children before pin/rm of the root: " + downCalls);
+            var removed = JsonCodec.parseObject(cli(data, 0, "remove", "--id", "down", "--game-dir", root.toString()));
+            check(Boolean.TRUE.equals(removed.get("ok")) && Boolean.TRUE.equals(removed.get("releasePins"))
+                    && Boolean.TRUE.equals(removed.get("pinsRemoved"))
+                    && kubo.pins.keySet().stream().noneMatch(p -> p.startsWith(cidD))
+                    && Files.notExists(root.resolve("ipfs/down")), "#4 CLI remove releases pins by default");
+
+            // installed_only tolerates a root already pinned recursively outside chick-pkg.
+            String cidX = "b" + "m".repeat(58);
+            consumerPack(root.resolve("ext"), "ext", cidX, "", Map.of("song/x.bms", "#TITLE X\n"), signer, keyHome,
+                    kubo.bodies, kubo.ls);
+            kubo.pins.put(cidX, "recursive");
+            ChickPkgConfig.update(data, c -> c.subscriptions.add(
+                    new ChickPkgConfig.Subscription("ext", "ext", cidX, true, snapshot, fullInstall)));
+            svc.syncSubscriptions("ext", null, null);
+            check(kubo.calls.contains("pin/add " + cidX + " recursive=false") && "recursive".equals(kubo.pins.get(cidX))
+                    && ChickPkgConfig.State.load(data).packages.get("ext").lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED
+                    && Files.isRegularFile(root.resolve("ipfs/ext/song/x.bms")),
+                    "#4 'is pinned recursively' is tolerated for installed_only");
+
+            // On-demand cid-<16> records are never overwritten by a colliding CID.
+            String odCid = "b" + "r".repeat(58);
+            String odId = "cid-" + odCid.substring(0, 16);
+            String squatterCid = odCid.substring(0, 16) + "t".repeat(43);
+            var st = ChickPkgConfig.State.load(data);
+            var squatter = new ChickPkgConfig.State.PackageRecord();
+            squatter.id = squatter.name = odId;
+            squatter.origin = "SUBSCRIPTION";
+            squatter.lastCid = squatterCid;
+            st.packages.put(odId, squatter);
+            st.save(data);
+            String missingChart = sha256("#TITLE nowhere\n");
+            expectIOException("On-demand package ID collision",
+                    () -> svc.downloadByRequest(missingChart, null, odCid, null, List.of(), null, null));
+            st = ChickPkgConfig.State.load(data);
+            st.packages.get(odId).origin = "ON_DEMAND";
+            st.save(data);
+            expectIOException("On-demand package ID collision",
+                    () -> svc.downloadByRequest(missingChart, null, odCid, null, List.of(), null, null));
+            var kept16 = ChickPkgConfig.State.load(data).packages.get(odId);
+            check(squatterCid.equals(kept16.lastCid) && Files.notExists(root.resolve("ipfs/" + odId))
+                    && kubo.callsOf("cat").stream().noneMatch(c -> c.contains(odCid)),
+                    "#5 on-demand ID collisions are refused without overwriting");
+        }
+    }
+
+    /** #3 worker split and async unpin, #5 honest unknown-target unpin, #7 correlation IDs. */
+    private static void operatorDaemon(Path data) throws Exception {
+        Files.createDirectories(data);
+        String reconcileJob;
+        try (var kubo = new OpKubo()) {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = kubo.endpoint();
+            cfg.save(data);
+            var slow = new CountDownLatch(1);
+            var entered = new CountDownLatch(1);
+            kubo.hooks.put("version", (ex, q) -> {
+                entered.countDown();
+                try {
+                    slow.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return false;
+            });
+            DebugLog.configure(data, "stdio", true);
+            try (var session = new DaemonSession(data, data)) {
+                session.send(rpcRequest(1, "pack.reconcile", "{}"));
+                reconcileJob = JsonCodec.asString(JsonCodec.asObject(session.await(1, 5000), "result"), "jobId");
+                check(entered.await(10, TimeUnit.SECONDS), "reconcile is waiting on Kubo");
+                long t = System.nanoTime();
+                session.send(downloadRequest(2, sha256("#TITLE nowhere\n"), "https://example.com/chart"));
+                var download = JsonCodec.asObject(session.await(2, 5000), "error");
+                check(download != null && Long.valueOf(StdioDaemon.ERR_NOT_FOUND).equals(download.get("code"))
+                        && System.nanoTime() - t < TimeUnit.SECONDS.toNanos(3)
+                        && session.jobStatus(reconcileJob, "SUCCEEDED") == null,
+                        "#3 download is answered while reconcile is still blocked");
+                session.send(rpcRequest(3, "ipfs.pinControl", "{\"action\":\"unpin\",\"id\":\"nope\"}"));
+                var accepted = JsonCodec.asObject(session.await(3, 2000), "result");
+                String unpinJob = JsonCodec.asString(accepted, "jobId");
+                check(Boolean.TRUE.equals(accepted.get("accepted")) && "ACCEPTED".equals(accepted.get("jobState")),
+                        "#3 unpin is accepted as an async job");
+                slow.countDown();
+                session.awaitJob(reconcileJob, "SUCCEEDED", 30_000);
+                var unpin = JsonCodec.asObject(session.awaitJob(unpinJob, "SUCCEEDED", 30_000), "result");
+                check(Boolean.FALSE.equals(unpin.get("ok")) && "UNKNOWN".equals(unpin.get("seedingState"))
+                        && Boolean.FALSE.equals(unpin.get("ownershipReleased")) && Boolean.FALSE.equals(unpin.get("verified"))
+                        && String.valueOf(unpin.get("warning")).contains("Unknown target"),
+                        "#5 RPC unpin of an unknown target is not UNPINNED: " + unpin);
+
+                // P0 regression: pack.syncNow and download serialize cleanly on downloadWorker without -32004 DataLockBusyException.
+                kubo.hooks.remove("version");
+                String syncCid = "b" + "w".repeat(58);
+                var syncSubKey = ChickPkgKeyStore.generateKey(data, "sync-pub", ChickPkgToml.KeyScope.publisher);
+                consumerPack(data.resolveSibling("sync-src"), "syncpack", syncCid, "", Map.of("song/s.bms", "#TITLE SyncSerialize\n"),
+                        syncSubKey, data, kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data, c -> c.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "syncpack", "syncpack", syncCid, true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only)));
+                var syncHold = new CountDownLatch(1);
+                var syncInFlight = new CountDownLatch(1);
+                kubo.hooks.put("ls", (ex, q) -> {
+                    syncInFlight.countDown();
+                    try {
+                        syncHold.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return false;
+                });
+                session.send(rpcRequest(4, "pack.syncNow", "{\"id\":\"syncpack\"}"));
+                String syncJob = JsonCodec.asString(JsonCodec.asObject(session.await(4, 5000), "result"), "jobId");
+                check(syncInFlight.await(10, TimeUnit.SECONDS), "pack.syncNow entered transfer phase");
+                session.send(downloadRequest(5, sha256("#TITLE SyncSerialize\n"), "https://example.com/chart"));
+                Thread.sleep(2200); // exceed 2s L0 backoff while syncNow holds L0
+                syncHold.countDown();
+                session.awaitJob(syncJob, "SUCCEEDED", 30_000);
+                var queuedDownload = session.await(5, 10_000);
+                var queuedErr = JsonCodec.asObject(queuedDownload, "error");
+                check(queuedErr == null || !Long.valueOf(StdioDaemon.ERR_PLACEMENT).equals(queuedErr.get("code")),
+                        "#3 pack.syncNow and download serialize without -32004 DataLockBusyException: " + queuedDownload);
+            } finally {
+                slow.countDown();
+                DebugLog.configure(null, "cli", false);
+            }
+        }
+        String log = Files.readString(data.resolve("debug.log"));
+        check(log.contains(" job=" + reconcileJob + "] reconcile ") && log.contains(" dl=2] rpc.download.start"),
+                "#7 job and download correlation IDs reach downstream logs");
+    }
+
+    /** #7 two processes rotate debug.log at 2 MiB without losing lines, with sanitized content. */
+    private static void operatorDebugLogRotation(Path data) throws Exception {
+        Files.createDirectories(data);
+        Path log = data.resolve("debug.log");
+        int fillerLines = 0;
+        try (var writer = Files.newBufferedWriter(log, StandardCharsets.UTF_8)) {
+            long size = 0;
+            String pad = "f".repeat(200);
+            while (size < DebugLog.MAX_BYTES - 48 * 1024) {
+                String line = "filler " + fillerLines++ + " " + pad + "\n";
+                writer.write(line);
+                size += line.length();
+            }
+        }
+        Path go = data.resolve("go");
+        int perChild = 120;
+        var first = childJvm("--debuglog-writer", data.toString(), "w1", String.valueOf(perChild), go.toString());
+        var second = childJvm("--debuglog-writer", data.toString(), "w2", String.valueOf(perChild), go.toString());
+        try {
+            awaitFile(data.resolve("go.w1.ready"), 60_000);
+            awaitFile(data.resolve("go.w2.ready"), 60_000);
+            Files.writeString(go, "go");
+            awaitExit(first);
+            awaitExit(second);
+        } finally {
+            first.destroyForcibly();
+            second.destroyForcibly();
+        }
+        Path rotated = data.resolve("debug.log.1");
+        check(Files.isRegularFile(rotated) && Files.size(log) < DebugLog.MAX_BYTES, "debug.log rotated once");
+        var lines = new ArrayList<>(Files.readAllLines(rotated, StandardCharsets.UTF_8));
+        lines.addAll(Files.readAllLines(log, StandardCharsets.UTF_8));
+        long fillers = lines.stream().filter(l -> l.startsWith("filler ")).count();
+        check(fillers == fillerLines, "pre-rotation lines survive concurrent rotation");
+        for (String tag : List.of("w1", "w2")) {
+            for (int i = 0; i < perChild; i++) {
+                String needle = " job=" + tag + "] stress tag=" + tag + " seq=" + i + " ";
+                check(lines.stream().filter(l -> l.contains(needle)).count() == 1, "#7 no lost or duplicated line: " + needle);
+            }
+        }
+        check(lines.stream().noneMatch(l -> l.contains("secret") || l.contains(" "))
+                && lines.stream().anyMatch(l -> l.contains("?token=[REDACTED]"))
+                && lines.stream().anyMatch(l -> l.contains("X-API-Key: [REDACTED]")), "#7 sanitized diagnostics");
+        String extraSanitized = DebugLog.sanitize("{\"X-API-Key\":\"topsecret\"} X-API-Key=alsotop");
+        check(!extraSanitized.contains("topsecret") && !extraSanitized.contains("alsotop"),
+                "#7 JSON and form X-API-Key spellings redacted: " + extraSanitized);
+    }
+
+    private static String rpcRequest(long id, String method, String paramsJson) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"" + method + "\",\"params\":" + paramsJson + "}";
+    }
+
+    private static int indexOf(List<String> items, java.util.function.Predicate<String> match) {
+        for (int i = 0; i < items.size(); i++) if (match.test(items.get(i))) return i;
+        return -1;
+    }
+
+    /** Child JVM entry points used to prove cross-process lock and log behavior. */
+    private static void childHelper(String[] args) throws Exception {
+        switch (args[0]) {
+            case "--hold-ipns-lock" -> {
+                Path marker = Path.of(args[4]);
+                try (var l1 = AtomicFiles.acquireIpnsLock(Path.of(args[1]), args[2], null)) {
+                    Path tmp = marker.resolveSibling(marker.getFileName() + ".tmp");
+                    Files.writeString(tmp, "acquired=" + System.currentTimeMillis() + "\n");
+                    Files.move(tmp, marker, StandardCopyOption.ATOMIC_MOVE);
+                    Thread.sleep(Long.parseLong(args[3]));
+                }
+                Files.writeString(marker, "released=" + System.currentTimeMillis() + "\n", StandardOpenOption.APPEND);
+            }
+            case "--debuglog-writer" -> {
+                Path data = Path.of(args[1]);
+                String tag = args[2];
+                Path go = Path.of(args[4]);
+                DebugLog.configure(data, "cli", true);
+                DebugLog.setContext("job=" + tag);
+                Files.writeString(go.resolveSibling(go.getFileName() + "." + tag + ".ready"), "ready");
+                long deadline = System.currentTimeMillis() + 60_000L;
+                while (Files.notExists(go) && System.currentTimeMillis() < deadline) Thread.sleep(5);
+                String pad = "p".repeat(400);
+                for (int i = 0; i < Integer.parseInt(args[3]); i++) {
+                    DebugLog.log("stress", "tag=" + tag + " seq=" + i + "   GET /x?token=secret&n=" + i
+                            + " X-API-Key: secret " + pad);
+                    Thread.sleep(1);
+                }
+            }
+            default -> throw new IllegalArgumentException("Unknown helper: " + args[0]);
+        }
+    }
+
+    private static Process childJvm(String... args) throws IOException {
+        List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), ChickPkgTestSuite.class.getName()));
+        command.addAll(List.of(args));
+        return new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    }
+
+    private static void awaitFile(Path file, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (Files.notExists(file)) {
+            if (System.currentTimeMillis() > deadline) throw new AssertionError("Timed out waiting for " + file);
+            Thread.sleep(10);
+        }
+    }
+
+    private static void awaitExit(Process process) throws InterruptedException {
+        check(process.waitFor(90, TimeUnit.SECONDS) && process.exitValue() == 0, "child JVM exit");
+    }
+
+    private static long markerValue(Path marker, String key) throws IOException {
+        for (String line : Files.readAllLines(marker)) {
+            if (line.startsWith(key + "=")) return Long.parseLong(line.substring(key.length() + 1));
+        }
+        throw new AssertionError("Missing " + key + " in " + marker);
+    }
+
+    /** Stateful fake Kubo: pins, MFS, keys and content with a call log and per-endpoint hooks. */
+    private static final class OpKubo implements AutoCloseable {
+        interface Hook { boolean handle(HttpExchange ex, Map<String, List<String>> query) throws IOException; }
+
+        final Map<String, String> bodies = new ConcurrentHashMap<>();
+        final Map<String, List<Map<String, Object>>> ls = new ConcurrentHashMap<>();
+        final Map<String, String> pins = new ConcurrentHashMap<>();
+        final Map<String, String> mfs = new ConcurrentHashMap<>();
+        final Map<String, String> keys = new ConcurrentHashMap<>();
+        final Map<String, Hook> hooks = new ConcurrentHashMap<>();
+        final List<String> calls = new CopyOnWriteArrayList<>();
+        final AtomicReference<String> nextAddCid = new AtomicReference<>("");
+        final String peerId = "peer-op";
+        private final HttpServer server;
+
+        OpKubo() throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setExecutor(Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "operator-kubo");
+                t.setDaemon(true);
+                return t;
+            }));
+            server.createContext("/api/v0/", this::serve);
+            server.start();
+        }
+
+        String endpoint() {
+            return "http://127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        List<String> callsOf(String method) {
+            return calls.stream().filter(c -> c.startsWith(method + " ")).toList();
+        }
+
+        private void serve(HttpExchange ex) throws IOException {
+            String method = ex.getRequestURI().getPath().substring("/api/v0/".length());
+            var q = parseQuery(ex.getRequestURI().getRawQuery());
+            String arg = first(q, "arg");
+            ex.getRequestBody().readAllBytes();
+            calls.add(method + " " + (arg == null ? "" : arg)
+                    + (q.containsKey("recursive") ? " recursive=" + first(q, "recursive") : ""));
+            Hook hook = hooks.get(method);
+            if (hook != null && hook.handle(ex, q)) return;
+            switch (method) {
+                case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.0\"}");
+                case "diag/healthy" -> sendText(ex, 200, "ok");
+                case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", peerId)));
+                case "cat" -> {
+                    String body = bodies.get(arg);
+                    if (body == null) sendText(ex, 404, "not found: " + arg);
+                    else sendText(ex, 200, body);
+                }
+                case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects",
+                        List.of(Map.of("Links", ls.getOrDefault(arg, List.of()))))));
+                case "add" -> sendText(ex, 200, "{\"Name\":\"\",\"Hash\":\"" + nextAddCid.get() + "\"}\n");
+                case "pin/add" -> {
+                    boolean recursive = !"false".equals(first(q, "recursive"));
+                    if (!recursive && "recursive".equals(pins.get(arg))) {
+                        sendText(ex, 500, "{\"Message\":\"pin: " + arg + " is pinned recursively\",\"Type\":\"error\"}");
+                        return;
+                    }
+                    pins.merge(arg, recursive ? "recursive" : "direct", (old, now) -> "recursive".equals(old) ? old : now);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", KuboClient.isValidCid(arg) ? List.of(arg) : List.of())));
+                }
+                case "pin/rm" -> {
+                    if (pins.remove(arg) == null) sendText(ex, 500, "not pinned or pinned indirectly");
+                    else sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
+                }
+                case "pin/ls" -> {
+                    boolean recursiveOnly = "recursive".equals(first(q, "type"));
+                    Map<String, Object> found = new LinkedHashMap<>();
+                    List<String> args = q.getOrDefault("arg", List.of());
+                    if (args.isEmpty()) pins.forEach((k, v) -> {
+                        if (!recursiveOnly || "recursive".equals(v)) found.put(k, Map.of("Type", v));
+                    });
+                    for (String target : args) {
+                        String type = pins.get(target);
+                        if (type == null || recursiveOnly && !"recursive".equals(type)) {
+                            sendText(ex, 500, "path '" + target + "' is not pinned");
+                            return;
+                        }
+                        found.put(target, Map.of("Type", type));
+                    }
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", found)));
+                }
+                case "files/stat" -> {
+                    String cid = mfs.get(arg);
+                    if (cid == null) sendText(ex, 500, "file does not exist");
+                    else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", cid, "Type", "directory")));
+                }
+                case "files/mkdir" -> sendText(ex, 200, "");
+                case "files/rm" -> {
+                    mfs.remove(arg);
+                    sendText(ex, 200, "");
+                }
+                case "files/cp" -> {
+                    List<String> args = q.getOrDefault("arg", List.of());
+                    mfs.put(args.get(1), args.get(0).substring("/ipfs/".length()));
+                    sendText(ex, 200, "");
+                }
+                case "key/list" -> {
+                    var list = new ArrayList<Map<String, Object>>();
+                    keys.forEach((name, id) -> list.add(Map.of("Name", name, "Id", id)));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", list)));
+                }
+                case "name/publish" -> sendText(ex, 200, JsonCodec.stringify(Map.of(
+                        "Name", keys.getOrDefault(first(q, "key"), ""), "Value", arg)));
+                default -> sendText(ex, 404, "unsupported " + method);
+            }
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
         }
     }
 
@@ -1326,7 +2175,7 @@ public final class ChickPkgTestSuite {
             var messages = new ArrayList<String>();
             var result = PackagePublisher.publish(data, data, pack, "author", true, null,
                     new KuboClient.CancellationToken(), messages::add);
-            check(calls.equals(List.of("add", "id", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
+            check(calls.equals(List.of("id", "add", "id", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
                     "publish sequence: " + calls);
             var publication = ChickPkgConfig.State.load(data);
             var pins = publication.kuboPeers.get("publisher").published.get(meta.id);
@@ -1347,7 +2196,7 @@ public final class ChickPkgTestSuite {
                     && "author".equals(output.get("keyName")) && JsonCodec.asLong(output, "fileCount") == result.fileCount()
                     && JsonCodec.asLong(output, "totalBytes") > 0
                     && Boolean.FALSE.equals(output.get("ipnsPublished"))
-                    && calls.equals(List.of("add", "id", "pin/add", "files/stat", "files/mkdir", "files/cp")),
+                    && calls.equals(List.of("id", "add", "id", "pin/add", "files/stat", "files/mkdir", "files/cp")),
                     "CID-only CLI publish");
             calls.clear();
             try (var client = new PackageService(data, data).openKubo()) {
@@ -1655,7 +2504,7 @@ public final class ChickPkgTestSuite {
                     "offline local audit");
             Path journal = data.resolve("tx.journal");
             for (String stage : List.of("STAGING", "COMMITTED")) {
-                String tx = JsonCodec.stringify(Map.of("packageId", "sub", "stage", stage));
+                String tx = JsonCodec.stringify(Map.of("schemaVersion", 3, "packageId", "sub", "stage", stage));
                 Files.writeString(journal, tx);
                 var pending = svc.reconcile("sub", false, null).packages().get(0);
                 String expected = stage.equals("STAGING") ? "RECOVERY_PENDING" : "CLEANUP_PENDING";
@@ -1769,6 +2618,8 @@ public final class ChickPkgTestSuite {
         check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10), "control deadline");
         Set<String> accepted = new HashSet<>();
         Set<Long> responses = new HashSet<>();
+        String unpinJob = null;
+        boolean unpinCompleted = false;
         for (String line : out.toString(StandardCharsets.UTF_8).lines().toList()) {
             var msg = JsonCodec.parseObject(line);
             if ("chickpkg/jobStatus".equals(msg.get("method"))) {
@@ -1778,6 +2629,12 @@ public final class ChickPkgTestSuite {
                     continue;
                 }
                 check("SUCCEEDED".equals(status.get("jobState")) && accepted.remove(status.get("jobId")) && "completed".equals(status.get("status")), line);
+                if (status.get("jobId").equals(unpinJob)) {
+                    var unpinned = JsonCodec.asObject(status, "result");
+                    check("UNPINNED".equals(unpinned.get("seedingState")) && Boolean.TRUE.equals(unpinned.get("ok"))
+                            && Boolean.TRUE.equals(unpinned.get("verified")), line);
+                    unpinCompleted = true;
+                }
                 continue;
             }
             long id = JsonCodec.asLong(msg, "id");
@@ -1787,11 +2644,11 @@ public final class ChickPkgTestSuite {
             else check(result != null, line);
             if (id == 1) check("ONLINE".equals(result.get("nodeState")) && Boolean.TRUE.equals(result.get("healthy")), line);
             if (id == 4) check(result.containsKey("Keys"), line);
-            if (id == 5) check("UNPINNED".equals(result.get("seedingState")) && Boolean.TRUE.equals(result.get("ok")), line);
-            if (id == 2 || id == 3) check(Boolean.TRUE.equals(result.get("accepted"))
+            if (id == 2 || id == 3 || id == 5) check(Boolean.TRUE.equals(result.get("accepted"))
                     && "ACCEPTED".equals(result.get("jobState")) && accepted.add(JsonCodec.asString(result, "jobId")), line);
+            if (id == 5) unpinJob = JsonCodec.asString(result, "jobId");
         }
-        check(responses.size() == 7 && accepted.isEmpty(), "responses and completion notifications");
+        check(responses.size() == 7 && accepted.isEmpty() && unpinCompleted, "responses and completion notifications");
     }
 
     private static void testControlDeadline() throws Exception {
@@ -2230,7 +3087,7 @@ public final class ChickPkgTestSuite {
                 && !state.isCidPinnedByOther("A", subOwner, "leaf") && !state.isMfsPathUsedByOther("A", subOwner, "/published"),
                 "isolated publication pins");
         check(!state.isCidPinnedByOther("A", subOwner, ROOT_CID) && !state.isMfsPathUsedByOther("B", pubOwner, "/published")
-                && !state.isCidPinnedByOther("A", pubOwner, "old"), "exclude self and legacy ownership");
+                && state.isCidPinnedByOther("A", pubOwner, "old"), "exclude self, protect legacy ownership");
         var pub = new ChickPkgConfig.State.PublishedRecord();
         pub.id = "pub";
         pub.cid = ROOT_CID;

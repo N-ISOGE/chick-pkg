@@ -71,6 +71,25 @@ public final class WalUpdater {
         return dataDir.resolve("tx.journal");
     }
 
+    static Map<String, Object> parseJournal(String raw) throws IOException {
+        JsonCodec.VersionedObject parsed;
+        try {
+            parsed = JsonCodec.parseObjectWithExactIntField(raw, "schemaVersion");
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
+        }
+        Long version = parsed.exactIntValue();
+        if (!parsed.fieldPresent() || (version != 2L && version != 3L))
+            throw new IOException("Corrupt tx.journal: unsupported schemaVersion: " + version);
+        String stage = JsonCodec.asString(parsed.object(), "stage");
+        try {
+            Stage.valueOf(Objects.toString(stage, ""));
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Corrupt tx.journal stage: " + stage, e);
+        }
+        return parsed.object();
+    }
+
     /**
      * Recovers any incomplete transaction using strictly validated relative paths under ipfsRoot.
      * Refuses invalid journals without performing filesystem deletions.
@@ -80,34 +99,15 @@ public final class WalUpdater {
         Path jf = journalFile();
         if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) return false;
 
-        String raw = Files.readString(jf, StandardCharsets.UTF_8);
-        JsonCodec.VersionedObject parsed;
-        try {
-            parsed = JsonCodec.parseObjectWithExactIntField(raw, "schemaVersion");
-        } catch (IOException e) {
-            throw new IOException("Corrupt tx.journal refused: " + e.getMessage(), e);
-        }
-
-        Long version = parsed.exactIntValue();
-        if (!parsed.fieldPresent() || (version != 2L && version != 3L)) {
-            throw new IOException("Unsupported tx.journal schemaVersion: " + version);
-        }
-        Map<String, Object> j = parsed.object();
+        var j = parseJournal(Files.readString(jf, StandardCharsets.UTF_8));
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
         String stageStr = JsonCodec.asString(j, "stage");
         String rawPkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
         if (pkgId != null) PackageIndexStore.invalidateStatCache(dataDir, pkgId);
-        if (stageStr == null || rawPkgName == null) {
-            throw new IOException("Invalid tx.journal missing stage or packageName");
-        }
-        Stage stage;
-        try {
-            stage = Stage.valueOf(stageStr);
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid tx.journal stage: " + stageStr);
-        }
+        if (rawPkgName == null) throw new IOException("Invalid tx.journal missing packageName");
+        Stage stage = Stage.valueOf(stageStr);
 
         // Reconstruct and validate roots strictly from trusted ipfsRoot + validated packageName
         String safePkgName = PathSafety.validatePackageName(rawPkgName);
@@ -234,18 +234,26 @@ public final class WalUpdater {
 
     /**
      * PARTIAL_APPLY: installs a subset of a generation. Out-of-scope files, chart index entries,
-     * pins and the recorded policy stay as they are; only the manifest subset is added or updated.
+     * pins and the recorded policy stay as they are. Only managed files in this subset can gain pins.
      */
     ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
             String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, boolean includeBga,
             KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress, StagingVerifier verifier)
             throws IOException {
+        return applyPartial(state, record, targetCid, subset, plan, ChickPkgConfig.Seeding.none, includeBga,
+                cancel, progress, verifier);
+    }
+
+    ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding,
+            boolean includeBga, KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
+            StagingVerifier verifier) throws IOException {
         var existingRec = state.packages.get(record.id);
         if (existingRec != null && !existingRec.installRoot.isBlank()
                 && !ipfsRoot.equals(Path.of(existingRec.installRoot).toAbsolutePath().normalize()))
             throw new IOException("Refusing partial install across different installRoot: "
                     + existingRec.installRoot + " -> " + ipfsRoot);
-        return apply(state, record, targetCid, subset, plan, ChickPkgConfig.Seeding.none, includeBga, cancel,
+        return apply(state, record, targetCid, subset, plan, seeding, includeBga, cancel,
                 progress, verifier, null, true);
     }
 
@@ -485,15 +493,23 @@ public final class WalUpdater {
 
         Set<String> desired = new LinkedHashSet<>();
         if (seeding == ChickPkgConfig.Seeding.installed_only) {
-            desired.add(targetCid);
-            for (var entry : record.files.entrySet()) {
-                if (entry.getValue().state() == ChickPkgConfig.FileState.MANAGED && !preserved.contains(entry.getKey()))
-                    desired.add(targetCid + "/" + entry.getKey());
+            if (!partial) desired.add(targetCid);
+            for (String path : manifest.files.keySet()) {
+                if (record.files.get(path).state() == ChickPkgConfig.FileState.MANAGED)
+                    desired.add(targetCid + "/" + path);
             }
         }
-        if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
-            warnings.add("full_pack pins all content including excluded BGA.");
-        if (!partial) {
+        if (partial) {
+            if (seeding == ChickPkgConfig.Seeding.full_pack) {
+                String warning = "Partial install skipped full_pack seeding and MFS";
+                warnings.add(warning);
+                DebugLog.log("sync.partial", warning);
+            } else if (!desired.isEmpty()) {
+                PinOwnership.addPartialPins(kubo, state, record, desired, cancel, warnings);
+            }
+        } else {
+            if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
+                warnings.add("full_pack pins all content including excluded BGA.");
             PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid,
                     desired, cancel, warnings);
         }
@@ -510,8 +526,7 @@ public final class WalUpdater {
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
         ChickPkgConfig.deleteWithBackoff(journalFile());
-        int pinCount = seeding == ChickPkgConfig.Seeding.none ? 0
-                : (desired.isEmpty() ? 1 : desired.size());
+        int pinCount = !partial && seeding == ChickPkgConfig.Seeding.full_pack ? 1 : desired.size();
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);
 

@@ -46,7 +46,8 @@ public final class Main {
             switch (option) {
                 case "--stdio" -> stdio = true;
                 case "--gui" -> gui = true;
-                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes", "--include-parent" ->
+                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes", "--include-parent",
+                        "--keep-pins", "--allow-offline", "--published" ->
                         options.put(option, "true");
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer",
                         "--sha256", "--md5", "--mode" -> {
@@ -93,8 +94,11 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
+            System.err.println("  --cli remove --id <id> [--keep-pins] [--allow-offline]");
+            System.err.println("  --cli mfs-detach --id <id> [--published]");
+            System.err.println("  --cli journal-quarantine");
             System.err.println("  --cli lookup [--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
             System.err.println("  --cli verify-offline --id <id> [--mode full|non_bga|installed_only]");
             System.err.println("  --cli publish --dir <path> --key <name> [--allow-republish-change] [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
@@ -324,8 +328,42 @@ public final class Main {
                 resp.put("mfsRemoved", result.mfsRemoved());
                 resp.put("mfsDriftBlocked", result.mfsDriftBlocked());
                 resp.put("warning", result.warning());
+                resp.put("verified", result.verified());
+                resp.put("ownershipReleased", result.ownershipReleased());
+                resp.put("peerKnown", result.peerKnown());
+                resp.put("seedingState", result.seedingState());
+                // Unknown targets and unavailable peers report UNKNOWN; never a fabricated success.
+                resp.put("ok", !"UNKNOWN".equalsIgnoreCase(result.seedingState()));
+                resp.put("id", targetId);
+            }
+            case "remove" -> {
+                if (targetId == null || targetId.isBlank()) throw new IOException("--id is required for remove");
+                var result = svc.removeSubscription(targetId, options.containsKey("--allow-offline"), null,
+                        !options.containsKey("--keep-pins"));
+                resp.put("ok", !"Unknown subscription".equals(result.warning()));
+                resp.put("id", result.id());
+                resp.put("releasePins", !options.containsKey("--keep-pins"));
+                resp.put("deletedDir", result.deletedDir() == null ? "" : result.deletedDir().toString());
+                resp.put("filesDeleted", result.filesDeleted());
+                resp.put("pinsRemoved", result.pinsRemoved());
+                resp.put("mfsRemoved", result.mfsRemoved());
+                resp.put("mfsDriftBlocked", result.mfsDriftBlocked());
+                resp.put("kuboOfflineSkipped", result.kuboOfflineSkipped());
+                resp.put("warning", result.warning());
+            }
+            case "mfs-detach" -> {
+                if (targetId == null || targetId.isBlank()) throw new IOException("--id is required for mfs-detach");
+                boolean published = options.containsKey("--published");
+                svc.detachMfsDrift(targetId, published);
                 resp.put("ok", true);
                 resp.put("id", targetId);
+                resp.put("published", published);
+                resp.put("detached", true);
+            }
+            case "journal-quarantine" -> {
+                Path moved = PackageService.quarantineCorruptJournal(dataDir);
+                resp.put("ok", true);
+                resp.put("quarantinedPath", moved.toString());
             }
             case "lookup" -> {
                 // Same lock-free, write-free lookup as the chart.resolve RPC.
