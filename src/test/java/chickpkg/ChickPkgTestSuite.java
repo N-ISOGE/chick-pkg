@@ -80,6 +80,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testConsumerEpic);
         run("Operator and seeder lock hierarchy, pin ownership, recovery and diagnostics (Group 33)",
                 ChickPkgTestSuite::testOperatorSeederEpic);
+        run("2-tier TUF-lite key delegation, isolation, profile lifecycle and hijack defense (Group 34)",
+                ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -147,8 +149,9 @@ public final class ChickPkgTestSuite {
             expectIOException("overlap", () -> BgaClassifier.scanLocalPackage(pack, pack));
             check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INDEXED, "indexed");
 
-            expectIOException("Invalid key name", () -> ChickPkgKeyStore.generateKey(data, "SeLf", null));
+            expectIOException("reserved", () -> ChickPkgKeyStore.generateKey(data, "SeLf", null));
             var author = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            var author2 = ChickPkgKeyStore.generateKey(data, "author2", ChickPkgToml.KeyScope.publisher);
             var key = ChickPkgKeyStore.generateKey(data, "release", ChickPkgToml.KeyScope.package_scope);
             var broken = ChickPkgKeyStore.generateKey(data, "broken", ChickPkgToml.KeyScope.package_scope);
             Path stored = data.resolve("keys/broken.json");
@@ -157,28 +160,28 @@ public final class ChickPkgTestSuite {
             expectIOException("requires a package key", () -> PackagePublisher.publish(data, root, pack, "author", true,
                     null, null, null));
             Files.writeString(toml, rules + "[[subpackages]]\nid='child'\n");
-            expectIOException("unresolved", () -> PackagePublisher.publish(data, root, pack, "release", false,
+            expectIOException("unresolved", () -> PackagePublisher.publish(data, root, pack, "author", false,
                     null, null, null));
             Files.writeString(toml, rules);
             long future = System.currentTimeMillis() + 86400000L;
-            var first = PackageSigner.signLocalPackage(pack, data, key, future);
-            var second = PackageSigner.signLocalPackage(pack, data, key, 0L);
+            var first = PackageSigner.signLocalPackage(pack, data, author, future, key.ipnsId());
+            var second = PackageSigner.signLocalPackage(pack, data, author, 0L, key.ipnsId());
             check(first.signedAtEpochMs() == future + 1 && second.signedAtEpochMs() == future + 2, "clock rollback");
-            var bound = ChickPkgKeyStore.loadKey(data, "release");
+            var bound = ChickPkgKeyStore.bindPackageId(data, "release", "epic");
             check("epic".equals(bound.boundPackageId()) && "epic".equals(bound.toPublicMap().get("bound_package_id")),
                     "binding persisted");
             check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.SIGNED, "signed");
-            check(PackageSigner.verifyLocalPackage(pack, author.ipnsId()).authoringState()
+            check(PackageSigner.verifyLocalPackage(pack, author2.ipnsId()).authoringState()
                     == PackageSigner.AuthoringState.INVALID, "wrong trusted key");
             for (String changed : List.of(rules.replace("'epic'", "'other'"), "version='2026-1-2'\n" + rules,
-                    "key_scope='publisher'\n" + rules)) {
+                    "key_scope='package'\n" + rules)) {
                 Files.writeString(toml, changed);
                 check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID, "identity changed");
             }
             Files.writeString(toml, rules.replace("'epic'", "'other'"));
-            expectIOException("already bound", () -> PackageSigner.signLocalPackage(pack, data, key, 0L));
-            expectIOException("already bound", () -> PackagePublisher.publish(data, root, pack, "release", true,
-                    null, null, null));
+            expectIOException("already bound", () -> ChickPkgKeyStore.bindPackageId(data, "release", "other"));
+            expectIOException("already bound", () -> PackagePublisher.publish(data, root, pack, "author", "release",
+                    true, true, null, null, null, null, null, false));
             Files.writeString(toml, rules + "[[subpackages]]\nid='child'\n");
             check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY, "changed subpackages");
             Files.writeString(toml, rules);
@@ -197,13 +200,15 @@ public final class ChickPkgTestSuite {
                     "blank event removed and absorb_nested preserved");
             expectIOException("changed", () -> PackagePublisher.writeMetadataToml(pack, "epic", "Epic", "2026-1-1",
                     List.of(), "", true, false, (String) read.get("source_sha256")));
-            testEpicPublication(root, data, pack, bound);
+            testEpicPublication(root, data, pack, author, author2, bound);
         } finally {
             WalUpdater.deleteTree(root);
         }
     }
 
-    private static void testEpicPublication(Path root, Path data, Path pack, ChickPkgKeyStore.KeyRecord key) throws Exception {
+    private static void testEpicPublication(Path root, Path data, Path pack,
+            ChickPkgKeyStore.KeyRecord pubKey, ChickPkgKeyStore.KeyRecord altPubKey,
+            ChickPkgKeyStore.KeyRecord ipnsKey) throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var uploads = new AtomicInteger();
         var pins = new AtomicInteger();
@@ -235,14 +240,14 @@ public final class ChickPkgTestSuite {
                 case "/api/v0/files/mkdir" -> sendText(ex, 200, "{}");
                 case "/api/v0/files/cp" -> sendText(ex, "link".equals(failure.get()) ? 500 : 200, "{}");
                 case "/api/v0/key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys",
-                        List.of(Map.of("Name", key.name(), "Id", key.ipnsId())))));
+                        List.of(Map.of("Name", ipnsKey.kuboKeyName(), "Id", ipnsKey.ipnsId())))));
                 case "/api/v0/name/publish" -> {
                     if ("disconnect".equals(failure.get())) {
                         ex.close();
                         return;
                     }
                     sendText(ex, 200, JsonCodec.stringify(Map.of(
-                            "Name", "name".equals(failure.get()) ? "other" : key.ipnsId(),
+                            "Name", "name".equals(failure.get()) ? "other" : ipnsKey.ipnsId(),
                             "Value", "value".equals(failure.get()) ? "/ipfs/" + ROOT_CID : first(query, "arg"))));
                 }
                 default -> sendText(ex, 404, "");
@@ -253,7 +258,7 @@ public final class ChickPkgTestSuite {
             var cfg = new ChickPkgConfig();
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
             cfg.save(data);
-            TestBody seeded = () -> PackagePublisher.publish(data, root, pack, key.name(), false, null, null, null);
+            TestBody seeded = () -> PackagePublisher.publish(data, root, pack, pubKey.keyId(), false, null, null, null);
             expectThrows(IOException.class, "mid-upload failure", seeded);
             check(uploads.get() == 1 && !pinnedUpload.get() && pins.get() == 0, "no pin during failed upload");
             failure.set("link");
@@ -274,62 +279,65 @@ public final class ChickPkgTestSuite {
                         throw new UncheckedIOException(e);
                     }
                 };
-                expectIOException("changed while uploading", () -> PackagePublisher.publish(data, root, pack, key.name(),
+                expectIOException("changed while uploading", () -> PackagePublisher.publish(data, root, pack, pubKey.keyId(),
                         true, false, null, null, null, null, mutate));
                 check(changed.get() && Files.readString(target).equals(original) && pins.get() == 0,
                         "detect temporary streamed changes even after restoration");
             }
-            var result = PackagePublisher.publish(data, root, pack, key.name(), false, false, null, null, null);
+            var result = PackagePublisher.publish(data, root, pack, pubKey.keyId(), false, false, null, null, null);
             String original = Files.readString(sig);
             var env = PackageSigner.parseEnvelope(original);
             Files.writeString(pack.resolve("x"), "ignored");
-            var again = PackagePublisher.publish(data, root, pack.resolve("."), key.name(), false, false, null, null, null);
+            var again = PackagePublisher.publish(data, root, pack.resolve("."), pubKey.keyId(), false, false, null, null, null);
             var record = ChickPkgConfig.State.load(data).published.get("epic");
             check(result.cid().equals(again.cid()) && original.equals(Files.readString(sig))
                     && record.signedAtEpochMs == env.signedAtEpochMs() && record.publishedFilesDigest.equals(env.filesDigest())
                     && record.cidProfile.equals("kubo-v0-rawleaves-cidv1-1m"), "unchanged publication and stored signature");
-            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, "author",
+            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, altPubKey.keyId(),
                     false, false, null, null, null));
             Path copy = Files.createDirectory(root.resolve("copy"));
             Files.copy(pack.resolve(ChickPkgToml.FILE_NAME), copy.resolve(ChickPkgToml.FILE_NAME));
-            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, copy, key.name(),
+            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, copy, pubKey.keyId(),
                     false, false, null, null, null));
 
             var token = new KuboClient.CancellationToken();
             var cancelled = expectThrows(PackagePublisher.PartialPublishException.class, "cancel IPNS",
-                    () -> PackagePublisher.publish(data, root, pack, key.name(), false, true, null, null, token, null,
+                    () -> PackagePublisher.publish(data, root, pack, pubKey.keyId(), ipnsKey.keyId(),
+                            false, true, null, null, token, null,
                             (stage, d, t, b, n, detail) -> {
                                 if (stage == PackagePublisher.PublishStage.IPNS_PUBLISHING) token.cancel();
-                            }));
+                            }, false));
             check(cancelled.reason() == PackagePublisher.PublishOutcomeReason.CANCELLED, "cancel reason");
+            String ipnsCid = cancelled.partialResult().cid();
             failure.set("disconnect");
             var lost = expectThrows(PackagePublisher.PartialPublishException.class, "IPNS response lost",
-                    () -> PackagePublisher.publish(data, root, pack, key.name(), false, true, null, null, null));
+                    () -> PackagePublisher.publish(data, root, pack, pubKey.keyId(), ipnsKey.keyId(),
+                            false, true, null, null, null, null, null, false));
             check(lost.reason() == PackagePublisher.PublishOutcomeReason.REMOTE_OUTCOME_UNKNOWN, "unknown remote outcome");
             failure.set("name");
-            var partial = JsonCodec.parseObject(cli(data, 1, "publish", "--dir", pack.toString(), "--key", key.name(),
-                    "--no-mfs", "--ipns"));
+            var partial = JsonCodec.parseObject(cli(data, 1, "publish", "--dir", pack.toString(),
+                    "--key", pubKey.keyId(), "--ipns-key", ipnsKey.keyId(), "--no-mfs", "--ipns"));
             check(Boolean.FALSE.equals(partial.get("ok")) && Boolean.TRUE.equals(partial.get("partial"))
                     && "FAILED".equals(partial.get("reason")) && partial.get("error").toString().contains("IPNS name")
-                    && result.cid().equals(JsonCodec.asObject(partial, "partialResult").get("cid")), "CLI partial response");
+                    && ipnsCid.equals(JsonCodec.asObject(partial, "partialResult").get("cid")), "CLI partial response");
             failure.set("value");
             int before = uploads.get();
-            expectIOException("IPNS value", () -> PackagePublisher.publishIpnsOnly(data, root, "epic", result.cid(),
-                    key.name(), null, null, null, null));
+            expectIOException("IPNS value", () -> PackagePublisher.publishIpnsOnly(data, root, "epic", ipnsCid,
+                    ipnsKey.keyId(), null, null, null, null));
             check(!ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "mismatched value rejected");
             failure.set("");
-            var retry = JsonCodec.parseObject(cli(data, 0, "publish-ipns-only", "--id", "epic", "--cid", result.cid(),
-                    "--key", key.name(), "--lifetime", "24h", "--confirm-peer", "test-peer"));
-            check(uploads.get() == before && key.ipnsId().equals(retry.get("ipnsId")), "IPNS-only retry");
+            var retry = JsonCodec.parseObject(cli(data, 0, "publish-ipns-only", "--id", "epic", "--cid", ipnsCid,
+                    "--ipns-key", ipnsKey.keyId(), "--lifetime", "24h", "--confirm-peer", "test-peer"));
+            check(uploads.get() == before && ipnsKey.ipnsId().equals(retry.get("ipnsId")), "IPNS-only retry");
             Files.writeString(payload, "changed");
             check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY
                     && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "independent local and IPNS state");
             Files.writeString(sig, "{");
             check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID
                     && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "invalid local and published IPNS");
-            cli(data, 0, "publish", "--dir", copy.toString(), "--key", "author", "--allow-republish-change", "--no-mfs");
+            cli(data, 0, "publish", "--dir", copy.toString(), "--key", altPubKey.keyId(), "--allow-republish-change", "--no-mfs");
             var replaced = ChickPkgConfig.State.load(data).published.get("epic");
-            check(replaced.keyName.equals("author") && Path.of(replaced.localDir).equals(copy)
+            check(replaced.keyName.equals("author2") && Path.of(replaced.localDir).equals(copy)
                     && replaced.signedAtEpochMs > record.signedAtEpochMs && !pinnedUpload.get(), "confirmed replacement");
         } finally {
             server.stop(0);
@@ -1094,6 +1102,7 @@ public final class ChickPkgTestSuite {
         Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME), "schema=1\nid='op-pub'\nname='Op'\nversion='2026-1-1'\n");
         Files.createDirectories(pack.resolve("song"));
         Files.writeString(pack.resolve("song/a.bms"), "#TITLE Op\n");
+        var pubKey = ChickPkgKeyStore.generateKey(data, "op-pub", ChickPkgToml.KeyScope.publisher);
         var key = ChickPkgKeyStore.generateKey(data, "op-key", ChickPkgToml.KeyScope.package_scope);
         String cidA = "b" + "c".repeat(58);
         String cidB = "b" + "d".repeat(58);
@@ -1106,7 +1115,8 @@ public final class ChickPkgTestSuite {
             cfg.kuboEndpoint = kubo.endpoint();
             cfg.save(data);
             kubo.nextAddCid.set(cidA);
-            var first = PackagePublisher.publish(data, data, pack, "op-key", true, true, null, null, null);
+            var first = PackagePublisher.publish(data, data, pack, pubKey.keyId(), key.keyId(),
+                    true, true, null, null, null, null, null, false);
             check(first.ipnsPublished() && cidA.equals(kubo.mfs.get(mfsPath)) && "recursive".equals(kubo.pins.get(cidA)),
                     "baseline publish");
 
@@ -1129,7 +1139,7 @@ public final class ChickPkgTestSuite {
             check(held.await(10, TimeUnit.SECONDS), "holder owns L0");
             kubo.nextAddCid.set(cidB);
             long t0 = System.nanoTime();
-            var contended = PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null);
+            var contended = PackagePublisher.publish(data, data, pack, pubKey.keyId(), true, false, null, null, null);
             long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
             holder.join(10_000);
             kubo.hooks.remove("add");
@@ -1150,8 +1160,8 @@ public final class ChickPkgTestSuite {
             kubo.nextAddCid.set(cidA);
             var pool = Executors.newSingleThreadExecutor();
             try {
-                var pending = pool.submit(() -> PackagePublisher.publish(data, data, pack, "op-key", true, true,
-                        null, null, null));
+                var pending = pool.submit(() -> PackagePublisher.publish(data, data, pack, pubKey.keyId(), key.keyId(),
+                        true, true, null, null, null, null, null, false));
                 check(entered.await(30, TimeUnit.SECONDS), "name/publish in flight");
                 try (var l0 = AtomicFiles.acquireDataLock(data, 0L, null)) {
                     var st = ChickPkgConfig.State.load(data);
@@ -1184,12 +1194,12 @@ public final class ChickPkgTestSuite {
             kubo.nextAddCid.set(cidB);
             check(cidA.equals(kubo.mfs.get(mfsPath)), "MFS points at the previous CID");
             expectThrows(IOException.class, "cp failure",
-                    () -> PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null));
+                    () -> PackagePublisher.publish(data, data, pack, pubKey.keyId(), true, false, null, null, null));
             check(cidA.equals(kubo.mfs.get(mfsPath)) && "recursive".equals(kubo.pins.get(cidA)) && !kubo.pins.containsKey(cidB),
                     "#5 rollback restores the old MFS link and pins after files/rm");
             foreign.set(third);
             var failure = expectThrows(IOException.class, "cp failure with a third writer",
-                    () -> PackagePublisher.publish(data, data, pack, "op-key", true, false, null, null, null));
+                    () -> PackagePublisher.publish(data, data, pack, pubKey.keyId(), true, false, null, null, null));
             check(third.equals(kubo.mfs.get(mfsPath)) && Arrays.stream(failure.getSuppressed())
                     .anyMatch(s -> String.valueOf(s.getMessage()).contains("DRIFT_MFS: preserved foreign entry")),
                     "#5 rollback preserves a third CID");
@@ -1966,19 +1976,15 @@ public final class ChickPkgTestSuite {
         Path root = Files.createTempDirectory("signing");
         try {
             var publisher = ChickPkgKeyStore.generateKey(root, "publisher", ChickPkgToml.KeyScope.publisher);
+            var childPublisher = ChickPkgKeyStore.generateKey(root, "child-pub", ChickPkgToml.KeyScope.publisher);
             if (Files.getFileStore(root).supportsFileAttributeView("posix")) {
                 check(Files.getPosixFilePermissions(root.resolve("keys/publisher.json")).equals(
                         java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")), "private key permissions");
-                var restrict = ChickPkgKeyStore.class.getDeclaredMethod("restrictPermissionsBestEffort", Path.class);
-                restrict.setAccessible(true);
-                var error = expectThrows(java.lang.reflect.InvocationTargetException.class, "chmod failure",
-                        () -> restrict.invoke(null, root.resolve("missing")));
-                check(error.getCause() instanceof IOException, "chmod I/O errors propagate");
             }
             var key = ChickPkgKeyStore.generateKey(root, "child", ChickPkgToml.KeyScope.package_scope);
             check(key.ipnsId().startsWith("k51") && Arrays.equals(ChickPkgKeyStore.rawPublicKeyFromIpnsId(key.ipnsId()),
                     Base64.getDecoder().decode(key.publicKeyB64())), "Ed25519 IPNS round trip");
-            check(ChickPkgKeyStore.listKeys(root).size() == 2 && !JsonCodec.stringify(key.toPublicMap())
+            check(ChickPkgKeyStore.listKeys(root).size() == 3 && !JsonCodec.stringify(key.toPublicMap())
                     .contains(key.privateKeyPkcs8B64()), "public only");
             Path pack = Files.createDirectory(root.resolve("pack"));
             Path child = Files.createDirectory(pack.resolve("child"));
@@ -1986,7 +1992,11 @@ public final class ChickPkgTestSuite {
             var stored = JsonCodec.parseObject(Files.readString(root.resolve("keys/child.json")));
             String childMeta = META.replace("'sample'", "'child'");
             Files.writeString(child.resolve("chick-pkg.toml"), "key_scope='publisher'\n" + childMeta);
-            expectIOException("key_scope mismatch", () -> PackageSigner.signLocalPackage(child, key));
+            expectIOException("Package signing requires an offline publisher key",
+                    () -> PackageSigner.signLocalPackage(child, key));
+            Files.writeString(child.resolve("chick-pkg.toml"), "key_scope='package'\n" + childMeta);
+            expectIOException("Package signing requires an offline publisher key",
+                    () -> PackageSigner.signLocalPackage(child, childPublisher));
             Files.writeString(child.resolve("chick-pkg.toml"), childMeta);
             Files.writeString(pack.resolve("chick-pkg.toml"), "absorb_nested=true\n" + META + """
                     [[subpackages]]
@@ -1995,10 +2005,10 @@ public final class ChickPkgTestSuite {
                     [[subpackages]]
                     id='child'
                     ipns='%s'
-                    """.formatted(ROOT_CID, key.ipnsId()));
+                    """.formatted(ROOT_CID, childPublisher.ipnsId()));
             Path chart = Files.writeString(pack.resolve("song.bms"), "#TITLE original");
             var parent = PackageSigner.signLocalPackage(pack, publisher);
-            var signedChild = PackageSigner.signLocalPackage(child, key);
+            var signedChild = PackageSigner.signLocalPackage(child, null, childPublisher, 0L, key.ipnsId());
             var signature = JsonCodec.parseObject(Files.readString(child.resolve(PackageSigner.SIG_FILE_NAME)));
             for (var fields : List.of(stored, signature)) {
                 check("ed25519".equals(fields.get("key_algo"))
@@ -2006,11 +2016,12 @@ public final class ChickPkgTestSuite {
             }
             signature.put("key_algo", "unsupported");
             var unsupported = PackageSigner.verifyEnvelope(PackageSigner.parseEnvelope(JsonCodec.stringify(signature)),
-                    signedChild.id(), signedChild.filesDigest(), signedChild.subpackages(), key.ipnsId());
+                    signedChild.id(), signedChild.filesDigest(), signedChild.subpackages(), childPublisher.ipnsId());
             check(!unsupported.valid() && unsupported.reason().contains("Unsupported key_algo"), "unsupported algorithm");
             check(!PackageSigner.verifySubpackageChain(parent, "child", null, signedChild, null).valid(), "missing digest");
             check(parent.keyScope() == ChickPkgToml.KeyScope.publisher
-                    && signedChild.keyScope() == ChickPkgToml.KeyScope.package_scope, "scopes");
+                    && signedChild.keyScope() == ChickPkgToml.KeyScope.publisher
+                    && key.ipnsId().equals(signedChild.delegatedIpns()), "scopes and delegation");
             check(PackageSigner.verifyLocalPackage(pack, publisher.publicKeyB64()).valid()
                     && PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.SIGNED, "signed");
             check(PackageSigner.verifySubpackageChain(parent, "fixed", ROOT_CID, null, null).valid()
@@ -2050,8 +2061,8 @@ public final class ChickPkgTestSuite {
         try {
             Path root = Files.createDirectory(parent.resolve("data"));
             Path dir = Files.createDirectory(parent.resolve("pack"));
-            Files.writeString(dir.resolve("chick-pkg.toml"), "key_scope='package'\n" + META);
-            var generated = cli(root, 0, "key-gen", "--name", "test", "--scope", "package");
+            Files.writeString(dir.resolve("chick-pkg.toml"), "key_scope='publisher'\n" + META);
+            var generated = cli(root, 0, "key-gen", "--name", "test", "--scope", "publisher");
             var listed = cli(root, 0, "key-list");
             var key = ChickPkgKeyStore.loadKey(root, "test");
             var publicKey = JsonCodec.parseObject(generated);
@@ -2123,7 +2134,8 @@ public final class ChickPkgTestSuite {
                     && meta.ignorePatterns.equals(List.of("*.tmp")), "metadata round trip");
             expectThrows(IOException.class, "invalid id", () -> PackagePublisher.writeMetadataToml(
                     pack, "Bad", "Test", meta.version, authors, event, true));
-            var key = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.package_scope);
+            var pubKey = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            var key = ChickPkgKeyStore.generateKey(data, "pack-ipns", ChickPkgToml.KeyScope.package_scope);
             var calls = new CopyOnWriteArrayList<String>();
             String prefix = "/proxy/api/v0/";
             server.createContext(prefix, ex -> {
@@ -2163,7 +2175,7 @@ public final class ChickPkgTestSuite {
                     case "key/import" -> sendText(ex, body.contains("BEGIN PRIVATE KEY") ? 200 : 400,
                             JsonCodec.stringify(Map.of("Id", key.ipnsId())));
                     case "name/publish" -> sendText(ex, ("/ipfs/" + ROOT_CID).equals(first(q, "arg"))
-                            && "author".equals(first(q, "key")) && "8760h".equals(first(q, "lifetime")) ? 200 : 400,
+                            && "pack-ipns".equals(first(q, "key")) && "8760h".equals(first(q, "lifetime")) ? 200 : 400,
                             JsonCodec.stringify(Map.of("Name", key.ipnsId())));
                     default -> sendText(ex, 404, "");
                 }
@@ -2173,8 +2185,8 @@ public final class ChickPkgTestSuite {
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/proxy/";
             cfg.save(data);
             var messages = new ArrayList<String>();
-            var result = PackagePublisher.publish(data, data, pack, "author", true, null,
-                    new KuboClient.CancellationToken(), messages::add);
+            var result = PackagePublisher.publish(data, data, pack, pubKey.keyId(), key.keyId(), true, true, null,
+                    null, new KuboClient.CancellationToken(), messages::add, null, false);
             check(calls.equals(List.of("id", "add", "id", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
                     "publish sequence: " + calls);
             var publication = ChickPkgConfig.State.load(data);
@@ -2182,6 +2194,7 @@ public final class ChickPkgTestSuite {
             check(publication.published.get(meta.id).cid.equals(ROOT_CID) && pins.pinnedCid.equals(ROOT_CID)
                     && pins.mfsPath.equals(result.mfsPath()) && pins.mfsCid.equals(ROOT_CID), "publication state");
             check(result.cid().equals(ROOT_CID) && result.ipnsPublished() && result.ipnsId().equals(key.ipnsId())
+                    && result.signerIpnsId().equals(pubKey.ipnsId())
                     && "/chick-pkg/pub/test-pack".equals(result.mfsPath())
                     && messages.contains("1 chart.bms") && result.fileCount() == 4
                     && result.totalBytes() == Files.size(chart) + Files.size(toml)
@@ -2191,7 +2204,8 @@ public final class ChickPkgTestSuite {
             var output = JsonCodec.parseObject(cli(data, 0, "publish", "--dir", pack.toString(), "--key", "author"));
             check(Boolean.TRUE.equals(output.get("ok")) && ROOT_CID.equals(output.get("cid"))
                     && meta.id.equals(output.get("id")) && meta.name.equals(output.get("name"))
-                    && meta.version.equals(output.get("version")) && key.ipnsId().equals(output.get("ipnsId"))
+                    && meta.version.equals(output.get("version")) && "".equals(output.get("ipnsId"))
+                    && pubKey.ipnsId().equals(output.get("signerIpnsId"))
                     && "/chick-pkg/pub/test-pack".equals(output.get("mfsPath"))
                     && "author".equals(output.get("keyName")) && JsonCodec.asLong(output, "fileCount") == result.fileCount()
                     && JsonCodec.asLong(output, "totalBytes") > 0
@@ -2224,7 +2238,7 @@ public final class ChickPkgTestSuite {
         Path root = Files.createTempDirectory("key-import");
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
-            var key = ChickPkgKeyStore.generateKey(root, "restore", ChickPkgToml.KeyScope.publisher);
+            var key = ChickPkgKeyStore.generateKey(root, "restore", ChickPkgToml.KeyScope.package_scope);
             var pem = ChickPkgKeyStore.toPkcs8Pem(ChickPkgKeyStore.loadKey(root, "restore"));
             for (String endpoint : List.of("http://192.0.2.1", "https://192.0.2.1")) {
                 try (var client = new KuboClient(URI.create(endpoint), "")) {
@@ -2294,9 +2308,10 @@ public final class ChickPkgTestSuite {
         try {
             var signer = ChickPkgKeyStore.generateKey(root, "first", ChickPkgToml.KeyScope.publisher);
             var other = ChickPkgKeyStore.generateKey(root, "other", ChickPkgToml.KeyScope.publisher);
+            var pkgIpns = ChickPkgKeyStore.generateKey(root, "pack-ipns", ChickPkgToml.KeyScope.package_scope);
             Files.writeString(source.resolve("chick-pkg.toml"), META);
             Files.writeString(source.resolve("song.bms"), "#TITLE original");
-            var envelope = PackageSigner.signLocalPackage(source, signer);
+            var envelope = PackageSigner.signLocalPackage(source, null, signer, 0L, pkgIpns.ipnsId());
             for (String name : List.of("chick-pkg.toml", "song.bms", PackageSigner.SIG_FILE_NAME)) {
                 bodies.put(ROOT_CID + "/" + name, Files.readString(source.resolve(name)));
                 links.add(Map.of("Name", name, "Type", 2, "Hash", ROOT_CID));
@@ -2306,11 +2321,13 @@ public final class ChickPkgTestSuite {
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
             cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID, true));
             cfg.subscriptions.add(new ChickPkgConfig.Subscription("wrong", "Wrong", other.ipnsId(), true));
-            cfg.subscriptions.add(new ChickPkgConfig.Subscription("right", "Right", signer.ipnsId(), true));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("right", "Right", pkgIpns.ipnsId(), true));
             cfg.save(root);
             var svc = new PackageService(root, root);
             expectThrows(IOException.class, "wrong IPNS key", () -> svc.syncSubscriptions("wrong", null, null));
             svc.syncSubscriptions("right", null, null);
+            check(signer.ipnsId().equals(ChickPkgConfig.State.load(root).packages.get("right").trustedIpnsId),
+                    "delegated IPNS subscription pins publisher key as trustedIpnsId");
             svc.syncSubscriptions("sub", null, null);
             var installed = ChickPkgConfig.State.load(root);
             var rec = installed.packages.get("sub");
@@ -2423,7 +2440,14 @@ public final class ChickPkgTestSuite {
                     sendText(ex, 200, "{}");
                 }
                 case "key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", info.containsKey("key")
-                        ? List.of(Map.of("Name", "author", "Id", info.get("key"))) : List.of())));
+                        ? List.of(Map.of("Name", "pack-ipns", "Id", info.get("key"))) : List.of())));
+                case "key/import" -> {
+                    ex.getRequestBody().readAllBytes();
+                    info.put("key", info.getOrDefault("expectedIpns", ""));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "pack-ipns", "Id", info.get("key"))));
+                }
+                case "name/publish" -> sendText(ex, 200, JsonCodec.stringify(Map.of(
+                        "Name", info.getOrDefault("expectedIpns", ""), "Value", "/ipfs/" + ROOT_CID)));
                 default -> sendText(ex, 404, "");
             }
         });
@@ -2474,11 +2498,17 @@ public final class ChickPkgTestSuite {
             var result = PackagePublisher.publish(data, root, pack, "author", false, false, null, null, null);
             check(result.mfsPath().isEmpty() && "false".equals(info.get("pin")) && !calls.contains("files/cp"),
                     "unseeded publication");
-            PackagePublisher.publish(data, root, pack, "author", false, null, null, null);
+            check(svc.reconcile("sample", false, null).keyDrifts().isEmpty(),
+                    "offline publisher key never triggers DRIFT_KEY");
+            var ipnsKey = ChickPkgKeyStore.generateKey(data, "pack-ipns", ChickPkgToml.KeyScope.package_scope);
+            info.put("expectedIpns", ipnsKey.ipnsId());
+            PackagePublisher.publish(data, root, pack, key.keyId(), ipnsKey.keyId(),
+                    true, true, null, null, null, null, null, false);
             check(ROOT_CID.equals(mfs.get(pub)), "publication link");
+            info.remove("key");
             check(svc.reconcile("sample", false, null).keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY),
-                    "missing key");
-            info.put("key", key.ipnsId() + "x");
+                    "missing package key");
+            info.put("key", ipnsKey.ipnsId() + "x");
             pins.clear();
             mfs.put(pub, foreign);
             var faults = svc.reconcile("sample", false, null).published().get(0).drifts();
@@ -3923,7 +3953,7 @@ public final class ChickPkgTestSuite {
                 check(svc.reconcile(null, false, null).peerChanged(), "P1-2: 1st reconcile sees peerChanged");
                 check(svc.reconcile(null, false, null).peerChanged(), "P1-2: 2nd reconcile STILL sees peerChanged");
                 // P1-4a: Key import on changed peer refused without approval, 0 key/import calls
-                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.publisher);
+                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.package_scope);
                 expectIOException("explicit peer confirmation", () -> svc.importKeyToKubo(key, null));
                 check(keyImports.get() == 0, "P1-4a: 0 key/import on unconfirmed changed peer");
                 // Stale approval (probed PeerA, now PeerB) refused with 0 key/import calls
@@ -4475,6 +4505,7 @@ public final class ChickPkgTestSuite {
             Files.writeString(packDir.resolve("song.bms"), "#TITLE R5PublishTest\n");
             PackagePublisher.writeMetadataToml(packDir, "pack-r5", "Pack R5", "2026-12-28-r1",
                     List.of("Author"), "Event", true);
+            var pubKey = ChickPkgKeyStore.generateKey(dataDir, "r5pub", ChickPkgToml.KeyScope.publisher);
             var key = ChickPkgKeyStore.generateKey(dataDir, "r5key", ChickPkgToml.KeyScope.package_scope);
 
             String uploadedCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lr5";
@@ -4533,8 +4564,8 @@ public final class ChickPkgTestSuite {
                     }
                 };
                 var partial = expectThrows(PackagePublisher.PartialPublishException.class, "IPNS failure preserves CID",
-                        () -> PackagePublisher.publish(dataDir, root, packDir, "r5key", true, true, null,
-                                null, new KuboClient.CancellationToken(), null, progress));
+                        () -> PackagePublisher.publish(dataDir, root, packDir, pubKey.keyId(), key.keyId(),
+                                true, true, null, null, new KuboClient.CancellationToken(), null, progress, false));
                 check(seenStages.equals(List.of(
                         PackagePublisher.PublishStage.SIGNING,
                         PackagePublisher.PublishStage.UPLOADING,
@@ -4563,7 +4594,7 @@ public final class ChickPkgTestSuite {
 
                 // 3. MFS drift warning surfaces on PublishResult.warnings() without losing CID
                 mfs.put("/chick-pkg/pub/pack-r5", foreignCid);
-                var driftRes = PackagePublisher.publish(dataDir, root, packDir, "r5key", true, false, null,
+                var driftRes = PackagePublisher.publish(dataDir, root, packDir, pubKey.keyId(), true, false, null,
                         null, new KuboClient.CancellationToken(), null, null);
                 check(uploadedCid.equals(driftRes.cid())
                         && driftRes.warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
@@ -4760,10 +4791,11 @@ public final class ChickPkgTestSuite {
                         () -> svc.downloadByRequest(sha256(chartBody), null, cidSigned, null, List.of(), null, null));
 
                 // P0-09: Stale publishIpnsOnly refused without calling name/publish
-                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.publisher);
+                var key = ChickPkgKeyStore.generateKey(dataDir, "k", ChickPkgToml.KeyScope.package_scope, "my-pub");
                 var st = ChickPkgConfig.State.load(dataDir);
                 var pub = new ChickPkgConfig.State.PublishedRecord();
-                pub.id = "my-pub"; pub.name = "MyPub"; pub.cid = cidB; pub.keyName = "k";
+                pub.id = "my-pub"; pub.name = "MyPub"; pub.cid = cidB;
+                pub.ipnsKeyId = key.keyId(); pub.ipnsKeyName = key.kuboKeyName(); pub.ipnsId = key.ipnsId();
                 st.published.put("my-pub", pub);
                 st.save(dataDir);
                 namePublishCalls.set(0);
@@ -5090,6 +5122,451 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    // ---- Group 34: 2-tier TUF-lite key delegation ----
+
+    private static void testTwoTierTufLiteDelegation() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-g34-");
+        try {
+            // 1. publisher key isolation & package key signing refusal
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path game = Files.createDirectories(root.resolve("game"));
+            Path pack = Files.createDirectories(root.resolve("pack"));
+            Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'tuf-pack'\nname = 'TUF Pack'\nversion = '2026-12-29-r1'\n");
+            Files.writeString(pack.resolve("song.bms"), "#TITLE TufTest\n");
+
+            var pubKey = ChickPkgKeyStore.generateKey(data, "test happy test", ChickPkgToml.KeyScope.publisher);
+            var pkgKey = ChickPkgKeyStore.generateKey(data, "Pack IPNS Key 1", ChickPkgToml.KeyScope.package_scope);
+            var pkgKey2 = ChickPkgKeyStore.generateKey(data, "Pack IPNS Key 2", ChickPkgToml.KeyScope.package_scope);
+            var svc = new PackageService(data, game);
+
+            expectIOException("Publisher keys are offline-only and cannot be imported to Kubo",
+                    () -> ChickPkgKeyStore.toPkcs8Pem(pubKey));
+            expectIOException("Publisher keys are offline-only and cannot be imported to Kubo",
+                    () -> svc.importKeyToKubo(pubKey, null));
+            expectIOException("Package signing requires an offline publisher key",
+                    () -> PackageSigner.signLocalPackage(pack, pkgKey));
+            expectIOException("Package signing requires an offline publisher key",
+                    () -> ChickPkgKeyStore.open(data).openSigner(pkgKey.keyId()));
+
+            Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'tuf-pack'\nname = 'TUF Pack'\nversion = '2026-12-29-r1'\nkey_scope = 'package'\n");
+            expectIOException("Package signing requires an offline publisher key",
+                    () -> PackageSigner.signLocalPackage(pack, pubKey));
+            Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'tuf-pack'\nname = 'TUF Pack'\nversion = '2026-12-29-r1'\n");
+
+            // 2. Free-form displayName + immutable keyId + public meta separation + ACL + recovery code
+            check(pubKey.keyId().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+                    && "test happy test".equals(pubKey.displayName())
+                    && pubKey.kuboKeyName().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
+                    "G34: free-form displayName with Kubo-safe immutable keyId: " + pubKey.keyId());
+            Path pubSecretFile = data.resolve("keys").resolve(pubKey.keyId() + ".json");
+            Path pubMetaFile = data.resolve("keys").resolve(pubKey.keyId() + ".meta.json");
+            check(Files.isRegularFile(pubSecretFile) && Files.isRegularFile(pubMetaFile),
+                    "G34: secret and public meta files created");
+            String metaJsonText = Files.readString(pubMetaFile, StandardCharsets.UTF_8);
+            check(!metaJsonText.contains("private_key_pkcs8") && !metaJsonText.contains(pubKey.privateKeyPkcs8B64()),
+                    "G34: .meta.json contains zero private_key_pkcs8");
+            if (Files.getFileStore(data).supportsFileAttributeView("posix")) {
+                check(Files.getPosixFilePermissions(pubSecretFile).equals(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")),
+                        "G34: POSIX 0600 on secret file");
+            } else {
+                var aclView = Files.getFileAttributeView(pubSecretFile,
+                        java.nio.file.attribute.AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+                if (aclView != null && aclView.getOwner() != null) {
+                    var acl = aclView.getAcl();
+                    check(acl.size() == 1 && acl.get(0).principal().equals(aclView.getOwner()),
+                            "G34: Windows owner-only ACL on secret file");
+                }
+            }
+
+            // listProfiles reads ONLY .meta.json and never touches private keys
+            Path corruptData = Files.createDirectories(root.resolve("corrupt-data"));
+            var corruptProfile = ChickPkgKeyStore.generateKey(corruptData, "Public Meta Test", ChickPkgToml.KeyScope.publisher);
+            Path corruptSecret = corruptData.resolve("keys").resolve(corruptProfile.keyId() + ".json");
+            Files.writeString(corruptSecret,
+                    Files.readString(corruptSecret).replace(corruptProfile.privateKeyPkcs8B64(), "CORRUPT_PRIVATE_KEY"),
+                    StandardCharsets.UTF_8);
+            var profilesWithCorruptSecret = ChickPkgKeyStore.listProfiles(corruptData);
+            check(profilesWithCorruptSecret.size() == 1
+                    && profilesWithCorruptSecret.get(0).keyId().equals(corruptProfile.keyId())
+                    && "Public Meta Test".equals(profilesWithCorruptSecret.get(0).displayName()),
+                    "G34: listProfiles succeeds without reading private key");
+            expectThrows(IOException.class, "loadKey rejects corrupt private key",
+                    () -> ChickPkgKeyStore.loadKey(corruptData, corruptProfile.keyId()));
+
+            // renameProfile preserves immutable keyId, kuboKeyName, ipnsId, and signing key
+            byte[] probeMsg = "rename-signing-continuity".getBytes(StandardCharsets.UTF_8);
+            byte[] sigBeforeRename = ChickPkgKeyStore.sign(pubKey, probeMsg);
+            var renamed = ChickPkgKeyStore.renameProfile(data, pubKey.keyId(), "Event Team 2026");
+            check("Event Team 2026".equals(renamed.displayName())
+                    && renamed.keyId().equals(pubKey.keyId())
+                    && renamed.kuboKeyName().equals(pubKey.kuboKeyName())
+                    && renamed.ipnsId().equals(pubKey.ipnsId()),
+                    "G34: renameProfile keeps immutable keyId/kuboKeyName/ipnsId");
+            var reloadedAfterRename = ChickPkgKeyStore.loadKey(data, pubKey.keyId());
+            check(reloadedAfterRename.privateKeyPkcs8B64().equals(pubKey.privateKeyPkcs8B64())
+                    && ChickPkgKeyStore.verify(Base64.getDecoder().decode(reloadedAfterRename.publicKeyB64()),
+                    probeMsg, sigBeforeRename),
+                    "G34: signing key unchanged across rename");
+
+            // deleteProfile removes both .meta.json and .json
+            var tempKey = ChickPkgKeyStore.generateKey(data, "Temp To Delete", ChickPkgToml.KeyScope.publisher);
+            Path tempSecret = data.resolve("keys").resolve(tempKey.keyId() + ".json");
+            Path tempMeta = data.resolve("keys").resolve(tempKey.keyId() + ".meta.json");
+            check(Files.exists(tempSecret) && Files.exists(tempMeta), "G34: temp key pair exists");
+            ChickPkgKeyStore.deleteProfile(data, tempKey.keyId());
+            check(Files.notExists(tempSecret) && Files.notExists(tempMeta),
+                    "G34: deleteProfile removes both .json and .meta.json");
+
+            // Recovery code export/import roundtrip & wrong passphrase rejection
+            String recoveryCode = ChickPkgKeyStore.exportRecoveryCode(data, pubKey.keyId(), "correct-horse-99".toCharArray());
+            check(recoveryCode.startsWith(ChickPkgKeyStore.RECOVERY_PREFIX), "G34: recovery code prefix");
+            Path freshData = Files.createDirectories(root.resolve("fresh-data"));
+            expectIOException("wrong passphrase", () -> ChickPkgKeyStore.importRecoveryCode(
+                    freshData, recoveryCode, "wrong-passphrase".toCharArray()));
+            var restored = ChickPkgKeyStore.importRecoveryCode(freshData, recoveryCode, "correct-horse-99".toCharArray());
+            check(restored.ipnsId().equals(pubKey.ipnsId()) && "Event Team 2026".equals(restored.displayName())
+                    && restored.keyScope() == ChickPkgToml.KeyScope.publisher,
+                    "G34: recovery code roundtrip preserves ipnsId and displayName");
+            var restoredKey = ChickPkgKeyStore.loadKey(freshData, restored.keyId());
+            check(ChickPkgKeyStore.verify(Base64.getDecoder().decode(restoredKey.publicKeyB64()),
+                    probeMsg, ChickPkgKeyStore.sign(restoredKey, probeMsg)),
+                    "G34: restored recovery key signs validly");
+
+            // 3. chick-pkg-sig-v3 & delegated_ipns invariants
+            var cidOnlyEnv = PackageSigner.signLocalPackage(pack, data, reloadedAfterRename, 0L, "");
+            String cidOnlyJson = Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
+            check(!JsonCodec.parseObject(cidOnlyJson).containsKey("delegated_ipns")
+                    && cidOnlyEnv.delegatedIpns().isEmpty()
+                    && PackageSigner.verifyLocalPackage(pack, pubKey.ipnsId()).valid(),
+                    "G34: CID-only omits delegated_ipns and verifies OK");
+
+            var delegatedEnv = PackageSigner.signLocalPackage(pack, data, reloadedAfterRename, 0L, pkgKey.ipnsId());
+            String delegatedJson = Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
+            check(pkgKey.ipnsId().equals(JsonCodec.parseObject(delegatedJson).get("delegated_ipns"))
+                    && PackageSigner.verifyLocalPackage(pack, pubKey.ipnsId(), pkgKey.ipnsId()).valid(),
+                    "G34: delegated_ipns embedded and verifies OK");
+
+            expectIOException("Delegated IPNS must not equal publisher signer key",
+                    () -> PackageSigner.signLocalPackage(pack, data, reloadedAfterRename, 0L, pubKey.ipnsId()));
+            Map<String, Object> selfDelMap = new LinkedHashMap<>(delegatedEnv.toMap());
+            selfDelMap.put("delegated_ipns", pubKey.ipnsId());
+            expectIOException("Delegated IPNS must not equal publisher signer key",
+                    () -> PackageSigner.parseEnvelope(JsonCodec.stringify(selfDelMap)));
+
+            Map<String, Object> tamperedMap = new LinkedHashMap<>(delegatedEnv.toMap());
+            tamperedMap.put("delegated_ipns", pkgKey2.ipnsId());
+            var tamperedEnv = PackageSigner.parseEnvelope(JsonCodec.stringify(tamperedMap));
+            var tamperedVerify = PackageSigner.verifyEnvelope(tamperedEnv, delegatedEnv.id(), delegatedEnv.version(),
+                    ChickPkgToml.KeyScope.publisher, delegatedEnv.filesDigest(), delegatedEnv.subpackages(),
+                    pubKey.ipnsId(), pkgKey2.ipnsId());
+            check(!tamperedVerify.valid() && tamperedVerify.reason().contains("Invalid Ed25519 signature"),
+                    "G34: tampering delegated_ipns invalidates Ed25519 signature: " + tamperedVerify.reason());
+
+            // 4 & 5. End-to-end publisher promotion, reuse, reconcile isolation, consumer 2-layer verification, hijack defense & CLI
+            var attackerPub = ChickPkgKeyStore.generateKey(data, "Attacker Pub", ChickPkgToml.KeyScope.publisher);
+            var kuboKeys = new ConcurrentHashMap<String, String>();
+            var ipnsBindings = new ConcurrentHashMap<String, String>();
+            var cidFiles = new ConcurrentHashMap<String, Map<String, byte[]>>();
+            var kuboPins = new ConcurrentHashMap<String, String>();
+            var kuboMfs = new ConcurrentHashMap<String, String>();
+            var cidSeq = new AtomicInteger(0);
+            var nextUploadSourceDir = new AtomicReference<>(pack);
+
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                List<String> args = q.getOrDefault("arg", List.of());
+                String arg = args.isEmpty() ? null : args.get(0);
+                switch (op) {
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"PeerG34\"}");
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "diag/healthy" -> sendText(ex, 200, "ok");
+                    case "add" -> {
+                        ex.getRequestBody().readAllBytes();
+                        String cid = "b" + String.valueOf((char) ('g' + cidSeq.getAndIncrement())).repeat(58);
+                        Map<String, byte[]> snapshot = new LinkedHashMap<>();
+                        Path src = nextUploadSourceDir.get();
+                        try (var walk = Files.walk(src)) {
+                            for (Path p : walk.filter(Files::isRegularFile).toList()) {
+                                String rel = src.relativize(p).toString().replace('\\', '/');
+                                snapshot.put(rel, Files.readAllBytes(p));
+                            }
+                        }
+                        cidFiles.put(cid, snapshot);
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "", "Hash", cid)));
+                    }
+                    case "pin/ls" -> {
+                        if (arg == null) {
+                            Map<String, Object> all = new LinkedHashMap<>();
+                            kuboPins.forEach((k, v) -> all.put(k, Map.of("Type", v)));
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", all)));
+                        } else if (kuboPins.containsKey(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(arg, Map.of("Type", kuboPins.get(arg))))));
+                        } else {
+                            sendText(ex, 500, "not pinned");
+                        }
+                    }
+                    case "pin/add" -> {
+                        String type = "false".equals(first(q, "recursive")) ? "direct" : "recursive";
+                        kuboPins.put(arg, type);
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
+                    }
+                    case "pin/rm" -> { kuboPins.remove(arg); sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg)))); }
+                    case "files/stat" -> {
+                        String h = arg == null ? null : kuboMfs.get(arg);
+                        if (h == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
+                    }
+                    case "files/mkdir" -> sendText(ex, 200, "{}");
+                    case "files/rm" -> { kuboMfs.remove(arg); sendText(ex, 200, "{}"); }
+                    case "files/cp" -> {
+                        kuboMfs.put(args.get(1), args.get(0).substring("/ipfs/".length()));
+                        sendText(ex, 200, "{}");
+                    }
+                    case "key/list" -> {
+                        List<Map<String, Object>> list = new ArrayList<>();
+                        kuboKeys.forEach((n, id) -> list.add(Map.of("Name", n, "Id", id)));
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", list)));
+                    }
+                    case "key/import" -> {
+                        ex.getRequestBody().readAllBytes();
+                        String keyName = first(q, "arg");
+                        String id = ChickPkgKeyStore.loadProfileMeta(data, keyName).ipnsId();
+                        kuboKeys.put(keyName, id);
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Name", keyName, "Id", id)));
+                    }
+                    case "name/publish" -> {
+                        String keyName = first(q, "key");
+                        String val = first(q, "arg");
+                        String id = kuboKeys.get(keyName);
+                        if (id == null) { sendText(ex, 500, "unknown key"); return; }
+                        ipnsBindings.put(id, val);
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Name", id, "Value", val)));
+                    }
+                    case "name/resolve" -> {
+                        String target = first(q, "arg");
+                        if (target != null && target.startsWith("/ipns/")) target = target.substring(6);
+                        String val = target == null ? null : ipnsBindings.get(target);
+                        if (val == null) sendText(ex, 500, "could not resolve name");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Path", val)));
+                    }
+                    case "ls" -> {
+                        Map<String, byte[]> files = arg == null ? null : cidFiles.get(arg);
+                        if (files == null) { sendText(ex, 500, "not found"); return; }
+                        List<Map<String, Object>> links = new ArrayList<>();
+                        for (var e : files.entrySet()) {
+                            links.add(Map.of("Name", e.getKey(), "Hash", arg, "Type", 2, "Size", e.getValue().length));
+                        }
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                    }
+                    case "cat" -> {
+                        int slash = arg == null ? -1 : arg.indexOf('/');
+                        if (slash <= 0) { sendText(ex, 404, "bad path"); return; }
+                        String c = arg.substring(0, slash);
+                        String rel = arg.substring(slash + 1);
+                        Map<String, byte[]> files = cidFiles.get(c);
+                        byte[] bytes = files == null ? null : files.get(rel);
+                        if (bytes == null) { sendText(ex, 404, "missing"); return; }
+                        ex.sendResponseHeaders(200, bytes.length);
+                        try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            server.start();
+            try {
+                String ep = "http://127.0.0.1:" + server.getAddress().getPort();
+                var pubCfg = new ChickPkgConfig();
+                pubCfg.kuboEndpoint = ep;
+                pubCfg.save(data);
+
+                // 5a. CID-only publish with offline publisher key -> ipnsId="", reconcile has NO DRIFT_KEY & NO IPNS_PENDING
+                var cidOnlyPub = PackagePublisher.publish(data, game, pack, pubKey.keyId(), null,
+                        true, false, null, null, null, null, null, false);
+                var recAfterCid = ChickPkgConfig.State.load(data).published.get("tuf-pack");
+                check(cidOnlyPub.ipnsId().isEmpty() && !cidOnlyPub.ipnsPublished() && recAfterCid.ipnsId.isEmpty()
+                        && pubKey.ipnsId().equals(recAfterCid.signerIpnsId),
+                        "G34: CID-only publish leaves ipnsId empty");
+                var reconCidOnly = svc.reconcile("tuf-pack", false, null);
+                pubCfg.save(freshData);
+                var reconPubOnlyStore = new PackageService(freshData, game).reconcile(null, false, null);
+                check(reconPubOnlyStore.keyDrifts().isEmpty()
+                        && reconCidOnly.keyDetails().stream().noneMatch(d -> d.contains(pubKey.kuboKeyName()))
+                        && !reconCidOnly.published().get(0).drifts().contains(PackageService.DriftKind.DRIFT_KEY)
+                        && !reconCidOnly.published().get(0).drifts().contains(PackageService.DriftKind.IPNS_PENDING),
+                        "G34: reconcile ignores offline publisher key and does not flag IPNS_PENDING for CID-only");
+
+                // 5b. Promote CID-only -> IPNS with package key WITHOUT --allow-republish-change
+                var promoted = PackagePublisher.publish(data, game, pack, pubKey.keyId(), pkgKey.keyId(),
+                        true, true, null, null, null, null, null, false);
+                check(promoted.ipnsPublished() && pkgKey.ipnsId().equals(promoted.ipnsId())
+                        && pubKey.ipnsId().equals(promoted.signerIpnsId())
+                        && kuboKeys.containsKey(pkgKey.kuboKeyName())
+                        && !kuboKeys.containsKey(pubKey.kuboKeyName()),
+                        "G34: CID-only promoted to IPNS without --allow-republish-change; only package key imported");
+                var promotedEnv = PackageSigner.parseEnvelope(Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME)));
+                check(pkgKey.ipnsId().equals(promotedEnv.delegatedIpns()), "G34: promoted signature embeds delegated_ipns");
+
+                // 5c. Re-publish with same publisher + same package key + unchanged files -> reuses signature
+                long signedAtBefore = promotedEnv.signedAtEpochMs();
+                var reused = PackagePublisher.publish(data, game, pack, pubKey.keyId(), pkgKey.keyId(),
+                        true, true, null, null, null, null, null, false);
+                var reusedEnv = PackageSigner.parseEnvelope(Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME)));
+                check(reusedEnv.signedAtEpochMs() == signedAtBefore && reused.ipnsPublished(),
+                        "G34: unchanged republish reuses existing signature");
+
+                // 5d. Switching to a different package key without --allow-republish-change -> rejected
+                expectIOException("--allow-republish-change",
+                        () -> PackagePublisher.publish(data, game, pack, pubKey.keyId(), pkgKey2.keyId(),
+                                true, true, null, null, null, null, null, false));
+
+                // 5e. publishIpnsOnly with publisher key -> rejected; with package key -> succeeds
+                expectIOException("IPNS publishing requires a package key",
+                        () -> PackagePublisher.publishIpnsOnly(data, game, "tuf-pack", reused.cid(),
+                                pubKey.keyId(), null, null, null, null));
+                String ipnsOnlyOut = PackagePublisher.publishIpnsOnly(data, game, "tuf-pack", reused.cid(),
+                        pkgKey.keyId(), null, null, null, null);
+                check(pkgKey.ipnsId().equals(ipnsOnlyOut), "G34: publishIpnsOnly succeeds with package key");
+
+                // 4. Consumer 2-layer verification & hijack defense
+                Path consumerData = Files.createDirectories(root.resolve("consumer-data"));
+                Path consumerGame = Files.createDirectories(root.resolve("consumer-game"));
+                var consumerCfg = new ChickPkgConfig();
+                consumerCfg.kuboEndpoint = ep;
+                consumerCfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "tuf-pack", "TUF Pack", "ipns://" + pkgKey.ipnsId(), true,
+                        ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install));
+                consumerCfg.save(consumerData);
+                var consumerSvc = new PackageService(consumerData, consumerGame);
+                consumerSvc.syncSubscriptions("tuf-pack", null, null);
+
+                var cRec = ChickPkgConfig.State.load(consumerData).packages.get("tuf-pack");
+                check(pubKey.ipnsId().equals(cRec.trustedIpnsId) && !pkgKey.ipnsId().equals(cRec.trustedIpnsId),
+                        "G34: consumer pins publisher key as trustedIpnsId (NOT package key)");
+                check(consumerSvc.verifyOffline("tuf-pack", PackageService.OfflineVerifyMode.FULL).status()
+                        == PackageService.OfflineVerifyStatus.PASS,
+                        "G34: verifyOffline FULL PASS");
+                check(consumerSvc.verifyOffline("tuf-pack", PackageService.OfflineVerifyMode.INSTALLED_ONLY).status()
+                        == PackageService.OfflineVerifyStatus.PASS,
+                        "G34: verifyOffline INSTALLED_ONLY PASS");
+
+                // Hijack Case A: compromised package IPNS points to valid pack signed by DIFFERENT publisher key (even with matching delegated_ipns)
+                Path hijackADir = Files.createDirectories(root.resolve("hijack-a"));
+                Files.writeString(hijackADir.resolve(ChickPkgToml.FILE_NAME),
+                        "schema = 1\nid = 'tuf-pack'\nname = 'TUF Pack'\nversion = '2026-12-29-r2'\n");
+                Files.writeString(hijackADir.resolve("song.bms"), "#TITLE HijackA\n");
+                var scanA = BgaClassifier.scanLocalPackage(hijackADir, data);
+                Files.writeString(hijackADir.resolve(ChickPkgIndex.FILE_NAME), ChickPkgIndex.fromScan(scanA, hijackADir).toJson());
+                PackageSigner.signLocalPackage(hijackADir, data, attackerPub, cRec.signedAtEpochMs + 10, pkgKey.ipnsId());
+                String hijackACid = "b" + "x".repeat(58);
+                Map<String, byte[]> hijackAFiles = new LinkedHashMap<>();
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                    hijackAFiles.put(f, Files.readAllBytes(hijackADir.resolve(f)));
+                }
+                cidFiles.put(hijackACid, hijackAFiles);
+                ipnsBindings.put(pkgKey.ipnsId(), "/ipfs/" + hijackACid);
+                expectIOException("Signer key changed from previously trusted IPNS ID",
+                        () -> consumerSvc.syncSubscriptions("tuf-pack", null, null));
+
+                // Hijack Case B1: compromised package IPNS points to pack signed by SAME publisher with DIFFERENT delegated_ipns
+                Path hijackBDir = Files.createDirectories(root.resolve("hijack-b"));
+                Files.writeString(hijackBDir.resolve(ChickPkgToml.FILE_NAME),
+                        "schema = 1\nid = 'tuf-pack'\nname = 'TUF Pack'\nversion = '2026-12-29-r3'\n");
+                Files.writeString(hijackBDir.resolve("song.bms"), "#TITLE HijackB\n");
+                var scanB = BgaClassifier.scanLocalPackage(hijackBDir, data);
+                Files.writeString(hijackBDir.resolve(ChickPkgIndex.FILE_NAME), ChickPkgIndex.fromScan(scanB, hijackBDir).toJson());
+                PackageSigner.signLocalPackage(hijackBDir, data, reloadedAfterRename, cRec.signedAtEpochMs + 20, pkgKey2.ipnsId());
+                String hijackBCid = "b" + "y".repeat(58);
+                Map<String, byte[]> hijackBFiles = new LinkedHashMap<>();
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                    hijackBFiles.put(f, Files.readAllBytes(hijackBDir.resolve(f)));
+                }
+                cidFiles.put(hijackBCid, hijackBFiles);
+                ipnsBindings.put(pkgKey.ipnsId(), "/ipfs/" + hijackBCid);
+                expectIOException("Delegated IPNS mismatch",
+                        () -> consumerSvc.syncSubscriptions("tuf-pack", null, null));
+
+                // Hijack Case B2: compromised package IPNS points to pack signed by SAME publisher with EMPTY delegated_ipns
+                PackageSigner.signLocalPackage(hijackBDir, data, reloadedAfterRename, cRec.signedAtEpochMs + 30, "");
+                String hijackB2Cid = "b" + "z".repeat(58);
+                Map<String, byte[]> hijackB2Files = new LinkedHashMap<>();
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                    hijackB2Files.put(f, Files.readAllBytes(hijackBDir.resolve(f)));
+                }
+                cidFiles.put(hijackB2Cid, hijackB2Files);
+                ipnsBindings.put(pkgKey.ipnsId(), "/ipfs/" + hijackB2Cid);
+                expectIOException("Delegated IPNS mismatch",
+                        () -> consumerSvc.syncSubscriptions("tuf-pack", null, null));
+
+                // 5f. CLI end-to-end tests: key-gen, key-list, key-rename, key-delete, key-import-kubo refusal, sign, publish
+                Path cliData = Files.createDirectories(root.resolve("cli-data"));
+                Path cliPack = Files.createDirectories(root.resolve("cli-pack"));
+                Files.writeString(cliPack.resolve(ChickPkgToml.FILE_NAME),
+                        "schema = 1\nid = 'cli-tuf'\nname = 'CLI TUF'\nversion = '2026-12-29-r1'\n");
+                Files.writeString(cliPack.resolve("chart.bms"), "#TITLE CliTuf\n");
+                pubCfg.save(cliData);
+                nextUploadSourceDir.set(cliPack);
+
+                var cliPubGen = JsonCodec.parseObject(cli(cliData, 0, "key-gen", "--name", "test happy test"));
+                String cliPubId = JsonCodec.asString(cliPubGen, "key_id");
+                check(Boolean.TRUE.equals(cliPubGen.get("ok"))
+                        && "test happy test".equals(cliPubGen.get("display_name"))
+                        && "publisher".equals(cliPubGen.get("key_scope"))
+                        && cliPubId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
+                        "G34 CLI: key-gen free-form displayName");
+                var cliPkgGen = JsonCodec.parseObject(cli(cliData, 0, "key-gen", "--name", "CLI Pkg IPNS", "--scope", "package"));
+                String cliPkgId = JsonCodec.asString(cliPkgGen, "key_id");
+                String cliPkgIpns = JsonCodec.asString(cliPkgGen, "ipns_id");
+                kuboKeys.put(cliPkgId, cliPkgIpns);
+
+                var cliListed = JsonCodec.parseObject(cli(cliData, 0, "key-list"));
+                check(JsonCodec.asList(cliListed, "keys").size() == 2, "G34 CLI: key-list returns both profiles");
+
+                var cliRenamed = JsonCodec.parseObject(cli(cliData, 0, "key-rename", "--id", cliPubId, "--name", "Renamed CLI Pub"));
+                check(Boolean.TRUE.equals(cliRenamed.get("ok"))
+                        && "Renamed CLI Pub".equals(JsonCodec.asObject(cliRenamed, "key").get("display_name"))
+                        && cliPubId.equals(JsonCodec.asObject(cliRenamed, "key").get("key_id")),
+                        "G34 CLI: key-rename preserves key_id");
+
+                var cliTempGen = JsonCodec.parseObject(cli(cliData, 0, "key-gen", "--name", "Temp CLI Delete"));
+                String cliTempId = JsonCodec.asString(cliTempGen, "key_id");
+                var cliDeleted = JsonCodec.parseObject(cli(cliData, 0, "key-delete", "--id", cliTempId));
+                check(Boolean.TRUE.equals(cliDeleted.get("ok")) && cliTempId.equals(cliDeleted.get("id"))
+                        && JsonCodec.asList(JsonCodec.parseObject(cli(cliData, 0, "key-list")), "keys").size() == 2,
+                        "G34 CLI: key-delete removes profile");
+
+                var cliImportRefused = JsonCodec.parseObject(cli(cliData, 1, "key-import-kubo", "--name", cliPubId));
+                check(Boolean.FALSE.equals(cliImportRefused.get("ok"))
+                        && String.valueOf(cliImportRefused.get("error")).contains("offline-only"),
+                        "G34 CLI: key-import-kubo rejects publisher key");
+
+                var cliSigned = JsonCodec.parseObject(cli(cliData, 0, "sign", "--dir", cliPack.toString(),
+                        "--key", cliPubId, "--ipns-key", cliPkgId));
+                check(Boolean.TRUE.equals(cliSigned.get("ok"))
+                        && cliPkgIpns.equals(cliSigned.get("delegated_ipns"))
+                        && "SIGNED".equals(cliSigned.get("authoring_state")),
+                        "G34 CLI: sign --key <pub> --ipns-key <pkg>");
+
+                var cliPublished = JsonCodec.parseObject(cli(cliData, 0, "publish", "--dir", cliPack.toString(),
+                        "--key", cliPubId, "--ipns", "--ipns-key", cliPkgId));
+                check(Boolean.TRUE.equals(cliPublished.get("ok"))
+                        && Boolean.TRUE.equals(cliPublished.get("ipnsPublished"))
+                        && cliPkgIpns.equals(cliPublished.get("ipnsId"))
+                        && cliPubGen.get("ipns_id").equals(cliPublished.get("signerIpnsId")),
+                        "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
+            } finally {
+                server.stop(0);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }

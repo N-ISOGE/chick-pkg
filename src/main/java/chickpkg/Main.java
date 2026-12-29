@@ -2,6 +2,7 @@ package chickpkg;
 
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.PackageSigner;
+import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.BgaClassifier;
@@ -46,11 +47,12 @@ public final class Main {
             switch (option) {
                 case "--stdio" -> stdio = true;
                 case "--gui" -> gui = true;
-                case "--allow-republish-change", "--ipns", "--no-mfs", "--verify-hashes", "--include-parent",
-                        "--keep-pins", "--allow-offline", "--published" ->
+                case "--allow-republish-change", "--ipns", "--no-mfs", "--no-seeding", "--verify-hashes",
+                        "--include-parent", "--keep-pins", "--allow-offline", "--published" ->
                         options.put(option, "true");
-                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--scope", "--trusted", "--dir", "--id", "--lifetime", "--confirm-peer",
-                        "--sha256", "--md5", "--mode" -> {
+                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
+                        "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
+                        "--confirm-peer", "--sha256", "--md5", "--mode" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
                         System.exit(2);
@@ -94,15 +96,7 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
-            System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
-            System.err.println("  --cli remove --id <id> [--keep-pins] [--allow-offline]");
-            System.err.println("  --cli mfs-detach --id <id> [--published]");
-            System.err.println("  --cli journal-quarantine");
-            System.err.println("  --cli lookup [--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
-            System.err.println("  --cli verify-offline --id <id> [--mode full|non_bga|installed_only]");
-            System.err.println("  --cli publish --dir <path> --key <name> [--allow-republish-change] [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
-            System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --key <name> [--lifetime 8760h] [--confirm-peer <peerId>]");
+            printUsage();
             System.exit(2);
         } catch (Exception e) {
             Map<String, Object> err = new LinkedHashMap<>();
@@ -148,15 +142,62 @@ public final class Main {
             case "key-gen" -> {
                 resp.put("ok", true);
                 resp.putAll(ChickPkgKeyStore.generateKey(dataDir, options.get("--name"),
-                        ChickPkgToml.KeyScope.parse(options.get("--scope"))).toPublicMap());
+                        ChickPkgToml.KeyScope.parse(options.get("--scope")),
+                        options.get("--bind-package")).toPublicMap());
             }
             case "key-list" -> {
                 resp.put("ok", true);
-                resp.put("keys", ChickPkgKeyStore.listKeys(dataDir).stream()
-                        .map(ChickPkgKeyStore.KeyRecord::toPublicMap).toList());
+                resp.put("keys", ChickPkgKeyStore.listProfiles(dataDir).stream()
+                        .map(PublisherProfileMeta::toPublicMap).toList());
+            }
+            case "key-rename" -> {
+                if (targetId == null || targetId.isBlank() || options.getOrDefault("--name", "").isBlank()) {
+                    throw new IOException("--id and --name are required for key-rename");
+                }
+                var updated = ChickPkgKeyStore.renameProfile(dataDir, targetId, options.get("--name"));
+                resp.put("ok", true);
+                resp.put("key", updated.toPublicMap());
+            }
+            case "key-delete" -> {
+                if (targetId == null || targetId.isBlank()) {
+                    throw new IOException("--id is required for key-delete");
+                }
+                var meta = ChickPkgKeyStore.loadProfileMeta(dataDir, targetId);
+                ChickPkgKeyStore.deleteProfile(dataDir, meta.keyId());
+                resp.put("ok", true);
+                resp.put("id", meta.keyId());
+            }
+            case "key-export-recovery" -> {
+                if (targetId == null || targetId.isBlank()) {
+                    throw new IOException("--id is required for key-export-recovery");
+                }
+                char[] pass = readPassphraseEnv(options.get("--passphrase-env"));
+                try {
+                    String code = ChickPkgKeyStore.exportRecoveryCode(dataDir, targetId, pass);
+                    resp.put("ok", true);
+                    resp.put("recoveryCode", code);
+                } finally {
+                    Arrays.fill(pass, '\0');
+                }
+            }
+            case "key-import-recovery" -> {
+                String code = options.get("--code");
+                if (code == null || code.isBlank()) {
+                    throw new IOException("--code is required for key-import-recovery");
+                }
+                char[] pass = readPassphraseEnv(options.get("--passphrase-env"));
+                try {
+                    var meta = ChickPkgKeyStore.importRecoveryCode(dataDir, code, pass);
+                    resp.put("ok", true);
+                    resp.put("key", meta.toPublicMap());
+                } finally {
+                    Arrays.fill(pass, '\0');
+                }
             }
             case "key-import-kubo" -> {
-                var key = ChickPkgKeyStore.loadKey(dataDir, options.get("--name"));
+                String keyRef = options.get("--name");
+                if (keyRef == null || keyRef.isBlank()) keyRef = targetId;
+                var key = ChickPkgKeyStore.loadKey(dataDir, keyRef);
                 String confirmPeer = options.get("--confirm-peer");
                 PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
                         ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
@@ -198,22 +239,25 @@ public final class Main {
                 String confirmPeer = options.get("--confirm-peer");
                 PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
                         ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
-                var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir, options.get("--key"),
-                        !options.containsKey("--no-mfs"), options.containsKey("--ipns"), options.get("--lifetime"),
+                boolean keepSeedingAndMfs = !options.containsKey("--no-mfs") && !options.containsKey("--no-seeding");
+                var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir,
+                        options.get("--key"), options.get("--ipns-key"),
+                        keepSeedingAndMfs, options.containsKey("--ipns"), options.get("--lifetime"),
                         approval, new KuboClient.CancellationToken(), System.err::println, null,
                         options.containsKey("--allow-republish-change"));
                 resp.put("ok", true);
                 resp.putAll(result.toMap());
             }
             case "publish-ipns-only" -> {
-                if (targetId == null || targetId.isBlank() || options.getOrDefault("--key", "").isBlank()
+                String ipnsKeyRef = options.getOrDefault("--ipns-key", options.getOrDefault("--key", ""));
+                if (targetId == null || targetId.isBlank() || ipnsKeyRef.isBlank()
                         || options.getOrDefault("--cid", "").isBlank())
-                    throw new IOException("--id, --cid and --key are required for publish-ipns-only");
+                    throw new IOException("--id, --cid and --ipns-key are required for publish-ipns-only");
                 String peer = options.get("--confirm-peer");
                 var approval = peer == null || peer.isBlank() ? null
                         : new PackageService.KeyExportApproval(null, peer.trim(), false);
                 String ipns = PackagePublisher.publishIpnsOnly(dataDir, gameBaseDir, targetId, options.get("--cid"),
-                        options.get("--key"), options.get("--lifetime"), approval, new KuboClient.CancellationToken(),
+                        ipnsKeyRef, options.get("--lifetime"), approval, new KuboClient.CancellationToken(),
                         System.err::println);
                 resp.put("ok", true);
                 resp.put("id", targetId);
@@ -223,8 +267,17 @@ public final class Main {
             }
             case "sign" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
-                var envelope = PackageSigner.signLocalPackage(scanDir, dataDir,
-                        ChickPkgKeyStore.loadKey(dataDir, options.get("--key")), 0L);
+                var publisherKey = ChickPkgKeyStore.loadKey(dataDir, options.get("--key"));
+                String delegatedIpns = "";
+                String ipnsKeyRef = options.get("--ipns-key");
+                if (ipnsKeyRef != null && !ipnsKeyRef.isBlank()) {
+                    var ipnsKey = ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
+                    if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+                        throw new IOException("IPNS delegation requires a package key");
+                    }
+                    delegatedIpns = ipnsKey.ipnsId();
+                }
+                var envelope = PackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
                 resp.put("ok", true);
                 resp.putAll(envelope.toMap());
                 resp.put("authoring_state", PackageSigner.AuthoringState.SIGNED.name());
@@ -397,6 +450,40 @@ public final class Main {
         out.flush();
         if (Boolean.FALSE.equals(resp.get("valid"))
                 || "verify-offline".equals(cmd) && Boolean.FALSE.equals(resp.get("ok"))) System.exit(1);
+    }
+
+    private static char[] readPassphraseEnv(String envName) throws IOException {
+        if (envName == null || envName.isBlank()) {
+            throw new IOException("--passphrase-env is required");
+        }
+        String cleanEnv = envName.trim();
+        if (!cleanEnv.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")) {
+            throw new IOException("Invalid --passphrase-env variable name");
+        }
+        String raw = System.getenv(cleanEnv);
+        if (raw == null || raw.length() < 8) {
+            throw new IOException("Environment variable " + cleanEnv + " must be set and at least 8 characters");
+        }
+        return raw.toCharArray();
+    }
+
+    private static void printUsage() {
+        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+        System.err.println("  --cli key-gen --name <displayName> [--scope publisher|package] [--bind-package <id>]");
+        System.err.println("  --cli key-rename --id <keyIdOrName> --name <newDisplayName>");
+        System.err.println("  --cli key-delete --id <keyIdOrName>");
+        System.err.println("  --cli key-export-recovery --id <keyIdOrName> --passphrase-env <ENV>");
+        System.err.println("  --cli key-import-recovery --code <code> --passphrase-env <ENV>");
+        System.err.println("  --cli key-import-kubo --name <packageKeyOrId> [--confirm-peer <peerId>]");
+        System.err.println("  --cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>]");
+        System.err.println("  --cli publish --dir <path> --key <publisherKey> [--ipns --ipns-key <packageKey>] [--no-seeding|--no-mfs] [--lifetime 8760h] [--allow-republish-change] [--confirm-peer <peerId>]");
+        System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --ipns-key <packageKey> [--lifetime 8760h] [--confirm-peer <peerId>]");
+        System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
+        System.err.println("  --cli remove --id <id> [--keep-pins] [--allow-offline]");
+        System.err.println("  --cli mfs-detach --id <id> [--published]");
+        System.err.println("  --cli journal-quarantine");
+        System.err.println("  --cli lookup [--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
+        System.err.println("  --cli verify-offline --id <id> [--mode full|non_bga|installed_only]");
     }
 
     /**

@@ -1,5 +1,6 @@
 package chickpkg.ui;
 
+import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.ChickPkgConfig;
 
@@ -110,10 +111,21 @@ public final class PanelText {
         put("chk.stagefile", "Keep stagefile", "STAGEFILE を保持", "STAGEFILE 유지");
         put("btn.saveToml", "Save chick-pkg.toml", "chick-pkg.toml を保存", "chick-pkg.toml 저장");
         put("lbl.key", "Signing key", "署名鍵", "서명 키");
+        put("lbl.publisherKey", "Publisher key (local signing)", "発行者キー (ローカル署名)", "발행자 키 (로컬 서명)");
+        put("lbl.packIpnsKey", "Pack IPNS key (online pointer)", "パックIPNSキー (オンライン)", "팩 IPNS 키 (온라인 포인터)");
         put("hint.keyBackup", "Keys are stored in %s; back them up before deleting tools/chick-pkg/.",
                 "鍵は %s に保存されます。tools/chick-pkg/ 削除前にバックアップしてください。",
                 "키는 %s에 저장됩니다. tools/chick-pkg/ 삭제 전에 백업하세요.");
+        put("hint.publisherKey", "Local-only signing key — never uploaded to Kubo.",
+                "ローカル専用の署名キー — Kuboサーバーへは送信されません。",
+                "로컬 전용 서명 키 — Kubo 서버로 전송되지 않습니다.");
+        put("hint.packIpnsKey", "The publisher key signs a delegation to this pack IPNS key. Only this key is imported to Kubo.",
+                "発行者キーがこのパックのIPNSキーに署名委任します。リモートKuboにはこのキーのみ登録されます。",
+                "발행자 키가 이 팩의 IPNS 키를 서명 위임합니다. 원격 Kubo에는 이 키만 등록됩니다.");
         put("btn.newKey", "New key...", "新しい鍵...", "새 키...");
+        put("btn.newPublisherKey", "+ New publisher key", "+ 新規発行者キー", "+ 새 발행자 키");
+        put("btn.newPackIpnsKey", "+ New pack IPNS key", "+ 新規パックIPNSキー", "+ 새 팩 IPNS 키");
+        put("btn.manageKeys", "Manage keys...", "キー管理...", "키 관리...");
         put("btn.importKey", "Import to Kubo", "Kubo に取り込む", "Kubo로 가져오기");
         put("chk.keep", "Keep seeding / Expose in MFS", "シード継続 / MFS に公開", "시딩 유지 / MFS에 노출");
         put("chk.ipns", "Also publish to IPNS", "IPNS にも公開", "IPNS에도 게시");
@@ -122,6 +134,62 @@ public final class PanelText {
         put("btn.copy", "Copy", "コピー", "복사");
         put("btn.addSub", "Add to subscriptions", "購読に追加", "구독에 추가");
         put("dlg.newKey", "Key name", "鍵の名前", "키 이름");
+        put("dlg.newPublisherKey", "Display name", "表示名", "표시 이름");
+        put("dlg.newPackIpnsKey", "Display name", "表示名", "표시 이름");
+        put("prompt.publisherKeyName", "e.g. My Event Team", "例: My Event Team", "예: My Event Team");
+        put("prompt.packIpnsKeyName", "e.g. my-pack-ipns", "例: my-pack-ipns", "예: my-pack-ipns");
+        put("dlg.keyManager", "Key Management", "キー管理", "키 관리");
+        put("col.keyName", "Display name", "表示名", "표시 이름");
+        put("col.keyRole", "Role", "役割", "역할");
+        put("col.keySync", "Kubo sync", "Kubo 同期", "Kubo 동기화");
+        put("col.keyCreated", "Created", "作成日", "생성일");
+        put("col.keyLastUsed", "Last used", "最終使用", "최근 사용");
+        put("role.publisher", "Publisher signing", "制作者署名", "제작자 서명");
+        put("role.package", "IPNS pointer", "IPNS ポインター", "IPNS 포인터");
+        put("sync.localOnly", "Local only", "ローカル専用", "로컬 전용");
+        put("sync.syncedKubo", "Synced to Kubo", "Kubo 同期済み", "Kubo 동기화됨");
+        put("sync.pendingSync", "Not synced", "未同期", "미동기화");
+        put("sync.drift", "Drift", "ドリフト", "드리프트");
+        put("btn.keyRename", "Rename...", "名前変更...", "이름 변경...");
+        put("btn.keyDelete", "Delete...", "削除...", "삭제...");
+        put("btn.keyExportRecovery", "Export recovery code...", "リカバリーコード出力...", "복구 코드 내보내기...");
+        put("btn.keyImportRecovery", "Import recovery code...", "リカバリーコード取込...", "복구 코드 가져오기...");
+        put("dlg.keyRename", "New display name", "新しい表示名", "새 표시 이름");
+        put("dlg.keyDelete", "Delete key '%s' (%s)?\n\nThis cannot be undone unless you backed up a recovery code. You will no longer be able to sign or update packages using this key.",
+                "キー '%s' (%s) を削除しますか?\n\nリカバリーコードをバックアップしていない場合、元に戻せません。このキーによる署名・パッケージ更新ができなくなります。",
+                "키 '%s' (%s)을(를) 삭제할까요?\n\n복구 코드를 백업하지 않았다면 되돌릴 수 없습니다. 이 키로 서명하거나 패키지를 업데이트할 수 없게 됩니다.");
+        put("dlg.keyExportTitle", "Export Recovery Code", "リカバリーコード出力", "복구 코드 내보내기");
+        put("dlg.keyExportPrompt", "Enter a passphrase (at least 8 characters) to encrypt '%s' into a single-line recovery code.",
+                "'%s' を1行リカバリーコードに暗号化するためのパスフレーズ(8文字以上)を入力してください。",
+                "'%s' 키를 한 줄 복구 코드로 암호화할 암호(최소 8자)를 입력하세요.");
+        put("dlg.keyExportResult", "Store this encrypted recovery code and passphrase in a safe place. Never share them publicly.",
+                "この暗号化リカバリーコードとパスフレーズは安全に保管し、公開しないでください。",
+                "이 암호화된 복구 코드와 암호를 안전한 곳에 보관하고 공개하지 마세요.");
+        put("dlg.keyImportTitle", "Import Recovery Code", "リカバリーコード取込", "복구 코드 가져오기");
+        put("lbl.passphrase", "Passphrase", "パスフレーズ", "암호");
+        put("lbl.passphraseConfirm", "Confirm passphrase", "パスフレーズ確認", "암호 확인");
+        put("lbl.recoveryCode", "Recovery code", "リカバリーコード", "복구 코드");
+        put("err.passphraseShort", "Passphrase must be at least 8 characters.",
+                "パスフレーズは8文字以上で入力してください。",
+                "암호는 최소 8자 이상이어야 합니다.");
+        put("err.passphraseMismatch", "Passphrases do not match.",
+                "パスフレーズが一致しません。",
+                "암호가 일치하지 않습니다.");
+        put("err.selectPublisherKey", "Select or create a publisher key before publishing.",
+                "公開する前に発行者キーを選択または作成してください。",
+                "게시하기 전에 발행자 키를 선택하거나 생성하세요.");
+        put("err.selectPackIpnsKey", "Select or create a pack IPNS key when publishing to IPNS.",
+                "IPNS に公開する場合はパック IPNS キーを選択または作成してください。",
+                "IPNS에 게시하려면 팩 IPNS 키를 선택하거나 생성하세요.");
+        put("hint.keyManagerEmpty", "No keys yet. Create a publisher key or import a recovery code.",
+                "キーがまだありません。発行者キーを作成するか、リカバリーコードを取り込んでください。",
+                "등록된 키가 없습니다. 발행자 키를 생성하거나 복구 코드를 가져오세요.");
+        put("st.keyCreated", "Key created: %s", "キーを作成しました: %s", "키 생성됨: %s");
+        put("st.keyRenamed", "Key renamed: %s", "キー名を変更しました: %s", "키 이름 변경됨: %s");
+        put("st.keyDeleted", "Key deleted: %s", "キーを削除しました: %s", "키 삭제됨: %s");
+        put("st.keyRecovered", "Key imported from recovery code: %s",
+                "リカバリーコードからキーを取り込みました: %s", "복구 코드에서 키를 가져왔습니다: %s");
+        put("st.copied", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
         put("dlg.importKey", "Send the private signing key to the Kubo node at %s?",
                 "署名用の秘密鍵を %s の Kubo ノードへ送信しますか?", "서명용 개인 키를 %s의 Kubo 노드로 보낼까요?");
         put("dlg.remote", "This endpoint is not on this computer.", "この接続先はこのコンピューター上にありません。",
@@ -344,6 +412,29 @@ public final class PanelText {
         if (epochMs <= 0) return t(locale, "never");
         return DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
                 .format(Instant.ofEpochMilli(epochMs));
+    }
+
+    public static String compactDate(long epochMs) {
+        if (epochMs <= 0) return "-";
+        return DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
+                .format(Instant.ofEpochMilli(epochMs));
+    }
+
+    public static String keyRoleLabel(Locale locale, PublisherProfileMeta meta) {
+        if (meta == null) return "";
+        if (meta.isPublisher()) return t(locale, "role.publisher");
+        String base = t(locale, "role.package");
+        return meta.boundPackageId().isBlank() ? base : base + " (" + meta.boundPackageId() + ")";
+    }
+
+    public static String syncStateLabel(Locale locale, PublisherProfileMeta.SyncState state) {
+        if (state == null) return t(locale, "sync.pendingSync");
+        return switch (state) {
+            case LOCAL_ONLY -> t(locale, "sync.localOnly");
+            case SYNCED_KUBO -> t(locale, "sync.syncedKubo");
+            case PENDING_SYNC -> t(locale, "sync.pendingSync");
+            case DRIFT -> t(locale, "sync.drift");
+        };
     }
 
     public static String orNone(Locale locale, String value) {

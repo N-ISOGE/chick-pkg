@@ -578,6 +578,7 @@ public final class ChickPkgConfig {
         public static final class PublishedRecord {
             private static final Set<String> KNOWN_FIELDS = Set.of(
                     "id", "name", "version", "localDir", "cid", "ipnsId", "ipnsPublished", "keyName",
+                    "keyId", "signerIpnsId", "ipnsKeyId", "ipnsKeyName",
                     "publishedAtEpochMs", "publishedFilesDigest", "signedAtEpochMs", "cidProfile");
             private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id = "";
@@ -588,6 +589,10 @@ public final class ChickPkgConfig {
             public String ipnsId = "";
             public boolean ipnsPublished;
             public String keyName = "";
+            public String keyId = "";
+            public String signerIpnsId = "";
+            public String ipnsKeyId = "";
+            public String ipnsKeyName = "";
             public long publishedAtEpochMs;
             public String publishedFilesDigest = "";
             public long signedAtEpochMs = 0L;
@@ -603,6 +608,10 @@ public final class ChickPkgConfig {
                 m.put("ipnsId", ipnsId);
                 m.put("ipnsPublished", ipnsPublished);
                 m.put("keyName", keyName);
+                if (keyId != null && !keyId.isBlank()) m.put("keyId", keyId);
+                if (signerIpnsId != null && !signerIpnsId.isBlank()) m.put("signerIpnsId", signerIpnsId);
+                if (ipnsKeyId != null && !ipnsKeyId.isBlank()) m.put("ipnsKeyId", ipnsKeyId);
+                if (ipnsKeyName != null && !ipnsKeyName.isBlank()) m.put("ipnsKeyName", ipnsKeyName);
                 m.put("publishedAtEpochMs", publishedAtEpochMs);
                 if (!publishedFilesDigest.isBlank()) m.put("publishedFilesDigest", publishedFilesDigest);
                 if (signedAtEpochMs > 0) m.put("signedAtEpochMs", signedAtEpochMs);
@@ -621,6 +630,10 @@ public final class ChickPkgConfig {
                 r.ipnsId = nonNull(JsonCodec.asString(m, "ipnsId"));
                 r.ipnsPublished = Boolean.TRUE.equals(m.get("ipnsPublished"));
                 r.keyName = nonNull(JsonCodec.asString(m, "keyName"));
+                r.keyId = nonBlank(JsonCodec.asString(m, "keyId"), r.keyName);
+                r.signerIpnsId = nonNull(JsonCodec.asString(m, "signerIpnsId"));
+                r.ipnsKeyId = nonNull(JsonCodec.asString(m, "ipnsKeyId"));
+                r.ipnsKeyName = nonNull(JsonCodec.asString(m, "ipnsKeyName"));
                 r.publishedAtEpochMs = number(m, "publishedAtEpochMs");
                 r.publishedFilesDigest = nonNull(JsonCodec.asString(m, "publishedFilesDigest"));
                 r.signedAtEpochMs = number(m, "signedAtEpochMs");
