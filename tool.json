@@ -6,7 +6,8 @@
   "lifecycle": "persistent",
   "capabilities": {
     "song.download": [1],
-    "library.notify": [1]
+    "library.notify": [1],
+    "chart.resolve": [1]
   },
   "rpc": {
     "protocol": [1],
