@@ -1866,6 +1866,35 @@ public final class ChickPkgTestSuite {
             check(json.equals(ChickPkgConfig.fromMap(json).toMap(new ChickPkgConfig.State())), "config JSON roundtrip");
             Files.writeString(data.resolve("config.toml"), "[policy]\nseeding='bad'");
             expectThrows(IOException.class, "invalid policy", () -> ChickPkgConfig.load(data));
+
+            // Regression: reject slash, traversal, and control-character subscription IDs across config loaders and addCidSubscription.
+            String validCid = "b" + "a".repeat(58);
+            for (String badId : List.of("event/pack1", "event\\pack1", "..", "pa\u0007ck")) {
+                Map<String, Object> badMap = new LinkedHashMap<>();
+                badMap.put("kubo", Map.of());
+                badMap.put("policy", Map.of());
+                badMap.put("subscriptions", List.of(Map.of("id", badId, "name", "ValidName", "source", validCid)));
+                expectThrows(IOException.class, "fromMap rejects invalid subscription id: " + badId,
+                        () -> ChickPkgConfig.fromMap(badMap));
+                expectThrows(IOException.class, "addCidSubscription rejects invalid id: " + badId,
+                        () -> PackagePublisher.addCidSubscription(data, badId, "ValidName", validCid));
+            }
+            Files.writeString(data.resolve("config.toml"),
+                    "[[subscriptions]]\nid = 'event/pack1'\nname = 'ValidName'\nsource = '" + validCid + "'\n");
+            expectThrows(IOException.class, "load(config.toml) rejects slash subscription id",
+                    () -> ChickPkgConfig.load(data));
+            Files.delete(data.resolve("config.toml"));
+            Files.writeString(data.resolve("config.json"),
+                    JsonCodec.stringify(Map.of("subscriptions", List.of(
+                            Map.of("id", "event/pack1", "name", "ValidName", "address", validCid)))));
+            expectThrows(IOException.class, "load(config.json) rejects slash subscription id",
+                    () -> ChickPkgConfig.load(data));
+            Files.writeString(data.resolve("config.json"),
+                    JsonCodec.stringify(Map.of("subscriptions", List.of(
+                            Map.of("id", "cid-legacy", "name", "LegacyPack", "address", validCid)))));
+            var legacyLoaded = ChickPkgConfig.load(data);
+            check(legacyLoaded.subscriptions.size() == 1 && "cid-legacy".equals(legacyLoaded.subscriptions.get(0).id()),
+                    "legacy cid- subscription id still loads");
         } finally {
             WalUpdater.deleteTree(data);
         }
@@ -3120,6 +3149,67 @@ public final class ChickPkgTestSuite {
                 "isolated publication pins");
         check(!state.isCidPinnedByOther("A", subOwner, ROOT_CID) && !state.isMfsPathUsedByOther("B", pubOwner, "/published")
                 && state.isCidPinnedByOther("A", pubOwner, "old"), "exclude self, protect legacy ownership");
+
+        // Regression: State.isMfsPathUsedByOther detects equal, trailing-slash, ancestor, descendant, and root overlap
+        // without false-positiving on sibling prefixes.
+        var overlapState = new ChickPkgConfig.State();
+        var fooOwner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "foo");
+        var barOwner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "bar");
+        var fooPin = new ChickPkgConfig.State.PeerPinRecord();
+        fooPin.mfsPath = "/chick-pkg/sub/foo/";
+        overlapState.peerState("P").packages.put("foo", fooPin);
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub/foo"), "trailing slash exact overlap");
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub/foo///"), "multi trailing slash overlap");
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub/foo/nested"), "descendant overlap");
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub"), "ancestor overlap");
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub/"), "ancestor trailing slash overlap");
+        check(overlapState.isMfsPathUsedByOther("P", barOwner, "/"), "root ancestor overlap");
+        check(!overlapState.isMfsPathUsedByOther("P", barOwner, "/chick-pkg/sub/foobar"), "sibling prefix does not overlap");
+        check(!overlapState.isMfsPathUsedByOther("P", fooOwner, "/chick-pkg/sub/foo/nested"), "self owner excluded");
+        var foobarPin = new ChickPkgConfig.State.PeerPinRecord();
+        foobarPin.mfsPath = "/chick-pkg/sub/foobar";
+        overlapState.peerState("P2").packages.put("foobar", foobarPin);
+        check(!overlapState.isMfsPathUsedByOther("P2", barOwner, "/chick-pkg/sub/foo"), "reverse sibling prefix does not overlap");
+        var rootPin = new ChickPkgConfig.State.PeerPinRecord();
+        rootPin.mfsPath = "/";
+        overlapState.peerState("P3").packages.put("root", rootPin);
+        check(overlapState.isMfsPathUsedByOther("P3", barOwner, "/chick-pkg/sub/foo"), "root owned overlaps descendant");
+
+        // Regression: legacy state record with invalid slash ID skips MFS linking with a warning in PinOwnership.reconcilePins.
+        try (var opKubo = new OpKubo();
+             var opClient = new KuboClient(URI.create(opKubo.endpoint()), "")) {
+            Path legacyDir = Files.createTempDirectory("legacy-mfs-id");
+            try {
+                Path contentDir = Files.createDirectory(legacyDir.resolve("content"));
+                String badCid = "b" + "q".repeat(58);
+                String chartText = "#TITLE Legacy\n";
+                opKubo.bodies.put(badCid + "/song/a.bms", chartText);
+                var legacyManifest = ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
+                        "schemaVersion", 1,
+                        "id", "safe-manifest",
+                        "name", "SafeManifest",
+                        "version", "1.0.0",
+                        "files", List.of(Map.of(
+                                "path", "song/a.bms",
+                                "fileSize", chartText.getBytes(StandardCharsets.UTF_8).length,
+                                "sha256", sha256(chartText),
+                                "category", "CHART")))));
+                var legacyState = new ChickPkgConfig.State();
+                var legacyRec = new ChickPkgConfig.State.PackageRecord();
+                legacyRec.id = "event/pack1";
+                legacyRec.name = "SafeManifest";
+                var legacyPlan = ThreeWayDiff.compute(legacyRec.files, legacyManifest.files,
+                        contentDir.resolve("SafeManifest"), true, true);
+                var legacyUpdater = new WalUpdater(legacyDir, contentDir, opClient);
+                var applyRes = legacyUpdater.apply(legacyState, legacyRec, badCid, legacyManifest, legacyPlan,
+                        ChickPkgConfig.Seeding.full_pack, true, null, null);
+                check(opKubo.mfs.isEmpty(), "invalid legacy record.id does not link MFS: " + opKubo.mfs);
+                check(applyRes.warnings().stream().anyMatch(w -> w.startsWith("MFS skipped:")),
+                        "invalid legacy record.id emits MFS skipped warning: " + applyRes.warnings());
+            } finally {
+                WalUpdater.deleteTree(legacyDir);
+            }
+        }
         var pub = new ChickPkgConfig.State.PublishedRecord();
         pub.id = "pub";
         pub.cid = ROOT_CID;

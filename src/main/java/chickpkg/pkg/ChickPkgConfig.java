@@ -132,7 +132,8 @@ public final class ChickPkgConfig {
                 String address = JsonCodec.asString(sm, "address");
 
                 if (id != null && !id.isBlank() && address != null && !address.isBlank()) {
-                    cfg.subscriptions.add(new Subscription(id.trim(), nonBlank(name, id.trim()), address.trim(), true));
+                    String validId = PathSafety.validatePackageName(id);
+                    cfg.subscriptions.add(new Subscription(validId, nonBlank(name, validId), address.trim(), true));
                 }
             }
         }
@@ -189,10 +190,12 @@ public final class ChickPkgConfig {
         Set<String> names = new HashSet<>();
         for (Object item : subs) {
             if (!(item instanceof Map<?, ?> sub)) throw new IOException("Invalid subscription");
-            String id = field(sub, "id", "").trim();
+            String rawId = field(sub, "id", "").trim();
+            if (rawId.isBlank()) throw new IOException("Missing or duplicate subscription: " + rawId);
+            String id = PathSafety.validatePackageName(rawId);
             String name = PathSafety.validatePackageName(nonBlank(field(sub, "name", ""), id));
             String source = field(sub, "source", "").trim();
-            if (id.isBlank() || source.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
+            if (source.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
                     || !names.add(name.toLowerCase(Locale.ROOT)))
                 throw new IOException("Missing or duplicate subscription: " + id);
             try {
@@ -823,8 +826,28 @@ public final class ChickPkgConfig {
             return false;
         }
 
+        private static String normalizeMfsPathForOverlap(String path) {
+            if (path == null) return "";
+            String p = path.trim();
+            if (p.isEmpty()) return "";
+            while (p.length() > 1 && p.endsWith("/")) {
+                p = p.substring(0, p.length() - 1);
+            }
+            return p;
+        }
+
+        private static boolean mfsPathsOverlap(String a, String b) {
+            if (a.isEmpty() || b.isEmpty()) return false;
+            if (a.equals(b)) return true;
+            if ("/".equals(a)) return b.startsWith("/");
+            if ("/".equals(b)) return a.startsWith("/");
+            return b.startsWith(a + "/") || a.startsWith(b + "/");
+        }
+
         public boolean isMfsPathUsedByOther(String peerId, OwnerKey exclude, String mfsPath) {
-            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
+            String target = normalizeMfsPathForOverlap(mfsPath);
+            return !target.isEmpty() && anyOther(peerId, exclude,
+                    r -> mfsPathsOverlap(target, normalizeMfsPathForOverlap(r.mfsPath)));
         }
 
         public final Map<String, PackageRecord> packages = new LinkedHashMap<>();

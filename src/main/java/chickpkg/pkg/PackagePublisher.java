@@ -630,9 +630,10 @@ public final class PackagePublisher {
     public static void addCidSubscription(Path dataDir, String id, String name, String address) throws IOException {
         if (!"cid".equals(KuboClient.parseAddress(address).kind())) throw new IOException("Expected a CID");
         ChickPkgConfig.validateNewSubscriptionId(id);
+        String validId = PathSafety.validatePackageName(id);
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             var cfg = ChickPkgConfig.load(dataDir);
-            var sub = new ChickPkgConfig.Subscription(id.trim(), PathSafety.validatePackageName(name),
+            var sub = new ChickPkgConfig.Subscription(validId, PathSafety.validatePackageName(name),
                     address.trim(), true);
             cfg.subscriptions.removeIf(old -> old.id().equals(sub.id()));
             cfg.subscriptions.add(sub);

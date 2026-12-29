@@ -1,6 +1,7 @@
 package chickpkg.pkg;
 
 import chickpkg.ipfs.KuboClient;
+import chickpkg.ipfs.PathSafety;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -212,7 +213,8 @@ final class PinOwnership {
         if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         try {
             if (!root.isBlank() && direct.isEmpty()) {
-                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
+                String safeId = PathSafety.validatePackageName(record.id);
+                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + safeId;
                 String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
                 if (!state.isMfsPathUsedByOther(peerId, owner, path)
                         && safeMfsLink(kubo, path, previous, root)) {
