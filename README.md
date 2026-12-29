@@ -18,7 +18,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 ## Quick Start
 
-1. **Install:** Extract `chick-pkg-0.1.0.zip` into your beatoraja root directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present.
+1. **Install:** Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present.
 2. **Start Kubo:** Run IPFS Desktop or Kubo v0.42+ / v0.43+ (local loopback RPC is auto-discovered via `$IPFS_PATH/api` → `~/.ipfs/api` → `http://127.0.0.1:5001`).
 3. **Connect in beatoraja:** Open **External Tools** → select `chick-pkg` as the **Song Downloader**, ensure `ipfs/` (or a parent directory covering it) is in your BMS roots, and click **Open settings** to launch the standalone `--gui` window.
 
@@ -56,15 +56,21 @@ Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg
 
 ## Documentation
 
-Full user and developer documentation lives under [`docs/`](docs/README.md):
+Documentation is organized into three layers:
 
-- [Overview & Setup (EN / JA / KO)](docs/README.md)
-- [Architecture & UML Reference](docs/architecture-uml.md)
-- [Host Protocol v1, Settings, State & CLI](docs/protocol.md)
-- [Package Format (`chick-pkg.toml`)](docs/package-format.md)
-- [Publishing & Signing Guide](docs/publishing.md)
-- [Legacy Difficulty-Table IPFS Rules](docs/legacy-table-ipfs.md)
-- [Open Specifications](specs/README.md) — implementation-independent normative specs (package format, signing & trust, host protocol, sync WAL & state). Repository-only; not bundled in the distribution ZIP.
+1. **Quick Guides (Human-Friendly, 1-Page)** — [`docs/guides/`](docs/guides/README.md):
+   - [Player Quick Guide](docs/guides/quickstart-player.md)
+   - [Author Quick Guide](docs/guides/quickstart-author.md)
+   - [Operator & Seeder Cheat Sheet](docs/guides/quickstart-operator.md)
+2. **Technical Reference** — [`docs/`](docs/README.md) (bundled in `distZip`):
+   - [Overview & Setup (EN / JA / KO)](docs/README.md)
+   - [Architecture & UML Reference](docs/architecture-uml.md)
+   - [Host Protocol v1, Settings, State & CLI](docs/protocol.md)
+   - [Package Format (`chick-pkg.toml`)](docs/package-format.md)
+   - [Publishing & Signing Guide](docs/publishing.md)
+   - [Legacy Difficulty-Table IPFS Rules](docs/legacy-table-ipfs.md)
+3. **Normative Open Specifications (RFC-2119)** — [`specs/`](specs/README.md) (repository-only; not bundled in `distZip`):
+   - Package format, 2-tier signing & trust, host protocol, and sync WAL & state.
 
 ## Build & Test
 

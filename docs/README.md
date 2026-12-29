@@ -6,7 +6,7 @@
 
 ### Installation & Setup
 
-1. Extract `chick-pkg-0.1.0.zip` into your beatoraja root directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist.
+1. Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist.
 2. Start an IPFS Kubo node (IPFS Desktop or Kubo v0.42+ / v0.43+).
 3. Open the beatoraja launcher → **External Tools** → select `chick-pkg` as the **Song Downloader**, and ensure `ipfs/` is included in your BMS roots.
 4. Click **Open settings** to launch the `chick-pkg` settings and publishing window (`chickpkg.Main --gui`), or run `--cli` commands from a terminal.
@@ -63,12 +63,24 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 
 ### Documentation Index
 
+#### Quick Guides (Compact Human Guides)
+
+- [Quick Guides Overview](guides/README.md) — Role-based 1-page guides
+- [Player Quick Guide](guides/quickstart-player.md) — Install, subscribe (`full_install` / `index_only`), BGA/seeding, offline verification
+- [Author Quick Guide](guides/quickstart-author.md) — 2-tier keys, Key Manager/recovery codes, CID vs IPNS publishing
+- [Operator & Seeder Cheat Sheet](guides/quickstart-operator.md) — Drift response table, `--keep-pins`, `mfs-detach`, `journal-quarantine`, `debug.log`
+
+#### Technical Reference
+
 - [Architecture & UML Reference](architecture-uml.md)
 - [Host Protocol v1, Settings, State & CLI](protocol.md)
 - [Package Format (`chick-pkg.toml`)](package-format.md)
 - [Publishing & Signing Guide](publishing.md)
 - [Legacy Difficulty-Table IPFS Rules](legacy-table-ipfs.md)
-- [Open Specifications](https://github.com/N-ISOGE/chick-pkg/tree/main/specs) (repository-only; not part of the bundled docs)
+
+#### Normative Specifications
+
+- [Open Specifications](https://github.com/N-ISOGE/chick-pkg/tree/main/specs) (RFC-2119 repository-only suite; not part of the bundled docs)
 
 ---
 
@@ -77,7 +89,7 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 `chick-pkg` は、標準 IPFS Kubo HTTP RPC（`/api/v0/*`）を使って BMS 楽曲パッケージの取得・差分更新・署名検証・公開・ピン管理を行う beatoraja 0.9.0+ 向け独立プラグイン（`tools/chick-pkg/`）です。beatoraja 本体の外部ツール設計（Java クラス非契約・別プロセス分離）に完全準拠しており、本体改造なしで純正 beatoraja 0.9.0 上でそのまま動作します。
 
 ### 導入と起動
-1. 配布 ZIP（`chick-pkg-0.1.0.zip`）を beatoraja フォルダに展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します。
+1. 配布 ZIP（`chick-pkg-0.1.0.zip`）を `<beatoraja>/tools/` フォルダに展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します。
 2. Kubo ノード（IPFS Desktop または Kubo v0.42+ / v0.43+）を起動します。
 3. ランチャーの **External Tools** で Song Downloader に `chick-pkg` を選択し（BMS ルートに `ipfs/` を含める）、**Open settings** ボタンから独立設定・公開ウィンドウ（`--gui`）を開きます（スクリプトからは `--cli` も利用可能）。
 
@@ -95,7 +107,7 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 `chick-pkg`는 표준 IPFS Kubo HTTP RPC(`/api/v0/*`)를 통해 BMS 악보 패키지를 취득·증분 갱신·서명 검증·게시·핀 관리하는 beatoraja 0.9.0+ 독립 플러그인(`tools/chick-pkg/`)입니다. beatoraja의 프로세스 격리 외부 도구 원칙(Java 클래스 비계약 · 별도 프로세스 `"gui"`)을 그대로 따르므로 호스트 본체 수정 없이 순정 beatoraja 0.9.0에서 바로 동작합니다.
 
 ### 설치 및 실행
-1. 배포 ZIP(`chick-pkg-0.1.0.zip`)을 beatoraja 루트에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`를 배치합니다.
+1. 배포 ZIP(`chick-pkg-0.1.0.zip`)을 `<beatoraja>/tools/` 폴더에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`를 배치합니다.
 2. Kubo 노드(IPFS Desktop 또는 Kubo v0.42+ / v0.43+)를 실행합니다.
 3. 런처 **External Tools**에서 곡 다운로더로 `chick-pkg`를 선택하고(BMS 루트에 `ipfs/` 포함), **Open settings** 버튼으로 독립 설정·게시 창(`--gui`)을 엽니다(터미널/스크립트에서는 `--cli`도 지원).
 
