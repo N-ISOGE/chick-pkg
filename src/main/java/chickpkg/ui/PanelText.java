@@ -197,7 +197,8 @@ public final class PanelText {
         put("st.keyDeleted", "Key deleted: %s", "キーを削除しました: %s", "키 삭제됨: %s");
         put("st.keyRecovered", "Key imported from recovery code: %s",
                 "リカバリーコードからキーを取り込みました: %s", "복구 코드에서 키를 가져왔습니다: %s");
-        put("st.copied", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
+        put("st.copied", "Copied: %s", "コピーしました: %s", "복사됨: %s");
+        put("st.copiedClipboard", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
         put("dlg.importKey", "Send the private signing key to the Kubo node at %s?",
                 "署名用の秘密鍵を %s の Kubo ノードへ送信しますか?", "서명용 개인 키를 %s의 Kubo 노드로 보낼까요?");
         put("dlg.remote", "This endpoint is not on this computer.", "この接続先はこのコンピューター上にありません。",
@@ -291,6 +292,7 @@ public final class PanelText {
                 "CID アップロード完了 (%s)、IPNS の結果が不明です: %s (再試行して確認してください)",
                 "CID 업로드 완료 (%s), IPNS 결과를 알 수 없습니다: %s (재시도하여 확인하세요)");
         put("btn.copyCid", "Copy CID", "CID をコピー", "CID 복사");
+        put("btn.copyIpns", "Copy IPNS", "IPNS をコピー", "IPNS 복사");
         put("btn.dismissRow", "×", "×", "×");
         put("chk.absorb", "Absorb nested roots", "ネストされたルートを吸収", "중첩 루트 흡수");
         put("tip.absorb", "Treat undeclared sub-folders that contain their own chick-pkg.toml as part of this package instead of separate roots.",

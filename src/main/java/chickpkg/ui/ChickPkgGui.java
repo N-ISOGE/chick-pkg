@@ -71,6 +71,7 @@ public final class ChickPkgGui {
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
     private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn;
+    private Button publishCopyBtn, publishAddSubBtn;
     private Label statusLabel;
 
     private Local local;
@@ -242,6 +243,7 @@ public final class ChickPkgGui {
 
         configInputs.forEach(c -> c.setDisable(true));
         updateSelectionButtons();
+        updatePublishResultButtons();
         reloadLocal(true);
         return frame;
     }
@@ -461,10 +463,10 @@ public final class ChickPkgGui {
 
         cidField = new TextField();
         cidField.setEditable(false);
-        Button copy = new Button(t("btn.copy"));
-        copy.setOnAction(e -> copyCidToClipboard(cidField.getText()));
-        Button addSub = action(t("btn.addSub"), () -> addPublishedSubscription(lastPublish));
-        HBox cidRow = new HBox(6, cidField, copy, addSub);
+        publishCopyBtn = new Button(t("btn.copy"));
+        publishCopyBtn.setOnAction(e -> copyCidToClipboard(cidField.getText()));
+        publishAddSubBtn = action(t("btn.addSub"), () -> addPublishedSubscription(lastPublish));
+        HBox cidRow = new HBox(6, cidField, publishCopyBtn, publishAddSubBtn);
         HBox.setHgrow(cidField, Priority.ALWAYS);
         GridPane step3 = grid();
         addRow(step3, 0, t("lbl.cid"), cidRow);
@@ -475,7 +477,7 @@ public final class ChickPkgGui {
                 this::retryIpnsOnly,
                 row -> {
                     var res = jobOf(row).result;
-                    if (res != null) copyCidToClipboard(res.cid());
+                    if (res != null) copyCidToClipboard(resolveShareAddress(res));
                 },
                 row -> addPublishedSubscription(jobOf(row).result),
                 this::retryPublish);
@@ -1565,7 +1567,7 @@ public final class ChickPkgGui {
         copyBtn.setMinWidth(Region.USE_PREF_SIZE);
         copyBtn.setOnAction(e -> {
             copyTextToClipboard(code);
-            copiedLabel.setText(t("st.copied"));
+            copiedLabel.setText(t("st.copiedClipboard"));
         });
         HBox row = new HBox(6, codeField, copyBtn);
         row.setAlignment(Pos.CENTER_LEFT);
@@ -1762,6 +1764,9 @@ public final class ChickPkgGui {
         job.result = null;
         job.token = null;
         job.cancelRequested = false;
+        lastPublish = null;
+        cidField.clear();
+        updatePublishResultButtons();
         if (job.row == null) job.row = publishBanner.addRow(displayName, job);
         var row = job.row;
         row.showProgress(PublishBanner.Stage.WAITING, "", -1.0);
@@ -1834,35 +1839,38 @@ public final class ChickPkgGui {
             job.result = info;
             lastPublish = info;
             cidField.setText(res.cid());
+            updatePublishResultButtons();
             applyLocal(done.local(), false);
             if (done.ipnsError() != null) {
                 String detail = partialDetail(res.cid(), done.reason(), done.ipnsError());
-                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false);
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false, false);
                 status(displayName + " · " + detail);
                 return;
             }
             if (ipns && !res.ipnsPublished()) {
                 // IPNS_STALE: the CID is committed but the IPNS pointer was deliberately not updated.
                 String detail = t("pub.ipnsStale", shortCid(res.cid()));
-                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false);
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, false, false);
                 status(displayName + " · " + detail);
                 return;
             }
             if (ipns) peerChangedUnconfirmed = false;
+            boolean ipnsActive = hasActiveIpns(info);
             if (!res.warnings().isEmpty()) {
                 String warnings = String.join("; ", res.warnings());
                 row.showOutcome(PublishBanner.Stage.DONE, t("pub.d.warnMfs", shortCid(res.cid()), warnings),
-                        false, true, false);
+                        false, true, ipnsActive, false);
                 status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings));
             } else {
                 row.showOutcome(PublishBanner.Stage.DONE,
-                        t(res.ipnsPublished() ? "pub.d.okIpns" : "pub.d.ok", shortCid(res.cid())), false, true, false);
+                        t(res.ipnsPublished() ? "pub.d.okIpns" : "pub.d.ok", shortCid(res.cid())),
+                        false, true, ipnsActive, false);
                 status(t("st.published", res.cid()));
             }
         }, err -> {
             boolean cancelled = err instanceof KuboClient.CancelledException;
             row.showOutcome(cancelled ? PublishBanner.Stage.CANCELLED : PublishBanner.Stage.FAILED,
-                    cancelled ? "" : PanelText.message(err), false, false, true);
+                    cancelled ? "" : PanelText.message(err), false, false, false, true);
             status(displayName + " · " + (cancelled ? t("pub.cancelled") : t("pub.failed", PanelText.message(err))));
         });
     }
@@ -1911,13 +1919,14 @@ public final class ChickPkgGui {
                 job.result = updated;
                 lastPublish = updated;
                 cidField.setText(updated.cid());
+                updatePublishResultButtons();
                 applyLocal(done.getValue(), false);
                 String msg = t("pub.ipnsRetried", ipnsId);
-                row.showOutcome(PublishBanner.Stage.DONE, msg, false, true, false);
+                row.showOutcome(PublishBanner.Stage.DONE, msg, false, true, hasActiveIpns(updated), false);
                 status(msg);
             }, err -> {
                 String detail = partialDetail(pub.cid(), reasonOf(err), err);
-                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, true, true, false);
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, true, true, false, false);
                 status(job.displayName + " · " + detail);
             });
         });
@@ -1932,8 +1941,45 @@ public final class ChickPkgGui {
         status(t("pub.cancelling"));
     }
 
+    /** Returns {@code ipns://<ipnsId>} when IPNS is active, otherwise falls back to the raw CID. */
+    public static String resolveShareAddress(String cid, String ipnsId, boolean ipnsPublished) {
+        if (ipnsPublished && ipnsId != null && !ipnsId.isBlank()) {
+            return "ipns://" + ipnsId.trim();
+        }
+        return cid == null ? "" : cid;
+    }
+
+    private static String resolveShareAddress(PublishedInfo pub) {
+        return pub == null ? "" : resolveShareAddress(pub.cid(), pub.ipnsId(), pub.ipnsPublished());
+    }
+
+    private static boolean hasActiveIpns(PublishedInfo pub) {
+        return pub != null && pub.ipnsPublished() && pub.ipnsId() != null && !pub.ipnsId().isBlank();
+    }
+
+    /** Step 3 Copy is enabled only when a published CID is present in the result field. */
+    public static boolean canCopyPublishedCid(String cidText) {
+        return cidText != null && !cidText.isBlank();
+    }
+
+    /** Step 3 Add to subscriptions is enabled only when idle and a publish result is available. */
+    public static boolean canAddPublishedSubscription(int busyCount, boolean hasLastPublish) {
+        return busyCount <= 0 && hasLastPublish;
+    }
+
+    private void updatePublishResultButtons() {
+        if (publishCopyBtn != null) {
+            publishCopyBtn.setDisable(!canCopyPublishedCid(cidField == null ? null : cidField.getText()));
+        }
+        if (publishAddSubBtn != null) {
+            publishAddSubBtn.setDisable(!canAddPublishedSubscription(busy, lastPublish != null));
+        }
+    }
+
     private void copyCidToClipboard(String cid) {
+        if (cid == null || cid.isBlank()) return;
         copyTextToClipboard(cid);
+        status(t("st.copied", shortCid(cid)));
     }
 
     private void copyTextToClipboard(String text) {
@@ -1950,7 +1996,7 @@ public final class ChickPkgGui {
 
     private void addPublishedSubscription(PublishedInfo pub) {
         if (pub == null) return;
-        String source = pub.ipnsPublished() && !pub.ipnsId().isBlank() ? "ipns://" + pub.ipnsId() : pub.cid();
+        String source = resolveShareAddress(pub);
         boolean exists = local != null && local.cfg().subscriptions.stream().anyMatch(s -> s.id().equals(pub.id()));
         if (exists && !confirm(t("dlg.replaceSub", pub.id(), source))) return;
         submit(null, token -> {
@@ -2025,6 +2071,7 @@ public final class ChickPkgGui {
         actions.forEach(c -> c.setDisable(now));
         if (publishBanner != null) publishBanner.setBusy(now);
         updateSelectionButtons();
+        updatePublishResultButtons();
     }
 
     private void fx(Runnable r) {

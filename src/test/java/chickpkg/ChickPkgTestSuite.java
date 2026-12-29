@@ -3583,6 +3583,44 @@ public final class ChickPkgTestSuite {
         check(PanelText.t(ja, "badge.unchecked").equals("未確認"), "Japanese labels");
         check(PanelText.t(ko, "badge.unchecked").equals("미확인"), "Korean labels");
 
+        // Publish result copy/IPNS localization, share-address resolution, and Step 3 button enablement contracts
+        check(PanelText.t(en, "st.copied", "bafy…1234").equals("Copied: bafy…1234"), "EN st.copied");
+        check(PanelText.t(ja, "st.copied", "bafy…1234").equals("コピーしました: bafy…1234"), "JA st.copied");
+        check(PanelText.t(ko, "st.copied", "bafy…1234").equals("복사됨: bafy…1234"), "KO st.copied");
+        check(PanelText.t(en, "st.copiedClipboard").equals("Copied to clipboard"), "EN st.copiedClipboard");
+        check(PanelText.t(ja, "st.copiedClipboard").equals("クリップボードにコピーしました"), "JA st.copiedClipboard");
+        check(PanelText.t(ko, "st.copiedClipboard").equals("클립보드에 복사됨"), "KO st.copiedClipboard");
+        check(PanelText.t(en, "btn.copyIpns").equals("Copy IPNS"), "EN btn.copyIpns");
+        check(PanelText.t(ja, "btn.copyIpns").equals("IPNS をコピー"), "JA btn.copyIpns");
+        check(PanelText.t(ko, "btn.copyIpns").equals("IPNS 복사"), "KO btn.copyIpns");
+        check(PanelText.t(en, "btn.copyCid").equals("Copy CID"), "EN btn.copyCid");
+
+        String sampleCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String sampleIpns = "k51qzi5uqu5dlvj2baxnqndepeb86cbk3ng7n3i46uzyxzyqj2xjonzllnv0v8";
+        check(chickpkg.ui.ChickPkgGui.resolveShareAddress(sampleCid, "", false).equals(sampleCid),
+                "CID-only publish resolves raw CID");
+        check(chickpkg.ui.ChickPkgGui.resolveShareAddress(sampleCid, sampleIpns, false).equals(sampleCid),
+                "Partial IPNS publish falls back to raw CID");
+        check(chickpkg.ui.ChickPkgGui.resolveShareAddress(sampleCid, "   ", true).equals(sampleCid),
+                "Blank IPNS ID falls back to raw CID");
+        check(chickpkg.ui.ChickPkgGui.resolveShareAddress(sampleCid, sampleIpns, true).equals("ipns://" + sampleIpns),
+                "Active IPNS publish resolves ipns:// URI");
+        check(chickpkg.ui.ChickPkgGui.resolveShareAddress(null, "", false).isEmpty(),
+                "Null CID resolves empty string");
+
+        check(!chickpkg.ui.ChickPkgGui.canCopyPublishedCid(null), "Step 3 Copy disabled when null");
+        check(!chickpkg.ui.ChickPkgGui.canCopyPublishedCid(""), "Step 3 Copy disabled when empty");
+        check(!chickpkg.ui.ChickPkgGui.canCopyPublishedCid("   "), "Step 3 Copy disabled when blank");
+        check(chickpkg.ui.ChickPkgGui.canCopyPublishedCid(sampleCid), "Step 3 Copy enabled when CID present");
+        check(!chickpkg.ui.ChickPkgGui.canAddPublishedSubscription(0, false),
+                "Step 3 Add disabled when idle without lastPublish");
+        check(!chickpkg.ui.ChickPkgGui.canAddPublishedSubscription(1, false),
+                "Step 3 Add disabled when busy without lastPublish");
+        check(!chickpkg.ui.ChickPkgGui.canAddPublishedSubscription(1, true),
+                "Step 3 Add disabled when busy even with lastPublish");
+        check(chickpkg.ui.ChickPkgGui.canAddPublishedSubscription(0, true),
+                "Step 3 Add enabled when idle with lastPublish");
+
         check(PanelText.subscriptionSummary(en, "200208 behappy1", "INSTALLED", false, List.of(), "full_pack")
                 .equals("200208 behappy1 [UNCHECKED · full_pack]"), "unchecked summary");
         check(PanelText.subscriptionSummary(en, "a", "INSTALLED", true, List.of(), "full_pack")

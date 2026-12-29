@@ -185,11 +185,13 @@ final class PublishBanner {
         }
 
         /** Finished (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
-        void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
+        void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid,
+                boolean hasIpns, boolean canRetry) {
             stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
             setDetail(detailText);
             show(progress, false);
             show(cancelBtn, false);
+            copyCidBtn.setText(t(hasIpns ? "btn.copyIpns" : "btn.copyCid"));
             actionsRow.getChildren().clear();
             if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
             if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
