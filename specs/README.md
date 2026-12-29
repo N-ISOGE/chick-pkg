@@ -4,7 +4,7 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-00` (Suite Index) |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema/Protocol Versions | Host protocol `1` · `state.json` `schemaVersion` `2` (reads `1`) · `tx.journal` `schemaVersion` `3` (reads `2`) · `tool.json` `manifestVersion` `1` |
+| Schema/Protocol Versions | Host protocol `1` · `state.json` `schemaVersion` `2` (reads `1`) · `tx.journal` `schemaVersion` `3` (reads `2`) · `tool.json` `manifestVersion` `1` · `chick-pkg-index.json` `schemaVersion` `1` · `chick-pkg-sig.json` `schema` `1` |
 | Reference Implementation | `chick-pkg` 0.1.0 (Java 17, `src/main/java/chickpkg/`) |
 
 ## 1. Purpose
@@ -22,10 +22,10 @@ Where a specification and the reference implementation disagree, the disagreemen
 
 | ID | Document | Scope |
 | --- | --- | --- |
-| 01 | [Package Format](./01-package-format-spec.md) | `chick-pkg.toml` metadata, `chick-pkg.json` manifest, file categories, leaf-chart tracing, BGA classification, path rules, limits. |
-| 02 | [Signing & Trust](./02-signing-and-trust-spec.md) | Ed25519 keys and scopes, `chick-pkg.sig.json` envelope, files digest, IPNS identity binding, rollback and signer-change rejection. |
-| 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json`, process isolation, `--stdio` NDJSON JSON-RPC 2.0, error codes, legacy table IPFS hints, `--cli`, `--gui`. |
-| 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, 4-stage `tx.journal`, `state.json` v2, `config.toml`, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
+| 01 | [Package Format](./01-package-format-spec.md) | `chick-pkg.toml` metadata, derived `chick-pkg-index.json` index, `chick-pkg.json` manifest, file categories, leaf-chart tracing, BGA classification, reserved metadata names, path rules, limits. |
+| 02 | [Signing & Trust](./02-signing-and-trust-spec.md) | Ed25519 keys and scopes, `chick-pkg-sig.json` envelope, files digest, IPNS identity binding, rollback and signer-change rejection, snapshot versus subscription trust, offline self-verification. |
+| 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json` (`song.download`, `library.notify`, `chart.resolve`), process isolation, `--stdio` NDJSON JSON-RPC 2.0, four-step `download` order, read-only `chart.resolve`, error codes, legacy table IPFS hints, `--cli` (including `lookup` and `verify-offline`), `--gui`. |
+| 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` and `PARTIAL_APPLY`, `state.json` v2, `config.toml` (`source_kind`, `mode`), per-subscription index, signature and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
 
 Related non-normative documentation:
 
@@ -63,6 +63,9 @@ The following table lists selected versioned artifacts. Not every format carries
 | --- | --- | --- | --- |
 | Host protocol | `initialize.params.protocolVersion` | `1` | Hosts MUST send integer `1`; the reference daemon treats an absent or non-integral value as unspecified and compares the low 32 bits of a parsed signed 64-bit integer against `1` (see [Spec 03 §2.4](./03-host-protocol-spec.md#24-initialize)) |
 | `tool.json` | `manifestVersion`, `rpc.protocol` | `1`, `[1]` | — (written by the Tool, read by the Host) |
+| `tool.json` | `capabilities["song.download"]`, `capabilities["library.notify"]`, `capabilities["chart.resolve"]` | `[1]`, `[1]`, `[1]` | — (a Host reads them from the manifest, not from `initialize`) |
+| `chick-pkg-index.json` | `schemaVersion` | `1` | `1` only (exact integer, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)) |
+| `chick-pkg-sig.json` | `schema` | `1` | `1` only ([Spec 02 §3](./02-signing-and-trust-spec.md#3-signature-envelope--chick-pkg-sigjson)) |
 | `state.json` | `schemaVersion` | `2` | `1`, `2` (absent is treated as `1`) |
 | `tx.journal` | `schemaVersion` | `3` | `2`, `3` (MUST be present for recovery) |
 

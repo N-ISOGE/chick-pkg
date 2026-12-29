@@ -4,7 +4,7 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-03` |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema/Protocol Versions | Host protocol `1` · `tool.json` `manifestVersion` `1` · capabilities `song.download` `[1]`, `library.notify` `[1]` |
+| Schema/Protocol Versions | Host protocol `1` · `tool.json` `manifestVersion` `1` · capabilities `song.download` `[1]`, `library.notify` `[1]`, `chart.resolve` `[1]` |
 | Reference Implementation | `tool.json`, `chickpkg.Main`, `chickpkg.rpc.StdioDaemon`, `chickpkg.pkg.ChartDownloadService`, `chickpkg.pkg.ChickPkgConfig`, `chickpkg.json.JsonCodec` |
 
 Conformance language, classes, and versioning rules are defined in the [suite index](./README.md). This spec defines the contract between a **Host** (a rhythm-game launcher or orchestrator) and a **Tool** (`chick-pkg` or a compatible reimplementation). Persistent state, the transaction journal, and Kubo transport are defined in [Spec 04](./04-sync-wal-and-state-spec.md); package and signature formats in [Spec 01](./01-package-format-spec.md) and [Spec 02](./02-signing-and-trust-spec.md).
@@ -32,7 +32,8 @@ The reference manifest is normative for field names and values:
   "lifecycle": "persistent",
   "capabilities": {
     "song.download": [1],
-    "library.notify": [1]
+    "library.notify": [1],
+    "chart.resolve": [1]
   },
   "rpc": {
     "protocol": [1],
@@ -54,6 +55,7 @@ The reference manifest is normative for field names and values:
 | --- | --- |
 | `capabilities["song.download"]` | Lists supported versions of the `download` method (§2.5). |
 | `capabilities["library.notify"]` | Lists supported versions of the `library/added` notification (§2.8). |
+| `capabilities["chart.resolve"]` | Lists supported versions of the read-only `chart.resolve` method (§2.10). The capability is declared in `tool.json` only. The `initialize` params and result carry no capability list for it, so a Host discovers it from the manifest. |
 | `lifecycle: "persistent"` | The Host SHOULD keep one `--stdio` process alive for the session rather than spawning per request. |
 | `rpc.command.<os>` / `gui.<os>` | argv arrays. The Host MUST substitute `${java}` with the path of its own Java runtime executable and MUST pass the remaining elements verbatim (no shell interpretation). |
 
@@ -77,7 +79,7 @@ tools/chick-pkg/
 
 The Tool resolves two directories at startup.
 
-**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `chick-pkg.lock`, `pending-added.jsonl`, and `debug.log`. Precedence, first match wins:
+**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `indexes/`, `signatures/`, `cache/`, `chick-pkg.lock`, `pending-added.jsonl`, and `debug.log`. Precedence, first match wins:
 
 1. `--data-dir <dir>` command-line option.
 2. `CHICK_PKG_HOME` environment variable (non-blank).
@@ -118,9 +120,9 @@ Immediately at startup, before argument parsing, the Tool MUST redirect its lang
 | --- | --- | --- |
 | Reader | all | Parses and dispatches lines in order. Never blocks on network work, except `shutdown` (§2.7). |
 | Worker (single thread, FIFO) | `download`, async control jobs (`pack.syncNow`, `pack.reconcile`, `ipfs.pinControl` `pin`) | Exactly one unit of work at a time. |
-| Control pool (2 threads) | `ipfs.healthCheck`, `ipfs.pinControl` `list`/`unpin` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. |
+| Control pool (2 threads) | `ipfs.healthCheck`, `chart.resolve`, `ipfs.pinControl` `list`/`unpin` | Answered within the 9-second control deadline (§2.9.4); the deadline does not guarantee that the underlying operation is cancelled. `chart.resolve` never queues behind a running download (§2.10). |
 
-The Tool advertises `maxConcurrent: 1` in `initialize`. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order. Cross-process mutation (GUI, CLI, daemon) is serialized by the non-blocking data lock; a request that finds the lock held fails immediately rather than waiting (Spec 04 §2.6). The data lock serializes persistent-state read-modify-write sections only; publication performs signing, upload, and IPNS network operations outside those sections and acquires the lock separately when recording their results.
+The Tool advertises `maxConcurrent: 1` in `initialize`. Hosts MAY pipeline several `download` requests; they are processed sequentially in arrival order. Cross-process mutation (GUI, CLI, daemon) is serialized by the non-blocking data lock; a request that finds the lock held fails immediately rather than waiting (Spec 04 §2.6). The one exception is `download`, which waits for the lock with a bounded backoff (§2.5.2 step 1). The data lock serializes persistent-state read-modify-write sections only; publication performs signing, upload, and IPNS network operations outside those sections and acquires the lock separately when recording their results.
 
 ### 2.3 Method Summary
 
@@ -128,6 +130,7 @@ The Tool advertises `maxConcurrent: 1` in `initialize`. Hosts MAY pipeline sever
 | --- | --- | --- | --- |
 | `initialize` | request | Host → Tool | §2.4 |
 | `download` | request | Host → Tool | §2.5 |
+| `chart.resolve` | request | Host → Tool | §2.10 |
 | `download/progress` | notification | Tool → Host | §2.5.4 |
 | `$/cancelRequest` | notification | Host → Tool | §2.6 |
 | `shutdown` | request | Host → Tool | §2.7 |
@@ -173,14 +176,14 @@ Requests that the Tool make a chart identified by hash available on disk.
 | --- | --- | --- | --- |
 | `sha256` | string (hex) | one of | Requested chart SHA-256. Case-insensitive. |
 | `md5` | string (hex) | one of | Requested chart MD5 (legacy lookup key only). Case-insensitive. |
-| `hints.ipfs` | string | MAY | Package source: CID, `ipfs://<cid>`, `/ipfs/<cid>`, `ipns://<name>`, `/ipns/<name>`, `k51…`/`k2k4…` IPNS key, `_dnslink.<domain>`, or bare `<domain>` (DNSLink). Normalization rules are given in §2.5.2 step 4.1. |
+| `hints.ipfs` | string | MAY | Package source: CID, `ipfs://<cid>`, `/ipfs/<cid>`, `ipns://<name>`, `/ipns/<name>`, `k51…`/`k2k4…` IPNS key, `_dnslink.<domain>`, or bare `<domain>` (DNSLink). Normalization rules are given in §2.5.2 step 5.1. |
 | `hints.appendIpfs` | string | MAY | Diff payload source (same address forms). |
 | `hints.parentMd5` | string[] | MAY | MD5s of base charts identifying the folder an `appendIpfs` diff extends. Non-string and blank entries are ignored. Order is significant (first local match wins). |
 | `hints.url` | string | MAY | HTTP fallback location; echoed as `error.data.fallbackUrl` (§3.2). Never fetched by the Tool. |
 
 At least one of `sha256` / `md5` MUST be non-blank; otherwise the Tool MUST respond `-32602` `sha256 or md5 is required`. A `download` without `id` is ignored.
 
-**Hash matching.** A file matches iff it is a regular file of at most **16 MiB** and: if `sha256` is non-blank, its SHA-256 equals `sha256` (case-insensitive) — `md5` is then not consulted; otherwise its MD5 equals `md5`.
+**Hash matching.** A file matches iff it is a regular file of at most **16 MiB** and: if `sha256` is non-blank, its SHA-256 equals `sha256` (case-insensitive) — `md5` is then not consulted; otherwise its MD5 equals `md5`. The hash is computed over the file bytes at request time. An index entry, a recorded hash or a cached stat alone never satisfies a request.
 
 **Chart paths.** A file is a chart iff its name ends (case-insensitively) with `.bms`, `.bme`, `.bml`, `.pms`, or `.bmson`.
 
@@ -190,10 +193,14 @@ At least one of `sha256` / `md5` MUST be non-blank; otherwise the Tool MUST resp
 flowchart TD
     A[download request] --> B{sha256 or md5 present?}
     B -- no --> E1[-32602]
-    B -- yes --> C[Acquire data lock<br/>offline WAL recovery]
-    C --> D{Local chartHashIndex hit<br/>and file re-verified?}
+    B -- yes --> C[Acquire data lock<br/>25 ms polls up to 2 s<br/>offline WAL recovery]
+    C -- still held --> E5[-32004 data lock busy]
+    C --> D{Local chartHashIndex hit<br/>and fresh hash verified?}
     D -- yes --> R1[result files: hit path<br/>zero Kubo RPC]
-    D -- no --> F{hints.ipfs or hints.appendIpfs?}
+    D -- no --> X{Stored subscription index<br/>lists the chart?}
+    X -- yes --> Y[Open Kubo<br/>lazy song-unit install<br/>StagingVerifier + PARTIAL_APPLY]
+    Y --> R3[result files: song charts<br/>no library/added]
+    X -- no --> F{hints.ipfs or hints.appendIpfs?}
     F -- no --> E2[-32001 zero Kubo RPC]
     F -- yes --> G[Open Kubo, WAL recovery]
     G --> H{hints.ipfs?}
@@ -209,19 +216,27 @@ flowchart TD
     M -- yes --> R2[result files]
 ```
 
-1. **Lock and recover.** The Tool MUST acquire the data lock, reject a symlinked or reparse-point `ipfsRoot`, create it if absent, and run journal recovery without contacting Kubo (Spec 04 §2).
-2. **Local index first.** For each package record, look up `chartHashIndex["sha256:" + lower(sha256)]`; consult `chartHashIndex["md5:" + lower(md5)]` only if the SHA-256 lookup returned no relative path. If the selected file exists under `<ipfsRoot>/<record.name>/` and re-verifies (§2.5.1), respond immediately with that path. If the selected path fails re-verification, continue with the next record; MD5 is not retried after a stale SHA-256 index hit, and a non-blank `sha256` always controls verification. No Kubo RPC is made.
-3. **Fast not-found.** If neither `hints.ipfs` nor `hints.appendIpfs` is non-blank, respond `-32001` `No IPFS hint or subscribed package match for requested chart`. No Kubo RPC is made, and the Tool MUST NOT even open a Kubo connection.
-4. **Package hint (`hints.ipfs`).**
+1. **Lock and recover.** The Tool MUST acquire the data lock, reject a symlinked or reparse-point `ipfsRoot`, create it if absent, and run journal recovery without contacting Kubo (Spec 04 §2). Unlike other writers, `download` waits for a held lock. It polls every **25 ms** for up to **2,000 ms** and checks cancellation before each attempt. Only the "operation already in progress" refusal of Spec 04 §2.6 is retried, and any other I/O failure ends the wait at once. If the lock is still held at the deadline, the Tool MUST respond `-32004` `Data lock busy: another chick-pkg write still holds it after 2000 ms` with `fallbackUrl` (§3.2). A cancellation during the wait is answered `-32800`. CLI and GUI writes keep the immediate failure of Spec 04 §2.6, and `chart.resolve` never takes the lock (§2.10).
+2. **Local index first.** For each package record, look up `chartHashIndex["sha256:" + lower(sha256)]`; consult `chartHashIndex["md5:" + lower(md5)]` only if the SHA-256 lookup returned no relative path. If the selected file exists under `<ipfsRoot>/<record.name>/` and re-verifies (§2.5.1), respond immediately with that path. If the selected path fails re-verification, continue with the next record; MD5 is not retried after a stale SHA-256 index hit, and a non-blank `sha256` always controls verification. No Kubo RPC is made. The hash is re-verified against the file bytes (§2.5.1, at most 16 MiB) on every request.
+3. **Stored subscription indexes.** If the local index misses, the Tool MUST look for the requested hash in the verified generations stored by subscription sync (`<dataDir>/indexes/<id>.json`, Spec 04 §3.6) before it considers any hint.
+   1. *Candidates.* Read every stored generation. A generation of a disabled subscription, and an unreadable or invalid generation, is skipped and never resolves a chart. Order the rest deterministically: signed generations first, then the order of the subscription in `config.toml`, then the package ID (string order).
+   2. *Eligibility.* A generation qualifies only when a package record with a nonblank name exists for its ID, its root CID is a valid CID, a nonblank recorded `resolvedCid` equals that root CID, and, when the record has a `trustedIpnsId`, the generation is signed by exactly that signer.
+   3. *Match.* The first `charts[]` entry of the first qualifying generation whose `sha256` equals the requested `sha256` is the match. Only when `sha256` is blank is `md5` compared with the chart's `md5`. `md5` is never a fallback when `sha256` is present, and `org_md5` parent hints never select a download.
+   4. *Lazy song-unit install.* The Tool MUST fetch only the files of the matched chart's song unit: every indexed file directly in the chart's directory or below it, or every root-level file for a chart at the package root, excluding reserved metadata paths. It plans the 3-way diff of Spec 04 §1 against the recorded files of that unit, opens Kubo, and applies the plan with **PARTIAL_APPLY** (Spec 04 §2.2) from the stored root CID.
+   5. *Verification.* A `StagingVerifier` MUST confirm that the staged (or already present) chart matches the requested hash before any commit. Otherwise the Tool MUST respond `-32001` `Indexed song did not contain requested chart hash` and leave no trace (§3.3). After the commit it re-verifies the installed chart and responds `-32001` `Installed song did not contain requested chart hash` on a mismatch.
+   6. *Result.* The matched chart path is returned first, followed by the other charts the apply added or updated, in `download.result.files` only. The Tool MUST NOT append those paths to `pending-added.jsonl` and MUST NOT emit `library/added` for them (§2.8).
+   7. *Failure.* On any failure the Tool attempts journal recovery before rethrowing, and the error maps through §3.2.
+4. **Fast not-found.** If neither `hints.ipfs` nor `hints.appendIpfs` is non-blank, respond `-32001` `No IPFS hint or subscribed package match for requested chart`. No Kubo RPC is made, and the Tool MUST NOT even open a Kubo connection.
+5. **Package hint (`hints.ipfs`).** This is the legacy path (§4).
    1. Resolve the address; non-CID forms go through `name/resolve` (Spec 04 §4). Addresses are trimmed. `ipfs://` and `ipns://` are recognized case-insensitively and any suffix beginning with `/`, `?`, or `#` is stripped. Embedded `/ipfs/` and `/ipns/` path components are recognized. A leading `_dnslink.` is stripped before name resolution. A `name/resolve` response is accepted when its `Path` parses as a CID.
    2. The on-demand package id and folder name MUST be `cid-` + the first 16 characters of the resolved CID. Remote metadata (`chick-pkg.toml` `name`, manifest `name`) MUST NOT select the folder, preventing a remote package from hijacking an existing folder.
    3. The record's `origin` is `ON_DEMAND` unless an existing record already carries an origin.
-   4. If the address is an IPNS key beginning `k51`, that key becomes the trusted signer. A trusted package without `chick-pkg.sig.json` (matched case-insensitively at the root) MUST be refused.
-   5. Read metadata in this order: `chick-pkg.toml` (Spec 01), else `chick-pkg.json`, else a plain legacy tree (§4). A signed package MUST have one of the two manifests; signatures are verified per Spec 02.
+   4. If the address is an IPNS key beginning `k51`, that key becomes the trusted signer. A trusted package without `chick-pkg-sig.json` (matched case-insensitively at the root) MUST be refused.
+   5. Read metadata in this order: `chick-pkg-index.json` (Spec 01 §6), else `chick-pkg.toml` (Spec 01), else `chick-pkg.json`, else a plain legacy tree (§4). A signed package MUST have one of the three manifests; signatures are verified per Spec 02.
    6. Compute the 3-way plan and apply it through the WAL (Spec 04 §1–§2). When `hints.appendIpfs` is absent, the apply MUST run with the staging verifier of §3.3.
-5. **Diff hint (`hints.appendIpfs`).** Processed after step 4 per §4.3.
-6. **Final match.** Collect charts as follows: a local index hit returns only the matched path; a base-package download collects charts from the package tree; an append-only request collects only the charts committed from the diff; a combined request unions the base and diff chart lists. Deduplicate, and prioritize matching paths before the 10,000-entry cap of §2.5.3. If none match, respond `-32001` `Downloaded IPFS content did not contain requested chart hash`.
-7. **Recovery on failure.** On-demand downloads run journal recovery offline before the local lookup and again after opening Kubo when a remote hint is needed. An on-demand apply failure may leave the journal for the next recovery; staging-verifier failures explicitly attempt cleanup (Spec 04 §2.3).
+6. **Diff hint (`hints.appendIpfs`).** Processed after step 5 per §4.3.
+7. **Final match.** Collect charts as follows: a local index hit returns only the matched path; a base-package download collects charts from the package tree; an append-only request collects only the charts committed from the diff; a combined request unions the base and diff chart lists. Deduplicate, and prioritize matching paths before the 10,000-entry cap of §2.5.3. If none match, respond `-32001` `Downloaded IPFS content did not contain requested chart hash`.
+8. **Recovery on failure.** On-demand downloads run journal recovery offline before the local lookup and again after opening Kubo when a remote hint is needed. An on-demand apply failure may leave the journal for the next recovery; staging-verifier failures explicitly attempt cleanup (Spec 04 §2.3).
 
 #### 2.5.3 Result
 
@@ -229,8 +244,8 @@ flowchart TD
 {"files": ["/abs/game/ipfs/cid-bafybeigdyrzt5sf/song/hyper.bms", "..."]}
 ```
 
-1. `files` MUST be absolute normalized paths. Matching charts MUST come first, followed by the other charts collected per §2.5.2 step 6, deduplicated, capped at **10,000** entries.
-2. Returned paths remain owned by the Tool under `ipfsRoot`. The Host MAY read and index them; it MUST NOT move, rename, or delete them. The Host SHOULD independently re-verify the chart hash before updating its song database.
+1. `files` MUST be absolute normalized paths. Matching charts MUST come first, followed by the other charts collected per §2.5.2 step 7, deduplicated, capped at **10,000** entries.
+2. Returned paths remain owned by the Tool under `ipfsRoot`. The Host MAY read and index them; it MUST NOT move, rename, or delete them. The Host SHOULD independently re-verify the chart hash before updating its song database. For the indexed route of §2.5.2 step 3 the list holds the matched chart first and then the other charts of the same song unit that the apply added or updated. Those paths are delivered here and only here (§2.8 item 5).
 
 #### 2.5.4 `download/progress`
 
@@ -279,7 +294,7 @@ Each wait is entered only if the worker is still busy; the three conditional wai
 2. **Outbox.** Subscription syncs performed by any mode (`--cli sync`, GUI, `pack.syncNow`) append the accumulated newly added or updated chart paths, one absolute path per line, to `<dataDir>/pending-added.jsonl` under the data lock, after the entire selected sync loop completes successfully. Despite its extension the outbox is plain newline-delimited text. A lock or I/O failure may defer delivery.
 3. **Delivery.** The outbox is drained (read and deleted under the data lock) only by a successful `initialize` that negotiated `libraryAdded`, including a later `initialize` within the same process. Paths added by `pack.syncNow` during a session are therefore delivered at a subsequent successful `initialize`, which may be the next session's. Delivery is at-most-once.
 4. **Chunking.** Paths are split across as many notifications as needed so that each line holds at most **10,000** paths and at most **1 MiB** including `\n`. A single path whose own frame would exceed 1 MiB is dropped.
-5. `download` results are delivered in the `download` response, not via `library/added`.
+5. `download` results, including the charts that a lazy song-unit install (§2.5.2 step 3) adds, are delivered in the `download` response, not via `library/added`. Such an install MUST NOT append anything to `pending-added.jsonl`.
 
 ### 2.9 Control Extensions
 
@@ -343,7 +358,52 @@ A job is `CANCELLED` when it ended by cancellation or interruption; any other ex
 
 #### 2.9.4 Control Deadline Budget
 
-Synchronous control calls MUST be answered within **9 seconds** of dispatch. On expiry the Tool MUST respond `-32003` `Control request timed out`; a late completion MUST NOT produce a second response. The daemon schedules the timeout response after nine seconds and suppresses subsequent responses using an atomic completion flag. It calls `Future.cancel(false)`, so a running operation is not guaranteed to stop and may continue to mutate pins or state after the timeout response. Kubo control requests within that budget use a 10-second HTTP timeout and a 3-second connect timeout (Spec 04 §4.1). A synchronous result exceeding the frame cap MUST be answered `-32004` `Control response too large`.
+Synchronous control calls MUST be answered within **9 seconds** of dispatch. On expiry the Tool MUST respond `-32003` `Control request timed out`; a late completion MUST NOT produce a second response. The daemon schedules the timeout response after nine seconds and suppresses subsequent responses using an atomic completion flag. It calls `Future.cancel(false)`, so a running operation is not guaranteed to stop and may continue to mutate pins or state after the timeout response. Kubo control requests within that budget use a 10-second HTTP timeout and a 3-second connect timeout (Spec 04 §4.1). A synchronous result exceeding the frame cap MUST be answered `-32004` `Control response too large`. Any other exception from a synchronous control call is answered `-32003`, except a policy refusal, which is answered `-32002`.
+
+### 2.10 `chart.resolve` (`chart.resolve` v1)
+
+A read-only lookup that tells the Host where a chart hash is available, without installing anything. A Host SHOULD call it before `download` to choose a source. It is advertised by `capabilities["chart.resolve"]` in `tool.json` (§1.2). A request without `id` is ignored.
+
+#### 2.10.1 Params
+
+| Field | Type | Req. | Semantics |
+| --- | --- | --- | --- |
+| `sha256` | string (hex) | one of | Requested chart SHA-256, exactly 64 hexadecimal digits. Case-insensitive, trimmed. |
+| `md5` | string (hex) | one of | Requested chart MD5, exactly 32 hexadecimal digits. Case-insensitive, trimmed. |
+| `includeParent` | boolean | MAY | Default `false`. `true` also reports diff charts that name the requested `md5` as a base chart. |
+
+A blank string counts as absent. The Tool MUST respond `-32602` for each of the following. The messages are `sha256 and md5 must be strings`, `includeParent must be a boolean`, `sha256 must be 64 hex characters`, `md5 must be 32 hex characters` and `sha256 or md5 is required`. A malformed `md5` is rejected even when a valid `sha256` accompanies it. When `sha256` is present it alone selects direct matches. There is no `md5` fallback for direct matches (§2.5.1).
+
+#### 2.10.2 Behavior
+
+`chart.resolve` runs on the control pool (§2.2) under the 9-second control deadline (§2.9.4), so a running or queued `download` never delays it. The Tool MUST NOT take `chick-pkg.lock`, run journal recovery, contact Kubo or any network, or write any file, including the stat cache and `state.json`. The lookup proceeds as follows.
+
+1. If `<dataDir>/tx.journal` exists, respond `stale_local` at once.
+2. Read `config.toml`, `state.json` and the stored generations (Spec 04 §3.6) as one snapshot. A transient filesystem failure, for example a sharing violation while another process replaces a file, is retried twice at 15 ms intervals. If it still fails the result is `stale_local`. Any other read failure is answered `-32003`.
+3. *Local candidates.* For each package record, locate the chart through `chartHashIndex` (`sha256:<hex>` when `sha256` is given, otherwise `md5:<hex>`). The file MUST exist under `<ipfsRoot>/<record.name>/` and its bytes MUST match the hash now (§2.5.1). Report it as a `direct` candidate.
+4. *Index candidates.* Walk the stored generations in the order of §2.5.2 step 3.1. Each chart whose `sha256` matches (or whose `md5` matches when `sha256` is absent) is a `direct` candidate. When `includeParent` is `true` and `md5` is present, each chart whose `org_md5` contains `md5` is a `parent` candidate. Parent candidates follow all direct candidates.
+5. Check `tx.journal` a second time. If it now exists, respond `stale_local`, because a writer started while the snapshot was read.
+6. `status` is `local_hit` if any local candidate exists, otherwise `index_hit` if any candidate exists, otherwise `not_found`.
+
+#### 2.10.3 Result
+
+```json
+{"status": "index_hit", "candidates": [{"packageId": "sample-pack", "relativePath": "song/hyper.bms", "kind": "direct", "rootCid": "bafy…", "signed": true, "stale": false}], "truncated": true}
+```
+
+| Member | Semantics |
+| --- | --- |
+| `status` | `local_hit`, `index_hit`, `not_found` or `stale_local`. `stale_local` always carries an empty `candidates` list. |
+| `candidates[]` | At most **32** entries, in the order of §2.10.2. |
+| `candidates[].packageId` | The subscription or package ID. |
+| `candidates[].relativePath` | Chart path relative to the package root. It is never an absolute path. |
+| `candidates[].kind` | `direct` or `parent`. |
+| `candidates[].rootCid` | Omitted when blank. For a local candidate, the recorded `lastCid`. For an index candidate, the root CID of the stored generation. |
+| `candidates[].signed` | `true` when the record carries a verified `signedFilesDigest`, or the stored generation is signed. |
+| `candidates[].stale` | `true` when the record or generation was kept after a failed resolution (Spec 04 §1.8 step 2). |
+| `truncated` | Present and `true` only when candidates were dropped by the cap of 32 or by the frame cap below. |
+
+If the response frame would exceed 1 MiB (§2.1 item 4), the Tool MUST repeatedly halve the candidate list, mark the result `truncated`, and retry until the frame fits. A candidate is a pointer, not a file. The Host MUST call `download` to obtain absolute paths, and `download` re-verifies the hash (§2.5).
 
 ---
 
@@ -362,11 +422,11 @@ Synchronous control calls MUST be answered within **9 seconds** of dispatch. On 
 | Code | Name | Raised for | `fallbackUrl` |
 | --- | --- | --- | --- |
 | `-32601` | Method not found | Unknown request method. | no |
-| `-32602` | Invalid params | Unsupported `protocolVersion`; `download` without hashes; invalid subscription id; invalid `scope`; invalid `pinControl` target. | no |
-| `-32001` | Not found | No local match and no hint; downloaded or staged content lacks the requested hash. | download only |
+| `-32602` | Invalid params | Unsupported `protocolVersion`; `download` without hashes; invalid `chart.resolve` params (§2.10.1); invalid subscription id; invalid `scope`; invalid `pinControl` target. | no |
+| `-32001` | Not found | No local match, no stored index entry and no hint; downloaded or staged content lacks the requested hash; an indexed song lacks the requested hash. | download only |
 | `-32002` | Policy refused | `appendIpfs` without a resolvable base folder; refusing to overwrite a base-folder file when `.orig` backups are disabled or the target is not a regular file; raw unpin of an owned CID. | download only |
 | `-32003` | Kubo / network | Transport-level Kubo failure (socket, DNS, HTTP timeout, protocol, TLS, stalled stream, Kubo HTTP error); control deadline expiry; any other synchronous control failure. | download only |
-| `-32004` | Placement / validation | Any other `download` failure: path safety, manifest or signature validation, size limits, data-lock contention, filesystem errors, internal errors, oversized responses. | download only |
+| `-32004` | Placement / validation | Any other `download` failure: path safety, manifest or signature validation, size limits, data-lock contention (after the 2,000 ms backoff of §2.5.2 step 1), filesystem errors, internal errors, oversized responses. | download only |
 | `-32800` | Cancelled | Request cancelled via `$/cancelRequest` or shutdown. | **never** |
 
 1. **Fallback chaining.** For `download` errors `-32001`…`-32004`, the Tool MUST include `error.data.fallbackUrl` iff `hints.url` begins with `http://` or `https://` (case-sensitive). Hosts and orchestrators SHOULD treat such errors as "continue the fallback chain" and `-32800` as "stop the chain". If an error frame with `data` would exceed the frame cap, the Tool MUST resend it without `data`; if the envelope still exceeds the cap (for example, because of an oversized request id), §2.1 item 7 applies and no response is emitted.
@@ -381,6 +441,8 @@ For a standalone `hints.ipfs` download, the Tool MUST verify that the requested 
 1. Candidates are all chart files in the staged payload plus existing chart files in the target folder whose relative paths (case-insensitive) are neither downloaded nor deleted by the plan.
 2. If any candidate matches (§2.5.1), the apply proceeds.
 3. Otherwise the Tool MUST delete the staging tree and `tx.journal` and respond `-32001`. The target folder, `state.json`, Kubo pins, and MFS MUST be left exactly as before the request ("zero trace").
+
+The lazy song-unit install of §2.5.2 step 3 gives the same guarantee with a narrower check. Its `StagingVerifier` accepts only the indexed chart path, either staged or already in the package folder, and requires that file's hash to match. A mismatch ends in `-32001` with zero trace.
 
 For `hints.appendIpfs`, the staged diff payload MUST be verified (§4.3 step 4) before the base folder is touched, with the same zero-trace guarantee for the diff.
 
@@ -403,7 +465,7 @@ Historic difficulty tables carry per-chart fields that Hosts map onto `download`
 2. Each relative path is normalized and validated (Spec 01 path rules), the tree is rejected on case-insensitive collisions, and the entry count limit applies.
 3. Files are classified `CHART` (chart extension, §2.5.1) or `OTHER`. No video-BGA classification is applied to manifest-less trees. Non-CP932-encodable paths produce a warning, not a failure.
 4. Sizes and SHA-256 are recorded from the actual streamed bytes; when no size is known, `files/stat` supplies an expected size for truncation detection. A failed stat leaves the expected size unspecified.
-5. Unsigned plain trees are accepted only when no trusted signer is bound (§2.5.2 step 4.4).
+5. Unsigned plain trees are accepted only when no trusted signer is bound (§2.5.2 step 5.4).
 
 ### 4.3 Append Diffs (`hints.appendIpfs`)
 
@@ -436,16 +498,18 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
-| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `publish-ipns-only` |
+| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `publish-ipns-only`, `verify-offline` |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
 | `--name <name>` | value | `key-gen`, `key-import-kubo` |
 | `--key <name>` | value | `sign`, `publish`, `publish-ipns-only` |
 | `--cid <cid>` | value | `publish-ipns-only` |
 | `--scope <scope>` | value | `key-gen` (`publisher`\|`package`), `unpin` (`both`\|`subscription_only`\|`published_only`; also `subscription` and `published`, case-insensitive after trimming; a blank scope defaults to `both`) |
 | `--trusted <key\|k51…>` | value | `verify-sig` |
+| `--sha256 <64 hex>`, `--md5 <32 hex>` | value | `lookup` |
+| `--mode <mode>` | value | `verify-offline` (`full`\|`non_bga`\|`installed_only`, case-insensitive after trimming; default `full`) |
 | `--lifetime <dur>` | value | `publish`, `publish-ipns-only` (IPNS record lifetime, default `8760h`) |
 | `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `publish-ipns-only`, `peer-ack` |
-| `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes` | flag | `publish`, `publish`, `publish`, `reconcile` |
+| `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish`, `publish`, `publish`, `reconcile`, `lookup` |
 
 At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, or a missing command-specific required option, reports the same error object and exits `1`.
 
@@ -456,8 +520,9 @@ At the parser level, a value option whose next argument is missing or begins wit
 3. Failure: `{"ok": false, "error": "<message>"}`, exit `1`.
 4. `verify-sig` reports an invalid signature as a normal object with `"ok": false, "valid": false` and exits `1`. Its `authoring_state` is `SIGNED` for a valid signature, `DIRTY` when a valid signature no longer covers the current files or subpackage declarations, `INVALID` for any signature that is corrupt, unparsable, untrusted or inconsistent, and `INDEXED` when no signature file exists (Spec 02 §5.1).
 5. A `publish` that committed a CID but then failed a later step (an IPNS error) is a **partial** failure. It writes `{"ok": false, "partial": true, "reason": "<reason>", "partialResult": {…}, "error": "<message>"}` and exits `1`. `reason` is `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` or `FAILED` (Spec 02 §6.5). `partialResult` has the same keys as a successful publish result and contains the committed `cid`, with `ipnsPublished` equal to `false`. A host MUST treat such a result as a stored CID that still lacks an IPNS update and MAY retry with `publish-ipns-only`. A failure before the CID is committed carries no `partial` member.
-6. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
-7. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
+6. `verify-offline` reports every verification outcome as a normal object. `ok` is `true` only for status `PASS`, and any other status (`DRIFT`, `INCOMPLETE`, `FAIL`) exits `1` with `ok` equal to `false`. An invalid `--mode` or a missing `--id` is an ordinary failure (item 3).
+7. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
+8. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
 
 ### 5.3 Commands
 
@@ -481,6 +546,10 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` (`SIGNED`, `DIRTY`, `INVALID` or `INDEXED`) |
 | `publish --dir --key [--no-mfs] [--ipns] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
 | `publish-ipns-only --id --cid --key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
+| `lookup [--sha256] [--md5] [--include-parent]` | — | `status`, `candidates[]`, optional `truncated` (§2.10.3) |
+| `verify-offline --id [--mode]` | — | `id`, `mode` (lowercase), `status` (`PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`), `detail`, `driftFiles[]`, `missingFiles[]`, `tamperedFiles[]` (Spec 02 §5.2.2) |
+
+`lookup` runs the same lock-free, Kubo-free and write-free lookup as `chart.resolve` (§2.10) and returns its result keys. `--sha256` and `--md5` are validated exactly like the RPC params, and at least one is required. A malformed or missing hash is an ordinary failure. The 32-candidate cap applies, but the 1 MiB frame reduction does not. `verify-offline` takes the non-blocking data lock and never contacts Kubo.
 
 `meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
 
@@ -495,6 +564,7 @@ At the parser level, a value option whose next argument is missing or begins wit
  "kubo":{"rpc_url":"","auth_token_env":"CHICK_PKG_KUBO_TOKEN"},
  "policy":{"gateway_fallback":false,"debug_log":false,"seeding":"none","include_bga":true,"preserve_orig":true,"ipfs_root":"ipfs"},
  "subscriptions":[{"id":"sample-pack","name":"Sample Pack","source":"_dnslink.pack.example.org","enabled":true,
+                   "source_kind":"subscription","mode":"full_install",
                    "lifecycle":"INSTALLED","seeding_state":"UNPINNED","last_cid":"bafy…","pinned_cid":""}]}
 ```
 

@@ -4,8 +4,8 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-04` |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema/Protocol Versions | `state.json` `schemaVersion` `2` (reads `1`, `2`) · `tx.journal` `schemaVersion` `3` (reads `2`, `3`) · `config.toml` (TOML v1.0, unversioned) · `pending-added.jsonl` (unversioned) · Kubo HTTP RPC `/api/v0` |
-| Reference Implementation | `chickpkg.pkg.{ThreeWayDiff, WalUpdater, PinOwnership, ChickPkgConfig, PackageService}`, `chickpkg.ipfs.{KuboClient, MultipartDirectoryStream}`, `chickpkg.toml.TomlCodec`, `chickpkg.util.{AtomicFiles, DebugLog}` |
+| Schema/Protocol Versions | `state.json` `schemaVersion` `2` (reads `1`, `2`) · `tx.journal` `schemaVersion` `3` (reads `2`, `3`) · `chick-pkg-index.json` `schemaVersion` `1` (read, [Spec 01](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)) · `<dataDir>/indexes/<id>.json`, `signatures/<id>.json`, `cache/<id>.json` (unversioned, section 3.6) · `config.toml` (TOML v1.0, unversioned) · `pending-added.jsonl` (unversioned) · Kubo HTTP RPC `/api/v0` |
+| Reference Implementation | `chickpkg.pkg.{ThreeWayDiff, WalUpdater, PinOwnership, ChickPkgConfig, PackageService, ChickPkgIndex, PackageIndexStore}`, `chickpkg.ipfs.{KuboClient, MultipartDirectoryStream}`, `chickpkg.toml.TomlCodec`, `chickpkg.util.{AtomicFiles, DebugLog}` |
 
 Conformance language, classes, and versioning rules are defined in the [suite index](./README.md). This spec applies to **Clients**. Package metadata and manifests are defined in [Spec 01](./01-package-format-spec.md), signatures in [Spec 02](./02-signing-and-trust-spec.md), and the host-facing surface in [Spec 03](./03-host-protocol-spec.md).
 
@@ -93,11 +93,21 @@ For each H2 entry: downloaded files record the SHA-256 and size of the bytes act
 ### 1.8 Subscription Sync Procedure
 
 1. Under the data lock: open Kubo, run journal recovery, load state, refresh subscription lifecycles.
-2. For each enabled subscription (optionally a single `id`), resolve the source address (Spec 03 §2.5.1). If name resolution fails and a previous `lastCid` exists, the Client MUST keep the cached CID, report `upToDate: true`, and add a warning.
-3. A `k51…` IPNS source becomes the trusted signer; a trusted package without a root `chick-pkg.sig.json` (exact-case name) MUST be refused.
-4. An unsigned manifest MAY be synthesized from H1 instead of re-read only when the CID is unchanged, the recorded `files` are nonempty, and either the record's `includeBga` or its `tracksExclusions` is true.
-5. Plan (§1), apply (§2). If the apply throws, subscription sync attempts immediate recovery before surfacing the error. (On-demand downloads recover offline before lookup and again after opening Kubo when a remote hint is needed; an on-demand apply failure may leave the journal for the next recovery, see §2.3.)
-6. After the entire selected sync loop completes successfully, the accumulated newly added or updated chart paths are appended to the library outbox (Spec 03 §2.8). A lock or I/O failure may defer delivery.
+2. For each enabled subscription (optionally a single `id`), check the configured `source_kind` against the address (`Source kind does not match address`) and against the recorded address (`Source kind changed; use explicit source conversion`, Spec 02 §5.2.1). Resolve the source: a `snapshot` is the literal CID, and a `subscription` goes through `name/resolve` (Spec 03 §2.5.2 step 5.1). **Offline fallback.** If name resolution fails, or listing the root or reading the indexed generation fails with a transport-level failure, and the record has a recorded generation, the Client MUST NOT fail. It keeps the recorded CID (`resolvedCid`, or `lastCid` for a record that predates `resolvedCid` and has no `installedScope`), marks the stored generation and the record `stale` (`PackageRecord.stale = true`, `stale: true` in `indexes/<id>.json`), saves `state.json`, reports `upToDate: true` and adds the warning `Resolution failed; keeping cached CID <cid>: <reason>`. A cancellation is never converted this way. A signature, schema, size or policy failure is not a connectivity failure and propagates. A record with no recorded generation propagates the original error.
+3. List the root once (`ls`, types unresolved) and collect the reserved names `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json`. A reserved name that is a directory, repeated or spelled differently MUST be refused (`Reserved metadata path`). The root is **indexed** when it contains `chick-pkg-index.json`.
+4. *Trust gate.* A `k51…` IPNS source becomes the trusted signer. A root MUST carry `chick-pkg-sig.json` when a trusted signer is recorded or selected, or when it is indexed and the kind is `subscription` (`Missing signature for trusted package`). A `snapshot` whose CID differs from the recorded one first has its trust record cleared (Spec 02 §5.2.1). A `mode = index_only` subscription MUST refuse a root that is not indexed (`Index-only sync requires chick-pkg-index.json`). An indexed root also requires that the index and signature artifact paths of §3.6 are regular files or absent (`Invalid generation path`).
+5. *RESOLVING.* For an indexed root the Client reads exactly three small documents: `chick-pkg-index.json`, `chick-pkg.toml` when present, and `chick-pkg-sig.json` when present (16 MiB cap each). It checks the entry and size limits, binds the TOML to the index and verifies the signature with the digest rebuilt from the index (Spec 01 §6.3, Spec 02 §5.2). No payload file is read, hashed or transferred in this phase. A root without an index is read as before: an unsigned manifest MAY be synthesized from H1 instead of re-read only when the CID is unchanged, the recorded `files` are nonempty, and either the record's `includeBga` or its `tracksExclusions` is true. Otherwise the TOML tree, JSON manifest or plain tree is read (Spec 01 §1).
+6. Record `resolvedCid`, set `resolvedAtEpochMs` to the current time and clear `stale`.
+7. *`index_only`.* For `mode = index_only` the Client stops after step 6. It records `pendingIndexCid = resolvedCid`, sets the lifecycle to `UNINSTALLED` when nothing was ever installed (blank `lastCid`), `INSTALLED` when `resolvedCid` equals `lastCid` with recorded files, and `UPDATE_AVAILABLE` otherwise. It saves the verified generation (section 3.6) and `state.json` and reports zero downloaded and deleted files. No file, pin or MFS entry changes. `upToDate` is true when `resolvedCid` equals the previously recorded `resolvedCid`.
+8. *`full_install`, STAGING and apply.* Plan (§1), then apply (§2). For an indexed root the plan MAY use the stat cache (§1.9) when the CID is unchanged and the recorded `installRoot` equals the current `ipfsRoot`. The record's `installedScope` becomes `FULL` when `include_bga` is true and `NON_BGA` otherwise, and `pendingIndexCid` is cleared. In `STAGING` the Client fetches only the planned downloads, each file once. The TOML bytes already read in RESOLVING are written into staging and verified against the indexed size and SHA-256 instead of being transferred again, so no byte is read twice from Kubo. If the apply throws, subscription sync attempts immediate recovery before surfacing the error. (On-demand downloads recover offline before lookup and again after opening Kubo when a remote hint is needed; an on-demand apply failure may leave the journal for the next recovery, see §2.3.)
+9. After a successful apply of an indexed root the Client saves the verified generation and a fresh stat cache (section 3.6). After a successful apply of a root that is not indexed and has a different CID than the recorded generation, it deletes the stored generation artifacts.
+10. After the entire selected sync loop completes successfully, the accumulated newly added or updated chart paths are appended to the library outbox (Spec 03 §2.8). A lock or I/O failure may defer delivery.
+
+Changing `mode` from `full_install` to `index_only` (for example through `config-set`) deletes nothing. Installed files, pins and the recorded `lastCid` stay as they are, and later syncs only refresh the stored generation and `pendingIndexCid`. Changing `mode` back to `full_install` lets the next sync plan the difference between the installed files and the generation as in step 8.
+
+### 1.9 Stat-Cache Hint
+
+`compute` accepts an optional map of cached file statistics (section 3.6). A hint MAY only skip an unchanged file. It MUST NOT authorize an overwrite, a backup or a deletion. A path is skipped, with no hashing, only when **all** of the following hold: a cache entry exists for the exact path; the local file exists as a regular file; the old record entry is `MANAGED`; the file is not BGA, or `include_bga` is true; the cached SHA-256 equals both the recorded SHA-256 and the H2 SHA-256; the cached size equals the H2 `fileSize` and the current file size; and the current last-modified time in milliseconds equals the cached `mtimeMs`. Otherwise the file takes the full decision of §1.3 with a freshly computed SHA-256. Self-verification, staging verification and every destructive deletion MUST ignore the cache (Spec 02 §5.2.2, §2.2).
 
 ---
 
@@ -159,12 +169,22 @@ stateDiagram-v2
    - the expected SHA-256 from H2 when known.
    A mismatch MUST fail the apply. Then run the `StagingVerifier` (Spec 03 §3.3); on failure the Client MUST delete the staging tree **and the journal** and rethrow, leaving no trace. Finally compute `createdTargets`.
 2. **`BACKUP_OLD`.** For every `DOWNLOAD_UPDATE`, `BACKUP_ORIG_AND_UPDATE`, or `DELETE_MANAGED` whose target is an existing regular file:
-   - for `DELETE_MANAGED`, re-hash the target and abort (`Local file changed during staging`) unless it still equals the recorded hash;
+   - for `DELETE_MANAGED` and `DOWNLOAD_UPDATE`, re-hash the target and abort (`Local file changed during staging`) unless it still equals the recorded hash;
    - copy the target to `rollback/<path>`;
    - for `BACKUP_ORIG_AND_UPDATE`, also copy it to its reserved `.orig` slot (§1.6). These user-facing `.orig` copies are not journaled.
    Then write the journal at `BACKUP_OLD` with `backups` and `createdTargets`.
 3. **`MOVED_NEW`.** Write the journal at `MOVED_NEW` **before** the first move. Move each payload file to its target, delete each `DELETE_MANAGED` target, rebuild the record (`lifecycle = RECOVERY_PENDING`, `lastCid`, `includeBga`, `tracksExclusions = true`, `lastSyncEpochMs`, `files`, `chartHashIndex`), reconcile Kubo pins and MFS (§4.4), set `installRoot = ipfsRoot`, and save `state.json`.
 4. **`COMMITTED`.** Write the journal at `COMMITTED`, save the record as `CLEANUP_PENDING`, delete the staging tree, save the record as `INSTALLED`, then delete the journal.
+
+**`PARTIAL_APPLY`.** A subset of a generation, such as one song unit installed by `download` (Spec 03 §2.5.2 step 3), uses the same stages with a subset manifest and differs only in the commit rebuild of step 3. The stat cache of the package is invalidated first.
+
+- Out-of-scope recorded files and their `chartHashIndex` entries stay as they were. Only the subset's entries are added or updated. The record's `files` is not cleared.
+- `lastCid` is set to the target CID only when it was blank. `includeBga` and `tracksExclusions` keep their values and the recorded policy is untouched.
+- `installedScope` becomes `PARTIAL` unless it is already `FULL` or `NON_BGA`.
+- Pins and MFS are not reconciled, so existing pins and the recorded seeding state stay as they are.
+- The `StagingVerifier` of Spec 03 §3.3 still runs before `BACKUP_OLD`, and recovery (§2.3) is identical.
+
+A later full `sync` of the same package computes the plan against the recorded files and installs whatever is missing, so a partial install never blocks a full one.
 
 Cancellation is cooperative and is checked at selected boundaries (file operations and stage transitions up to `COMMITTED`). A cancellation arriving after the last applicable checkpoint may still permit commitment and success.
 
@@ -197,13 +217,13 @@ Rollback restores journaled backup targets and removes journaled newly created d
 
 ### 2.5 Durable Writes and Filesystem Backoff
 
-1. **Atomic durable write** (used for `state.json`, `config.toml`, `tx.journal`, and `chick-pkg.sig.json`): write to the sibling `<name>.tmp.<uuid>` created exclusively, `fsync` the data, rename over the target atomically (falling back to a replacing non-atomic move only where atomic move is unsupported), and always remove the temporary file.
+1. **Atomic durable write** (used for `state.json`, `config.toml`, `tx.journal`, the per-subscription artifacts of §3.6, and the publisher's `chick-pkg-index.json` and `chick-pkg-sig.json`): write to the sibling `<name>.tmp.<uuid>` created exclusively, `fsync` the data, rename over the target atomically (falling back to a replacing non-atomic move only where atomic move is unsupported), and always remove the temporary file.
 2. **NTFS backoff:** operations routed through the backoff helpers (sharing violations, transient locks from scanners or indexers) retry a `FileSystemException` after **50, 100, 200, 400, 800 ms** (6 attempts total); the last error is then raised. Direct append moves (Spec 03 §4.3) and the v1 backup copy do not use these helpers.
 
 ### 2.6 Data Lock
 
 1. Every persistent-state read-modify-write section in every launch mode (GUI, CLI, daemon) MUST hold an exclusive OS file lock on `<dataDir>/chick-pkg.lock`. The lock serializes those sections only: publication performs signing, upload, and IPNS network operations outside them and acquires the lock separately when recording their results.
-2. Acquisition is **non-blocking**: if the lock is held by another process or by another operation in the same process, the operation MUST fail immediately (`Another chick-pkg operation is already in progress in this JVM` or `Another chick-pkg operation is already in progress (<lockFile>)`). The lock is not re-entrant. The single exception is raw-CID unpin, which polls every 25 ms for up to 2 s.
+2. Acquisition is **non-blocking**: if the lock is held by another process or by another operation in the same process, the operation MUST fail immediately (`Another chick-pkg operation is already in progress in this JVM` or `Another chick-pkg operation is already in progress (<lockFile>)`). The lock is not re-entrant. There are two exceptions. Raw-CID unpin polls every 25 ms for up to 2 s. A `download` request polls every 25 ms for up to 2,000 ms, checking cancellation between polls, and then fails with `Data lock busy: another chick-pkg write still holds it after 2000 ms` (Spec 03 §2.5.2 step 1). CLI and GUI writes keep the immediate failure. `chart.resolve` and `--cli lookup` never take the lock (Spec 03 §2.10), and `verify-offline` takes it non-blocking.
 
 ### 2.7 Removal Guards
 
@@ -214,7 +234,7 @@ Removing a subscription (`removeSubscription`) MUST:
 3. Resolve the folder only via contained-child validation: validated package name, no escape from `ipfsRoot`, no symlink or junction, real-path containment.
 4. Skip deleting the folder when it equals, contains, or is contained by any `published.<id>.localDir`, so a subscription can never delete a publisher's source tree. The overlap compares real paths, falling back to normalized absolute paths when resolution fails. Skipping package deletion also skips staging-directory deletion.
 5. Release pins and MFS for the record's owner key before deleting files (§4.6). Kubo is contacted only when recorded Kubo state exists. If Kubo is then unreachable, fail with a dedicated offline error unless the caller explicitly allows offline removal, in which case continue with a warning.
-6. Delete the folder and its `.staging-<name>` directory (unless skipped per item 4) with `deleteTree`, remove the record (and empty per-peer records unless an MFS removal was blocked), remove the subscription from `config.toml`, then save `state.json` and `config.toml`.
+6. Delete the folder and its `.staging-<name>` directory (unless skipped per item 4) with `deleteTree`, delete the subscription's index, signature and stat-cache artifacts (§3.6), remove the record (and empty per-peer records unless an MFS removal was blocked), remove the subscription from `config.toml`, then save `state.json` and `config.toml`.
 
 ---
 
@@ -237,7 +257,17 @@ Removing a subscription (`removeSubscription`) MUST:
 
 Written pretty-printed (2-space indent, LF, trailing newline) via §2.5. `keyExportPendingPeerId` is omitted when blank.
 
-**`PackageRecord`** (`packages.<id>`): `id`; `origin` (`SUBSCRIPTION` | `ON_DEMAND`; default `ON_DEMAND` iff `id` starts with `cid-`); `name`; `installRoot` (omitted when blank); `address`; `lifecycle`; `trustedIpnsId`; `signedAtEpochMs`; `authenticatedPackageId`; `signedFilesDigest` (omitted when blank; the `files_digest` of the last verified signature, used to detect two different releases at one `signedAtEpochMs`, Spec 02 §5.2); `keyScope`; `lastCid`; `directPins`; `pinnedCid`; `includeBga`; `tracksExclusions`; `lastSyncEpochMs`; `files` (`<relPath>` → `{sha256, fileSize, category, preserve, state}`); `chartHashIndex` (`sha256:<hex>` / `md5:<hex>` → relPath). The record-level `pinnedCid`/`directPins` are a compatibility mirror; per-peer records are authoritative.
+**`PackageRecord`** (`packages.<id>`): `id`; `origin` (`SUBSCRIPTION` | `ON_DEMAND`; default `ON_DEMAND` iff `id` starts with `cid-`); `name`; `installRoot` (omitted when blank); `address`; `lifecycle`; `trustedIpnsId`; `signedAtEpochMs`; `authenticatedPackageId`; `signedFilesDigest` (omitted when blank; the `files_digest` of the last verified signature, used to detect two different releases at one `signedAtEpochMs`, Spec 02 §5.2); `keyScope`; `lastCid`; `installedScope`, `resolvedCid`, `resolvedAtEpochMs`, `stale` and `pendingIndexCid` (the additive indexed-sync fields below); `directPins`; `pinnedCid`; `includeBga`; `tracksExclusions`; `lastSyncEpochMs`; `files` (`<relPath>` → `{sha256, fileSize, category, preserve, state}`); `chartHashIndex` (`sha256:<hex>` / `md5:<hex>` → relPath). The record-level `pinnedCid`/`directPins` are a compatibility mirror; per-peer records are authoritative.
+
+The following **additive** `PackageRecord` fields do not change `schemaVersion`. A writer omits each when it has its default value, and a reader MUST treat a missing field as the default. A record written before they existed loads with the defaults.
+
+| Field | Type | Default | Semantics |
+| --- | --- | --- | --- |
+| `installedScope` | string | omitted (`""`) | What the last apply installed: `FULL` (all files, `include_bga = true`), `NON_BGA` (`include_bga = false`) or `PARTIAL` (a song-unit subset, §2.2). A reader MUST ignore any other value. |
+| `resolvedCid` | string | omitted (`""`) | Root CID of the most recently resolved and verified generation. It can be newer than `lastCid` under `index_only` or after a failed update. |
+| `resolvedAtEpochMs` | integer | omitted (`0`) | Time of that resolution. A negative value is read as `0`. |
+| `stale` | boolean | omitted (`false`) | `true` while the recorded generation was kept after a failed resolution (§1.8 step 2). The next successful resolution clears it. |
+| `pendingIndexCid` | string | omitted (`""`) | Set to the resolved CID by an `index_only` sync. It marks a stored generation that is newer than the installed files. A full apply clears it. |
 
 **`PublishedRecord`** (`published.<id>`): `id`, `name`, `version`, `localDir`, `cid`, `ipnsId`, `ipnsPublished`, `keyName`, `publishedAtEpochMs`, and three additive fields that a reader MUST treat as optional and that a writer omits when blank or zero: `publishedFilesDigest` (the `files_digest` of the signature that was uploaded), `signedAtEpochMs` (that signature's `signed_at_epoch_ms`, omitted when `0`) and `cidProfile` (an identifier of how the CID was built, currently `kubo-v0-rawleaves-cidv1-1m`: CIDv1, raw leaves, 1 MiB chunker). The digest and timestamp feed the republication guard and the monotonic `signed_at` rule (Spec 02 §6.5, §6.6). A record written before these fields existed loads with empty or zero values.
 
@@ -295,6 +325,8 @@ id = "sample-pack"
 name = "Sample Pack"
 source = "_dnslink.pack.example.org"
 enabled = true
+source_kind = "subscription"             # snapshot | subscription (default inferred from source: a literal CID is snapshot)
+mode = "full_install"                    # full_install | index_only
 ```
 
 **Validation** (fail closed, exact TOML types, defaults shown above):
@@ -304,11 +336,27 @@ enabled = true
 3. `rpc_url`, when non-blank, MUST be an `http`/`https` URL with a host and no user-info. A blank value selects auto-discovery and enforces a loopback-only node (§4.1).
 4. `auth_token_env` defaults to `""` (no environment-based authentication); `CHICK_PKG_KUBO_TOKEN` is only an example name. When non-blank, it MUST match `[A-Za-z_][A-Za-z0-9_]{0,127}`, and opening Kubo fails if the named variable's value is absent or blank. The error MUST NOT echo the value, which may be a mistakenly pasted secret.
 5. `seeding` MUST be one of `none`, `installed_only`, `full_pack`.
-6. Each subscription MUST have a non-blank `id` and `source`. `id` values MUST be unique and `name` values (default: `id`) MUST be unique case-insensitively and valid package names (Spec 01). `enabled` defaults to `true`.
+6. Each subscription MUST have a non-blank `id` and `source`. `id` values MUST be unique and `name` values (default: `id`) MUST be unique case-insensitively and valid package names (Spec 01). `enabled` defaults to `true`. `source_kind` MUST be `snapshot` or `subscription`, and `mode` MUST be `full_install` or `index_only`. Any other value, or a non-string, fails with `Invalid source_kind or mode for <id>`. A missing `source_kind` is inferred from `source` (a literal CID is `snapshot`, every other address is `subscription`), and a missing `mode` is `full_install`. Subscription `id` values are unique case-insensitively. `config-get` always emits both fields, and `config-set` writes them with the other managed keys (Spec 03 §5.4).
 
 **Layout-preserving writes.** All writes go through the managed-section merge of Spec 03 §5.4, serialized with TomlJ `Keep.LAYOUT` semantics: comments, blank lines, key order, unknown keys and tables, and the file's line-separator style (CRLF iff the existing file contains CRLF) MUST be preserved. The output MUST be re-parsed and decoded to verify equality with the requested configuration before an atomic durable write.
 
 *Legacy:* when `config.toml` is absent, a pre-TOML `config.json` is read (never written) as a fallback.
+
+### 3.6 Per-subscription artifacts
+
+For each subscription that resolved an indexed root, the Client keeps three artifacts under `<dataDir>`. `<id>` MUST be a valid package name equal to the subscription ID, and each directory MUST be a contained child of `<dataDir>` that is not a link. A symlink or non-regular artifact path is refused. None of the three is ever placed inside `<ipfsRoot>/<name>/`, so the installed folder holds payload files only.
+
+| Artifact | Contents | Written by |
+| --- | --- | --- |
+| `indexes/<id>.json` | The verified generation record: `id`, `rootCid`, `resolvedAtEpochMs`, `signed`, `stale`, `signerIpnsId`, `signedAtEpochMs`, `signedFilesDigest` and `index` (the parsed `chick-pkg-index.json`, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson), including `toml`). Readers MUST reject a record that lacks any of these members or whose `id` differs from the file name. | Sync, after verification. `markStale` rewrites only `stale`. |
+| `signatures/<id>.json` | The raw `chick-pkg-sig.json` text of the same generation, byte for byte. Absent for an unsigned generation (`signed: false`). | Sync, with the index. |
+| `cache/<id>.json` | The volatile stat cache: `rootCid`, `signedFilesDigest`, `ipfsRoot` and `entries` (`<relPath>` → `{size, mtimeMs, sha256}`). | Sync, after a successful indexed apply. |
+
+**Generation swap.** A writer MUST invalidate the stat cache first, then write `signatures/<id>.json` (or delete it for an unsigned generation), and then write `indexes/<id>.json` last, each with the atomic durable write of §2.5. If the index write fails the previous signature MUST be restored. A crash between the two replacements leaves a pair whose `signedFilesDigest` and signature `files_digest` differ. That pair is detectable and is reported as `INCOMPLETE` by `verify-offline` (Spec 02 §5.2.2). A signed generation MUST be written with a signature and an unsigned generation without one (`Incomplete generation`). Writers and readers of a generation share the data lock, except that `chart.resolve` reads without it and tolerates a torn pair by re-checking `tx.journal` (Spec 03 §2.10).
+
+**Stat cache.** The cache is an acceleration hint for `ThreeWayDiff` (§1.9) and nothing else. It is loaded only when its `rootCid`, `signedFilesDigest` and `ipfsRoot` equal the values of the current sync and all of its entries are well formed. Any malformed or mismatched cache is treated as empty without an error, and saving it never fails an operation. The cache MUST NOT be consulted by self-verification, staging verification or a destructive deletion. A Client MUST invalidate (delete) it when any of the following happens: the generation is swapped or deleted, a WAL apply starts or journal recovery processes the package, the package is removed or reset by a source conversion, or `ipfs_root` changes (a cache whose `ipfsRoot` differs is ignored and replaced). The saved entries cover only `MANAGED` files that exist with their recorded size.
+
+Removing a subscription and a reset conversion (Spec 02 §5.2.1) delete all three artifacts. Offline fallback (§1.8 step 2) rewrites only the `stale` flag of the index.
 
 ---
 
@@ -335,7 +383,7 @@ enabled = true
 | Command | Parameters used |
 | --- | --- |
 | `version`, `diag/healthy`, `id`, `key/list` | — |
-| `name/resolve` | `arg=/ipns/<name>` (a leading `_dnslink.` is stripped first; the response `Path` MUST parse as a CID, Spec 03 §2.5.2 step 4.1) |
+| `name/resolve` | `arg=/ipns/<name>` (a leading `_dnslink.` is stripped first; the response `Path` MUST parse as a CID, Spec 03 §2.5.2 step 5.1) |
 | `name/publish` | `arg=/ipfs/<cid>`, `key`, `lifetime` |
 | `ls` | `arg`, `size=false`, `resolve-type=false` (top level) or `true` (tree walk) |
 | `cat` | `arg=<cid>` or `arg=<cid>/<path>` |

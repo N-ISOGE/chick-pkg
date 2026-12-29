@@ -4,14 +4,14 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-02` |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema Versions | `chick-pkg.sig.json` `schema = 1` (`SIG_SCHEMA = 1`) · signing payload v2 · generated key record `schema = 1` |
-| Reference Implementation | chick-pkg v0.1.0 (Java 17), [ChickPkgKeyStore](../src/main/java/chickpkg/crypto/ChickPkgKeyStore.java), [PackageSigner](../src/main/java/chickpkg/crypto/PackageSigner.java), [PackagePublisher](../src/main/java/chickpkg/pkg/PackagePublisher.java), [PackageService](../src/main/java/chickpkg/pkg/PackageService.java), [ChartDownloadService](../src/main/java/chickpkg/pkg/ChartDownloadService.java), [KuboClient](../src/main/java/chickpkg/ipfs/KuboClient.java) |
+| Schema Versions | `chick-pkg-sig.json` `schema = 1` (`SIG_SCHEMA = 1`) · signing payload v2 · generated key record `schema = 1` |
+| Reference Implementation | chick-pkg v0.1.0 (Java 17), [ChickPkgKeyStore](../src/main/java/chickpkg/crypto/ChickPkgKeyStore.java), [PackageSigner](../src/main/java/chickpkg/crypto/PackageSigner.java), [ChickPkgIndex](../src/main/java/chickpkg/pkg/ChickPkgIndex.java), [PackageIndexStore](../src/main/java/chickpkg/pkg/PackageIndexStore.java), [PackagePublisher](../src/main/java/chickpkg/pkg/PackagePublisher.java), [PackageService](../src/main/java/chickpkg/pkg/PackageService.java), [ChartDownloadService](../src/main/java/chickpkg/pkg/ChartDownloadService.java), [KuboClient](../src/main/java/chickpkg/ipfs/KuboClient.java) |
 
 ## 1. Scope and threat model
 
 The uppercase keywords MUST, MUST NOT, SHOULD, SHOULD NOT and MAY have the RFC 2119 meanings defined in the [suite index](./README.md). This specification defines the bytes a Producer signs, the evidence a Client verifies and the conditions for sending a private key to Kubo.
 
-A valid signature binds a package ID, version, key descriptors, signer identity, file index digest, timestamp and subpackage declarations to an Ed25519 key. The [Package Format](./01-package-format-spec.md) defines the index. TOML bytes enter the digest as a file. For an explicit JSON index, the signature covers the selected fields below. It does not independently authenticate the JSON serialization, display name, `subscription`, `charts` or unlisted files.
+A valid signature binds a package ID, version, key descriptors, signer identity, file index digest, timestamp and subpackage declarations to an Ed25519 key. The [Package Format](./01-package-format-spec.md) defines the index. TOML bytes enter the digest as a file. For a derived `chick-pkg-index.json` ([Package Format section 6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)), the signature authenticates the `toml` and `files` descriptors through the reconstructed digest and does not cover the `charts` lookup, which is cross-checked against those descriptors. For an explicit JSON index, the signature covers the selected fields below. It does not independently authenticate the JSON serialization, display name, `subscription`, `charts` or unlisted files.
 
 Clients MUST distinguish signature validity from trust in the signer. A first signature without an external key establishes trust on first use (TOFU). It cannot establish who controls that key. Continuity depends on retaining the corresponding local state. A signature supplies neither confidentiality nor proof of availability, wall-clock accuracy or publication to IPNS.
 
@@ -59,9 +59,9 @@ To resolve a trusted key, reject null or blank input, trim, then strip a leading
 
 For Kubo import, decode `private_key_pkcs8` to DER and use the PEM label `PRIVATE KEY`. Emit the ASCII line `-----BEGIN PRIVATE KEY-----`, the Base64 body wrapped at 64 characters, and the line `-----END PRIVATE KEY-----`. Terminate every line, including the final line, with one LF. The export is cleartext. The key-pair consistency check of section 2.1 MUST pass immediately before the PEM is produced. Section 6 governs delivery.
 
-## 3. Signature envelope — `chick-pkg.sig.json`
+## 3. Signature envelope — `chick-pkg-sig.json`
 
-Producers MUST write the signature envelope as a JSON object in valid UTF-8 at the package root. In the reference implementation, local reads fail on invalid UTF-8. For remote reads, `KuboClient.catString` replaces malformed byte sequences with U+FFFD before parsing. Remote envelope reads are capped at 16 MiB.
+Producers MUST write the signature envelope as a JSON object in valid UTF-8 at the package root under the exact lowercase name `chick-pkg-sig.json`. A subscribing Client keeps its verified copy at `<dataDir>/signatures/<id>.json` and MUST NOT place it inside the installed package directory ([Sync, WAL and State](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)). In the reference implementation, local reads fail on invalid UTF-8. For remote reads, `KuboClient.catString` replaces malformed byte sequences with U+FFFD before parsing. Remote envelope reads are capped at 16 MiB.
 
 Apply the [strict JSON and integer rules](./01-package-format-spec.md#31-json-profile-and-root), including duplicate-key rejection at every depth and full-width schema comparison. The reader is **fail-closed**: a missing or wrong-type member is an error, never a default. A required text value MUST be a nonblank string and is retained without trimming or case folding.
 
@@ -90,7 +90,7 @@ Each emitted child object contains `id`, `path` and a derived `mode`. Include `c
 
 Use the [normalized file index](./01-package-format-spec.md), before any client-side BGA exclusion. The key of each entry is its normalized relative path. Sort keys in ascending Java `String.compareTo` order (lexicographic unsigned UTF-16 code units, case-sensitive). Do not sort by locale, by case-folded names or by encoded UTF-8 bytes.
 
-Initialize a single SHA-256 context. For each sorted key, skip it if the **entire key** equals `chick-pkg.sig.json` ignoring case. Append the following record for its entry, with no added spaces. Here `||` means concatenation, `NUL` is byte `00` and `LF` is byte `0a`.
+Initialize a single SHA-256 context. For each sorted key, skip it if the **entire key** equals `chick-pkg-sig.json` or `chick-pkg-index.json` ignoring case. The derived index and the signature are metadata and are never part of the digest. Append the following record for its entry, with no added spaces. Here `||` means concatenation, `NUL` is byte `00` and `LF` is byte `0a`.
 
 ```text
 UTF8(path) || NUL || ASCII(decimal(fileSize)) || NUL ||
@@ -164,13 +164,50 @@ The local authoring state is the first axis of the two-axis lifecycle model (sec
 A Client MUST evaluate a candidate record separately from the installed state.
 
 1. Select the parsed IPNS target as the trusted key when its kind is `ipns` and it begins with `k51`. Otherwise use the record's `trustedIpnsId`. Reject a selected `k51` identity that conflicts with a nonblank existing pin. A CID or DNSLink address alone supplies no signer key.
-2. Inspect the root listing. Subscription sync recognizes the exact signature filename. A nonblank trust anchor requires a signature, even at an unchanged CID. Signed roots MUST be verified even on a cache hit. A signed root without TOML or an explicit JSON manifest MUST fail.
-3. For TOML, classify the remote tree, stream and hash **every retained file**, including policy-excluded BGA, and use actual byte counts and SHA-256 values. Supply the TOML child list. For JSON, use the normalized declared file entries and an empty child list. Reject any manifest, signed or not, that lists a reserved metadata path (`chick-pkg.toml` or `chick-pkg.sig.json` in any letter case) as payload, and reject a remote root that contains a reserved name in a non-canonical spelling or as a directory ([Package Format](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)). During staging, verify the expected sizes and SHA-256 values of downloaded files. JSON signature verification alone does not fetch every listed file.
+2. Inspect the root listing. Subscription sync recognizes the exact lowercase names `chick-pkg-index.json` and `chick-pkg-sig.json`. A nonblank trust anchor requires a signature, even at an unchanged CID. Signed roots MUST be verified even on a cache hit. A signed root without an index, TOML or an explicit JSON manifest MUST fail.
+3. For a derived index, read only `chick-pkg-index.json`, `chick-pkg.toml` and the signature, reconstruct the file index from the `toml` and `files` descriptors, and supply the child list parsed from the TOML (Package Format sections 6.2 and 6.3). Installed files are fetched later and verified against the same descriptors during staging, so verification transfers no payload byte twice. For TOML without an index, classify the remote tree, stream and hash **every retained file**, including policy-excluded BGA, and use actual byte counts and SHA-256 values. Supply the TOML child list. For JSON, use the normalized declared file entries and an empty child list. Reject any manifest, signed or not, that lists a reserved metadata path (`chick-pkg.toml`, `chick-pkg-index.json` or `chick-pkg-sig.json` in any letter case) as payload, and reject a remote root that contains a reserved name in a non-canonical spelling or as a directory ([Package Format](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)). During staging, verify the expected sizes and SHA-256 values of downloaded files. JSON signature verification alone does not fetch every listed file.
 4. Verify the envelope against the manifest ID, version, explicit TOML `key_scope` (when declared), computed digest, child list and selected key, as in section 5.1. With an empty anchor, the first valid signature establishes the candidate pin. The envelope version MUST equal the manifest version exactly. If `chick-pkg.json` omits `version`, the manifest defaults to `"0.0.0"`, so the envelope MUST then specify `version` as `"0.0.0"`.
 5. If `authenticatedPackageId` is nonblank, the signed ID MUST equal it. The local subscription ID is a record key and need not equal the signed ID. If the prior `signedAtEpochMs` is **positive**, reject `signed_at_epoch_ms` strictly less than that value as a rollback. If it is **equal** to the prior value, the candidate is accepted only when it is the same root CID as the recorded `lastCid` or its `files_digest` equals the recorded `signedFilesDigest`. Otherwise the Client MUST reject it with `Signed package equivocation rejected: different digest at the same signed_at`. No clock freshness check or version ordering is required.
 6. Record the verified `trustedIpnsId`, `keyScope`, `signedAtEpochMs`, `signedFilesDigest` and `authenticatedPackageId` on the candidate. Commit the candidate through [Sync, WAL and State](./04-sync-wal-and-state-spec.md). A failed verification MUST NOT advance the installed trust record.
 
 This policy rejects unsigned downgrades, signer changes, authenticated ID swaps, timestamp regressions and two different releases that claim the same signing millisecond within the same retained record. A conforming Producer never emits a non-increasing `signed_at` for a package it republishes (section 6.5), so a legitimate update always carries a strictly later timestamp.
+
+### 5.2.1 Snapshot and subscription trust
+
+A subscription record carries a `source_kind` of `snapshot` or `subscription` ([Sync, WAL and State section 3.5](./04-sync-wal-and-state-spec.md#35-configtoml)). The kind MUST agree with the configured address. `snapshot` requires a literal CID, and `subscription` requires an IPNS name, a `k51…` key or DNSLink. A Client MUST fail synchronization with `Source kind does not match address` otherwise. The two kinds have separate trust models.
+
+| Kind | Content identity | Signature | Trust history |
+| --- | --- | --- | --- |
+| `snapshot` | The CID itself. A fixed CID names exactly one tree. | MAY be absent. A present signature MUST verify as in section 5.1. | None is carried across snapshots. When the resolved CID differs from the recorded one, the Client clears the recorded signer, authenticated ID, `signed_at`, digest and scope before verifying the new tree, so a different snapshot is never judged as a rollback or an equivocation of the previous one. |
+| `subscription` | A mutable name that resolves to a new CID per release. | An indexed generation MUST be signed (`Missing signature for trusted package` otherwise). A nonblank trust anchor requires a signature for any layout. | Section 5.2 applies in full: TOFU, a `k51` pin, rollback, equivocation and package-ID continuity. |
+
+A Client MUST NOT convert a stored record from one kind to the other implicitly. Synchronizing a configured kind that differs from the kind inferred from the recorded address fails with `Source kind changed; use explicit source conversion`. A changed `k51` identity under a pinned signer fails with `Signer key changed from previously trusted IPNS ID`.
+
+The explicit conversion (`PackageService.convertSubscriptionSource(id, newSource, newKind, newMode, confirmSignerChange)`, a service operation that no RPC method or CLI command exposes) MUST obey the following rules.
+
+1. It MUST hold the data lock, MUST refuse while `tx.journal` exists (`Recover the pending transaction before converting a subscription`) and MUST reject a kind that disagrees with the new address or a null kind or mode (`Invalid source kind or mode`).
+2. The conversion is a **reset** when the kind changes, or when the address changes and the new address is not a `k51` key equal to the previously trusted key. A CID or DNSLink never identifies a key, and the Client MUST NOT infer a matching signer from the address. A reset MUST fail with `Source kind or signer change requires confirmation` unless the caller passes `confirmSignerChange = true`.
+3. A reset rewrites the subscription row, deletes the three per-subscription artifacts of [Spec 04 section 3.6](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts), clears the recorded signer, authenticated ID, `signed_at`, digest and scope, and clears `resolvedCid`, `resolvedAtEpochMs`, `pendingIndexCid` and `stale`. It MUST NOT delete installed files, pins or the recorded `lastCid`.
+4. A change that is not a reset (a mode change, or an address change that keeps the same trusted `k51` key) rewrites the row and keeps the trust record.
+
+### 5.2.2 Offline self-verification
+
+`verifyOffline(id, mode)` verifies an installed package against its stored generation without contacting Kubo and without writing. It takes the non-blocking data lock and fails if another operation holds it. The modes are `FULL` (every indexed file), `NON_BGA` (skips files of category `bga`) and `INSTALLED_ONLY` (considers only recorded `MANAGED` files). The result status is one of `PASS`, `DRIFT`, `INCOMPLETE` and `FAIL`, reported with `detail` and the `driftFiles`, `missingFiles` and `tamperedFiles` lists. Verification has two stages.
+
+**Stage 1: the stored generation.** The Client MUST read `<dataDir>/indexes/<id>.json` and `<dataDir>/signatures/<id>.json` and evaluate the following in order.
+
+1. A missing index, an unsigned generation or a missing signature file reports `INCOMPLETE` (`Missing signed generation`).
+2. A stored `signedFilesDigest` that differs from the stored signature's `files_digest` is a generation pair mismatch and reports `INCOMPLETE` (`Index/signature generation mismatch`). This is the state that an interrupted generation swap leaves behind ([Spec 04 section 3.6](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)).
+3. The envelope MUST verify against the index `id` and `version`, the digest recomputed from the index and the stored signer IPNS ID. A failure reports `FAIL` with the verification reason. Unparsable metadata reports `FAIL` (`Invalid signed metadata: …`).
+4. A stored `signedAtEpochMs` or signer that differs from the envelope reports `INCOMPLETE` (`Signer metadata mismatch`). A missing package record, or a record whose nonblank `resolvedCid` differs from the stored root CID, reports `INCOMPLETE` (`Missing matching package state`).
+5. A record whose trusted IPNS ID, authenticated package ID or signed digest differs from the envelope, or whose `signedAtEpochMs` is greater than the envelope's, reports `FAIL` (`Generation disagrees with trusted state`).
+
+**Stage 2: installed bytes.** The Client MUST NOT consult the stat cache. It MUST read and hash each file in scope.
+
+1. A recorded `installRoot` that differs from the current placement root reports `INCOMPLETE` (`Installation root changed`). A record in `RECOVERY_PENDING` or `CLEANUP_PENDING` reports `INCOMPLETE` (`Pending transaction`).
+2. For each indexed file in scope, a file that is not recorded as `MANAGED` is skipped in `INSTALLED_ONLY` mode, is a *drift* entry when recorded `MODIFIED_BY_USER` or `USER_DELETED`, and is a *missing* entry otherwise. A `MANAGED` file with a blank recorded hash, or with a recorded hash that differs from the index while an index-only update is pending (`pendingIndexCid`), is *missing*. An absent file is *missing*. A file that is not a regular file, or whose SHA-256 or size differs from the index, is *tampered*.
+3. In `INSTALLED_ONLY` mode, every recorded `MANAGED` path that the index does not list is *missing*.
+4. The status is `FAIL` when any file is tampered, otherwise `INCOMPLETE` when any file is missing, otherwise `DRIFT` when any file drifted, otherwise `INCOMPLETE` when no file was checked, otherwise `PASS`.
 
 ### 5.3 Subpackage chain
 
@@ -184,7 +221,7 @@ The dynamic helper passes no expected child subpackage list. It does not perform
 
 ### 5.4 On-demand requests
 
-For a fetched base package, the Client MUST use the same trust selection, required-signature check, manifest verification and rollback rules before applying the package. The on-demand root probe recognizes the signature filename ignoring case, then fetches the canonical spelling. The local record and folder are named `cid-` plus the first 16 characters of the resolved CID (or the entire CID if shorter). Continuity is scoped to that record. Different CID prefixes do not share a TOFU history.
+For a fetched base package, the Client MUST use the same trust selection, required-signature check, manifest verification and rollback rules before applying the package. The on-demand root probe recognizes the signature filename `chick-pkg-sig.json` ignoring case, then fetches the canonical spelling. A root that carries `chick-pkg-index.json` is read as an indexed generation (section 5.2 item 3). The local record and folder are named `cid-` plus the first 16 characters of the resolved CID (or the entire CID if shorter). Continuity is scoped to that record. Different CID prefixes do not share a TOFU history.
 
 An existing local chart match can satisfy the request without a remote fetch. Requested chart matching uses SHA-256 when supplied, otherwise MD5. For a base request without an append, a match MUST exist among staged or surviving local charts before commit. The separate legacy append path checks the requested chart hash in staging. It does not run the signed base-package verifier on the append tree. See [Host Protocol](./03-host-protocol-spec.md).
 
@@ -219,13 +256,14 @@ For direct import, after success with a known confirmed peer, save it as `lastAc
 
 ### 6.3 Upload consistency and partial success
 
-The publisher MUST reject a package directory and data directory that overlap in either direction (section 5.1 of the [Package Format](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)) and MUST reject a package with an unresolved subpackage. It scans the package and either reuses a still-valid existing signature (section 6.5) or signs it, which rescans and writes the envelope. It re-reads `chick-pkg.sig.json` and MUST fail with `Package changed while signing` unless the bytes parse to the signature just chosen and its `files_digest` equals the digest of the scan.
+The publisher MUST reject a package directory and data directory that overlap in either direction (section 5.1 of the [Package Format](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)) and MUST reject a package with an unresolved subpackage. It scans the package and either reuses a still-valid existing signature (section 6.5) or signs it, which rescans and writes the envelope. Before signing, the publisher derives `chick-pkg-index.json` from the scan ([Package Format section 6.3](./01-package-format-spec.md#63-cross-checks-and-derivation)) and writes it atomically into the package root. It refuses an index whose JSON exceeds 16 MiB (`Package index exceeds size limit`). It re-reads `chick-pkg-sig.json` and MUST fail with `Package changed while signing` unless the bytes parse to the signature just chosen and its `files_digest` equals the digest of the scan.
 
-The upload sends the sorted classified paths plus `chick-pkg.sig.json` as one streamed multipart request with `pin=false`. Nothing is pinned by the upload itself. While streaming, the sender computes a SHA-256 and a byte count for every file it actually transmits (`MultipartDirectoryStream`). After Kubo returns the root CID the publisher MUST verify, from those transmitted values rather than from a second disk scan:
+The upload sends the sorted classified paths plus `chick-pkg-index.json` and `chick-pkg-sig.json` as one streamed multipart request with `pin=false`. Nothing is pinned by the upload itself. While streaming, the sender computes a SHA-256 and a byte count for every file it actually transmits (`MultipartDirectoryStream`). After Kubo returns the root CID the publisher MUST verify, from those transmitted values rather than from a second disk scan:
 
 1. the CID is a valid CID, and the stream finished every file (`Incomplete directory upload` otherwise);
 2. for every indexed file, the transmitted SHA-256 and size equal the scanned values (`Package changed while uploading: <path>` otherwise);
-3. the transmitted SHA-256 of `chick-pkg.sig.json` equals the SHA-256 of the signature text that was read before upload (`Signature changed while uploading` otherwise).
+3. the transmitted SHA-256 of `chick-pkg-sig.json` equals the SHA-256 of the signature text that was read before upload (`Signature changed while uploading` otherwise);
+4. the transmitted SHA-256 and byte count of `chick-pkg-index.json` equal those of the index text that was generated before signing (`Index changed while uploading` otherwise).
 
 This closes the time-of-check/time-of-use gap between signing and upload: the signed digest, the bytes sent and the returned CID describe the same snapshot. A mismatch MUST stop the operation before any pin, MFS link or state record is written. The checks do not verify a separate download of the returned CID.
 
@@ -246,7 +284,7 @@ The first signature or publication of a package under a `package` key MUST bind 
 
 ### 6.5 Signature reuse, monotonic time and lifecycle states
 
-**Reuse.** A publish MUST NOT re-sign an unchanged package. It MAY reuse the existing `chick-pkg.sig.json` only when that envelope parses, was made by the selected key (same `public_key`, `ipns_id`, `key_algo`, `key_format` and `key_scope`), is not blocked by a key binding to a different ID, and verifies as `SIGNED` against the current scan, that is, the same `id`, `version`, scope, `files_digest` and `subpackages` ([section 5.1](#51-envelope-checks-and-local-states)). Reuse keeps `signed_at` and therefore the CID stable. The publisher re-signs instead when the reused `signed_at` is older than the last recorded publication's `signedAtEpochMs`, or equals it while the digest differs from the recorded `publishedFilesDigest`.
+**Reuse.** A publish MUST NOT re-sign an unchanged package. It MAY reuse the existing `chick-pkg-sig.json` only when that envelope parses, was made by the selected key (same `public_key`, `ipns_id`, `key_algo`, `key_format` and `key_scope`), is not blocked by a key binding to a different ID, and verifies as `SIGNED` against the current scan, that is, the same `id`, `version`, scope, `files_digest` and `subpackages` ([section 5.1](#51-envelope-checks-and-local-states)). Reuse keeps `signed_at` and therefore the CID stable. The publisher re-signs instead when the reused `signed_at` is older than the last recorded publication's `signedAtEpochMs`, or equals it while the digest differs from the recorded `publishedFilesDigest`.
 
 **Monotonic `signed_at`.** When a new signature is made, `signed_at_epoch_ms` MUST be `max(now, previous + 1)`, where `now` is the current wall-clock time in milliseconds and `previous` is the larger of the last recorded publication's `signedAtEpochMs` and the timestamp of any readable existing signature file (an unreadable file is ignored and repaired by signing again). The signer MUST fail with `Signature timestamp overflow` if `previous` is the maximum 64-bit value. A clock that moves backwards therefore cannot make a legitimate update look like a rollback, and two signatures of one package never share a timestamp.
 
@@ -256,7 +294,7 @@ The first signature or publication of a package under a `package` key MUST bind 
 
 | Axis | Values | Defined by |
 | --- | --- | --- |
-| Local authoring (`AuthoringState`) | `DRAFT`, `INDEXED`, `SIGNED`, `DIRTY`, `INVALID` | Current files against `chick-pkg.sig.json` (section 5.1). Files excluded by the ignore rules never cause `DIRTY`. |
+| Local authoring (`AuthoringState`) | `DRAFT`, `INDEXED`, `SIGNED`, `DIRTY`, `INVALID` | Current files against `chick-pkg-sig.json` (section 5.1). Files excluded by the ignore rules never cause `DIRTY`. |
 | Publication (`PublishState`) | `UNPUBLISHED`, `UPLOADING`, `CID_COMMITTED`, `PUBLISHED_CID`, `PARTIAL_CID_ONLY`, `PUBLISHED_IPNS` | The recorded publication and the IPNS outcome. |
 
 Publication transitions are `UNPUBLISHED → UPLOADING` when an upload starts, `UPLOADING → CID_COMMITTED` after the pin, MFS link and state record are committed (section 6.3), then `CID_COMMITTED → PUBLISHED_CID` when no IPNS publication was requested, `→ PUBLISHED_IPNS` when it succeeded, or `→ PARTIAL_CID_ONLY` when it failed. `PARTIAL_CID_ONLY → PUBLISHED_IPNS` follows a successful `publishIpnsOnly`. A failed or cancelled upload before the commit leaves the previous publication state unchanged.
@@ -289,7 +327,7 @@ public_key = "mD7Mi+e6gLheDSNu2cpm10TpRXI3dw/IGN5CmzzzPzE="
 | `a.txt` | 3 | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |
 | `chick-pkg.toml` | 123 | `0c9a9dcba4408f8027f8643656a2e440b17987512e61263caa9c1c44611c6826` |
 
-The following envelope MUST verify against that index and the TOML child list, and local verification of a package that matches it reports `authoring_state = SIGNED` (never the retired `PUBLISHED`). The TOML declares neither `version` nor `key_scope`, so the signed empty version matches the empty parsed version and the envelope's `publisher` scope imposes no expectation. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
+The envelope is stored as `chick-pkg-sig.json`. The file name is not an input to the signed payload (section 4.2), so the 482-byte payload, its SHA-256 and the signature below are independent of it. The following envelope MUST verify against that index and the TOML child list, and local verification of a package that matches it reports `authoring_state = SIGNED` (never the retired `PUBLISHED`). The TOML declares neither `version` nor `key_scope`, so the signed empty version matches the empty parsed version and the envelope's `publisher` scope imposes no expectation. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
 
 ```json
 {
