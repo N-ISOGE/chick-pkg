@@ -436,15 +436,16 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
-| `--id <id>` | value | `sync`, `reconcile`, `unpin` |
+| `--id <id>` | value | `sync`, `reconcile`, `unpin`, `publish-ipns-only` |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
 | `--name <name>` | value | `key-gen`, `key-import-kubo` |
-| `--key <name>` | value | `sign`, `publish` |
+| `--key <name>` | value | `sign`, `publish`, `publish-ipns-only` |
+| `--cid <cid>` | value | `publish-ipns-only` |
 | `--scope <scope>` | value | `key-gen` (`publisher`\|`package`), `unpin` (`both`\|`subscription_only`\|`published_only`; also `subscription` and `published`, case-insensitive after trimming; a blank scope defaults to `both`) |
 | `--trusted <key\|k51…>` | value | `verify-sig` |
-| `--lifetime <dur>` | value | `publish` (IPNS record lifetime, e.g. `8760h`) |
-| `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `peer-ack` |
-| `--ipns`, `--no-mfs`, `--verify-hashes` | flag | `publish`, `publish`, `reconcile` |
+| `--lifetime <dur>` | value | `publish`, `publish-ipns-only` (IPNS record lifetime, default `8760h`) |
+| `--confirm-peer <peerId>` | value | `key-import-kubo`, `publish`, `publish-ipns-only`, `peer-ack` |
+| `--ipns`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes` | flag | `publish`, `publish`, `publish`, `reconcile` |
 
 At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, or a missing command-specific required option, reports the same error object and exits `1`.
 
@@ -453,9 +454,10 @@ At the parser level, a value option whose next argument is missing or begins wit
 1. Every `--cli` invocation that gets past argument parsing MUST write **exactly one** JSON object followed by `\n` to stdout, and nothing else. Progress and diagnostics go to stderr.
 2. Success: `{"ok": true, …}`, exit `0`.
 3. Failure: `{"ok": false, "error": "<message>"}`, exit `1`.
-4. `verify-sig` reports an invalid signature as a normal object with `"ok": false, "valid": false` and exits `1`.
-5. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
-6. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
+4. `verify-sig` reports an invalid signature as a normal object with `"ok": false, "valid": false` and exits `1`. Its `authoring_state` is `SIGNED` for a valid signature, `DIRTY` when a valid signature no longer covers the current files or subpackage declarations, `INVALID` for any signature that is corrupt, unparsable, untrusted or inconsistent, and `INDEXED` when no signature file exists (Spec 02 §5.1).
+5. A `publish` that committed a CID but then failed a later step (an IPNS error) is a **partial** failure. It writes `{"ok": false, "partial": true, "reason": "<reason>", "partialResult": {…}, "error": "<message>"}` and exits `1`. `reason` is `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` or `FAILED` (Spec 02 §6.5). `partialResult` has the same keys as a successful publish result and contains the committed `cid`, with `ipnsPublished` equal to `false`. A host MUST treat such a result as a stored CID that still lacks an IPNS update and MAY retry with `publish-ipns-only`. A failure before the CID is committed carries no `partial` member.
+6. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
+7. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
 
 ### 5.3 Commands
 
@@ -470,16 +472,19 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `config-get` | — | `kubo`, `policy`, `subscriptions[]` (§5.4) |
 | `config-set` | JSON | — |
 | `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
-| `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`) |
+| `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `source_sha256` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`, in which case `source_sha256` is `""`) |
 | `meta-save --dir` | JSON | `path` |
 | `key-gen --name [--scope]` | — | public key record: `name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms` |
 | `key-list` | — | `keys[]` (public key records) |
 | `key-import-kubo --name [--confirm-peer]` | — | `already_present` + public key record |
-| `sign --dir --key` | — | signature envelope fields, `authoring_state: "PUBLISHED"` |
-| `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` |
-| `publish --dir --key [--no-mfs] [--ipns] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3) |
+| `sign --dir --key` | — | signature envelope fields, `authoring_state: "SIGNED"` |
+| `verify-sig --dir [--trusted]` | — | `valid`, `reason`, `ipns_id`, `key_scope`, `authoring_state` (`SIGNED`, `DIRTY`, `INVALID` or `INDEXED`) |
+| `publish --dir --key [--no-mfs] [--ipns] [--allow-republish-change] [--lifetime] [--confirm-peer]` | — | publish result: `id`, `name`, `version`, `cid`, `ipnsId`, `ipnsPublished`, `fileCount`, `totalBytes`, `keyName`, `mfsPath`, and an optional nonempty `warnings` (Spec 04 §4.4 and Spec 02 §6.3). A partial failure uses the structured error object of §5.2 item 5. |
+| `publish-ipns-only --id --cid --key [--lifetime] [--confirm-peer]` | — | `id`, `cid`, `ipnsId`, `ipnsPublished` (always `true` on success) |
 
-`meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a string `event`, and a boolean `preserve_stagefile`.
+`meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
+
+`key-gen` defaults `--scope` to `publisher`. A key name of `self` (any case) is rejected. `sign` and `publish` load the key with a full key-pair consistency check and bind a `package` key to the package ID on first use (Spec 02 §6.4). `publish --ipns` MUST fail before signing unless `--key` names a `package` key (`IPNS publishing requires a package key`). A `publisher` key can still publish the CID without `--ipns`. `publish` refuses to move a recorded publication to a different key name or folder unless `--allow-republish-change` is given (Spec 02 §6.6). `publish-ipns-only` requires the stored publication record for `--id` to carry exactly `--cid`, the same key name and the same IPNS ID (`Refusing stale IPNS publish`, `Refusing IPNS publish with mismatched key`) and a `package` key bound to `--id`.
 
 ### 5.4 `config-get` / `config-set`
 

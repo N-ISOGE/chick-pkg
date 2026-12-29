@@ -11,7 +11,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 | **Host Integration** | Standard `tool.json` `"rpc"` (`--stdio` NDJSON v1) + `"gui"` (`--gui` standalone JavaFX 17 window) |
 | **Sync & Safety** | 3-way OSTree diff, 4-stage WAL (`tx.journal` v3) with idempotent `ROLLED_BACK` cleanup, pre-commit zero-trace hash verification, junction-safe `deleteTree`, NTFS backoff |
 | **Kubo & Seeding** | Per-PeerID `state.json` v2, `OwnerKey` + resolved leaf-CID pin isolation, 64-arg batched `pin/ls`, CID-guarded `/chick-pkg/{sub,pub,ondemand}/<id>` MFS |
-| **Publishing** | Offline Ed25519 signing, single-stream 256 KiB buffered multipart upload (1 MiB UnixFS chunks) with live progress & cancel, CID preservation + `Retry IPNS only` |
+| **Publishing** | Offline Ed25519 signing (key-pair self-check, `publisher` / `package` key scopes, signature reuse and monotonic `signed_at`), portable OS-independent globs for ignore/BGA/preserve rules, single-stream 256 KiB buffered multipart upload (`pin=false`, 1 MiB UnixFS chunks) verified against per-file SHA-256 before an atomic pin/MFS/state commit, live progress & cancel, CID preservation + `Retry IPNS only` (`publish-ipns-only`) |
 | **Portability & Ops** | Portable `tools/chick-pkg/data/` storage, auto-save settings, persistent key-export peer gate, opt-in redacted `debug.log` (zero I/O when off) |
 
 ## Quick Start
@@ -24,7 +24,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 - `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
 - `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`capabilities: song.download`, `library.notify`; RPC methods `download`, `initialize`, `shutdown`, and async control extensions).
-- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`).
+- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`, `publish-ipns-only`).
 
 ## Data Layout
 
@@ -67,5 +67,5 @@ Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `j
 ./gradlew --no-daemon check distZip
 ```
 
-- Runs all **30 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
+- Runs all **31 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
 - Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.
