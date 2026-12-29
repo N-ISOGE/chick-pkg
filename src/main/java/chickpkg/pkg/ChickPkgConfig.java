@@ -269,7 +269,15 @@ public final class ChickPkgConfig {
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
         Map<String, Object> expected = toMap(null);
-        fromMap(expected);
+        ChickPkgConfig validated = fromMap(expected);
+        if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)) {
+            String currentRoot = load(dataDir).ipfsRoot;
+            if (!Objects.equals(currentRoot, validated.ipfsRoot)) {
+                throw new IOException("Cannot change policy.ipfs_root while pending tx.journal exists; run recovery or sync first");
+            }
+        }
+        State.load(dataDir);
+        State snapshot = State.loadSnapshot(dataDir);
         Path configFile = dataDir.resolve("config.toml");
         String existing = Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readString(configFile, StandardCharsets.UTF_8) : null;
@@ -279,7 +287,7 @@ public final class ChickPkgConfig {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
         writeAtomicDurable(configFile, out);
-        updateSubscriptions(State.load(dataDir), dataDir);
+        updateSubscriptions(snapshot, dataDir);
     }
 
     public Path resolveIpfsRoot(Path gameBaseDir) {
@@ -749,7 +757,7 @@ public final class ChickPkgConfig {
             return state;
         }
 
-        static State loadSnapshot(Path dataDir) throws IOException {
+        public static State loadSnapshot(Path dataDir) throws IOException {
             Path file = dataDir.resolve("state.json");
             State st = new State();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return st;

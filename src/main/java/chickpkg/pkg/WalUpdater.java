@@ -72,6 +72,18 @@ public final class WalUpdater {
     }
 
     /**
+     * Runs offline WAL recovery under the data-directory lock without requiring Kubo.
+     * Returns {@code true} if a pending transaction journal was recovered.
+     */
+    public static boolean recoverLocked(Path dataDir, Path gameBaseDir) throws IOException {
+        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
+            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            return new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
+        }
+    }
+
+    /**
      * Recovers any incomplete transaction using strictly validated relative paths under ipfsRoot.
      * Refuses invalid journals without performing filesystem deletions.
      * Retains tx.journal if any restore/delete fails.
@@ -116,7 +128,7 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
             if (rec != null) {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
@@ -167,7 +179,7 @@ public final class WalUpdater {
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
             if (prevRecMap == null) {
                 st.packages.remove(pkgId);

@@ -139,6 +139,7 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | `--cli version-check` | Checks Kubo `POST /api/v0/version`. |
 | `--cli status` | Prints subscription status and last resolved CIDs. |
 | `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
+| `--cli recover` | Runs locked offline WAL recovery for any pending `tx.journal` without requiring Kubo. |
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
 | `--cli unpin --id <id> [--scope both\|subscription_only\|published_only]` | Removes pins and CID-verified MFS entry for the target package within the requested scope. |

@@ -9,6 +9,7 @@ import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.rpc.StdioDaemon;
 import chickpkg.util.DebugLog;
 
@@ -89,7 +90,7 @@ public final class Main {
                 runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
-            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+            System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|recover|peer-ack|unpin|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-import-kubo|sign|verify-sig|publish> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
             System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
             System.err.println("  --cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]");
             System.exit(2);
@@ -113,16 +114,33 @@ public final class Main {
         return svc.importKeyToKubo(key, null);
     }
 
+    private static String tryStartupRecover(Path dataDir, Path gameBaseDir) {
+        try {
+            if (WalUpdater.recoverLocked(dataDir, gameBaseDir)) {
+                System.err.println("INFO: recovered pending WAL transaction");
+            }
+            return null;
+        } catch (IOException e) {
+            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            System.err.println("WARNING: WAL recovery failed: " + msg);
+            DebugLog.logError("cli.startup_wal_recover", e);
+            return msg;
+        }
+    }
+
     private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
             Map<String, String> options) throws IOException {
         PackageService svc = new PackageService(dataDir, gameBaseDir);
         Map<String, Object> resp = new LinkedHashMap<>();
         switch (cmd) {
             case "config-get" -> {
+                String warn = tryStartupRecover(dataDir, gameBaseDir);
                 resp.put("ok", true);
+                if (warn != null) resp.put("walRecoveryWarning", warn);
                 resp.putAll(ChickPkgConfig.load(dataDir).toMap(ChickPkgConfig.State.load(dataDir)));
             }
             case "config-set" -> {
+                tryStartupRecover(dataDir, gameBaseDir);
                 var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
                 if (!json.keySet().containsAll(List.of("kubo", "policy", "subscriptions")))
                     throw new IOException("Missing configuration sections");
@@ -233,6 +251,7 @@ public final class Main {
                 resp.put("endpoint", ver.endpoint().toString());
             }
             case "status" -> {
+                String warn = tryStartupRecover(dataDir, gameBaseDir);
                 ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
                 ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
                 List<Map<String, Object>> items = new ArrayList<>();
@@ -252,6 +271,7 @@ public final class Main {
                     items.add(item);
                 }
                 resp.put("ok", true);
+                if (warn != null) resp.put("walRecoveryWarning", warn);
                 resp.put("subscriptions", items);
             }
             case "sync" -> {
@@ -261,9 +281,16 @@ public final class Main {
                 resp.put("results", summaries.stream().map(PackageService.SyncSummary::toMap).toList());
             }
             case "reconcile" -> {
+                String warn = tryStartupRecover(dataDir, gameBaseDir);
                 resp.put("ok", true);
+                if (warn != null) resp.put("walRecoveryWarning", warn);
                 resp.putAll(svc.reconcile(targetId, options.containsKey("--verify-hashes"),
                         new KuboClient.CancellationToken()).toMap());
+            }
+            case "recover" -> {
+                boolean recovered = WalUpdater.recoverLocked(dataDir, gameBaseDir);
+                resp.put("ok", true);
+                resp.put("recovered", recovered);
             }
             case "peer-ack" -> {
                 String acked = svc.acknowledgePeer(options.get("--confirm-peer"));

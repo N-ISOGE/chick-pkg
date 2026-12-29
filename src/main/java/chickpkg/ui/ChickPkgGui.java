@@ -9,6 +9,7 @@ import chickpkg.pkg.ChickPkgConfig.Seeding;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 import javafx.application.Platform;
 import javafx.geometry.HPos;
@@ -88,8 +89,8 @@ public final class ChickPkgGui {
     private ComboBox<String> keyBox;
 
     /** Snapshot of local files; collected off the JavaFX thread. */
-    private record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
-            Path ipfsRoot, Set<String> installedDirs) {}
+    public record Local(ChickPkgConfig cfg, String rpcUrl, ChickPkgConfig.State state, List<String> keys,
+            Path ipfsRoot, Set<String> installedDirs, boolean walRecovered, String walRecoveryWarning) {}
 
     private record PublishRequest(String folder, String keyName, boolean keep, boolean ipns) {}
 
@@ -393,8 +394,33 @@ public final class ChickPkgGui {
     // ---- local state ----
 
     private Local readLocal() throws IOException {
+        return readLocal(dataDir, gameRoot, false);
+    }
+
+    /**
+     * Loads local config, state, keys, and installed directories off the JavaFX thread.
+     * When {@code recoverWal} is true (initial GUI load), runs locked offline WAL recovery first
+     * and records any recovery outcome or non-fatal warning on the returned {@link Local}.
+     */
+    public static Local readLocal(Path dataDir, Path gameRoot, boolean recoverWal) throws IOException {
+        boolean walRecovered = false;
+        String walRecoveryWarning = null;
+        if (recoverWal) {
+            try {
+                walRecovered = WalUpdater.recoverLocked(dataDir, gameRoot);
+            } catch (IOException e) {
+                walRecoveryWarning = PanelText.message(e);
+                DebugLog.logError("gui.startup_wal_recover", e);
+            }
+        }
         var cfg = ChickPkgConfig.load(dataDir);
-        var state = ChickPkgConfig.State.load(dataDir);
+        ChickPkgConfig.State state;
+        try {
+            state = ChickPkgConfig.State.load(dataDir);
+        } catch (IOException e) {
+            if (walRecoveryWarning == null) throw e;
+            state = ChickPkgConfig.State.loadSnapshot(dataDir);
+        }
         List<String> keys = new ArrayList<>();
         for (var key : ChickPkgKeyStore.listKeys(dataDir)) keys.add(key.name());
         @SuppressWarnings("unchecked")
@@ -411,11 +437,12 @@ public final class ChickPkgGui {
                 // An unsafe name is reported as missing.
             }
         }
-        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed);
+        return new Local(cfg, Objects.toString(kubo.get("rpc_url"), ""), state, keys, ipfsRoot, installed,
+                walRecovered, walRecoveryWarning);
     }
 
     private void reloadLocal(boolean fields) {
-        submit(null, token -> readLocal(), loaded -> applyLocal(loaded, fields));
+        submit(null, token -> readLocal(dataDir, gameRoot, fields && !initialLoaded), loaded -> applyLocal(loaded, fields));
     }
 
     private void applyLocal(Local loaded, boolean fields) {
@@ -448,6 +475,11 @@ public final class ChickPkgGui {
         if (selectedKey != null && loaded.keys().contains(selectedKey)) keyBox.setValue(selectedKey);
         else if (keyBox.getValue() == null && !loaded.keys().isEmpty()) keyBox.setValue(loaded.keys().get(0));
         rebuildTree();
+        if (loaded.walRecoveryWarning() != null) {
+            status(t("st.walRecoverWarn", loaded.walRecoveryWarning()));
+        } else if (loaded.walRecovered()) {
+            status(t("st.walRecovered"));
+        }
     }
 
     private void connectionEdited() {

@@ -182,6 +182,8 @@ public final class PanelText {
         put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
         put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 발행 완료: %s");
         put("st.keyImported", "Key imported to Kubo: %s", "Kubo に鍵を取り込みました: %s", "Kubo로 키를 가져왔습니다: %s");
+        put("st.walRecovered", "Recovered interrupted sync", "中断された同期を復旧しました", "중단된 동기화를 복구했습니다");
+        put("st.walRecoverWarn", "Recovery warning: %s", "復旧警告: %s", "복구 경고: %s");
         put("st.error", "Error: %s", "エラー: %s", "오류: %s");
         put("err.source", "Enter a DNSLink, IPNS name, or CID", "DNSLink・IPNS 名・CID を入力してください",
                 "DNSLink, IPNS 이름 또는 CID를 입력하세요");

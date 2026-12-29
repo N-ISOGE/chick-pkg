@@ -4,6 +4,7 @@ import chickpkg.ipfs.KuboClient;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
+import chickpkg.pkg.WalUpdater;
 import chickpkg.util.DebugLog;
 
 import java.io.*;
@@ -290,6 +291,8 @@ public final class StdioDaemon {
 
         Path resolvedIpfsRoot = null;
         boolean ipfsRootCovered = false;
+        boolean walRecovered = false;
+        String walRecoveryWarning = null;
         try {
             ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
@@ -315,14 +318,33 @@ public final class StdioDaemon {
             logOut.println("WARNING: failed to inspect config during initialize: " + e.getMessage());
         }
 
+        try {
+            walRecovered = WalUpdater.recoverLocked(dataDir, gameBaseDir);
+            if (walRecovered) {
+                logOut.println("INFO: recovered pending WAL transaction during initialize");
+            }
+        } catch (IOException e) {
+            walRecoveryWarning = truncateMessage(e.getMessage());
+            logOut.println("WARNING: WAL recovery failed during initialize: " + walRecoveryWarning);
+        }
+
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("maxConcurrent", 1);
         if (resolvedIpfsRoot != null) {
             result.put("ipfsRoot", resolvedIpfsRoot.toString());
             result.put("ipfsRootCovered", ipfsRootCovered);
         }
+        if (walRecovered) {
+            result.put("walRecovered", true);
+        }
+        if (walRecoveryWarning != null) {
+            result.put("walRecoveryWarning", walRecoveryWarning);
+        }
         DebugLog.log("rpc.initialize", "bmsRoots=" + (JsonCodec.asList(params, "bmsRoots") == null ? 0 : JsonCodec.asList(params, "bmsRoots").size())
-                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
+                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered
+                + " libraryAdded=" + libraryAddedSupported
+                + " walRecovered=" + walRecovered
+                + (walRecoveryWarning == null ? "" : " walRecoveryWarning=" + walRecoveryWarning));
         sendResult(id, result);
 
         // Flush any charts synced via launcher CLI since last session

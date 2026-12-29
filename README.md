@@ -24,7 +24,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 - `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
 - `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`capabilities: song.download`, `library.notify`; RPC methods `download`, `initialize`, `shutdown`, and async control extensions).
-- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`).
+- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `recover`, `peer-ack`, `unpin`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`).
 
 ## Data Layout
 
