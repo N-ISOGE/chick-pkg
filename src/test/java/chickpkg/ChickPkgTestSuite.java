@@ -69,6 +69,7 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("On-demand signature verification, trust continuity and unsigned legacy fallback", ChickPkgTestSuite::testOnDemandSignatureVerification);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -3389,6 +3390,354 @@ public final class ChickPkgTestSuite {
                     () -> PackagePublisher.writeMetadataToml(packDir, "my-pack", "New", "2026-12-29-r2", List.of(), "", true));
             check(brokenMeta.equals(Files.readString(metaFile, StandardCharsets.UTF_8)),
                     "broken chick-pkg.toml untouched");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static PackageSigner.SignedEnvelope signEnvelopeManually(
+            ChickPkgKeyStore.KeyRecord key,
+            String id,
+            String version,
+            Map<String, ChickPkgManifest.FileEntry> files,
+            long signedAtEpochMs
+    ) throws IOException {
+        String digest = PackageSigner.computeFilesDigest(files);
+        byte[] payload = PackageSigner.canonicalSigningPayload(
+                id, version, key.keyAlgo(), key.keyFormat(), key.keyScope(),
+                key.publicKeyB64(), key.ipnsId(), digest, List.of(), signedAtEpochMs);
+        byte[] sig = ChickPkgKeyStore.sign(key, payload);
+        return new PackageSigner.SignedEnvelope(
+                PackageSigner.SIG_SCHEMA, id, version, key.keyAlgo(), key.keyFormat(), key.keyScope(),
+                key.publicKeyB64(), key.ipnsId(), digest, List.of(), signedAtEpochMs,
+                Base64.getEncoder().encodeToString(sig));
+    }
+
+    private static void testOnDemandSignatureVerification() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-od-sig-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            Path ipfsDir = gameDir.resolve("ipfs");
+            Path authorDir = Files.createDirectories(root.resolve("author"));
+
+            var signer = ChickPkgKeyStore.generateKey(dataDir, "od-signer", ChickPkgToml.KeyScope.publisher);
+            var other = ChickPkgKeyStore.generateKey(dataDir, "od-other", ChickPkgToml.KeyScope.publisher);
+
+            // Distinct 16-char prefixes (valid base32 [a-z2-7] CIDv1) so each CID gets its own cid-<prefix> folder
+            String cidToml = "bafybeiaaaaaaaaaa22222222222222222222222222222222222222222a";
+            String cidJson = "bafybeibbbbbbbbbb33333333333333333333333333333333333333333b";
+            String cidJsonWithSig = "bafybeicccccccccc44444444444444444444444444444444444444444c";
+            String cidJsonWithSigUpper = "bafybeidddddddddd55555555555555555555555555555555555555555d";
+            String cidTampered = "bafybeieeeeeeeeee66666666666666666666666666666666666666666e";
+            String cidBadSig = "bafybeiffffffffff77777777777777777777777777777777777777777f";
+            String cidWrongIpns = "bafybeigggggggggg22222222222222222222222222222222222222222g";
+            String cidBadVer = "bafybeihhhhhhhhhh33333333333333333333333333333333333333333h";
+            String cidIpnsV2 = "bafybeivvvvvvvvvv44444444444444444444444444444444444444444v";
+            String cidIpnsV1 = "bafybeiwwwwwwwwww55555555555555555555555555555555555555555w";
+            String cidIpnsUnsigned = "bafybeiuuuuuuuuuu66666666666666666666666666666666666666666u";
+            String cidLegacy = "bafybeilgcyabcdef234567abcdef234567abcdef234567abcdef234567";
+
+            var bodies = new ConcurrentHashMap<String, String>();
+            var lsMap = new ConcurrentHashMap<String, List<Map<String, Object>>>();
+            var ipnsTargets = new ConcurrentHashMap<String, String>();
+
+            HttpServer server = startContentServer(bodies, lsMap);
+            server.createContext("/api/v0/name/resolve", ex -> {
+                String arg = first(parseQuery(ex.getRequestURI().getRawQuery()), "arg");
+                String key = arg != null && arg.startsWith("/ipns/") ? arg.substring("/ipns/".length()) : arg;
+                String targetCid = key == null ? null : ipnsTargets.get(key);
+                if (targetCid == null) sendText(ex, 500, "{\"Message\":\"not found\"}");
+                else sendText(ex, 200, "{\"Path\":\"/ipfs/" + targetCid + "\"}");
+            });
+
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.save(dataDir);
+                var svc = new PackageService(dataDir, gameDir);
+
+                // 1. Valid signed chick-pkg.toml package via CID
+                String tomlText = "schema = 1\nid = \"signed-toml-pack\"\nname = \"EvilHijackName\"\nversion = \"2026-12-29-r1\"\n";
+                String tomlChart = "#TITLE SignedTomlChart\n";
+                Files.writeString(authorDir.resolve("chick-pkg.toml"), tomlText);
+                Files.writeString(authorDir.resolve("song.bms"), tomlChart);
+                var tomlEnv = PackageSigner.signLocalPackage(authorDir, signer);
+                String tomlSigJson = Files.readString(authorDir.resolve(PackageSigner.SIG_FILE_NAME));
+                bodies.put(cidToml + "/chick-pkg.toml", tomlText);
+                bodies.put(cidToml + "/song.bms", tomlChart);
+                bodies.put(cidToml + "/" + PackageSigner.SIG_FILE_NAME, tomlSigJson);
+                var tomlLinks = new CopyOnWriteArrayList<Map<String, Object>>(List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidToml),
+                        Map.of("Name", "song.bms", "Type", 2, "Hash", cidToml),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidToml)));
+                lsMap.put(cidToml, tomlLinks);
+
+                var tomlOutcome = svc.downloadByRequest(sha256(tomlChart), null, cidToml, null, List.of(), null, null);
+                String tomlPkgId = "cid-" + cidToml.substring(0, 16);
+                check(tomlOutcome.matchedCharts().size() == 1
+                        && tomlOutcome.matchedCharts().get(0).equals(ipfsDir.resolve(tomlPkgId).resolve("song.bms").toAbsolutePath().normalize()),
+                        "signed TOML installed strictly under cid-<prefix>");
+                check(Files.notExists(ipfsDir.resolve("EvilHijackName")), "remote manifest name did not hijack folder");
+                var tomlState = ChickPkgConfig.State.load(dataDir);
+                var tomlRec = tomlState.packages.get(tomlPkgId);
+                check(tomlRec != null
+                        && "ON_DEMAND".equals(tomlRec.origin)
+                        && signer.ipnsId().equals(tomlRec.trustedIpnsId)
+                        && "publisher".equals(tomlRec.keyScope)
+                        && "signed-toml-pack".equals(tomlRec.authenticatedPackageId)
+                        && tomlRec.signedAtEpochMs == tomlEnv.signedAtEpochMs()
+                        && tomlRec.signedAtEpochMs > 0,
+                        "signed TOML trust metadata persisted in state.json");
+
+                // 2. Valid signed chick-pkg.json package via CID
+                String jsonChart = "#TITLE SignedJsonChart\n";
+                String jsonChartSha = sha256(jsonChart);
+                Map<String, ChickPkgManifest.FileEntry> jsonFiles = Map.of(
+                        "chart.bms", new ChickPkgManifest.FileEntry("chart.bms", jsonChart.length(), jsonChartSha, ChickPkgManifest.Category.CHART, false));
+                var jsonEnv = signEnvelopeManually(signer, "signed-json-pack", "2026-12-29-r1", jsonFiles, 1_700_000_000_000L);
+                String manifestJson = JsonCodec.stringify(Map.of(
+                        "schemaVersion", 1,
+                        "id", "signed-json-pack",
+                        "name", "SignedJsonPack",
+                        "version", "2026-12-29-r1",
+                        "files", List.of(Map.of(
+                                "path", "chart.bms",
+                                "fileSize", jsonChart.length(),
+                                "sha256", jsonChartSha,
+                                "category", "chart",
+                                "preserve", false)),
+                        "charts", List.of(Map.of("path", "chart.bms", "sha256", jsonChartSha))));
+                bodies.put(cidJson + "/chick-pkg.json", manifestJson);
+                bodies.put(cidJson + "/chart.bms", jsonChart);
+                bodies.put(cidJson + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(jsonEnv.toMap()));
+                lsMap.put(cidJson, List.of(
+                        Map.of("Name", "chick-pkg.json", "Type", 2, "Hash", cidJson),
+                        Map.of("Name", "chart.bms", "Type", 2, "Hash", cidJson),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidJson)));
+
+                var jsonOutcome = svc.downloadByRequest(jsonChartSha, null, cidJson, null, List.of(), null, null);
+                String jsonPkgId = "cid-" + cidJson.substring(0, 16);
+                check(jsonOutcome.matchedCharts().size() == 1, "signed chick-pkg.json installed");
+                var jsonRec = ChickPkgConfig.State.load(dataDir).packages.get(jsonPkgId);
+                check(jsonRec != null
+                        && signer.ipnsId().equals(jsonRec.trustedIpnsId)
+                        && "publisher".equals(jsonRec.keyScope)
+                        && "signed-json-pack".equals(jsonRec.authenticatedPackageId)
+                        && jsonRec.signedAtEpochMs == 1_700_000_000_000L,
+                        "signed chick-pkg.json trust metadata persisted");
+
+                // 3. Reject chick-pkg.sig.json (exact & uppercase) inside chick-pkg.json payloads
+                for (var entry : List.of(
+                        Map.entry(cidJsonWithSig, PackageSigner.SIG_FILE_NAME),
+                        Map.entry(cidJsonWithSigUpper, PackageSigner.SIG_FILE_NAME.toUpperCase(Locale.ROOT)))) {
+                    String badCid = entry.getKey();
+                    String sigPath = entry.getValue();
+                    String badChart = "#TITLE BadJsonPayload " + sigPath + "\n";
+                    String badChartSha = sha256(badChart);
+                    String badManifest = JsonCodec.stringify(Map.of(
+                            "schemaVersion", 1,
+                            "id", "bad-json-sig",
+                            "name", "BadJsonSig",
+                            "version", "2026-12-29-r1",
+                            "files", List.of(
+                                    Map.of("path", "chart.bms", "fileSize", badChart.length(), "sha256", badChartSha, "category", "chart", "preserve", false),
+                                    Map.of("path", sigPath, "fileSize", 2, "sha256", sha256("{}"), "category", "other", "preserve", false))));
+                    bodies.put(badCid + "/chick-pkg.json", badManifest);
+                    bodies.put(badCid + "/chart.bms", badChart);
+                    bodies.put(badCid + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(jsonEnv.toMap()));
+                    lsMap.put(badCid, List.of(
+                            Map.of("Name", "chick-pkg.json", "Type", 2, "Hash", badCid),
+                            Map.of("Name", "chart.bms", "Type", 2, "Hash", badCid),
+                            Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", badCid)));
+                    expectIOException("Manifest must not install its own signature as payload",
+                            () -> svc.downloadByRequest(badChartSha, null, badCid, null, List.of(), null, null));
+                    check(Files.notExists(ipfsDir.resolve("cid-" + badCid.substring(0, 16))),
+                            "rejected chick-pkg.json with " + sigPath + " wrote no files");
+                }
+
+                // 4. Tampered payload file on signed chick-pkg.toml fails before WalUpdater.apply
+                String tamperedChart = "#TITLE TamperedPayload\n";
+                bodies.put(cidTampered + "/chick-pkg.toml", tomlText);
+                bodies.put(cidTampered + "/song.bms", tamperedChart);
+                bodies.put(cidTampered + "/" + PackageSigner.SIG_FILE_NAME, tomlSigJson);
+                lsMap.put(cidTampered, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidTampered),
+                        Map.of("Name", "song.bms", "Type", 2, "Hash", cidTampered),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidTampered)));
+                String stateBeforeTampered = Files.readString(dataDir.resolve("state.json"));
+                expectIOException("Signature verification failed",
+                        () -> svc.downloadByRequest(sha256(tamperedChart), null, cidTampered, null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidTampered.substring(0, 16)))
+                        && Files.notExists(dataDir.resolve("tx.journal"))
+                        && Files.readString(dataDir.resolve("state.json")).equals(stateBeforeTampered),
+                        "tampered payload rejected before WAL apply");
+
+                // 5. Invalid Ed25519 signature fails before WalUpdater.apply
+                String badSigChart = "#TITLE BadSigChart\n";
+                bodies.put(cidBadSig + "/chick-pkg.toml", tomlText);
+                bodies.put(cidBadSig + "/song.bms", tomlChart);
+                bodies.put(cidBadSig + "/" + PackageSigner.SIG_FILE_NAME,
+                        tomlSigJson.replace(tomlEnv.signatureB64(), Base64.getEncoder().encodeToString(new byte[64])));
+                lsMap.put(cidBadSig, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidBadSig),
+                        Map.of("Name", "song.bms", "Type", 2, "Hash", cidBadSig),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidBadSig)));
+                expectIOException("Invalid Ed25519 signature",
+                        () -> svc.downloadByRequest(sha256(badSigChart), null, cidBadSig, null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidBadSig.substring(0, 16)))
+                        && Files.readString(dataDir.resolve("state.json")).equals(stateBeforeTampered),
+                        "invalid Ed25519 signature rejected before WAL apply");
+
+                // 6. Mismatched IPNS k51 key fails before WalUpdater.apply
+                String wrongIpnsChart = "#TITLE WrongIpnsChart\n";
+                bodies.put(cidWrongIpns + "/chick-pkg.toml", tomlText);
+                bodies.put(cidWrongIpns + "/song.bms", tomlChart);
+                bodies.put(cidWrongIpns + "/" + PackageSigner.SIG_FILE_NAME, tomlSigJson);
+                lsMap.put(cidWrongIpns, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidWrongIpns),
+                        Map.of("Name", "song.bms", "Type", 2, "Hash", cidWrongIpns),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidWrongIpns)));
+                ipnsTargets.put(other.ipnsId(), cidWrongIpns);
+                expectIOException("does not match trusted key/IPNS",
+                        () -> svc.downloadByRequest(sha256(wrongIpnsChart), null, "/ipns/" + other.ipnsId(), null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidWrongIpns.substring(0, 16)))
+                        && Files.readString(dataDir.resolve("state.json")).equals(stateBeforeTampered),
+                        "mismatched IPNS k51 key rejected before WAL apply");
+
+                // 7. Signed version mismatch fails before WalUpdater.apply
+                String badVerToml = tomlText.replace("2026-12-29-r1", "2026-12-29-r2");
+                Map<String, ChickPkgManifest.FileEntry> badVerFiles = Map.of(
+                        ChickPkgToml.FILE_NAME, new ChickPkgManifest.FileEntry(ChickPkgToml.FILE_NAME, badVerToml.length(), sha256(badVerToml), ChickPkgManifest.Category.OTHER, false),
+                        "song.bms", new ChickPkgManifest.FileEntry("song.bms", tomlChart.length(), sha256(tomlChart), ChickPkgManifest.Category.CHART, false));
+                var badVerEnv = signEnvelopeManually(signer, "signed-toml-pack", "2026-12-29-r1", badVerFiles, 1_700_000_000_000L);
+                bodies.put(cidBadVer + "/chick-pkg.toml", badVerToml);
+                bodies.put(cidBadVer + "/song.bms", tomlChart);
+                bodies.put(cidBadVer + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(badVerEnv.toMap()));
+                lsMap.put(cidBadVer, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidBadVer),
+                        Map.of("Name", "song.bms", "Type", 2, "Hash", cidBadVer),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidBadVer)));
+                expectIOException("Signed version mismatch",
+                        () -> svc.downloadByRequest(sha256("#TITLE VersionMismatch\n"), null, cidBadVer, null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidBadVer.substring(0, 16))),
+                        "version mismatch rejected before WAL apply");
+
+                // 8. Re-downloading an already trusted on-demand record fails closed without mutating trust/files
+                String unindexedChartHash = sha256("#TITLE UnindexedSecondChart\n");
+                String stateBeforeRedownload = Files.readString(dataDir.resolve("state.json"));
+                Path installedTomlChart = ipfsDir.resolve(tomlPkgId).resolve("song.bms");
+
+                // 8a. Stripped chick-pkg.sig.json
+                tomlLinks.removeIf(l -> PackageSigner.SIG_FILE_NAME.equals(l.get("Name")));
+                expectIOException("Missing signature for trusted package",
+                        () -> svc.downloadByRequest(unindexedChartHash, null, cidToml, null, List.of(), null, null));
+                check(Files.readString(dataDir.resolve("state.json")).equals(stateBeforeRedownload)
+                        && tomlChart.equals(Files.readString(installedTomlChart)),
+                        "stripped signature failed closed without mutating state or files");
+                tomlLinks.add(Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidToml));
+
+                // 8b. Different signer key
+                var otherEnv = PackageSigner.signLocalPackage(authorDir, other);
+                bodies.put(cidToml + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(otherEnv.toMap()));
+                expectIOException("does not match trusted key/IPNS",
+                        () -> svc.downloadByRequest(unindexedChartHash, null, cidToml, null, List.of(), null, null));
+                check(Files.readString(dataDir.resolve("state.json")).equals(stateBeforeRedownload)
+                        && tomlChart.equals(Files.readString(installedTomlChart)),
+                        "different signer key failed closed without mutating state or files");
+
+                // 8c. Older signed_at_epoch_ms (rollback on same CID record)
+                Map<String, ChickPkgManifest.FileEntry> tomlFileMap = Map.of(
+                        ChickPkgToml.FILE_NAME, new ChickPkgManifest.FileEntry(ChickPkgToml.FILE_NAME, tomlText.length(), sha256(tomlText), ChickPkgManifest.Category.OTHER, false),
+                        "song.bms", new ChickPkgManifest.FileEntry("song.bms", tomlChart.length(), sha256(tomlChart), ChickPkgManifest.Category.CHART, false));
+                var olderEnv = signEnvelopeManually(signer, "signed-toml-pack", "2026-12-29-r1",
+                        tomlFileMap, tomlEnv.signedAtEpochMs() - 10_000L);
+                bodies.put(cidToml + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(olderEnv.toMap()));
+                expectIOException("Signed package rollback rejected",
+                        () -> svc.downloadByRequest(unindexedChartHash, null, cidToml, null, List.of(), null, null));
+                check(Files.readString(dataDir.resolve("state.json")).equals(stateBeforeRedownload)
+                        && tomlChart.equals(Files.readString(installedTomlChart)),
+                        "rollback on same CID failed closed without mutating state or files");
+
+                // 8d. Different authenticatedPackageId on same CID record
+                String diffIdToml = tomlText.replace("signed-toml-pack", "hijacked-pkg-id");
+                Map<String, ChickPkgManifest.FileEntry> diffIdFiles = Map.of(
+                        ChickPkgToml.FILE_NAME, new ChickPkgManifest.FileEntry(ChickPkgToml.FILE_NAME, diffIdToml.length(), sha256(diffIdToml), ChickPkgManifest.Category.OTHER, false),
+                        "song.bms", new ChickPkgManifest.FileEntry("song.bms", tomlChart.length(), sha256(tomlChart), ChickPkgManifest.Category.CHART, false));
+                var diffIdEnv = signEnvelopeManually(signer, "hijacked-pkg-id", "2026-12-29-r1",
+                        diffIdFiles, tomlEnv.signedAtEpochMs() + 10_000L);
+                bodies.put(cidToml + "/chick-pkg.toml", diffIdToml);
+                bodies.put(cidToml + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(diffIdEnv.toMap()));
+                expectIOException("previously authenticated package ID",
+                        () -> svc.downloadByRequest(unindexedChartHash, null, cidToml, null, List.of(), null, null));
+                check(Files.readString(dataDir.resolve("state.json")).equals(stateBeforeRedownload)
+                        && tomlChart.equals(Files.readString(installedTomlChart)),
+                        "authenticatedPackageId change failed closed without mutating state or files");
+
+                // 9. IPNS k51 trust continuity across CID updates (rollback & stripped sig on new CID)
+                String ipnsTomlV2 = "schema = 1\nid = \"ipns-pack\"\nname = \"IpnsPack\"\nversion = \"2026-12-29-r2\"\n";
+                String ipnsChartV2 = "#TITLE IpnsV2\n";
+                Map<String, ChickPkgManifest.FileEntry> ipnsV2Files = Map.of(
+                        ChickPkgToml.FILE_NAME, new ChickPkgManifest.FileEntry(ChickPkgToml.FILE_NAME, ipnsTomlV2.length(), sha256(ipnsTomlV2), ChickPkgManifest.Category.OTHER, false),
+                        "v2.bms", new ChickPkgManifest.FileEntry("v2.bms", ipnsChartV2.length(), sha256(ipnsChartV2), ChickPkgManifest.Category.CHART, false));
+                var ipnsEnvV2 = signEnvelopeManually(signer, "ipns-pack", "2026-12-29-r2", ipnsV2Files, 2_000_000_000_000L);
+                bodies.put(cidIpnsV2 + "/chick-pkg.toml", ipnsTomlV2);
+                bodies.put(cidIpnsV2 + "/v2.bms", ipnsChartV2);
+                bodies.put(cidIpnsV2 + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(ipnsEnvV2.toMap()));
+                lsMap.put(cidIpnsV2, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidIpnsV2),
+                        Map.of("Name", "v2.bms", "Type", 2, "Hash", cidIpnsV2),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidIpnsV2)));
+                ipnsTargets.put(signer.ipnsId(), cidIpnsV2);
+
+                var ipnsOutcome = svc.downloadByRequest(sha256(ipnsChartV2), null, "/ipns/" + signer.ipnsId(), null, List.of(), null, null);
+                check(ipnsOutcome.matchedCharts().size() == 1, "valid signed IPNS k51 download succeeded");
+
+                // Roll back IPNS pointer to an older CID (different 16-char prefix, older signed_at_epoch_ms)
+                String ipnsTomlV1 = "schema = 1\nid = \"ipns-pack\"\nname = \"IpnsPack\"\nversion = \"2026-12-29-r1\"\n";
+                String ipnsChartV1 = "#TITLE IpnsV1\n";
+                Map<String, ChickPkgManifest.FileEntry> ipnsV1Files = Map.of(
+                        ChickPkgToml.FILE_NAME, new ChickPkgManifest.FileEntry(ChickPkgToml.FILE_NAME, ipnsTomlV1.length(), sha256(ipnsTomlV1), ChickPkgManifest.Category.OTHER, false),
+                        "v1.bms", new ChickPkgManifest.FileEntry("v1.bms", ipnsChartV1.length(), sha256(ipnsChartV1), ChickPkgManifest.Category.CHART, false));
+                var ipnsEnvV1 = signEnvelopeManually(signer, "ipns-pack", "2026-12-29-r1", ipnsV1Files, 1_900_000_000_000L);
+                bodies.put(cidIpnsV1 + "/chick-pkg.toml", ipnsTomlV1);
+                bodies.put(cidIpnsV1 + "/v1.bms", ipnsChartV1);
+                bodies.put(cidIpnsV1 + "/" + PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(ipnsEnvV1.toMap()));
+                lsMap.put(cidIpnsV1, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Type", 2, "Hash", cidIpnsV1),
+                        Map.of("Name", "v1.bms", "Type", 2, "Hash", cidIpnsV1),
+                        Map.of("Name", PackageSigner.SIG_FILE_NAME, "Type", 2, "Hash", cidIpnsV1)));
+                ipnsTargets.put(signer.ipnsId(), cidIpnsV1);
+                expectIOException("Signed package rollback rejected",
+                        () -> svc.downloadByRequest(sha256(ipnsChartV1), null, "/ipns/" + signer.ipnsId(), null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidIpnsV1.substring(0, 16))),
+                        "IPNS cross-CID rollback rejected before WAL apply");
+
+                // Point IPNS to unsigned CID -> fails closed
+                String ipnsUnsignedChart = "#TITLE IpnsUnsigned\n";
+                bodies.put(cidIpnsUnsigned + "/unsigned.bms", ipnsUnsignedChart);
+                lsMap.put(cidIpnsUnsigned, List.of(Map.of("Name", "unsigned.bms", "Type", 2, "Hash", cidIpnsUnsigned)));
+                ipnsTargets.put(signer.ipnsId(), cidIpnsUnsigned);
+                expectIOException("Missing signature for trusted package",
+                        () -> svc.downloadByRequest(sha256(ipnsUnsignedChart), null, "/ipns/" + signer.ipnsId(), null, List.of(), null, null));
+                check(Files.notExists(ipfsDir.resolve("cid-" + cidIpnsUnsigned.substring(0, 16))),
+                        "IPNS stripped signature rejected before WAL apply");
+
+                // 10. Unsigned legacy CID directory without chick-pkg.sig.json or prior trust metadata succeeds
+                String legacyChart = "#TITLE UnsignedLegacyTree\n";
+                bodies.put(cidLegacy + "/legacy.bms", legacyChart);
+                lsMap.put(cidLegacy, List.of(Map.of("Name", "legacy.bms", "Type", 2, "Hash", cidLegacy)));
+                var legacyOutcome = svc.downloadByRequest(sha256(legacyChart), null, cidLegacy, null, List.of(), null, null);
+                String legacyPkgId = "cid-" + cidLegacy.substring(0, 16);
+                check(legacyOutcome.matchedCharts().size() == 1
+                        && legacyOutcome.matchedCharts().get(0).equals(ipfsDir.resolve(legacyPkgId).resolve("legacy.bms").toAbsolutePath().normalize()),
+                        "unsigned legacy CID directory installs and returns matched chart path");
+                var legacyRec = ChickPkgConfig.State.load(dataDir).packages.get(legacyPkgId);
+                check(legacyRec != null && legacyRec.trustedIpnsId.isBlank() && legacyRec.signedAtEpochMs == 0L,
+                        "unsigned legacy CID leaves trust metadata empty");
+            } finally {
+                server.stop(0);
+            }
         } finally {
             WalUpdater.deleteTree(root);
         }

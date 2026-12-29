@@ -128,6 +128,7 @@ final class ChartDownloadService {
                     rec.id = pkgId;
                     rec.name = pkgId;
                     rec.address = resolvedIpfs;
+                    inheritPriorNameTrust(state, parsed, rec);
                     String trusted = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")
                             ? parsed.target() : rec.trustedIpnsId;
                     var topLinks = kubo.listDir(cid, false);
@@ -158,8 +159,18 @@ final class ChartDownloadService {
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
-                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                            cfg.includeBga, cancel, progress, verifier);
+                    WalUpdater.ApplyResult applied;
+                    try {
+                        applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
+                                cfg.includeBga, cancel, progress, verifier);
+                    } catch (IOException | RuntimeException failure) {
+                        try {
+                            updater.recoverIfNeeded();
+                        } catch (IOException | RuntimeException recovery) {
+                            failure.addSuppressed(recovery);
+                        }
+                        throw failure;
+                    }
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }
@@ -193,6 +204,43 @@ final class ChartDownloadService {
             throw e;
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Carries forward prior trust metadata (signer IPNS ID, authenticated package ID, and latest
+     * signed timestamp) onto the isolated candidate record when a mutable IPNS/DNSLink hint
+     * resolves to a different CID than an earlier on-demand download from the same name.
+     */
+    private static void inheritPriorNameTrust(
+            ChickPkgConfig.State state,
+            KuboClient.ParsedAddress parsed,
+            ChickPkgConfig.State.PackageRecord candidate
+    ) {
+        if ("cid".equals(parsed.kind())) return;
+        for (ChickPkgConfig.State.PackageRecord prior : state.packages.values()) {
+            if (!"ON_DEMAND".equals(prior.origin) || prior.address == null || prior.address.isBlank()) continue;
+            KuboClient.ParsedAddress priorAddr;
+            try {
+                priorAddr = KuboClient.parseAddress(prior.address);
+            } catch (IOException ignored) {
+                continue;
+            }
+            if (!parsed.kind().equals(priorAddr.kind())) continue;
+            boolean sameTarget = "dnslink".equals(parsed.kind())
+                    ? parsed.target().equalsIgnoreCase(priorAddr.target())
+                    : parsed.target().equals(priorAddr.target());
+            if (!sameTarget) continue;
+            if (candidate.trustedIpnsId.isBlank() && prior.trustedIpnsId != null && !prior.trustedIpnsId.isBlank()) {
+                candidate.trustedIpnsId = prior.trustedIpnsId;
+            }
+            if (candidate.authenticatedPackageId.isBlank()
+                    && prior.authenticatedPackageId != null && !prior.authenticatedPackageId.isBlank()) {
+                candidate.authenticatedPackageId = prior.authenticatedPackageId;
+            }
+            if (prior.signedAtEpochMs > candidate.signedAtEpochMs) {
+                candidate.signedAtEpochMs = prior.signedAtEpochMs;
+            }
         }
     }
 

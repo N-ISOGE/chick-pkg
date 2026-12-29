@@ -902,7 +902,7 @@ public final class PackageService {
             String raw = kubo.catString(rootCid + "/chick-pkg.json", KuboClient.MAX_MANIFEST_BYTES, cancel);
             var manifest = ChickPkgManifest.parse(raw, limits);
             if (signedRecord != null) {
-                if (manifest.files.containsKey(PackageSigner.SIG_FILE_NAME))
+                if (manifest.files.keySet().stream().anyMatch(PackageSigner.SIG_FILE_NAME::equalsIgnoreCase))
                     throw new IOException("Manifest must not install its own signature as payload");
                 verifyRemote(kubo, rootCid, manifest, List.of(), signedRecord, trusted, cancel);
             }
