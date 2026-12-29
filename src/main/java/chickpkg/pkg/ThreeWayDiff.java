@@ -64,6 +64,12 @@ public final class ThreeWayDiff {
             boolean includeBga,
             boolean preserveOrig
     ) throws IOException {
+        return compute(prevFiles, nextFiles, packageDir, includeBga, preserveOrig, Map.of());
+    }
+
+    static DiffPlan compute(Map<String, ChickPkgConfig.State.ManagedFile> prevFiles,
+            Map<String, ChickPkgManifest.FileEntry> nextFiles, Path packageDir, boolean includeBga,
+            boolean preserveOrig, Map<String, PackageIndexStore.CachedStat> cache) throws IOException {
         Map<String, ChickPkgConfig.State.ManagedFile> prev = prevFiles == null ? Map.of() : prevFiles;
         // Case-insensitive lookup for NTFS case-only rename detection
         Map<String, String> prevLowerToExact = new HashMap<>();
@@ -84,6 +90,14 @@ public final class ThreeWayDiff {
             }
             Path localPath = PathSafety.resolveContained(packageDir, rel);
             boolean existsLocal = Files.isRegularFile(localPath, LinkOption.NOFOLLOW_LINKS);
+            // Hints may skip an unchanged file only. Never authorize an overwrite or deletion from a stat.
+            var hint = cache.get(rel);
+            if (hint != null && existsLocal && old != null && old.state() == ChickPkgConfig.FileState.MANAGED
+                    && (includeBga || next.category() != ChickPkgManifest.Category.BGA)
+                    && hint.sha256().equalsIgnoreCase(old.sha256()) && hint.sha256().equalsIgnoreCase(next.sha256())
+                    && hint.size() == next.fileSize() && Files.size(localPath) == hint.size()
+                    && Files.getLastModifiedTime(localPath, LinkOption.NOFOLLOW_LINKS).toMillis() == hint.mtimeMs())
+                continue;
             String localSha = existsLocal ? sha256OfFile(localPath) : null;
 
             if (next.category() == ChickPkgManifest.Category.BGA) {
@@ -186,6 +200,15 @@ public final class ThreeWayDiff {
         }
 
         return new DiffPlan(List.copyOf(actions), List.copyOf(warnings), downloadBytes);
+    }
+
+    static String sha256OfText(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public static String sha256OfFile(Path file) throws IOException {
