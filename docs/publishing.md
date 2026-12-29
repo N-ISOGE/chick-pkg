@@ -3,7 +3,7 @@
 ## 1. Publish from the Standalone Settings Window (`--gui`)
 
 1. Open **External Tools → chick-pkg → Open settings** (or run `chickpkg.Main --gui`) and expand the **Publish package** section (collapsed by default).
-2. **Step 1 — Source & Metadata:** Choose the package folder, review or edit `id`, `name`, `version`, `authors`, `event`, and `preserve_stagefile`, and click **Save chick-pkg.toml** (writes `chick-pkg.toml` atomically; note that saving normalizes TOML formatting and removes comments).
+2. **Step 1 — Source & Metadata:** Choose the package folder, review or edit `id`, `name`, `version`, `authors`, `event`, and `preserve_stagefile`, and click **Save chick-pkg.toml** (writes `chick-pkg.toml` atomically via TomlJ; existing `#` comments, blank lines, and unknown keys/tables are preserved, while the managed metadata keys are updated in place).
 3. **Step 2 — Signing & Distribution:**
    - Select or generate an Ed25519 signing key (`<dataDir>/keys/`, i.e. `tools/chick-pkg/data/keys/` in portable bundle mode or `~/.chick-pkg/keys/` in standalone CLI mode).
    - Toggle **Keep seeding / Expose in MFS** (enabled = pins uploaded root on Kubo and links `/chick-pkg/pub/<id>` with CID guard; disabled = uploads without keeping pin/MFS).

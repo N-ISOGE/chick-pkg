@@ -6,11 +6,11 @@ This document describes the modular architecture of `chick-pkg` under beatoraja 
 
 ## 1. Module Map & Enforced Layer Boundaries
 
-`chick-pkg` is a pure-Java 17 standalone plugin (zero external runtime dependencies, zero `bms/player/beatoraja/` class references — enforced by `verifyJarExcludesHostApi` and `verifyArchitectureBoundaries`) organized into **6 cohesive modules + zero-domain Leaf utilities (25 Java files)**:
+`chick-pkg` is a Java 17 standalone plugin (bundling only two runtime JARs — `gson-2.15.0` under Apache-2.0 and `tomlj-2.2.0` under Apache-2.0 with a shaded BSD-3-Clause ANTLR 4 runtime — with zero transitive runtime JARs, and zero `bms/player/beatoraja/` class references, enforced by `verifyJarExcludesHostApi`, `verifyDistZip`, and `verifyArchitectureBoundaries`) organized into **6 cohesive modules + zero-domain Leaf utilities (25 Java files)**:
 
 | Layer / Module | Package / Classes | Responsibility | Enforced Boundary |
 | --- | --- | --- | --- |
-| **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.MiniJson`, `chickpkg.toml.MiniToml`, `chickpkg.ipfs.PathSafety` | Atomic durable writes & NTFS backoff retries, `chick-pkg.lock`, opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid>]`), strict JSON/TOML codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package (`verifyArchitectureBoundaries`). |
+| **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.JsonCodec`, `chickpkg.toml.TomlCodec`, `chickpkg.ipfs.PathSafety` | Atomic durable writes & NTFS backoff retries, `chick-pkg.lock`, opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid>]`), encapsulated Gson (`Strictness.STRICT`) & TomlJ (lossless layout/comment-preserving) codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package; `com.google.gson.*` is confined to `chickpkg.json` and `org.tomlj.*` to `chickpkg.toml` (`verifyArchitectureBoundaries`). |
 | **M1. Standalone GUI (`--gui`)** | `chickpkg.ui` (`ChickPkgGui`, `PublishBanner`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView` + collapsible `PublishBanner` (live progress, cancel, outcome recovery), Policy, collapsed Publish, and `Debug log` / status / `Close` footer. | Runs in its own JVM process; zero Kubo RPC on open; single serialized daemon worker; cannot import `chickpkg.rpc`. |
 | **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`download`, `library/added`, control RPCs), `--gui` standalone window, and `--cli` one-shot JSON scripting commands. | `stdout` strictly NDJSON/JSON; logs strictly on `stderr` (or opt-in `debug.log`). `chickpkg.rpc` cannot import `javafx.*` or `chickpkg.ui`. |
 | **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgManifest`, `BgaClassifier`, `ThreeWayDiff`) | `./chick-pkg.toml` parsing (`<year>-<month>-<day>-<tag>` with legacy `YYYYMMDD` compatibility), leaf chart reverse-tracing at any depth, video-only BGA classification, 2-tier ignores, 3-way SHA-256 diff planning. | Pure classification and diff planning with no Kubo RPC mutations. |
@@ -27,7 +27,7 @@ flowchart TB
     M3["M3. Metadata & Diff (pkg)<br/>ChickPkgToml · ChickPkgManifest · BgaClassifier · ThreeWayDiff"]
     M4["M4. Identity & Trust (crypto)<br/>ChickPkgKeyStore · PackageSigner"]
     M6["M6. IPFS Transport (ipfs)<br/>KuboClient · MultipartDirectoryStream · PathSafety"]
-    LEAF["Zero-Domain Leaves<br/>util.AtomicFiles · util.DebugLog · json.MiniJson · toml.MiniToml"]
+    LEAF["Zero-Domain Leaves<br/>util.AtomicFiles · util.DebugLog · json.JsonCodec · toml.TomlCodec"]
 
     HOST -->|"spawns subprocess (tool.json gui)"| M1
     HOST <-->|"spawns subprocess (--stdio NDJSON)"| M2
@@ -65,7 +65,7 @@ flowchart LR
         STDIO["StdioDaemon (Protocol v1 download + Async Control RPC)"]
     end
 
-    subgraph Core["Shared Core inside chick-pkg.jar (Pure Java 17, 0 External Deps)"]
+    subgraph Core["Shared Core inside chick-pkg.jar (Java 17 + Gson 2.15.0 + TomlJ 2.2.0, no other runtime deps)"]
         SVC["PackageService (Sync, Reconcile, UnpinScope, Remove, Key Gate)"]
         CDS["ChartDownloadService (On-Demand download, StagingVerifier, appendIpfs)"]
         PUB["PackagePublisher (Meta, Sign, Upload, MFS, IPNS, publishIpnsOnly)"]
