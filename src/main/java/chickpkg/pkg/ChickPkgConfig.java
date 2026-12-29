@@ -227,6 +227,10 @@ public final class ChickPkgConfig {
     }
 
     public void updateSubscriptions(State state, Path dataDir) throws IOException {
+        if (applySubscriptionLifecycles(state)) state.save(dataDir);
+    }
+
+    boolean applySubscriptionLifecycles(State state) {
         boolean changed = false;
         for (var sub : subscriptions) {
             var rec = state.packages.get(sub.id());
@@ -242,23 +246,21 @@ public final class ChickPkgConfig {
             changed |= next != rec.lifecycle;
             rec.lifecycle = next;
         }
-        if (changed) state.save(dataDir);
+        return changed;
     }
 
     public void save(Path dataDir) throws IOException {
-        try (var lock = acquireDataLock(dataDir)) {
+        try (var lock = acquireMetadataLock(dataDir)) {
             saveLocked(dataDir);
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
         }
     }
 
     @FunctionalInterface
     public interface Edit { void apply(ChickPkgConfig cfg) throws IOException; }
 
-    /** Loads, edits, validates and saves the configuration under the data lock. */
+    /** Loads, edits, validates and saves the configuration under the metadata lock. */
     public static ChickPkgConfig update(Path dataDir, Edit edit) throws IOException {
-        try (var lock = acquireDataLock(dataDir)) {
+        try (var lock = acquireMetadataLock(dataDir)) {
             var cfg = load(dataDir);
             edit.apply(cfg);
             cfg.saveLocked(dataDir);
@@ -266,7 +268,7 @@ public final class ChickPkgConfig {
         }
     }
 
-    // Caller holds the data lock throughout the read-modify-write operation.
+    // Caller holds the metadata lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
         Map<String, Object> expected = toMap(null);
         fromMap(expected);
@@ -279,7 +281,7 @@ public final class ChickPkgConfig {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
         writeAtomicDurable(configFile, out);
-        updateSubscriptions(State.load(dataDir), dataDir);
+        updateSubscriptions(State.loadSnapshot(dataDir), dataDir);
     }
 
     public Path resolveIpfsRoot(Path gameBaseDir) {
@@ -304,18 +306,45 @@ public final class ChickPkgConfig {
         return AtomicFiles.deleteWithBackoff(target);
     }
 
+    public static java.io.Closeable acquireMetadataLock(Path dataDir) throws IOException {
+        return AtomicFiles.acquireMetadataLock(dataDir);
+    }
+
+    public static java.io.Closeable acquireMetadataLock(Path dataDir, long timeoutMs) throws IOException {
+        return AtomicFiles.acquireMetadataLock(dataDir, timeoutMs);
+    }
+
+    public static java.io.Closeable acquireMetadataLock(Path dataDir, long timeoutMs,
+            KuboClient.CancellationToken cancel) throws IOException {
+        return AtomicFiles.acquireMetadataLock(dataDir, timeoutMs, cancel == null ? null : cancel::throwIfCancelled);
+    }
+
+    public static java.io.Closeable acquireTransferLock(Path dataDir) throws IOException {
+        return AtomicFiles.acquireTransferLock(dataDir);
+    }
+
+    public static java.io.Closeable acquireTransferLock(Path dataDir, long timeoutMs) throws IOException {
+        return AtomicFiles.acquireTransferLock(dataDir, timeoutMs);
+    }
+
+    public static java.io.Closeable acquireTransferLock(Path dataDir, long timeoutMs,
+            KuboClient.CancellationToken cancel) throws IOException {
+        return AtomicFiles.acquireTransferLock(dataDir, timeoutMs, cancel == null ? null : cancel::throwIfCancelled);
+    }
+
     public static java.io.Closeable acquireDataLock(Path dataDir) throws IOException {
         return AtomicFiles.acquireDataLock(dataDir);
     }
 
     /** Appends synced chart paths for subsequent --stdio library/added delivery. */
     public static void appendPendingAddedCharts(Path dataDir, List<Path> charts) throws IOException {
-        try (java.io.Closeable lock = acquireDataLock(dataDir)) {
+        if (charts == null || charts.isEmpty()) return;
+        try (java.io.Closeable lock = acquireMetadataLock(dataDir)) {
             appendPendingAddedChartsLocked(dataDir, charts);
         }
     }
 
-    /** Caller holds the data lock for the entire append. */
+    /** Caller holds the metadata lock for the entire append. */
     static void appendPendingAddedChartsLocked(Path dataDir, List<Path> charts) throws IOException {
         if (charts == null || charts.isEmpty()) return;
         Files.createDirectories(dataDir);
@@ -329,7 +358,7 @@ public final class ChickPkgConfig {
     }
 
     public static List<Path> drainPendingAddedCharts(Path dataDir) throws IOException {
-        try (var ignored = acquireDataLock(dataDir)) {
+        try (var ignored = acquireMetadataLock(dataDir)) {
             Path outbox = dataDir.resolve("pending-added.jsonl");
             if (!Files.isRegularFile(outbox, LinkOption.NOFOLLOW_LINKS)) return List.of();
             List<String> lines = Files.readAllLines(outbox, StandardCharsets.UTF_8);
@@ -823,6 +852,31 @@ public final class ChickPkgConfig {
                 var record = JsonCodec.asObject(records, key);
                 if (record == null) throw new IOException("Corrupt state.json: expected object at kuboPeers." + key);
                 target.put(key, PeerKuboState.fromMap(record));
+            }
+        }
+
+        @FunctionalInterface
+        public interface StateMutator {
+            /** Mutates a freshly loaded state snapshot under the metadata lock. Return true to save. */
+            boolean apply(State snapshot) throws IOException;
+        }
+
+        /**
+         * Acquires the metadata lock, reloads the latest {@code state.json} snapshot, applies
+         * {@code mutator}, and persists atomically if modified.
+         */
+        public static State updateSnapshot(Path dataDir, StateMutator mutator) throws IOException {
+            return updateSnapshot(dataDir, null, mutator);
+        }
+
+        public static State updateSnapshot(Path dataDir, KuboClient.CancellationToken cancel,
+                StateMutator mutator) throws IOException {
+            try (var lock = acquireMetadataLock(dataDir, AtomicFiles.DEFAULT_METADATA_LOCK_TIMEOUT_MS, cancel)) {
+                State snapshot = loadSnapshot(dataDir);
+                if (mutator.apply(snapshot)) {
+                    snapshot.save(dataDir);
+                }
+                return snapshot;
             }
         }
 

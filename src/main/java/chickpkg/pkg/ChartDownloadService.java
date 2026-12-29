@@ -75,7 +75,8 @@ final class ChartDownloadService {
             KuboClient.ProgressCallback progress
     ) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
+        try (AutoCloseable ignored = ChickPkgConfig.acquireTransferLock(
+                dataDir, chickpkg.util.AtomicFiles.DEFAULT_TRANSFER_LOCK_TIMEOUT_MS, cancel)) {
             ChickPkgConfig cfg = service.config();
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
             PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
@@ -214,16 +215,23 @@ final class ChartDownloadService {
             } catch (IOException ignored) {}
         }
         if (owner == null || ownerDir == null) return;
-        boolean updated = false;
+        Map<String, String> newHashes = new LinkedHashMap<>();
         for (Path chart : diffCharts) {
             Path normChart = chart.toAbsolutePath().normalize();
             if (!normChart.startsWith(ownerDir) || !Files.isRegularFile(normChart, LinkOption.NOFOLLOW_LINKS)) continue;
             String rel = ownerDir.relativize(normChart).toString().replace('\\', '/');
-            owner.chartHashIndex.put("sha256:" + ThreeWayDiff.sha256OfFile(normChart), rel);
-            owner.chartHashIndex.put("md5:" + PackageService.md5OfFile(normChart), rel);
-            updated = true;
+            newHashes.put("sha256:" + ThreeWayDiff.sha256OfFile(normChart), rel);
+            newHashes.put("md5:" + PackageService.md5OfFile(normChart), rel);
         }
-        if (updated) state.save(dataDir);
+        if (newHashes.isEmpty()) return;
+        owner.chartHashIndex.putAll(newHashes);
+        final String ownerId = owner.id;
+        ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+            var latestOwner = st.packages.get(ownerId);
+            if (latestOwner == null) return false;
+            latestOwner.chartHashIndex.putAll(newHashes);
+            return true;
+        });
     }
 
     /**

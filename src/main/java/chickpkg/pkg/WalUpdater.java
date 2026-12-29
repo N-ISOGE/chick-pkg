@@ -116,12 +116,14 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
-            var rec = state.packages.get(pkgId);
-            if (rec != null) {
-                rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
-                state.save(dataDir);
-            }
+            ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+                var rec = st.packages.get(pkgId);
+                if (rec != null) {
+                    rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+                    return true;
+                }
+                return false;
+            });
             ChickPkgConfig.deleteWithBackoff(jf);
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=COMMITTED action=cleanup_completed");
             return true;
@@ -167,19 +169,20 @@ public final class WalUpdater {
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
             Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
-            if (prevRecMap == null) {
-                st.packages.remove(pkgId);
-            } else {
-                var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
-                // Pin ownership can change independently of the local file transaction.
-                var current = st.packages.get(pkgId);
-                restored.pinnedCid = current == null ? "" : current.pinnedCid;
-                restored.directPins = current == null ? new ArrayList<>() : current.directPins;
-                st.packages.put(pkgId, restored);
-            }
-            st.save(dataDir);
+            ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+                if (prevRecMap == null) {
+                    st.packages.remove(pkgId);
+                } else {
+                    var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
+                    // Pin ownership can change independently of the local file transaction.
+                    var current = st.packages.get(pkgId);
+                    restored.pinnedCid = current == null ? "" : current.pinnedCid;
+                    restored.directPins = current == null ? new ArrayList<>() : current.directPins;
+                    st.packages.put(pkgId, restored);
+                }
+                return true;
+            });
         }
 
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
@@ -447,19 +450,50 @@ public final class WalUpdater {
         }
         if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
             warnings.add("full_pack pins all content including excluded BGA.");
-        PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
+        ChickPkgConfig.State pinCheckState = state;
+        if (Files.isRegularFile(dataDir.resolve("state.json"), LinkOption.NOFOLLOW_LINKS)) {
+            try (var ignored = ChickPkgConfig.acquireMetadataLock(dataDir,
+                    chickpkg.util.AtomicFiles.DEFAULT_METADATA_LOCK_TIMEOUT_MS, cancel)) {
+                pinCheckState = ChickPkgConfig.State.loadSnapshot(dataDir);
+            }
+        }
+        PinOwnership.PinReconcileResult pinResult = PinOwnership.reconcilePins(
+                kubo, pinCheckState, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
         record.installRoot = ipfsRoot.toString();
         state.packages.put(record.id, record);
-        state.save(dataDir);
+        if (!pinResult.peerId().isBlank()) {
+            if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = pinResult.peerId();
+            state.peerState(pinResult.peerId()).packages.put(record.id,
+                    ChickPkgConfig.State.PeerPinRecord.fromMap(pinResult.pins().toMap()));
+        }
+        ChickPkgConfig.State.updateSnapshot(dataDir, cancel, st -> {
+            st.packages.put(record.id, record);
+            if (!pinResult.peerId().isBlank()) {
+                if (st.lastActivePeerId.isBlank()) st.lastActivePeerId = pinResult.peerId();
+                st.peerState(pinResult.peerId()).packages.put(record.id,
+                        ChickPkgConfig.State.PeerPinRecord.fromMap(pinResult.pins().toMap()));
+            }
+            return true;
+        });
 
         // Stage 4: COMMITTED
         faultInjector.beforeStageTransition(Stage.COMMITTED);
         writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
-        state.save(dataDir);
+        ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+            var r = st.packages.get(record.id);
+            if (r == null) return false;
+            r.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
+            return true;
+        });
         deleteTree(stagingDir);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
-        state.save(dataDir);
+        ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+            var r = st.packages.get(record.id);
+            if (r == null) return false;
+            r.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+            return true;
+        });
         ChickPkgConfig.deleteWithBackoff(journalFile());
         int pinCount = seeding == ChickPkgConfig.Seeding.none ? 0
                 : (desired.isEmpty() ? 1 : desired.size());

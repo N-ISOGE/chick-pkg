@@ -146,7 +146,9 @@ final class PinOwnership {
         return true;
     }
 
-    static void reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
+    record PinReconcileResult(String peerId, ChickPkgConfig.State.PeerPinRecord pins) {}
+
+    static PinReconcileResult reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
             ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
             KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
         String peerId = kubo.tryPeerId().orElse("");
@@ -179,5 +181,6 @@ final class PinOwnership {
         } catch (IOException e) {
             warnings.add("MFS skipped: " + e.getMessage());
         }
+        return new PinReconcileResult(peerId, pins);
     }
 }

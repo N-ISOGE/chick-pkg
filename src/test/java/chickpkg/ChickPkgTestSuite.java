@@ -39,6 +39,16 @@ public final class ChickPkgTestSuite {
     private static int passed = 0;
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 3 && "--hold-meta-lock".equals(args[0])) {
+            Path lockDir = Path.of(args[1]);
+            long holdMs = Long.parseLong(args[2]);
+            try (var ignored = ChickPkgConfig.acquireMetadataLock(lockDir, 5_000L)) {
+                System.out.println("LOCKED");
+                System.out.flush();
+                Thread.sleep(holdMs);
+            }
+            return;
+        }
         run("TOML syntax, metadata and config migration", ChickPkgTestSuite::testToml);
         run("Kubo RPC endpoint policy", ChickPkgTestSuite::testRpcEndpoints);
         run("Song-scoped BGA and nested packages", ChickPkgTestSuite::testClassifier);
@@ -69,6 +79,7 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Split metadata/transfer locks, bounded wait, and read-merge-write concurrency (Group 31)", ChickPkgTestSuite::testSplitLocksAndConcurrency);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -155,7 +166,16 @@ public final class ChickPkgTestSuite {
                     () -> new PackageService(data, data).openKubo(missingEnvCfg));
             cfg.authTokenEnv = "";
             ChickPkgConfig.appendPendingAddedCharts(data, List.of(data.resolve("song.bms")));
-            try (var lock = ChickPkgConfig.acquireDataLock(data)) {
+            // Holding the transfer lock must NOT block metadata operations (pending-added, config update).
+            try (var transferLock = ChickPkgConfig.acquireTransferLock(data)) {
+                ChickPkgConfig.appendPendingAddedCharts(data, List.of(data.resolve("song2.bms")));
+                List<Path> drained = ChickPkgConfig.drainPendingAddedCharts(data);
+                check(drained.equals(List.of(data.resolve("song.bms"), data.resolve("song2.bms"))),
+                        "pending-added succeeds while transfer lock held: " + drained);
+            }
+            ChickPkgConfig.appendPendingAddedCharts(data, List.of(data.resolve("song.bms")));
+            // Holding the metadata lock on the same thread blocks nested metadata operations.
+            try (var metaLock = ChickPkgConfig.acquireMetadataLock(data)) {
                 expectIOException("already in progress in this JVM",
                         () -> ChickPkgConfig.appendPendingAddedCharts(data, List.of(data.resolve("blocked.bms"))));
                 expectIOException("already in progress in this JVM", () -> ChickPkgConfig.drainPendingAddedCharts(data));
@@ -3391,6 +3411,339 @@ public final class ChickPkgTestSuite {
                     "broken chick-pkg.toml untouched");
         } finally {
             WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testSplitLocksAndConcurrency() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-locks-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+
+            // 1. Lock order invariant: transfer -> metadata allowed; metadata -> transfer forbidden.
+            try (var tLock = ChickPkgConfig.acquireTransferLock(dataDir);
+                 var mLock = ChickPkgConfig.acquireMetadataLock(dataDir)) {
+                check(tLock != null && mLock != null, "transfer -> metadata lock order succeeds");
+            }
+            try (var mLock = ChickPkgConfig.acquireMetadataLock(dataDir)) {
+                IllegalStateException orderErr = expectThrows(IllegalStateException.class, "Lock order violation",
+                        () -> ChickPkgConfig.acquireTransferLock(dataDir));
+                check(orderErr.getMessage().contains("Lock order violation"), "lock order message: " + orderErr);
+            }
+
+            // 2. Same-JVM multi-thread bounded waiting (no OverlappingFileLockException) for metadata & transfer locks.
+            for (boolean metadata : new boolean[]{true, false}) {
+                CountDownLatch acquired = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                AtomicBoolean holderOk = new AtomicBoolean(false);
+                Thread holder = new Thread(() -> {
+                    try (var ignored = metadata
+                            ? ChickPkgConfig.acquireMetadataLock(dataDir, 2_000L)
+                            : ChickPkgConfig.acquireTransferLock(dataDir, 2_000L)) {
+                        acquired.countDown();
+                        release.await(5, TimeUnit.SECONDS);
+                        holderOk.set(true);
+                    } catch (Exception ignored) {}
+                });
+                holder.start();
+                check(acquired.await(5, TimeUnit.SECONDS), "holder acquired lock");
+
+                // Short timeout expires cleanly without OverlappingFileLockException
+                expectIOException("already in progress", () -> {
+                    if (metadata) {
+                        try (var ignored = ChickPkgConfig.acquireMetadataLock(dataDir, 80L)) {}
+                    } else {
+                        try (var ignored = ChickPkgConfig.acquireTransferLock(dataDir, 80L)) {}
+                    }
+                });
+
+                // Cancellation while waiting aborts promptly with CancelledException
+                var cancelToken = new KuboClient.CancellationToken();
+                Thread canceller = new Thread(() -> {
+                    try { Thread.sleep(60L); } catch (InterruptedException ignored) {}
+                    cancelToken.cancel();
+                });
+                canceller.start();
+                expectThrows(KuboClient.CancelledException.class, "lock wait cancelled", () -> {
+                    if (metadata) {
+                        try (var ignored = ChickPkgConfig.acquireMetadataLock(dataDir, 3_000L, cancelToken)) {}
+                    } else {
+                        try (var ignored = ChickPkgConfig.acquireTransferLock(dataDir, 3_000L, cancelToken)) {}
+                    }
+                });
+                canceller.join(2_000L);
+
+                // Waiting thread succeeds once holder releases within timeout
+                Thread releaser = new Thread(() -> {
+                    try { Thread.sleep(120L); } catch (InterruptedException ignored) {}
+                    release.countDown();
+                });
+                releaser.start();
+                if (metadata) {
+                    try (var ignored = ChickPkgConfig.acquireMetadataLock(dataDir, 2_000L)) {}
+                } else {
+                    try (var ignored = ChickPkgConfig.acquireTransferLock(dataDir, 2_000L)) {}
+                }
+                holder.join(2_000L);
+                releaser.join(2_000L);
+                check(holderOk.get(), "holder released cleanly");
+            }
+
+            // 3. Cross-process metadata lock contention: brief hold retries & succeeds; long hold times out cleanly.
+            String javaBin = ProcessHandle.current().info().command()
+                    .orElse(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+            String classpath = System.getProperty("java.class.path");
+
+            Process briefChild = new ProcessBuilder(javaBin, "-cp", classpath,
+                    ChickPkgTestSuite.class.getName(), "--hold-meta-lock", dataDir.toString(), "250")
+                    .redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(briefChild.getInputStream(), StandardCharsets.UTF_8))) {
+                check("LOCKED".equals(br.readLine()), "brief child acquired cross-process meta lock");
+                ChickPkgConfig.update(dataDir, cfg -> cfg.debugLog = true);
+                check(ChickPkgConfig.load(dataDir).debugLog, "parent retried and saved config after brief cross-process lock");
+            }
+            check(briefChild.waitFor(5, TimeUnit.SECONDS) && briefChild.exitValue() == 0, "brief child exited cleanly");
+
+            Process longChild = new ProcessBuilder(javaBin, "-cp", classpath,
+                    ChickPkgTestSuite.class.getName(), "--hold-meta-lock", dataDir.toString(), "1000")
+                    .redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(longChild.getInputStream(), StandardCharsets.UTF_8))) {
+                check("LOCKED".equals(br.readLine()), "long child acquired cross-process meta lock");
+                expectIOException("already in progress", () -> {
+                    try (var ignored = ChickPkgConfig.acquireMetadataLock(dataDir, 150L)) {}
+                });
+            }
+            check(longChild.waitFor(5, TimeUnit.SECONDS) && longChild.exitValue() == 0, "long child exited cleanly");
+
+                    // 4. Active syncSubscriptions & downloadByRequest holding transfer lock while metadata ops succeed.
+            String chartBody = "#TITLE Concurrent\n#BPM 140\n";
+            String chartSha = HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(chartBody.getBytes(StandardCharsets.UTF_8)));
+            String cidSub = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cidOnDemand = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            String cidPub = "bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m";
+            Map<String, String> mfs = new ConcurrentHashMap<>();
+            Set<String> pinned = ConcurrentHashMap.newKeySet();
+
+            CountDownLatch syncInCat = new CountDownLatch(1);
+            CountDownLatch releaseSyncCat = new CountDownLatch(1);
+            CountDownLatch dlInCat = new CountDownLatch(1);
+            CountDownLatch releaseDlCat = new CountDownLatch(1);
+            CountDownLatch reconcileInKeys = new CountDownLatch(1);
+            CountDownLatch releaseReconcileKeys = new CountDownLatch(1);
+            AtomicBoolean blockReconcile = new AtomicBoolean(false);
+
+            HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.setExecutor(Executors.newCachedThreadPool());
+            http.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                String query = Objects.toString(ex.getRequestURI().getRawQuery(), "");
+                String arg = "";
+                for (String part : query.split("&")) {
+                    if (part.startsWith("arg=")) {
+                        arg = URLDecoder.decode(part.substring(4), StandardCharsets.UTF_8);
+                        break;
+                    }
+                }
+                if (path.endsWith("/version")) {
+                    sendJson(ex, 200, "{\"Version\":\"0.43.0\",\"Commit\":\"test\"}");
+                } else if (path.endsWith("/diag/healthy")) {
+                    sendJson(ex, 200, "true");
+                } else if (path.endsWith("/id")) {
+                    sendJson(ex, 200, "{\"ID\":\"PeerMerge\"}");
+                } else if (path.endsWith("/key/list")) {
+                    if (blockReconcile.get()) {
+                        reconcileInKeys.countDown();
+                        try { releaseReconcileKeys.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                    sendJson(ex, 200, "{\"Keys\":[]}");
+                } else if (path.endsWith("/ls")) {
+                    String body = "{\"Objects\":[{\"Links\":[{\"Name\":\"song.bms\",\"Hash\":\"QmChart\",\"Size\":"
+                            + chartBody.length() + ",\"Type\":2}]}]}";
+                    sendJson(ex, 200, body);
+                } else if (path.endsWith("/files/stat")) {
+                    if (arg.startsWith("/ipfs/")) {
+                        sendJson(ex, 200, "{\"Hash\":\"QmChart\",\"Size\":" + chartBody.length() + ",\"Type\":\"file\"}");
+                    } else if (mfs.containsKey(arg)) {
+                        sendJson(ex, 200, "{\"Hash\":\"" + mfs.get(arg) + "\",\"Size\":1,\"Type\":\"directory\"}");
+                    } else {
+                        sendJson(ex, 500, "{\"Message\":\"file does not exist\"}");
+                    }
+                } else if (path.endsWith("/cat")) {
+                    if (arg.startsWith(cidSub)) {
+                        syncInCat.countDown();
+                        try { releaseSyncCat.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    } else if (arg.startsWith(cidOnDemand)) {
+                        dlInCat.countDown();
+                        try { releaseDlCat.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                    byte[] bytes = chartBody.getBytes(StandardCharsets.UTF_8);
+                    ex.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+                } else if (path.endsWith("/add")) {
+                    ex.getRequestBody().readAllBytes();
+                    pinned.add(cidPub);
+                    sendJson(ex, 200, "{\"Name\":\"\",\"Hash\":\"" + cidPub + "\",\"Size\":\"100\"}\n");
+                } else if (path.endsWith("/pin/add")) {
+                    pinned.add(arg);
+                    sendJson(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                } else if (path.endsWith("/pin/rm")) {
+                    pinned.remove(arg);
+                    sendJson(ex, 200, "{\"Pins\":[\"" + arg + "\"]}");
+                } else if (path.endsWith("/pin/ls")) {
+                    StringBuilder keys = new StringBuilder();
+                    boolean first = true;
+                    for (String c : pinned) {
+                        if (!first) keys.append(',');
+                        first = false;
+                        keys.append("\"").append(c).append("\":{\"Type\":\"recursive\"}");
+                    }
+                    sendJson(ex, 200, "{\"Keys\":{" + keys + "}}");
+                } else if (path.endsWith("/files/mkdir")) {
+                    sendJson(ex, 200, "{}");
+                } else if (path.endsWith("/files/cp")) {
+                    String[] parts = query.split("&");
+                    List<String> argsList = new ArrayList<>();
+                    for (String p : parts) {
+                        if (p.startsWith("arg=")) argsList.add(URLDecoder.decode(p.substring(4), StandardCharsets.UTF_8));
+                    }
+                    if (argsList.size() >= 2) {
+                        mfs.put(argsList.get(1), argsList.get(0).replace("/ipfs/", ""));
+                    }
+                    sendJson(ex, 200, "{}");
+                } else if (path.endsWith("/files/rm")) {
+                    mfs.remove(arg);
+                    sendJson(ex, 200, "{}");
+                } else {
+                    sendJson(ex, 404, "{\"Message\":\"unknown\"}");
+                }
+            });
+            http.start();
+            try {
+                String endpoint = "http://127.0.0.1:" + http.getAddress().getPort();
+                ChickPkgConfig.update(dataDir, cfg -> {
+                    cfg.kuboEndpoint = endpoint;
+                    cfg.debugLog = false;
+                    cfg.preserveOrig = true;
+                    cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-sync", "SubSync", cidSub, true));
+                });
+
+                // Prepare a publishable package and signing key
+                ChickPkgKeyStore.generateKey(dataDir, "pub-key", ChickPkgToml.KeyScope.publisher);
+                Path pubDir = Files.createDirectories(root.resolve("pub-pack"));
+                PackagePublisher.writeMetadataToml(pubDir, "pub-concurrent", "Pub Concurrent", "2026-12-29-r1",
+                        List.of("Author"), "Event", true);
+                Files.writeString(pubDir.resolve("song.bms"), chartBody, StandardCharsets.UTF_8);
+
+                PackageService svc = new PackageService(dataDir, gameDir);
+                ExecutorService bg = Executors.newSingleThreadExecutor();
+                try {
+                    // 4a. Start background syncSubscriptions (holds transfer lock across /cat)
+                    Future<List<PackageService.SyncSummary>> syncFuture = bg.submit(
+                            () -> svc.syncSubscriptions("sub-sync", null, null));
+                    check(syncInCat.await(5, TimeUnit.SECONDS), "syncSubscriptions entered /cat holding transfer lock");
+
+                    // Concurrent settings edit succeeds
+                    ChickPkgConfig.update(dataDir, cfg -> cfg.preserveOrig = false);
+                    check(!ChickPkgConfig.load(dataDir).preserveOrig, "config update succeeded during active sync");
+
+                    // Concurrent pending-added drain succeeds
+                    Path queuedChart = gameDir.resolve("queued.bms");
+                    ChickPkgConfig.appendPendingAddedCharts(dataDir, List.of(queuedChart));
+                    check(ChickPkgConfig.drainPendingAddedCharts(dataDir).equals(List.of(queuedChart)),
+                            "drainPendingAddedCharts succeeded during active sync");
+
+                    // Concurrent PackagePublisher.publish succeeds and persists state.json
+                    var pubRes = PackagePublisher.publish(dataDir, gameDir, pubDir, "pub-key", true, false, null, null, null);
+                    check(cidPub.equals(pubRes.cid()), "publish succeeded during active sync");
+
+                    // Concurrent unpinTarget succeeds without transfer lock or OverlappingFileLockException
+                    var unpinRes = svc.unpinTarget("pub-concurrent", PackageService.UnpinScope.PUBLISHED_ONLY);
+                    check(unpinRes.pinsRemoved(), "unpinTarget succeeded during active sync");
+
+                    // Release sync and verify all concurrent state updates survived read-merge-write
+                    releaseSyncCat.countDown();
+                    var summaries = syncFuture.get(5, TimeUnit.SECONDS);
+                    check(summaries.size() == 1 && summaries.get(0).downloadedFiles() == 1, "sync completed");
+                    var afterSyncState = ChickPkgConfig.State.load(dataDir);
+                    check(afterSyncState.packages.containsKey("sub-sync"), "synced package recorded");
+                    check(afterSyncState.published.containsKey("pub-concurrent"),
+                            "concurrent publish record preserved after sync merge");
+
+                    // Drain pending charts written by 4a sync before testing 4b download
+                    check(!ChickPkgConfig.drainPendingAddedCharts(dataDir).isEmpty(), "sync queued added chart");
+
+                    // 4b. Start background downloadByRequest (holds transfer lock across /cat)
+                    // Note: sub-sync already has chartSha indexed; clear its index so downloadByRequest hits Kubo.
+                    ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+                        st.packages.get("sub-sync").chartHashIndex.clear();
+                        return true;
+                    });
+                    Future<PackageService.DownloadOutcome> dlFuture = bg.submit(
+                            () -> svc.downloadByRequest(chartSha, null, cidOnDemand, null, List.of(), null, null));
+                    check(dlInCat.await(5, TimeUnit.SECONDS), "downloadByRequest entered /cat holding transfer lock");
+
+                    ChickPkgConfig.update(dataDir, cfg -> cfg.includeBga = false);
+                    check(!ChickPkgConfig.load(dataDir).includeBga, "config update succeeded during active download");
+                    ChickPkgConfig.appendPendingAddedCharts(dataDir, List.of(queuedChart));
+                    check(ChickPkgConfig.drainPendingAddedCharts(dataDir).equals(List.of(queuedChart)),
+                            "drainPendingAddedCharts succeeded during active download");
+
+                    releaseDlCat.countDown();
+                    var dlOutcome = dlFuture.get(5, TimeUnit.SECONDS);
+                    check(!dlOutcome.matchedCharts().isEmpty(), "downloadByRequest completed");
+
+                    // 5. Reconcile merges lastReconciledEpochMs & lastActivePeerId without overwriting concurrent state updates.
+                    ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+                        st.lastActivePeerId = "";
+                        st.lastReconciledEpochMs = 0L;
+                        return true;
+                    });
+                    blockReconcile.set(true);
+                    Future<PackageService.ReconcileReport> recFuture = bg.submit(() -> svc.reconcile(null, false, null));
+                    check(reconcileInKeys.await(5, TimeUnit.SECONDS), "reconcile entered Kubo RPC without holding metadata lock");
+
+                    ChickPkgConfig.State.updateSnapshot(dataDir, st -> {
+                        var concurrentPub = new ChickPkgConfig.State.PublishedRecord();
+                        concurrentPub.id = "concurrent-pub";
+                        concurrentPub.name = "Concurrent Pub";
+                        concurrentPub.cid = cidPub;
+                        st.published.put(concurrentPub.id, concurrentPub);
+                        var concurrentSub = new ChickPkgConfig.State.PackageRecord();
+                        concurrentSub.id = "concurrent-sub";
+                        concurrentSub.name = "ConcurrentSub";
+                        concurrentSub.lifecycle = ChickPkgConfig.PackageLifecycle.DISABLED;
+                        st.packages.put(concurrentSub.id, concurrentSub);
+                        return true;
+                    });
+
+                    releaseReconcileKeys.countDown();
+                    var report = recFuture.get(5, TimeUnit.SECONDS);
+                    check(report.nodeState() == PackageService.NodeReconcileState.ONLINE, "reconcile succeeded");
+                    var mergedState = ChickPkgConfig.State.load(dataDir);
+                    check("PeerMerge".equals(mergedState.lastActivePeerId), "reconcile merged lastActivePeerId");
+                    check(mergedState.lastReconciledEpochMs > 0L, "reconcile merged lastReconciledEpochMs");
+                    check(mergedState.published.containsKey("concurrent-pub"),
+                            "reconcile preserved concurrent published update");
+                    check(mergedState.packages.containsKey("concurrent-sub"),
+                            "reconcile preserved concurrent subscription update");
+                } finally {
+                    bg.shutdownNow();
+                }
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void sendJson(HttpExchange ex, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
         }
     }
 }

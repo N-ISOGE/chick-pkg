@@ -202,73 +202,88 @@ public final class PackagePublisher {
 
             // Persist CID, pins, and MFS BEFORE IPNS publish so an IPNS failure never loses the uploaded CID.
             stage.onStage(PublishStage.MFS_LINKING, paths.size(), paths.size(), finalTotalBytes, finalTotalBytes, cid);
-            try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+            ChickPkgConfig.State prePublishState;
+            try (var lock = ChickPkgConfig.acquireMetadataLock(
+                    dataDir, chickpkg.util.AtomicFiles.DEFAULT_METADATA_LOCK_TIMEOUT_MS, token)) {
+                ChickPkgConfig.State.load(dataDir);
+                prePublishState = ChickPkgConfig.State.loadSnapshot(dataDir);
+            }
+            String peerId = kubo.tryPeerId().orElse("");
+            var pub = new ChickPkgConfig.State.PublishedRecord();
+            pub.id = meta.id;
+            pub.name = meta.name;
+            pub.version = meta.version;
+            pub.localDir = packageDir.toAbsolutePath().normalize().toString();
+            pub.cid = cid;
+            pub.keyName = key.name();
+            pub.ipnsId = ipnsId;
+            pub.ipnsPublished = false;
+            pub.publishedAtEpochMs = System.currentTimeMillis();
+            ChickPkgConfig.State.PeerPinRecord updatedPins = null;
+            if (!peerId.isBlank()) {
+                var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, meta.id);
+                var peer = prePublishState.peerState(peerId);
+                var pins = peer.published.computeIfAbsent(meta.id, k -> new ChickPkgConfig.State.PeerPinRecord());
+                // Diff previous published pin against the new CID under OwnerKey(PUBLISHED, id).
+                try {
+                    PinOwnership.replacePins(kubo, prePublishState, peerId, owner, pins,
+                            keepSeedingAndMfs ? cid : "", Set.of(), keepSeedingAndMfs, token);
+                } catch (IOException e) {
+                    String w = "Previous pin cleanup skipped: " + e.getMessage();
+                    warnings.add(w);
+                    report.accept(w);
+                    pins.pinnedCid = keepSeedingAndMfs ? cid : "";
+                    pins.directPins.clear();
+                }
+                if (keepSeedingAndMfs) {
+                    String path = DEFAULT_MFS_DIR + "/pub/" + meta.id;
+                    try {
+                        String expected = path.equals(pins.mfsPath) ? pins.mfsCid : "";
+                        if (!prePublishState.isMfsPathUsedByOther(peerId, owner, path)
+                                && PinOwnership.safeMfsLink(kubo, path, expected, cid)) {
+                            pins.mfsPath = path;
+                            pins.mfsCid = cid;
+                            mfsPath = path;
+                            report.accept("MFS " + path);
+                        } else {
+                            pins.mfsPath = path;
+                            pins.mfsCid = "";
+                            String w = "DRIFT_MFS: refused to replace " + path;
+                            warnings.add(w);
+                            report.accept(w);
+                        }
+                    } catch (IOException e) {
+                        String w = "MFS skipped: " + e.getMessage();
+                        warnings.add(w);
+                        report.accept(w);
+                    }
+                } else if (!pins.mfsPath.isBlank()) {
+                    try {
+                        if (!PinOwnership.removeLink(kubo, prePublishState, peerId, owner, pins)) {
+                            String w = "DRIFT_MFS: refused to remove " + pins.mfsPath;
+                            warnings.add(w);
+                            report.accept(w);
+                        }
+                    } catch (IOException e) {
+                        String w = "MFS removal skipped: " + e.getMessage();
+                        warnings.add(w);
+                        report.accept(w);
+                    }
+                }
+                updatedPins = ChickPkgConfig.State.PeerPinRecord.fromMap(pins.toMap());
+            }
+            final ChickPkgConfig.State.PeerPinRecord finalPins = updatedPins;
+            try (var lock = ChickPkgConfig.acquireMetadataLock(
+                    dataDir, chickpkg.util.AtomicFiles.DEFAULT_METADATA_LOCK_TIMEOUT_MS, token)) {
                 ChickPkgConfig.State.load(dataDir);
                 var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-                String peerId = kubo.tryPeerId().orElse("");
-                var pub = new ChickPkgConfig.State.PublishedRecord();
-                pub.id = meta.id;
-                pub.name = meta.name;
-                pub.version = meta.version;
-                pub.localDir = packageDir.toAbsolutePath().normalize().toString();
-                pub.cid = cid;
-                pub.keyName = key.name();
-                pub.ipnsId = ipnsId;
-                pub.ipnsPublished = false;
-                pub.publishedAtEpochMs = System.currentTimeMillis();
                 state.published.put(meta.id, pub);
                 if (!peerId.isBlank()) {
                     if (state.lastActivePeerId.isBlank()) {
                         state.lastActivePeerId = peerId;
                     }
-                    var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, meta.id);
-                    var peer = state.peerState(peerId);
-                    var pins = peer.published.computeIfAbsent(meta.id, k -> new ChickPkgConfig.State.PeerPinRecord());
-                    // Diff previous published pin against the new CID under OwnerKey(PUBLISHED, id).
-                    try {
-                        PinOwnership.replacePins(kubo, state, peerId, owner, pins,
-                                keepSeedingAndMfs ? cid : "", Set.of(), keepSeedingAndMfs, token);
-                    } catch (IOException e) {
-                        String w = "Previous pin cleanup skipped: " + e.getMessage();
-                        warnings.add(w);
-                        report.accept(w);
-                        pins.pinnedCid = keepSeedingAndMfs ? cid : "";
-                        pins.directPins.clear();
-                    }
-                    if (keepSeedingAndMfs) {
-                        String path = DEFAULT_MFS_DIR + "/pub/" + meta.id;
-                        try {
-                            String expected = path.equals(pins.mfsPath) ? pins.mfsCid : "";
-                            if (!state.isMfsPathUsedByOther(peerId, owner, path)
-                                    && PinOwnership.safeMfsLink(kubo, path, expected, cid)) {
-                                pins.mfsPath = path;
-                                pins.mfsCid = cid;
-                                mfsPath = path;
-                                report.accept("MFS " + path);
-                            } else {
-                                pins.mfsPath = path;
-                                pins.mfsCid = "";
-                                String w = "DRIFT_MFS: refused to replace " + path;
-                                warnings.add(w);
-                                report.accept(w);
-                            }
-                        } catch (IOException e) {
-                            String w = "MFS skipped: " + e.getMessage();
-                            warnings.add(w);
-                            report.accept(w);
-                        }
-                    } else if (!pins.mfsPath.isBlank()) {
-                        try {
-                            if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
-                                String w = "DRIFT_MFS: refused to remove " + pins.mfsPath;
-                                warnings.add(w);
-                                report.accept(w);
-                            }
-                        } catch (IOException e) {
-                            String w = "MFS removal skipped: " + e.getMessage();
-                            warnings.add(w);
-                            report.accept(w);
-                        }
+                    if (finalPins != null) {
+                        state.peerState(peerId).published.put(meta.id, finalPins);
                     }
                 }
                 state.save(dataDir);
@@ -358,7 +373,8 @@ public final class PackagePublisher {
         token.throwIfCancelled();
         String lifetime = ipnsLifetime == null || ipnsLifetime.isBlank() ? "8760h" : ipnsLifetime;
         ipnsId = kubo.namePublish(cid, key.name(), lifetime);
-        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+        try (var lock = ChickPkgConfig.acquireMetadataLock(
+                dataDir, chickpkg.util.AtomicFiles.DEFAULT_METADATA_LOCK_TIMEOUT_MS, token)) {
             ChickPkgConfig.State.load(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var pub = packageId == null ? null : state.published.get(packageId);
@@ -378,7 +394,7 @@ public final class PackagePublisher {
     public static void addCidSubscription(Path dataDir, String id, String name, String address) throws IOException {
         if (!"cid".equals(KuboClient.parseAddress(address).kind())) throw new IOException("Expected a CID");
         if (id == null || id.isBlank()) throw new IOException("Missing subscription ID");
-        try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+        try (var lock = ChickPkgConfig.acquireMetadataLock(dataDir)) {
             var cfg = ChickPkgConfig.load(dataDir);
             var sub = new ChickPkgConfig.Subscription(id.trim(), PathSafety.validatePackageName(name),
                     address.trim(), true);
