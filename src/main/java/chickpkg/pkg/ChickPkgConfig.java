@@ -236,16 +236,26 @@ public final class ChickPkgConfig {
         return root;
     }
 
+    public static void validateNewSubscriptionId(String id) throws IOException {
+        if (id == null || id.isBlank() || !id.equals(id.strip()) || id.regionMatches(true, 0, "cid-", 0, 4)
+                || id.contains("/") || id.contains("\\") || id.contains("..") || id.chars().anyMatch(Character::isISOControl))
+            throw new IOException("Invalid or reserved subscription ID");
+        PathSafety.validatePackageName(id);
+    }
+
     public static PackageLifecycle lifecycleOf(Subscription sub, State.PackageRecord rec) {
         if (rec != null && (rec.lifecycle == PackageLifecycle.RECOVERY_PENDING
                 || rec.lifecycle == PackageLifecycle.CLEANUP_PENDING)) return rec.lifecycle;
         if (!sub.enabled()) return PackageLifecycle.DISABLED;
         if (rec == null) return PackageLifecycle.UNINSTALLED;
-        if (!nonNull(rec.lastCid).isBlank() && (rec.lifecycle == PackageLifecycle.INSTALLED
+        boolean partial = "PARTIAL".equals(rec.installedScope);
+        if ((!nonNull(rec.lastCid).isBlank() || partial && !nonNull(rec.resolvedCid).isBlank())
+                && (rec.lifecycle == PackageLifecycle.INSTALLED
                 || rec.lifecycle == PackageLifecycle.UPDATE_AVAILABLE || rec.lifecycle == PackageLifecycle.DISABLED)) {
             try {
                 var target = KuboClient.parseAddress(sub.source());
-                if ("cid".equals(target.kind()) && !target.target().equals(rec.lastCid))
+                if ("cid".equals(target.kind()) && !target.target().equals(rec.lastCid)
+                        && !(partial && target.target().equals(rec.resolvedCid)))
                     return PackageLifecycle.UPDATE_AVAILABLE;
             } catch (IOException ignored) {
                 // Sync reports invalid addresses. Status still describes the installed copy.
@@ -277,7 +287,7 @@ public final class ChickPkgConfig {
     }
 
     public void save(Path dataDir) throws IOException {
-        try (var lock = acquireDataLock(dataDir)) {
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             saveLocked(dataDir);
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
@@ -289,7 +299,7 @@ public final class ChickPkgConfig {
 
     /** Loads, edits, validates and saves the configuration under the data lock. */
     public static ChickPkgConfig update(Path dataDir, Edit edit) throws IOException {
-        try (var lock = acquireDataLock(dataDir)) {
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             var cfg = load(dataDir);
             edit.apply(cfg);
             cfg.saveLocked(dataDir);
@@ -299,6 +309,12 @@ public final class ChickPkgConfig {
 
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
+        // Legacy IDs may be retained, but never introduced through a new save or edit.
+        Set<String> existingIds = new HashSet<>();
+        for (var sub : load(dataDir).subscriptions) existingIds.add(sub.id());
+        for (var sub : subscriptions) {
+            if (!existingIds.contains(sub.id())) validateNewSubscriptionId(sub.id());
+        }
         Map<String, Object> expected = toMap(null);
         fromMap(expected);
         Path configFile = dataDir.resolve("config.toml");
@@ -336,7 +352,7 @@ public final class ChickPkgConfig {
     }
 
     public static java.io.Closeable acquireDataLock(Path dataDir) throws IOException {
-        return AtomicFiles.acquireDataLock(dataDir);
+        return AtomicFiles.acquireDataLock(dataDir, 0L, null);
     }
 
     /** Appends synced chart paths for subsequent --stdio library/added delivery. */
@@ -394,6 +410,13 @@ public final class ChickPkgConfig {
         }
 
         public static final class PackageRecord {
+            private static final Set<String> KNOWN_FIELDS = Set.of(
+                    "id", "origin", "name", "installRoot", "address", "lifecycle", "trustedIpnsId",
+                    "signedAtEpochMs", "authenticatedPackageId", "signedFilesDigest", "keyScope", "lastCid",
+                    "installedScope", "resolvedCid", "resolvedAtEpochMs", "stale", "pendingIndexCid",
+                    "directPins", "pinnedCid", "includeBga", "tracksExclusions", "lastSyncEpochMs", "files",
+                    "chartHashIndex");
+            private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id;
             public String origin = "SUBSCRIPTION";
             public String name;
@@ -413,8 +436,8 @@ public final class ChickPkgConfig {
             public PackageLifecycle lifecycle = PackageLifecycle.UNINSTALLED;
 
             public SeedingState seedingState() {
-                if (!directPins.isEmpty()) return SeedingState.PINNED_INSTALLED;
-                return nonNull(pinnedCid).isBlank() ? SeedingState.UNPINNED : SeedingState.PINNED_FULL;
+                if (!nonNull(pinnedCid).isBlank() && !directPins.contains(pinnedCid)) return SeedingState.PINNED_FULL;
+                return directPins.isEmpty() ? SeedingState.UNPINNED : SeedingState.PINNED_INSTALLED;
             }
             public String pinnedCid;
             public List<String> directPins = new ArrayList<>();
@@ -452,6 +475,7 @@ public final class ChickPkgConfig {
                 for (var e : files.entrySet()) fm.put(e.getKey(), e.getValue().toMap());
                 m.put("files", fm);
                 m.put("chartHashIndex", new LinkedHashMap<>(chartHashIndex));
+                extraFields.forEach(m::putIfAbsent);
                 return m;
             }
 
@@ -504,6 +528,9 @@ public final class ChickPkgConfig {
                         if (ie.getValue() instanceof String s) r.chartHashIndex.put(ie.getKey(), s);
                     }
                 }
+                pm.forEach((field, value) -> {
+                    if (!KNOWN_FIELDS.contains(field)) r.extraFields.put(field, value);
+                });
                 return r;
             }
         }
@@ -549,6 +576,10 @@ public final class ChickPkgConfig {
         }
 
         public static final class PublishedRecord {
+            private static final Set<String> KNOWN_FIELDS = Set.of(
+                    "id", "name", "version", "localDir", "cid", "ipnsId", "ipnsPublished", "keyName",
+                    "publishedAtEpochMs", "publishedFilesDigest", "signedAtEpochMs", "cidProfile");
+            private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id = "";
             public String name = "";
             public String version = "";
@@ -576,6 +607,7 @@ public final class ChickPkgConfig {
                 if (!publishedFilesDigest.isBlank()) m.put("publishedFilesDigest", publishedFilesDigest);
                 if (signedAtEpochMs > 0) m.put("signedAtEpochMs", signedAtEpochMs);
                 if (!cidProfile.isBlank()) m.put("cidProfile", cidProfile);
+                extraFields.forEach(m::putIfAbsent);
                 return m;
             }
 
@@ -593,11 +625,17 @@ public final class ChickPkgConfig {
                 r.publishedFilesDigest = nonNull(JsonCodec.asString(m, "publishedFilesDigest"));
                 r.signedAtEpochMs = number(m, "signedAtEpochMs");
                 r.cidProfile = nonNull(JsonCodec.asString(m, "cidProfile"));
+                m.forEach((field, value) -> {
+                    if (!KNOWN_FIELDS.contains(field)) r.extraFields.put(field, value);
+                });
                 return r;
             }
         }
 
         public static final class PeerPinRecord {
+            private static final Set<String> KNOWN_FIELDS = Set.of(
+                    "pinnedCid", "directPins", "resolvedPins", "mfsPath", "mfsCid");
+            private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String pinnedCid = "";
             public List<String> directPins = new ArrayList<>();
             public Map<String, String> resolvedPins = new LinkedHashMap<>();
@@ -616,6 +654,7 @@ public final class ChickPkgConfig {
                 if (!resolvedPins.isEmpty()) m.put("resolvedPins", new LinkedHashMap<>(resolvedPins));
                 m.put("mfsPath", mfsPath);
                 m.put("mfsCid", mfsCid);
+                extraFields.forEach(m::putIfAbsent);
                 return m;
             }
 
@@ -631,6 +670,9 @@ public final class ChickPkgConfig {
                 }
                 r.mfsPath = nonNull(JsonCodec.asString(m, "mfsPath"));
                 r.mfsCid = nonNull(JsonCodec.asString(m, "mfsCid"));
+                m.forEach((field, value) -> {
+                    if (!KNOWN_FIELDS.contains(field)) r.extraFields.put(field, value);
+                });
                 return r;
             }
         }
@@ -716,19 +758,23 @@ public final class ChickPkgConfig {
             return false;
         }
 
+        private boolean legacyOwns(String cid) {
+            for (var legacy : legacyUnattributed.values()) {
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
+            }
+            return false;
+        }
+
         public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);
-            return anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
+            return legacyOwns(cid) || anyOther(peerId, exclude, r -> cid.equals(r.pinnedCid)
                     || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
         }
 
         public boolean isCidPinnedByAny(String peerId, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (isCidPinnedByOther(peerId, (OwnerKey) null, cid)) return true;
-            for (var legacy : legacyUnattributed.values()) {
-                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
-            }
             for (var pub : published.values()) {
                 if (cid.equals(pub.cid)) return true;
             }
@@ -743,6 +789,7 @@ public final class ChickPkgConfig {
 
         public boolean isCidPinnedByOther(OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
+            if (legacyOwns(cid)) return true;
             for (var e : packages.entrySet()) {
                 if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
                 if (cid.equals(e.getValue().pinnedCid) || e.getValue().directPins.contains(cid)) return true;
@@ -772,24 +819,8 @@ public final class ChickPkgConfig {
             Path journal = dataDir.resolve("tx.journal");
             if (Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) {
                 try {
-                    JsonCodec.VersionedObject parsedTx;
-                    try {
-                        parsedTx = JsonCodec.parseObjectWithExactIntField(
-                                Files.readString(journal, StandardCharsets.UTF_8), "schemaVersion");
-                    } catch (IOException e) {
-                        throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
-                    }
-                    Map<String, Object> tx = parsedTx.object();
-                    if (parsedTx.fieldPresent()) {
-                        long jv = parsedTx.exactIntValue();
-                        if (jv != 2L && jv != 3L) {
-                            throw new IOException("Unsupported tx.journal schemaVersion: " + jv);
-                        }
-                    }
+                    var tx = WalUpdater.parseJournal(Files.readString(journal, StandardCharsets.UTF_8));
                     String stageStr = JsonCodec.asString(tx, "stage");
-                    if (stageStr == null || !Set.of("STAGING", "BACKUP_OLD", "MOVED_NEW", "COMMITTED", "ROLLED_BACK").contains(stageStr)) {
-                        throw new IOException("Corrupt tx.journal stage: " + stageStr);
-                    }
                     String id = JsonCodec.asString(tx, "packageId");
                     if (id != null && !id.isBlank()) {
                         var rec = state.packages.computeIfAbsent(id, key -> {

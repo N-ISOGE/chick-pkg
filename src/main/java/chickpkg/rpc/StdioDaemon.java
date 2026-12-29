@@ -42,6 +42,13 @@ public final class StdioDaemon {
     private final PrintStream logOut;
     private final PackageService service;
     private final ExecutorService downloadWorker;
+    // Serializes the L0 transfer writers (download, pack.syncNow). Maintenance jobs (reconcile,
+    // pin/unpin) hold L0 only briefly and run on their own worker so they never block a download.
+    private final ExecutorService maintenanceWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "chickpkg-maintenance-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ExecutorService controls = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(task, "chickpkg-control");
         thread.setDaemon(true);
@@ -90,7 +97,9 @@ public final class StdioDaemon {
                 controls.shutdownNow();
                 deadlines.shutdownNow();
                 cancelAllActive();
+                cancelAllJobs();
                 downloadWorker.shutdownNow();
+                maintenanceWorker.shutdownNow();
             }
         }
     }
@@ -125,6 +134,10 @@ public final class StdioDaemon {
         }
     }
 
+    /**
+     * pack.syncNow runs as a job on the download worker (it holds L0 across transfer/pin, like download);
+     * reconcile and pin/unpin run on the maintenance worker; list and health stay bounded controls.
+     */
     private void handleControl(Object id, String method, Map<String, Object> params) {
         if (id == null) return;
         String target = JsonCodec.asString(params, "id");
@@ -142,11 +155,11 @@ public final class StdioDaemon {
             var token = new KuboClient.CancellationToken();
             boolean verify = Boolean.TRUE.equals(params.get("verifyHashes"));
             DebugLog.log("rpc.reconcile.accept", "target=" + Objects.toString(subscription, "*") + " verify=" + verify);
-            acceptJob(id, token, () -> service.reconcile(subscription, verify, token).toMap());
+            acceptJob(id, token, maintenanceWorker, () -> service.reconcile(subscription, verify, token).toMap());
         } else if ("pack.syncNow".equals(method)) {
             var token = new KuboClient.CancellationToken();
             DebugLog.log("rpc.sync.accept", "target=" + Objects.toString(subscription, "*"));
-            acceptJob(id, token, () -> {
+            acceptJob(id, token, downloadWorker, () -> {
                 var results = service.syncSubscriptions(subscription, token, null);
                 return Map.of("packages", results.size(), "warnings",
                         results.stream().flatMap(r -> r.warnings().stream()).limit(20).toList());
@@ -178,30 +191,55 @@ public final class StdioDaemon {
                 sendError(id, ERR_INVALID_PARAMS, "Invalid unpin scope: " + params.get("scope"), null);
                 return;
             }
-            runControl(id, () -> {
+            var token = new KuboClient.CancellationToken();
+            DebugLog.log("rpc.unpin.accept", "target=" + subscription + " scope=" + scope);
+            acceptJob(id, token, maintenanceWorker, () -> {
                 var res = service.unpinTarget(subscription, scope);
                 Map<String, Object> out = new LinkedHashMap<>();
-                out.put("ok", true);
+                // Unknown targets and unavailable peers report UNKNOWN, never a fabricated UNPINNED.
+                out.put("ok", !"UNKNOWN".equals(res.seedingState()));
                 out.put("id", res.id());
-                out.put("seedingState", res.mfsDriftBlocked() ? "DRIFT_MFS" : "UNPINNED");
+                out.put("seedingState", res.seedingState());
                 out.put("pinsRemoved", res.pinsRemoved());
                 out.put("mfsRemoved", res.mfsRemoved());
                 out.put("mfsDriftBlocked", res.mfsDriftBlocked());
+                out.put("verified", res.verified());
+                out.put("ownershipReleased", res.ownershipReleased());
+                out.put("peerKnown", res.peerKnown());
                 out.put("warning", res.warning());
                 return out;
             });
         } else if ("pin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
             var token = new KuboClient.CancellationToken();
-            acceptJob(id, token, () -> {
+            acceptJob(id, token, maintenanceWorker, () -> {
                 try (var client = service.openKubo()) {
                     client.pinAdd(cid, true, token);
                     return Map.of("ok", true, "cid", cid, "seedingState", "PINNED_FULL");
                 }
             });
         } else if ("unpin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
-            runControl(id, () -> {
+            var token = new KuboClient.CancellationToken();
+            DebugLog.log("rpc.unpin.accept", "cid=" + cid);
+            acceptJob(id, token, maintenanceWorker, () -> {
                 service.unpinRawCid(cid);
-                return Map.of("ok", true, "cid", cid, "seedingState", "UNPINNED");
+                token.throwIfCancelled();
+                KuboClient.PinKind actual;
+                try (var client = service.openKubo()) {
+                    actual = client.pinType(cid);
+                }
+                String seeding = switch (actual) {
+                    case ABSENT -> "UNPINNED";
+                    case RECURSIVE -> "PINNED_FULL";
+                    case DIRECT -> "PINNED_INSTALLED";
+                    case INDIRECT, UNKNOWN -> "UNKNOWN";
+                };
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ok", actual == KuboClient.PinKind.ABSENT);
+                out.put("cid", cid);
+                out.put("seedingState", seeding);
+                out.put("verified", actual != KuboClient.PinKind.UNKNOWN);
+                out.put("pinKind", actual.name());
+                return out;
             });
         } else {
             sendError(id, ERR_INVALID_PARAMS, "Expected list, pin or unpin with a valid target", null);
@@ -283,11 +321,12 @@ public final class StdioDaemon {
         }, 9, TimeUnit.SECONDS);
     }
 
-    private void acceptJob(Object id, KuboClient.CancellationToken token, Callable<Object> work) {
+    private void acceptJob(Object id, KuboClient.CancellationToken token, ExecutorService worker, Callable<Object> work) {
         String jobId = UUID.randomUUID().toString();
         jobs.put(jobId, token);
         sendResult(id, Map.of("accepted", true, "jobId", jobId, "jobState", JobState.ACCEPTED.name()));
-        downloadWorker.execute(() -> {
+        worker.execute(() -> {
+            DebugLog.setContext("job=" + jobId);
             try {
                 sendBoundedJobStatus(jobId, "running", JobState.RUNNING, null, null);
                 token.throwIfCancelled();
@@ -300,6 +339,7 @@ public final class StdioDaemon {
                         cancelled ? JobState.CANCELLED : JobState.FAILED, null, truncateMessage(e.getMessage()));
             } finally {
                 jobs.remove(jobId);
+                DebugLog.clearContext();
             }
         });
     }
@@ -403,6 +443,7 @@ public final class StdioDaemon {
         AtomicLong lastProgressMs = new AtomicLong(0);
 
         downloadWorker.execute(() -> {
+            DebugLog.setContext("dl=" + id);
             long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
             DebugLog.log("rpc.download.start", "id=" + id
                     + " hasSha256=" + (sha256 != null && !sha256.isBlank())
@@ -454,6 +495,7 @@ public final class StdioDaemon {
                 sendError(id, ERR_PLACEMENT, "Internal error: " + e.getMessage(), fallbackUrl);
             } finally {
                 activeDownloads.remove(id, token);
+                DebugLog.clearContext();
             }
         });
     }
@@ -488,13 +530,15 @@ public final class StdioDaemon {
         DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
         shuttingDown.set(true);
         downloadWorker.shutdown();
+        maintenanceWorker.shutdown();
         try {
-            if (!downloadWorker.awaitTermination(250, TimeUnit.MILLISECONDS)) {
+            if (!awaitWorkers(250)) {
                 cancelAllActive();
-                if (!downloadWorker.awaitTermination(1750, TimeUnit.MILLISECONDS)) {
+                if (!awaitWorkers(1750)) {
                     cancelAllJobs();
                     downloadWorker.shutdownNow();
-                    downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
+                    maintenanceWorker.shutdownNow();
+                    awaitWorkers(1500);
                 }
             }
         } catch (InterruptedException e) {
@@ -502,10 +546,19 @@ public final class StdioDaemon {
             cancelAllActive();
             cancelAllJobs();
             downloadWorker.shutdownNow();
+            maintenanceWorker.shutdownNow();
         }
         if (id != null) {
             sendResult(id, Map.of());
         }
+    }
+
+    /** Waits for both workers within one shared budget. */
+    private boolean awaitWorkers(long budgetMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
+        boolean downloads = downloadWorker.awaitTermination(budgetMs, TimeUnit.MILLISECONDS);
+        long remaining = Math.max(0L, deadline - System.nanoTime());
+        return maintenanceWorker.awaitTermination(remaining, TimeUnit.NANOSECONDS) && downloads;
     }
 
     private void cancelAllActive() {

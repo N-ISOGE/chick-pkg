@@ -3,6 +3,7 @@ package chickpkg.pkg;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -20,8 +21,6 @@ import java.util.*;
 public final class ChartDownloadService {
     private static final long MAX_CHART_BYTES = 16L * 1024 * 1024;
     public static final int MAX_RESOLVE_CANDIDATES = 32;
-    static final long LOCK_WAIT_MS = 2_000L;
-    private static final long LOCK_POLL_MS = 25L;
     private static final long TRANSIENT_RETRY_MS = 15L;
 
     private final PackageService service;
@@ -174,21 +173,17 @@ public final class ChartDownloadService {
         }
     }
 
-    /** Waits up to 2 s for the data lock (download only; CLI and GUI writes fail immediately). */
     private static java.io.Closeable acquireDownloadLock(Path dataDir, KuboClient.CancellationToken cancel)
             throws IOException {
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(LOCK_WAIT_MS);
-        while (true) {
+        try {
+            return AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled);
+        } catch (AtomicFiles.LockBusyException e) {
+            throw new DataLockBusyException("Data lock busy: another chick-pkg write still holds it after "
+                    + AtomicFiles.DEFAULT_LOCK_WAIT_MS + " ms", e);
+        } catch (java.io.InterruptedIOException e) {
             if (cancel != null) cancel.throwIfCancelled();
-            try {
-                return ChickPkgConfig.acquireDataLock(dataDir);
-            } catch (IOException e) {
-                if (e.getMessage() == null || !e.getMessage().contains("already in progress")) throw e;
-                if (System.nanoTime() >= deadline)
-                    throw new DataLockBusyException("Data lock busy: another chick-pkg write still holds it after "
-                            + LOCK_WAIT_MS + " ms", e);
-            }
-            sleep(LOCK_POLL_MS);
+            throw e;
         }
     }
 
@@ -361,12 +356,15 @@ public final class ChartDownloadService {
                     // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
                     String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
                     ChickPkgConfig.State.PackageRecord existingRec = state.packages.get(pkgId);
+                    if (existingRec != null && (!"ON_DEMAND".equals(existingRec.origin)
+                            || (!existingRec.lastCid.isBlank() && !cid.equals(existingRec.lastCid))))
+                        throw new IOException("On-demand package ID collision: " + pkgId);
+                    if (cfg.subscriptions.stream().anyMatch(sub -> pkgId.equalsIgnoreCase(sub.id())))
+                        throw new IOException("On-demand package ID conflicts with subscription: " + pkgId);
                     ChickPkgConfig.State.PackageRecord rec = existingRec == null
                             ? new ChickPkgConfig.State.PackageRecord()
                             : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
-                    if (existingRec == null || rec.origin == null || rec.origin.isBlank()) {
-                        rec.origin = "ON_DEMAND";
-                    }
+                    rec.origin = "ON_DEMAND";
                     rec.id = pkgId;
                     rec.name = pkgId;
                     rec.address = resolvedIpfs;
@@ -482,7 +480,7 @@ public final class ChartDownloadService {
         try (KuboClient kubo = service.openKubo(cfg)) {
             var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
             try {
-                applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.includeBga,
+                applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.seeding, cfg.includeBga,
                         cancel, progress, verifier);
             } catch (IOException | RuntimeException failure) {
                 try {

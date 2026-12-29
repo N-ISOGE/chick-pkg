@@ -65,7 +65,7 @@ public final class ChickPkgGui {
     private int busy;
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
-    private Button syncBtn, unpinBtn, removeBtn;
+    private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn;
     private Label statusLabel;
 
     private Local local;
@@ -290,7 +290,9 @@ public final class ChickPkgGui {
         unpinBtn.setTooltip(new Tooltip(t("tip.unpin")));
         removeBtn = action(t("btn.remove"), this::removeSelected);
         removeBtn.setTooltip(new Tooltip(t("tip.remove")));
-        HBox toolbar = new HBox(6, syncBtn, unpinBtn, new Separator(Orientation.VERTICAL), removeBtn);
+        detachMfsBtn = action(t("btn.detachMfs"), this::detachMfsSelected);
+        detachMfsBtn.setTooltip(new Tooltip(t("tip.detachMfs")));
+        HBox toolbar = new HBox(6, syncBtn, unpinBtn, detachMfsBtn, new Separator(Orientation.VERTICAL), removeBtn);
         toolbar.setAlignment(Pos.CENTER_LEFT);
 
         legacyHint = new Label(t("hint.legacy"));
@@ -705,6 +707,18 @@ public final class ChickPkgGui {
         syncBtn.setDisable(disabled || isPublished);
         unpinBtn.setDisable(disabled || !hasTarget);
         removeBtn.setDisable(disabled || !isSub);
+        detachMfsBtn.setDisable(disabled || !hasMfsDrift(row));
+    }
+
+    /** True only when the last reconcile reported DRIFT_MFS for the selected package or publication. */
+    private boolean hasMfsDrift(PackageTreeRow row) {
+        if (report == null || row == null) return false;
+        if (row.subscriptionId() != null) {
+            return report.packages().stream().anyMatch(e -> e.id().equals(row.subscriptionId())
+                    && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
+        }
+        return row.publishedId() != null && report.published().stream().anyMatch(e -> e.id().equals(row.publishedId())
+                && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
     }
 
     private void rememberExpanded(TreeItem<PackageTreeRow> parent) {
@@ -878,7 +892,9 @@ public final class ChickPkgGui {
             DebugLog.logElapsed("gui.unpin", t0, "id=" + id + " scope=" + scope
                     + " pinsRemoved=" + result.pinsRemoved() + " mfsRemoved=" + result.mfsRemoved()
                     + " driftBlocked=" + result.mfsDriftBlocked());
-            status(t("st.unpinned", id) + (result.warning().isBlank() ? "" : " · " + result.warning()));
+            boolean confirmed = !"UNKNOWN".equalsIgnoreCase(result.seedingState()) && result.verified();
+            status(t(confirmed ? "st.unpinned" : "st.unpinUnverified", id)
+                    + (result.warning().isBlank() ? "" : " · " + result.warning()));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
@@ -904,16 +920,27 @@ public final class ChickPkgGui {
                 previewPath = t("none");
             }
         }
-        if (!confirm(t("dlg.remove", name, previewPath))) return;
-        runRemove(id, name, previewPath, expectedDir, false);
+        var releasePins = new CheckBox(t("chk.removeReleasePins"));
+        releasePins.setSelected(true);
+        var message = new Label(t("dlg.remove", name, previewPath));
+        message.setWrapText(true);
+        var alert = new Alert(Alert.AlertType.CONFIRMATION, null, ButtonType.OK, ButtonType.CANCEL);
+        alert.initOwner(window());
+        alert.setHeaderText(null);
+        alert.getDialogPane().setContent(new VBox(10, message, releasePins));
+        if (alert.showAndWait().filter(b -> b == ButtonType.OK).isEmpty()) return;
+        runRemove(id, name, previewPath, expectedDir, false, releasePins.isSelected());
     }
 
-    private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline) {
+    private void runRemove(String id, String name, String previewPath, Path expectedDir, boolean allowOffline,
+            boolean releasePins) {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
             try {
-                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline, expectedDir);
-                DebugLog.logElapsed("gui.remove", t0, "id=" + id + " filesDeleted=" + res.filesDeleted()
+                var res = new PackageService(dataDir, gameRoot).removeSubscription(id, allowOffline, expectedDir,
+                        releasePins);
+                DebugLog.logElapsed("gui.remove", t0, "id=" + id + " releasePins=" + releasePins
+                        + " filesDeleted=" + res.filesDeleted()
                         + " pinsRemoved=" + res.pinsRemoved() + " offlineSkipped=" + res.kuboOfflineSkipped());
                 return new RemoveOutcome(res, readLocal());
             } catch (PackageService.KuboOfflineOnRemoveException offline) {
@@ -924,13 +951,29 @@ public final class ChickPkgGui {
             var res = done.result();
             if (res == null) {
                 if (confirm(t("dlg.removeOffline", previewPath, name))) {
-                    runRemove(id, name, previewPath, expectedDir, true);
+                    runRemove(id, name, previewPath, expectedDir, true, releasePins);
                 }
                 return;
             }
             applyLocal(done.local(), false);
             status(t("st.removed", name) + (res.warning().isBlank() ? "" : " · " + res.warning()));
         });
+    }
+
+    private void detachMfsSelected() {
+        var row = selected();
+        if (!hasMfsDrift(row)) return;
+        boolean isPublished = row.subscriptionId() == null;
+        String id = isPublished ? row.publishedId() : row.subscriptionId();
+        if (!confirm(t("dlg.detachMfs", id))) return;
+        long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.checking"), token -> {
+            new PackageService(dataDir, gameRoot).detachMfsDrift(id, isPublished);
+            DebugLog.logElapsed("gui.mfs.detach", t0, "id=" + id + " published=" + isPublished);
+            status(t("st.mfsDetached", id));
+            return reconcileAndRead(token);
+        }, result -> applyChecked(result, gen));
     }
 
     private void addSubscription() {

@@ -46,9 +46,15 @@ public final class PanelText {
         put("tip.unpin", "Keep subscription and local song files; only stop seeding (unpin & remove MFS) on this node.",
                 "購読とローカル曲ファイルは残し、このノードのシード(ピン・MFS)のみ停止します。",
                 "구독과 로컬 곡 파일은 유지하고 이 노드의 시딩(핀·MFS)만 중지합니다.");
-        put("tip.remove", "Delete local package folder, release subscription pins/MFS on this node, and remove from subscriptions.",
-                "ローカルフォルダーを削除し、このノードの購読ピン・MFS を解除して購読一覧から削除します。",
-                "로컬 패키지 폴더를 삭제하고 이 노드의 구독 핀·MFS를 해제한 뒤 구독 목록에서 제거합니다.");
+        put("tip.remove", "Delete local package folder, optionally release subscription pins/MFS on this node, and remove from subscriptions.",
+                "ローカルフォルダーを削除し、必要に応じてこのノードの購読ピン・MFS を解除して購読一覧から削除します。",
+                "로컬 패키지 폴더를 삭제하고, 선택 시 이 노드의 구독 핀·MFS를 해제한 뒤 구독 목록에서 제거합니다.");
+        put("chk.removeReleasePins", "Also release Kubo pins & MFS", "Kubo のピンと MFS も解除する",
+                "Kubo 핀·MFS도 함께 해제");
+        put("btn.detachMfs", "Detach MFS", "MFS を切り離す", "MFS 분리");
+        put("tip.detachMfs", "Stop tracking a drifted MFS entry on this node. The MFS entry itself is not changed.",
+                "このノードでずれた MFS 項目の追跡のみを解除します。MFS 項目自体は変更しません。",
+                "이 노드에서 어긋난 MFS 항목의 추적만 해제합니다. MFS 항목 자체는 변경하지 않습니다.");
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
@@ -136,9 +142,13 @@ public final class PanelText {
         put("dlg.unpinPub", "Unpin & remove MFS for published copy '%s' on this Kubo node?\n\nThe source folder and any subscription will be kept.",
                 "この Kubo ノードで公開済み '%s' のピン・MFS を解除しますか?\n\n元フォルダーおよび購読は維持されます。",
                 "이 Kubo 노드에서 게시본 '%s'의 핀·MFS만 해제할까요?\n\n원본 폴더와 구독은 그대로 유지됩니다.");
-        put("dlg.remove", "Remove subscription '%s'?\n\nLocal folder to delete:\n%s\n\nThis will also release its subscription pin/MFS on this Kubo node (any published copy is preserved).",
-                "購読 '%s' を削除しますか?\n\n削除されるローカルフォルダー:\n%s\n\nこの Kubo ノードの購読ピン・MFS も解除されます(公開済みコピーは保護されます)。",
-                "구독 '%s'을(를) 제거할까요?\n\n삭제될 로컬 폴더:\n%s\n\n이 Kubo 노드의 구독 핀·MFS도 함께 해제됩니다(게시본은 보호됩니다).");
+        put("dlg.remove", "Remove subscription '%s'?\n\nLocal folder to delete:\n%s\n\nKubo pins cannot tell whether other tools also rely on them. Clear the option below to keep this node's subscription pin/MFS (any published copy is always preserved).",
+                "購読 '%s' を削除しますか?\n\n削除されるローカルフォルダー:\n%s\n\nKubo のピンは他のツールでも使われているか判別できません。この Kubo ノードの購読ピン・MFS を残す場合は下のチェックを外してください(公開済みコピーは常に保護されます)。",
+                "구독 '%s'을(를) 제거할까요?\n\n삭제될 로컬 폴더:\n%s\n\nKubo 핀은 다른 도구도 사용하는지 판별할 수 없습니다. 이 Kubo 노드의 구독 핀·MFS를 유지하려면 아래 선택을 해제하세요(게시본은 항상 보호됩니다).");
+        put("dlg.detachMfs", "Detach the drifted MFS entry for '%s'?\n\nThe MFS entry on the Kubo node is left untouched; chick-pkg only stops tracking it on this node. Pins are not changed.",
+                "'%s' のずれた MFS 項目を切り離しますか?\n\nKubo ノード上の MFS 項目はそのまま残り、chick-pkg はこのノードでの追跡のみを解除します。ピンは変更しません。",
+                "'%s'의 어긋난 MFS 항목을 분리할까요?\n\nKubo 노드의 MFS 항목은 그대로 두고, chick-pkg는 이 노드에서 추적만 해제합니다. 핀은 변경하지 않습니다.");
+        put("st.mfsDetached", "Detached MFS tracking for %s", "%s の MFS 追跡を解除しました", "%s MFS 추적 해제됨");
         put("dlg.removeOffline", "Kubo is unreachable, so pins/MFS on the node could not be released.\n\nDelete local folder (%s) and remove subscription '%s' anyway?",
                 "Kubo に接続できないためノード上のピン・MFS を解除できませんでした。\n\nローカルフォルダー(%s)と購読 '%s' のみ削除を続行しますか?",
                 "Kubo에 연결할 수 없어 노드의 핀·MFS를 해제하지 못했습니다.\n\n로컬 폴더(%s)와 구독 '%s'만 제거를 계속할까요?");
@@ -153,6 +163,7 @@ public final class PanelText {
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
         put("st.synced", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
         put("st.unpinned", "Unpinned %s", "%s のピンを解除しました", "%s 핀 해제됨");
+        put("st.unpinUnverified", "Unpin of %s not confirmed", "%s のピン解除を確認できませんでした", "%s 핀 해제를 확인하지 못함");
         put("st.removed", "Removed %s", "%s を削除しました", "%s 제거됨");
         put("st.saved", "Saved", "保存しました", "저장됨");
         put("st.seedingSyncHint", "Saved · Click 'Sync now' to apply pin/MFS changes to existing subscriptions",
