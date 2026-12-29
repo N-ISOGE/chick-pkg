@@ -200,30 +200,36 @@ final class PinOwnership {
             ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
             KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
         String peerId = kubo.tryPeerId().orElse("");
+        String targetPeerId = !peerId.isBlank() ? peerId : state.lastActivePeerId;
         var owner = new ChickPkgConfig.State.OwnerKey(
                 "ON_DEMAND".equals(record.origin)
                         ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
                         : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                 record.id);
-        var pins = packagePins(state, peerId, record);
-        replacePins(kubo, state, peerId, owner, pins, root, direct, cancel);
+        var pins = packagePins(state, targetPeerId, record);
+        replacePins(kubo, state, targetPeerId, owner, pins, root, direct, cancel);
         record.pinnedCid = root;
         record.directPins = new ArrayList<>(direct);
         if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         try {
             if (!root.isBlank() && direct.isEmpty()) {
-                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
-                String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
-                if (!state.isMfsPathUsedByOther(peerId, owner, path)
-                        && safeMfsLink(kubo, path, previous, root)) {
-                    pins.mfsPath = path;
-                    pins.mfsCid = root;
+                if (targetPeerId.isBlank()) {
+                    warnings.add("MFS skipped: Kubo peer ID unavailable");
+                    DebugLog.log("mfs.link", "pkg=" + record.id + " outcome=skipped reason=peer_unavailable");
                 } else {
-                    pins.mfsPath = path;
-                    pins.mfsCid = "";
-                    warnings.add("DRIFT_MFS: refused to replace " + path);
+                    String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
+                    String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
+                    if (!state.isMfsPathUsedByOther(targetPeerId, owner, path)
+                            && safeMfsLink(kubo, path, previous, root)) {
+                        pins.mfsPath = path;
+                        pins.mfsCid = root;
+                    } else {
+                        pins.mfsPath = path;
+                        pins.mfsCid = "";
+                        warnings.add("DRIFT_MFS: refused to replace " + path);
+                    }
                 }
-            } else if (!removeLink(kubo, state, peerId, owner, pins)) {
+            } else if (!targetPeerId.isBlank() && !removeLink(kubo, state, targetPeerId, owner, pins)) {
                 warnings.add("DRIFT_MFS: refused to remove " + pins.mfsPath);
             }
         } catch (IOException e) {

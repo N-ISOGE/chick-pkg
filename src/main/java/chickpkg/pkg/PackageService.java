@@ -1336,11 +1336,21 @@ public final class PackageService {
             String peerId = "";
             Map<String, String> remote = null;
             if (reachable) {
+                boolean peerCheckFailed = false;
                 try {
                     peerId = kubo.tryPeerId().orElse("");
                 } catch (IOException e) {
+                    peerCheckFailed = true;
                     node = NodeReconcileState.DEGRADED;
                     keys.details.add("Peer check failed: " + e.getMessage());
+                }
+                if (peerId.isBlank()) {
+                    node = NodeReconcileState.DEGRADED;
+                    if (!peerCheckFailed) {
+                        keys.details.add(previous.isBlank()
+                                ? "Peer ID unavailable"
+                                : "Peer ID unavailable; auditing against last active peer " + previous);
+                    }
                 }
                 token.throwIfCancelled();
                 try {
@@ -1363,7 +1373,8 @@ public final class PackageService {
                 }
             }
             boolean changed = !peerId.isBlank() && !previous.isBlank() && !previous.equals(peerId);
-            var peer = state.kuboPeers.getOrDefault(reachable ? peerId : previous,
+            String effectivePeerId = !peerId.isBlank() ? peerId : previous;
+            var peer = state.kuboPeers.getOrDefault(effectivePeerId,
                     new ChickPkgConfig.State.PeerKuboState());
             for (var rec : state.packages.values()) {
                 token.throwIfCancelled();
@@ -1371,13 +1382,12 @@ public final class PackageService {
                 var audit = new Audit();
                 String status = localStatus(rec, root, verifyHashes, token, audit.details);
                 var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
-                if (peerId.isBlank() && state.kuboPeers.isEmpty())
+                if (effectivePeerId.isBlank() && state.kuboPeers.isEmpty())
                     pins = PinOwnership.packagePins(state, "", rec);
                 if (reachable) audit.checkNode(kubo, pins, changed, token);
                 totalPinsChecked += audit.pinsChecked;
                 if (audit.incomplete) node = NodeReconcileState.DEGRADED;
-                String seeding = !pins.pinnedCid.isBlank() && !pins.directPins.contains(pins.pinnedCid)
-                        ? "PINNED_FULL" : pins.directPins.isEmpty() ? "UNPINNED" : "PINNED_INSTALLED";
+                String seeding = pins.seedingState().name();
                 packages.add(new PackageReconcileEntry(rec.id, rec.name, rec.origin, rec.lifecycle.name(),
                         status, !"OK".equals(status), seeding, rec.lastCid, pins.pinnedCid, pins.mfsPath,
                         pins.mfsCid, audit.actual, audit.drifts, audit.details, rec.installedScope));

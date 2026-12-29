@@ -306,12 +306,14 @@ public final class KuboClient implements AutoCloseable {
 
     public enum NodeState { ONLINE, DEGRADED, OFFLINE }
 
+    private enum DiagnosticProbe { HEALTHY, UNSUPPORTED, UNHEALTHY }
+
     public Map<String, Object> healthCheck() throws IOException {
         String version = "";
         NodeState state;
         try {
             version = version().version();
-            state = diagnosticHealthy() ? NodeState.ONLINE : NodeState.DEGRADED;
+            state = diagnosticHealthy() == DiagnosticProbe.UNHEALTHY ? NodeState.DEGRADED : NodeState.ONLINE;
         } catch (IOException | IllegalArgumentException e) {
             if (Thread.currentThread().isInterrupted()) throw new IOException(e);
             state = e instanceof KuboHttpException || e instanceof IllegalArgumentException
@@ -321,15 +323,17 @@ public final class KuboClient implements AutoCloseable {
                 "endpoint", endpoint.toString(), "nodeState", state.name());
     }
 
-    private boolean diagnosticHealthy() throws IOException {
+    private DiagnosticProbe diagnosticHealthy() throws IOException {
         var response = sendRaw(buildPost("/api/v0/diag/healthy", controlTimeout));
+        int statusCode = response.statusCode();
+        if (statusCode == 404 || statusCode == 405 || statusCode == 501) return DiagnosticProbe.UNSUPPORTED;
         String body = response.body().trim();
-        boolean healthy = response.statusCode() == 200 && !body.equalsIgnoreCase("false");
+        boolean healthy = statusCode == 200 && !body.equalsIgnoreCase("false");
         if (healthy && body.startsWith("{")) {
             var status = JsonCodec.parseObject(body);
             healthy = !Boolean.FALSE.equals(status.get("Healthy")) && !Boolean.FALSE.equals(status.get("healthy"));
         }
-        return healthy;
+        return healthy ? DiagnosticProbe.HEALTHY : DiagnosticProbe.UNHEALTHY;
     }
 
     public String keyImportPkcs8Pem(String keyName, String pemText) throws IOException {

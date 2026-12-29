@@ -84,6 +84,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
                 ChickPkgTest::runAll);
+        run("Unified peer resolution, compatible health probe and peer-scoped CLI status/config-get (Group 36)",
+                ChickPkgTestSuite::testUnifiedPeerResolutionAndHealthProbe);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5570,6 +5572,252 @@ public final class ChickPkgTestSuite {
                 server.stop(0);
             }
         } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testUnifiedPeerResolutionAndHealthProbe() throws Exception {
+        Path root = Files.createTempDirectory("unified-peer-health");
+        Path data = Files.createDirectories(root.resolve("data"));
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Song");
+        var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", ROOT_CID)).toList();
+        var pins = new ConcurrentHashMap<String, String>();
+        var mfs = new ConcurrentHashMap<String, String>();
+        var diagStatus = new AtomicInteger(200);
+        var diagBody = new AtomicReference<>("ok");
+        var idStatus = new AtomicInteger(200);
+        var idValue = new AtomicReference<>("peer-alpha");
+        var mfsCpCalls = new AtomicInteger(0);
+        String foreign = "b" + "a".repeat(58);
+        String subMfs = "/chick-pkg/sub/sub";
+        String pubMfs = "/chick-pkg/pub/sample";
+
+        server.createContext("/api/v0/", ex -> {
+            var q = parseQuery(ex.getRequestURI().getRawQuery());
+            String arg = first(q, "arg");
+            String op = ex.getRequestURI().getPath().substring("/api/v0/".length());
+            switch (op) {
+                case "version" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Version", "0.41.0")));
+                case "diag/healthy" -> sendText(ex, diagStatus.get(), diagBody.get());
+                case "id" -> {
+                    int code = idStatus.get();
+                    if (code != 200) sendText(ex, code, "unavailable");
+                    else sendText(ex, 200, JsonCodec.stringify(Map.of("ID", idValue.get())));
+                }
+                case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                case "cat" -> sendText(ex, 200, content.get(arg.substring(ROOT_CID.length() + 1)));
+                case "add" -> {
+                    ex.getRequestBody().readAllBytes();
+                    if ("true".equals(first(q, "pin"))) pins.put(ROOT_CID, "true");
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "", "Hash", ROOT_CID)));
+                }
+                case "pin/add" -> {
+                    pins.put(arg, first(q, "recursive"));
+                    sendText(ex, 200, "{}");
+                }
+                case "pin/rm" -> {
+                    pins.remove(arg, first(q, "recursive"));
+                    sendText(ex, 200, "{}");
+                }
+                case "pin/ls" -> {
+                    boolean found = arg != null && pins.containsKey(arg)
+                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
+                    String pinType = "true".equals(pins.get(arg)) ? "recursive" : "direct";
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
+                }
+                case "files/stat" -> {
+                    if (mfs.containsKey(arg)) sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", mfs.get(arg))));
+                    else sendText(ex, 500, "file does not exist");
+                }
+                case "files/mkdir" -> sendText(ex, 200, "{}");
+                case "files/rm" -> {
+                    mfs.remove(arg);
+                    sendText(ex, 200, "{}");
+                }
+                case "files/cp" -> {
+                    mfsCpCalls.incrementAndGet();
+                    mfs.put(q.get("arg").get(1), arg.substring("/ipfs/".length()));
+                    sendText(ex, 200, "{}");
+                }
+                case "key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", List.of())));
+                default -> sendText(ex, 404, "");
+            }
+        });
+        server.start();
+        try {
+            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+
+            // 1. KuboClient.healthCheck: 404/405/501 -> ONLINE; 500/503/false/{"healthy":false} -> DEGRADED
+            try (var client = new KuboClient(URI.create(endpoint), "")) {
+                for (int code : List.of(404, 405, 501)) {
+                    diagStatus.set(code);
+                    diagBody.set("not supported");
+                    var hc = client.healthCheck();
+                    check("ONLINE".equals(hc.get("nodeState")) && Boolean.TRUE.equals(hc.get("healthy"))
+                            && "0.41.0".equals(hc.get("version")),
+                            "G36 healthCheck HTTP " + code + " should be ONLINE: " + hc);
+                }
+                for (int code : List.of(500, 503)) {
+                    diagStatus.set(code);
+                    diagBody.set("error");
+                    var hc = client.healthCheck();
+                    check("DEGRADED".equals(hc.get("nodeState")) && Boolean.FALSE.equals(hc.get("healthy")),
+                            "G36 healthCheck HTTP " + code + " should be DEGRADED: " + hc);
+                }
+                for (String body : List.of("false", "{\"healthy\":false}", "{\"Healthy\":false}")) {
+                    diagStatus.set(200);
+                    diagBody.set(body);
+                    var hc = client.healthCheck();
+                    check("DEGRADED".equals(hc.get("nodeState")) && Boolean.FALSE.equals(hc.get("healthy")),
+                            "G36 healthCheck body " + body + " should be DEGRADED: " + hc);
+                }
+                diagStatus.set(200);
+                diagBody.set("ok");
+                check("ONLINE".equals(client.healthCheck().get("nodeState")), "G36 healthCheck 200 ok -> ONLINE");
+            }
+
+            // 2. Sync subscription + publish package on peer-alpha
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = endpoint;
+            cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID, true));
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+            svc.syncSubscriptions(null, null, null);
+
+            var pubKey = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            Path pack = Files.createDirectories(root.resolve("source"));
+            Files.writeString(pack.resolve("chick-pkg.toml"), META);
+            Files.writeString(pack.resolve("song.bms"), "#TITLE Song");
+            PackagePublisher.publish(data, root, pack, pubKey.keyId(), true, false, null, null, null);
+            check(ROOT_CID.equals(mfs.get(subMfs)) && ROOT_CID.equals(mfs.get(pubMfs)),
+                    "G36 setup: both sub and pub linked in MFS");
+
+            // 3. Reconcile with blank /api/v0/id (HTTP 404 and HTTP 200 {"ID":""}): falls back to lastActivePeerId,
+            //    reports DEGRADED with diagnostic detail, and surfaces DRIFT_PIN + DRIFT_MFS for packages & published.
+            pins.clear();
+            mfs.put(subMfs, foreign);
+            mfs.put(pubMfs, foreign);
+
+            idStatus.set(404);
+            var blank404 = svc.reconcile(null, false, null);
+            check(blank404.nodeState() == PackageService.NodeReconcileState.DEGRADED,
+                    "G36 reconcile 404 id -> DEGRADED: " + blank404.nodeState());
+            check(blank404.peerId().isEmpty() && "peer-alpha".equals(blank404.previousPeerId()),
+                    "G36 reconcile 404 id peer fields");
+            check(!blank404.keyDetails().isEmpty(), "G36 reconcile 404 id records diagnostic detail");
+            var pkgEntry404 = blank404.packages().get(0);
+            var pubEntry404 = blank404.published().get(0);
+            check("PINNED_FULL".equals(pkgEntry404.seedingState()) && ROOT_CID.equals(pkgEntry404.pinnedCid())
+                    && pkgEntry404.drifts().containsAll(EnumSet.of(
+                            PackageService.DriftKind.DRIFT_PIN, PackageService.DriftKind.DRIFT_MFS)),
+                    "G36 reconcile 404 id package drifts: " + pkgEntry404);
+            check(ROOT_CID.equals(pubEntry404.pinnedCid())
+                    && pubEntry404.drifts().containsAll(EnumSet.of(
+                            PackageService.DriftKind.DRIFT_PIN, PackageService.DriftKind.DRIFT_MFS)),
+                    "G36 reconcile 404 id published drifts: " + pubEntry404);
+            check("peer-alpha".equals(ChickPkgConfig.State.load(data).lastActivePeerId),
+                    "G36 reconcile preserves lastActivePeerId");
+
+            idStatus.set(200);
+            idValue.set("");
+            var blankEmpty = svc.reconcile(null, false, null);
+            check(blankEmpty.nodeState() == PackageService.NodeReconcileState.DEGRADED
+                    && !blankEmpty.keyDetails().isEmpty()
+                    && blankEmpty.packages().get(0).drifts().containsAll(EnumSet.of(
+                            PackageService.DriftKind.DRIFT_PIN, PackageService.DriftKind.DRIFT_MFS))
+                    && blankEmpty.published().get(0).drifts().containsAll(EnumSet.of(
+                            PackageService.DriftKind.DRIFT_PIN, PackageService.DriftKind.DRIFT_MFS)),
+                    "G36 reconcile empty ID JSON falls back and surfaces drifts");
+
+            // 4. PinOwnership.reconcilePins with blank peerId:
+            //    (a) when lastActivePeerId is present, persists mfsPath & mfsCid under lastActivePeerId
+            mfs.remove(subMfs);
+            idStatus.set(404);
+            var resync = svc.syncSubscriptions("sub", null, null).get(0);
+            var stateAfterResync = ChickPkgConfig.State.load(data);
+            var alphaPins = stateAfterResync.kuboPeers.get("peer-alpha").packages.get("sub");
+            check(subMfs.equals(alphaPins.mfsPath) && ROOT_CID.equals(alphaPins.mfsCid)
+                    && ROOT_CID.equals(mfs.get(subMfs)) && "peer-alpha".equals(stateAfterResync.lastActivePeerId),
+                    "G36 reconcilePins blank peerId falls back to lastActivePeerId: " + resync.warnings());
+
+            //    (b) when both peerId and lastActivePeerId are blank, skips MFS link and records warning
+            Path freshData = Files.createDirectories(root.resolve("fresh-data"));
+            Path freshGame = Files.createDirectories(root.resolve("fresh-game"));
+            var freshCfg = new ChickPkgConfig();
+            freshCfg.kuboEndpoint = endpoint;
+            freshCfg.seeding = ChickPkgConfig.Seeding.full_pack;
+            freshCfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID, true));
+            freshCfg.save(freshData);
+            mfs.clear();
+            mfsCpCalls.set(0);
+            idStatus.set(404);
+            var freshSync = new PackageService(freshData, freshGame).syncSubscriptions("sub", null, null).get(0);
+            var freshState = ChickPkgConfig.State.load(freshData);
+            check(mfsCpCalls.get() == 0 && mfs.isEmpty() && freshState.kuboPeers.isEmpty()
+                    && freshSync.warnings().stream().anyMatch(w -> w.contains("MFS skipped")),
+                    "G36 reconcilePins skips MFS link with warning when no peer key exists: " + freshSync.warnings());
+
+            // 5. Peer-scoped CLI status and ChickPkgConfig.toMap (config-get) after peer switch
+            var statusBefore = JsonCodec.parseObject(cli(data, 0, "status"));
+            var subBefore = (Map<?, ?>) JsonCodec.asList(statusBefore, "subscriptions").get(0);
+            check("peer-alpha".equals(statusBefore.get("activePeerId"))
+                    && "PINNED_FULL".equals(subBefore.get("seedingState"))
+                    && ROOT_CID.equals(subBefore.get("pinnedCid")),
+                    "G36 CLI status before peer switch: " + statusBefore);
+            var cfgBefore = JsonCodec.parseObject(cli(data, 0, "config-get"));
+            var cfgSubBefore = (Map<?, ?>) JsonCodec.asList(cfgBefore, "subscriptions").get(0);
+            check("peer-alpha".equals(cfgBefore.get("last_active_peer_id"))
+                    && "PINNED_FULL".equals(cfgSubBefore.get("seeding_state"))
+                    && ROOT_CID.equals(cfgSubBefore.get("pinned_cid")),
+                    "G36 CLI config-get before peer switch: " + cfgBefore);
+
+            // Switch peer to peer-beta and acknowledge; top-level PackageRecord.pinnedCid still has stale ROOT_CID
+            idStatus.set(200);
+            idValue.set("peer-beta");
+            check("peer-beta".equals(svc.acknowledgePeer("peer-beta")), "G36 acknowledgePeer peer-beta");
+            var stateBeta = ChickPkgConfig.State.load(data);
+            check(ROOT_CID.equals(stateBeta.packages.get("sub").pinnedCid)
+                    && "peer-beta".equals(stateBeta.lastActivePeerId),
+                    "G36 stale top-level pinnedCid remains while lastActivePeerId switched");
+
+            var statusAfter = JsonCodec.parseObject(cli(data, 0, "status"));
+            var subAfter = (Map<?, ?>) JsonCodec.asList(statusAfter, "subscriptions").get(0);
+            check("peer-beta".equals(statusAfter.get("activePeerId"))
+                    && "UNPINNED".equals(subAfter.get("seedingState"))
+                    && "".equals(subAfter.get("pinnedCid")),
+                    "G36 CLI status after peer switch must not return stale top-level pinnedCid: " + statusAfter);
+
+            var cfgAfter = JsonCodec.parseObject(cli(data, 0, "config-get"));
+            var cfgSubAfter = (Map<?, ?>) JsonCodec.asList(cfgAfter, "subscriptions").get(0);
+            check("peer-beta".equals(cfgAfter.get("last_active_peer_id"))
+                    && "UNPINNED".equals(cfgSubAfter.get("seeding_state"))
+                    && "".equals(cfgSubAfter.get("pinned_cid")),
+                    "G36 CLI config-get after peer switch must not return stale top-level pinnedCid: " + cfgAfter);
+
+            var directMap = ChickPkgConfig.load(data).toMap(stateBeta);
+            var directSub = (Map<?, ?>) ((List<?>) directMap.get("subscriptions")).get(0);
+            check("peer-beta".equals(directMap.get("last_active_peer_id"))
+                    && "UNPINNED".equals(directSub.get("seeding_state"))
+                    && "".equals(directSub.get("pinned_cid")),
+                    "G36 ChickPkgConfig.toMap after peer switch");
+
+            // Empty kuboPeers fallback vs legacyUnattributed quarantine
+            var legacyState = new ChickPkgConfig.State();
+            var legacyRec = new ChickPkgConfig.State.PackageRecord();
+            legacyRec.id = "sub";
+            legacyRec.pinnedCid = ROOT_CID;
+            legacyState.packages.put("sub", legacyRec);
+            check(legacyState.packagePinView(legacyRec).seedingState() == ChickPkgConfig.SeedingState.PINNED_FULL
+                    && ROOT_CID.equals(legacyState.packagePinView(legacyRec).pinnedCid()),
+                    "G36 empty kuboPeers falls back to top-level PackageRecord");
+            legacyState.legacyUnattributed.put("sub", new ChickPkgConfig.State.LegacyPinRecord(ROOT_CID, List.of()));
+            check(legacyState.packagePinView(legacyRec).seedingState() == ChickPkgConfig.SeedingState.UNPINNED
+                    && legacyState.packagePinView(legacyRec).pinnedCid().isEmpty(),
+                    "G36 legacyUnattributed remains quarantined");
+        } finally {
+            server.stop(0);
             WalUpdater.deleteTree(root);
         }
     }
