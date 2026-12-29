@@ -2,6 +2,7 @@ package chickpkg.rpc;
 
 import chickpkg.ipfs.KuboClient;
 import chickpkg.json.JsonCodec;
+import chickpkg.pkg.ChartDownloadService;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
 import chickpkg.util.DebugLog;
@@ -25,6 +26,7 @@ public final class StdioDaemon {
     public static final int MAX_LINE_BYTES = 1 << 20;      // 1 MiB
     public static final int MAX_LIBRARY_FILES = 10_000;
     public static final long PROGRESS_INTERVAL_MS = 100L;
+    public static final long SHUTDOWN_BUDGET_MS = 5_000L;
 
     public static final int ERR_METHOD_NOT_FOUND = -32601;
     public static final int ERR_INVALID_PARAMS = -32602;
@@ -41,6 +43,13 @@ public final class StdioDaemon {
     private final PrintStream logOut;
     private final PackageService service;
     private final ExecutorService downloadWorker;
+    // Serializes the L0 transfer writers (download, pack.syncNow). Maintenance jobs (reconcile,
+    // pin/unpin) hold L0 only briefly and run on their own worker so they never block a download.
+    private final ExecutorService maintenanceWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "chickpkg-maintenance-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ExecutorService controls = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(task, "chickpkg-control");
         thread.setDaemon(true);
@@ -50,6 +59,9 @@ public final class StdioDaemon {
     private final Map<Object, KuboClient.CancellationToken> activeDownloads = new ConcurrentHashMap<>();
     private final Map<String, KuboClient.CancellationToken> jobs = new ConcurrentHashMap<>();
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final AtomicLong shutdownDeadlineNanos = new AtomicLong();
+    // Control requests still owed a response, keyed by their identity-compared completion flag.
+    private final Map<AtomicBoolean, Object> pendingControls = new ConcurrentHashMap<>();
     private volatile boolean libraryAddedSupported;
 
     public StdioDaemon(
@@ -75,23 +87,65 @@ public final class StdioDaemon {
     public void run() throws IOException {
         try {
             String line;
-            while (!shuttingDown.get() && (line = in.readLine()) != null) {
+            while (!shuttingDown.get() && (line = readBoundedLine(in, MAX_LINE_BYTES)) != null) {
                 if (line.isBlank()) continue;
                 handleLine(line);
             }
         } finally {
             controls.shutdown();
             try {
-                controls.awaitTermination(9500, TimeUnit.MILLISECONDS);
+                // Shares the single shutdown budget already partly spent on the workers.
+                controls.awaitTermination(remainingShutdownMs(Long.MAX_VALUE), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
                 controls.shutdownNow();
                 deadlines.shutdownNow();
+                // The budget ran out before the per-request deadline: still answer each request exactly once.
+                for (var done : List.copyOf(pendingControls.keySet())) {
+                    Object pendingId = pendingControls.get(done);
+                    if (pendingId != null && finishControl(done))
+                        sendError(pendingId, ERR_NETWORK, "Control request timed out", null);
+                }
                 cancelAllActive();
+                cancelAllJobs();
                 downloadWorker.shutdownNow();
+                maintenanceWorker.shutdownNow();
             }
         }
+    }
+
+    /**
+     * Reads one LF-terminated line (CR before LF stripped) of at most {@code maxChars} characters.
+     * An oversized line is discarded through its terminating newline, logged, and reported as blank
+     * so the caller skips it without a response. Returns null at end of stream.
+     */
+    private static String readBoundedLine(Reader reader, int maxChars) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        boolean oversized = false;
+        long discarded = 0;
+        int c;
+        while ((c = reader.read()) != -1) {
+            if (c == '\n') break;
+            if (oversized) {
+                discarded++;
+            } else if (sb.length() >= maxChars) {
+                oversized = true;
+                discarded = sb.length() + 1L;
+                sb.setLength(0);
+                sb.trimToSize();
+            } else {
+                sb.append((char) c);
+            }
+        }
+        if (oversized) {
+            DebugLog.log("rpc.line.oversized", "discardedChars=" + discarded + " limit=" + maxChars);
+            return "";
+        }
+        if (c == -1 && sb.length() == 0) return null;
+        int len = sb.length();
+        if (len > 0 && sb.charAt(len - 1) == '\r') sb.setLength(len - 1);
+        return sb.toString();
     }
 
     private void handleLine(String line) {
@@ -112,6 +166,7 @@ public final class StdioDaemon {
             case "initialize" -> handleInitialize(id, params);
             case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "ipfs.pinControl" ->
                     handleControl(id, method, params == null ? Map.of() : params);
+            case "chart.resolve" -> handleResolve(id, params);
             case "download" -> handleDownload(id, params);
             case "$/cancelRequest" -> handleCancel(params);
             case "shutdown" -> handleShutdown(id);
@@ -123,6 +178,10 @@ public final class StdioDaemon {
         }
     }
 
+    /**
+     * pack.syncNow runs as a job on the download worker (it holds L0 across transfer/pin, like download);
+     * reconcile and pin/unpin run on the maintenance worker; list and health stay bounded controls.
+     */
     private void handleControl(Object id, String method, Map<String, Object> params) {
         if (id == null) return;
         String target = JsonCodec.asString(params, "id");
@@ -140,11 +199,11 @@ public final class StdioDaemon {
             var token = new KuboClient.CancellationToken();
             boolean verify = Boolean.TRUE.equals(params.get("verifyHashes"));
             DebugLog.log("rpc.reconcile.accept", "target=" + Objects.toString(subscription, "*") + " verify=" + verify);
-            acceptJob(id, token, () -> service.reconcile(subscription, verify, token).toMap());
+            acceptJob(id, token, maintenanceWorker, () -> service.reconcile(subscription, verify, token).toMap());
         } else if ("pack.syncNow".equals(method)) {
             var token = new KuboClient.CancellationToken();
             DebugLog.log("rpc.sync.accept", "target=" + Objects.toString(subscription, "*"));
-            acceptJob(id, token, () -> {
+            acceptJob(id, token, downloadWorker, () -> {
                 var results = service.syncSubscriptions(subscription, token, null);
                 return Map.of("packages", results.size(), "warnings",
                         results.stream().flatMap(r -> r.warnings().stream()).limit(20).toList());
@@ -176,30 +235,55 @@ public final class StdioDaemon {
                 sendError(id, ERR_INVALID_PARAMS, "Invalid unpin scope: " + params.get("scope"), null);
                 return;
             }
-            runControl(id, () -> {
+            var token = new KuboClient.CancellationToken();
+            DebugLog.log("rpc.unpin.accept", "target=" + subscription + " scope=" + scope);
+            acceptJob(id, token, maintenanceWorker, () -> {
                 var res = service.unpinTarget(subscription, scope);
                 Map<String, Object> out = new LinkedHashMap<>();
-                out.put("ok", true);
+                // Unknown targets and unavailable peers report UNKNOWN, never a fabricated UNPINNED.
+                out.put("ok", !"UNKNOWN".equals(res.seedingState()));
                 out.put("id", res.id());
-                out.put("seedingState", res.mfsDriftBlocked() ? "DRIFT_MFS" : "UNPINNED");
+                out.put("seedingState", res.seedingState());
                 out.put("pinsRemoved", res.pinsRemoved());
                 out.put("mfsRemoved", res.mfsRemoved());
                 out.put("mfsDriftBlocked", res.mfsDriftBlocked());
+                out.put("verified", res.verified());
+                out.put("ownershipReleased", res.ownershipReleased());
+                out.put("peerKnown", res.peerKnown());
                 out.put("warning", res.warning());
                 return out;
             });
         } else if ("pin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
             var token = new KuboClient.CancellationToken();
-            acceptJob(id, token, () -> {
+            acceptJob(id, token, maintenanceWorker, () -> {
                 try (var client = service.openKubo()) {
                     client.pinAdd(cid, true, token);
                     return Map.of("ok", true, "cid", cid, "seedingState", "PINNED_FULL");
                 }
             });
         } else if ("unpin".equals(action) && cid != null && KuboClient.isValidCid(cid)) {
-            runControl(id, () -> {
+            var token = new KuboClient.CancellationToken();
+            DebugLog.log("rpc.unpin.accept", "cid=" + cid);
+            acceptJob(id, token, maintenanceWorker, () -> {
                 service.unpinRawCid(cid);
-                return Map.of("ok", true, "cid", cid, "seedingState", "UNPINNED");
+                token.throwIfCancelled();
+                KuboClient.PinKind actual;
+                try (var client = service.openKubo()) {
+                    actual = client.pinType(cid);
+                }
+                String seeding = switch (actual) {
+                    case ABSENT -> "UNPINNED";
+                    case RECURSIVE -> "PINNED_FULL";
+                    case DIRECT -> "PINNED_INSTALLED";
+                    case INDIRECT, UNKNOWN -> "UNKNOWN";
+                };
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ok", actual == KuboClient.PinKind.ABSENT);
+                out.put("cid", cid);
+                out.put("seedingState", seeding);
+                out.put("verified", actual != KuboClient.PinKind.UNKNOWN);
+                out.put("pinKind", actual.name());
+                return out;
             });
         } else {
             sendError(id, ERR_INVALID_PARAMS, "Expected list, pin or unpin with a valid target", null);
@@ -219,33 +303,82 @@ public final class StdioDaemon {
         };
     }
 
+    /** Lock-free chart lookup on the control lane; never queued behind downloads. */
+    private void handleResolve(Object id, Map<String, Object> params) {
+        if (id == null) return;
+        Map<String, Object> p = params == null ? Map.of() : params;
+        Object sha = p.get("sha256");
+        Object md5 = p.get("md5");
+        Object parent = p.get("includeParent");
+        String sha256;
+        String md5Hex;
+        try {
+            if (sha != null && !(sha instanceof String) || md5 != null && !(md5 instanceof String))
+                throw new IllegalArgumentException("sha256 and md5 must be strings");
+            if (parent != null && !(parent instanceof Boolean))
+                throw new IllegalArgumentException("includeParent must be a boolean");
+            sha256 = ChartDownloadService.normalizeHash((String) sha, 64, "sha256");
+            md5Hex = ChartDownloadService.normalizeHash((String) md5, 32, "md5");
+            if (sha256 == null && md5Hex == null) throw new IllegalArgumentException("sha256 or md5 is required");
+        } catch (IllegalArgumentException e) {
+            sendError(id, ERR_INVALID_PARAMS, e.getMessage(), null);
+            return;
+        }
+        boolean includeParent = Boolean.TRUE.equals(parent);
+        runControl(id, () -> boundedResolution(id, ChartDownloadService.readOnly(dataDir, gameBaseDir)
+                .resolveReadOnly(sha256, md5Hex, includeParent)));
+    }
+
+    /** Halves the candidate list (marking it truncated) until the response frame fits in 1 MiB. */
+    private static Map<String, Object> boundedResolution(Object id, ChartDownloadService.Resolution resolution) {
+        while (true) {
+            Map<String, Object> result = resolution.toMap();
+            Map<String, Object> msg = new LinkedHashMap<>();
+            msg.put("jsonrpc", "2.0");
+            msg.put("id", id);
+            msg.put("result", result);
+            int bytes = JsonCodec.stringify(msg).getBytes(StandardCharsets.UTF_8).length + 1;
+            if (bytes <= MAX_LINE_BYTES || resolution.candidates().isEmpty()) return result;
+            resolution = resolution.limit(resolution.candidates().size() / 2);
+        }
+    }
+
+    /** Claims the single response slot of a control request. */
+    private boolean finishControl(AtomicBoolean done) {
+        if (!done.compareAndSet(false, true)) return false;
+        pendingControls.remove(done);
+        return true;
+    }
+
     private void runControl(Object id, Callable<Object> op) {
         AtomicBoolean done = new AtomicBoolean();
+        pendingControls.put(done, id);
         Future<?> task = controls.submit(() -> {
             try {
                 Object result = op.call();
-                if (done.compareAndSet(false, true) && !trySendResult(id, result))
+                if (finishControl(done) && !trySendResult(id, result))
                     sendError(id, ERR_PLACEMENT, "Control response too large", null);
             } catch (Exception e) {
-                if (done.compareAndSet(false, true)) {
+                if (finishControl(done)) {
                     int code = e instanceof PackageService.PolicyRefusedException ? ERR_POLICY_REFUSED : ERR_NETWORK;
                     sendError(id, code, e.getMessage(), null);
                 }
             }
         });
         deadlines.schedule(() -> {
-            if (done.compareAndSet(false, true)) {
+            if (finishControl(done)) {
                 task.cancel(false);
                 sendError(id, ERR_NETWORK, "Control request timed out", null);
             }
         }, 9, TimeUnit.SECONDS);
     }
 
-    private void acceptJob(Object id, KuboClient.CancellationToken token, Callable<Object> work) {
+    private void acceptJob(Object id, KuboClient.CancellationToken token, ExecutorService worker, Callable<Object> work) {
         String jobId = UUID.randomUUID().toString();
         jobs.put(jobId, token);
         sendResult(id, Map.of("accepted", true, "jobId", jobId, "jobState", JobState.ACCEPTED.name()));
-        downloadWorker.execute(() -> {
+        worker.execute(() -> {
+            DebugLog.setContext("job=" + jobId);
             try {
                 sendBoundedJobStatus(jobId, "running", JobState.RUNNING, null, null);
                 token.throwIfCancelled();
@@ -258,6 +391,7 @@ public final class StdioDaemon {
                         cancelled ? JobState.CANCELLED : JobState.FAILED, null, truncateMessage(e.getMessage()));
             } finally {
                 jobs.remove(jobId);
+                DebugLog.clearContext();
             }
         });
     }
@@ -279,10 +413,14 @@ public final class StdioDaemon {
         trySendNotification("chickpkg/jobStatus", fallback);
     }
 
+    /**
+     * Non-blocking and read-only apart from the pending-added drain: never runs journal recovery.
+     * A notification (no id) applies capabilities but receives no response.
+     */
     private void handleInitialize(Object id, Map<String, Object> params) {
         Long proto = JsonCodec.asLong(params, "protocolVersion");
         if (proto != null && proto.intValue() != 1) {
-            sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
+            if (id != null) sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
             return;
         }
         Map<String, Object> caps = JsonCodec.asObject(params, "capabilities");
@@ -315,18 +453,22 @@ public final class StdioDaemon {
             logOut.println("WARNING: failed to inspect config during initialize: " + e.getMessage());
         }
 
+        boolean recoveryPending = ChickPkgConfig.hasPendingJournal(dataDir);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("maxConcurrent", 1);
         if (resolvedIpfsRoot != null) {
             result.put("ipfsRoot", resolvedIpfsRoot.toString());
             result.put("ipfsRootCovered", ipfsRootCovered);
         }
+        result.put("recoveryPending", recoveryPending);
         DebugLog.log("rpc.initialize", "bmsRoots=" + (JsonCodec.asList(params, "bmsRoots") == null ? 0 : JsonCodec.asList(params, "bmsRoots").size())
-                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported);
-        sendResult(id, result);
+                + " ipfsRoot=" + resolvedIpfsRoot + " covered=" + ipfsRootCovered + " libraryAdded=" + libraryAddedSupported
+                + " recoveryPending=" + recoveryPending + " notification=" + (id == null));
+        if (id != null) sendResult(id, result);
 
-        // Flush any charts synced via launcher CLI since last session
-        if (libraryAddedSupported) {
+        // Flush any charts synced via launcher CLI since last session. Deferred while a journal is pending:
+        // the queued paths may belong to a transaction that recovery is about to roll back.
+        if (libraryAddedSupported && !recoveryPending) {
             try {
                 List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
                 if (!pending.isEmpty()) emitLibraryAdded(pending);
@@ -361,6 +503,7 @@ public final class StdioDaemon {
         AtomicLong lastProgressMs = new AtomicLong(0);
 
         downloadWorker.execute(() -> {
+            DebugLog.setContext("dl=" + id);
             long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
             DebugLog.log("rpc.download.start", "id=" + id
                     + " hasSha256=" + (sha256 != null && !sha256.isBlank())
@@ -395,6 +538,9 @@ public final class StdioDaemon {
             } catch (PackageService.PolicyRefusedException e) {
                 DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_POLICY_REFUSED + " msg=" + e.getMessage());
                 sendError(id, ERR_POLICY_REFUSED, e.getMessage(), fallbackUrl);
+            } catch (ChartDownloadService.DataLockBusyException e) {
+                DebugLog.logElapsed("rpc.download.err", t0, "id=" + id + " code=" + ERR_PLACEMENT + " msg=" + e.getMessage());
+                sendError(id, ERR_PLACEMENT, e.getMessage(), fallbackUrl);
             } catch (IOException e) {
                 boolean net = isNetworkLike(e);
                 int code = net ? ERR_NETWORK : ERR_PLACEMENT;
@@ -409,6 +555,7 @@ public final class StdioDaemon {
                 sendError(id, ERR_PLACEMENT, "Internal error: " + e.getMessage(), fallbackUrl);
             } finally {
                 activeDownloads.remove(id, token);
+                DebugLog.clearContext();
             }
         });
     }
@@ -442,14 +589,17 @@ public final class StdioDaemon {
     private void handleShutdown(Object id) {
         DebugLog.log("rpc.shutdown", "activeDownloads=" + activeDownloads.size() + " jobs=" + jobs.size());
         shuttingDown.set(true);
+        remainingShutdownMs(0L); // starts the shared shutdown clock
         downloadWorker.shutdown();
+        maintenanceWorker.shutdown();
         try {
-            if (!downloadWorker.awaitTermination(250, TimeUnit.MILLISECONDS)) {
+            if (!awaitWorkers(remainingShutdownMs(250))) {
                 cancelAllActive();
-                if (!downloadWorker.awaitTermination(1750, TimeUnit.MILLISECONDS)) {
+                if (!awaitWorkers(remainingShutdownMs(1750))) {
                     cancelAllJobs();
                     downloadWorker.shutdownNow();
-                    downloadWorker.awaitTermination(1500, TimeUnit.MILLISECONDS);
+                    maintenanceWorker.shutdownNow();
+                    awaitWorkers(remainingShutdownMs(1500));
                 }
             }
         } catch (InterruptedException e) {
@@ -457,10 +607,30 @@ public final class StdioDaemon {
             cancelAllActive();
             cancelAllJobs();
             downloadWorker.shutdownNow();
+            maintenanceWorker.shutdownNow();
         }
         if (id != null) {
             sendResult(id, Map.of());
         }
+    }
+
+    /**
+     * Milliseconds left in the single {@link #SHUTDOWN_BUDGET_MS} budget shared by the workers and the
+     * control pool, capped at {@code capMs}. The clock starts on the first call.
+     */
+    private long remainingShutdownMs(long capMs) {
+        shutdownDeadlineNanos.compareAndSet(0L,
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_BUDGET_MS));
+        long left = TimeUnit.NANOSECONDS.toMillis(shutdownDeadlineNanos.get() - System.nanoTime());
+        return Math.max(0L, Math.min(capMs, left));
+    }
+
+    /** Waits for both workers within one shared budget. */
+    private boolean awaitWorkers(long budgetMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
+        boolean downloads = downloadWorker.awaitTermination(budgetMs, TimeUnit.MILLISECONDS);
+        long remaining = Math.max(0L, deadline - System.nanoTime());
+        return maintenanceWorker.awaitTermination(remaining, TimeUnit.NANOSECONDS) && downloads;
     }
 
     private void cancelAllActive() {

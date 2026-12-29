@@ -2,6 +2,7 @@ package chickpkg.crypto;
 
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.BgaClassifier;
+import chickpkg.pkg.ChickPkgIndex;
 import chickpkg.pkg.ChickPkgManifest;
 import chickpkg.pkg.ChickPkgToml;
 import chickpkg.util.AtomicFiles;
@@ -14,15 +15,16 @@ import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 /**
- * Self-describing package signature creation, length-prefixed canonical digest computation,
- * crypto-agility metadata (key_algo / key_format), chained subpackage verification, and
- * Layer 3 authoring state evaluation (DRAFT / INDEXED / PUBLISHED / DIRTY).
+ * Self-describing package signature creation (2-tier TUF-lite delegation, {@code chick-pkg-sig-v3}),
+ * length-prefixed canonical digest computation, crypto-agility metadata (key_algo / key_format),
+ * chained subpackage verification, and Layer 3 authoring state evaluation (DRAFT / INDEXED / SIGNED / DIRTY / INVALID).
  */
 public final class PackageSigner {
-    public static final String SIG_FILE_NAME = "chick-pkg.sig.json";
+    public static final String SIG_FILE_NAME = "chick-pkg-sig.json";
     public static final int SIG_SCHEMA = 1;
+    public static final String PAYLOAD_HEADER = "chick-pkg-sig-v3";
 
-    public enum AuthoringState { DRAFT, INDEXED, PUBLISHED, DIRTY }
+    public enum AuthoringState { DRAFT, INDEXED, SIGNED, DIRTY, INVALID }
 
     public record SignedEnvelope(
             int schema,
@@ -33,11 +35,34 @@ public final class PackageSigner {
             ChickPkgToml.KeyScope keyScope,
             String publicKeyB64,
             String ipnsId,
+            String delegatedIpns,
             String filesDigest,
             List<ChickPkgToml.SubpackageRef> subpackages,
             long signedAtEpochMs,
             String signatureB64
     ) {
+        public SignedEnvelope {
+            delegatedIpns = delegatedIpns == null ? "" : delegatedIpns;
+        }
+
+        public SignedEnvelope(
+                int schema,
+                String id,
+                String version,
+                String keyAlgo,
+                String keyFormat,
+                ChickPkgToml.KeyScope keyScope,
+                String publicKeyB64,
+                String ipnsId,
+                String filesDigest,
+                List<ChickPkgToml.SubpackageRef> subpackages,
+                long signedAtEpochMs,
+                String signatureB64
+        ) {
+            this(schema, id, version, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, "",
+                    filesDigest, subpackages, signedAtEpochMs, signatureB64);
+        }
+
         public SignedEnvelope(
                 int schema,
                 String id,
@@ -51,7 +76,7 @@ public final class PackageSigner {
                 String signatureB64
         ) {
             this(schema, id, version, ChickPkgKeyStore.DEFAULT_KEY_ALGO, ChickPkgKeyStore.DEFAULT_KEY_FORMAT,
-                    keyScope, publicKeyB64, ipnsId, filesDigest, subpackages, signedAtEpochMs, signatureB64);
+                    keyScope, publicKeyB64, ipnsId, "", filesDigest, subpackages, signedAtEpochMs, signatureB64);
         }
 
         public Map<String, Object> toMap() {
@@ -64,6 +89,7 @@ public final class PackageSigner {
             m.put("key_scope", keyScope.wireValue());
             m.put("public_key", publicKeyB64);
             m.put("ipns_id", ipnsId);
+            if (!delegatedIpns.isEmpty()) m.put("delegated_ipns", delegatedIpns);
             m.put("files_digest", filesDigest);
             List<Map<String, Object>> subs = new ArrayList<>();
             for (ChickPkgToml.SubpackageRef ref : subpackages) {
@@ -94,13 +120,13 @@ public final class PackageSigner {
 
     private PackageSigner() {}
 
-    /** Computes deterministic SHA-256 digest over all indexed package files (excluding chick-pkg.sig.json). */
+    /** Covers the TOML and payload, excluding derived index and signature metadata. */
     public static String computeFilesDigest(Map<String, ChickPkgManifest.FileEntry> files) {
         MessageDigest md = sha256();
         List<String> sortedPaths = new ArrayList<>(files.keySet());
         Collections.sort(sortedPaths);
         for (String path : sortedPaths) {
-            if (SIG_FILE_NAME.equalsIgnoreCase(path)) continue;
+            if (SIG_FILE_NAME.equalsIgnoreCase(path) || ChickPkgIndex.FILE_NAME.equalsIgnoreCase(path)) continue;
             ChickPkgManifest.FileEntry f = files.get(path);
             String line = f.path() + "\0" + f.fileSize() + "\0" + f.sha256().toLowerCase(Locale.ROOT)
                     + "\0" + f.category().wireValue() + "\0" + f.preserve() + "\n";
@@ -109,7 +135,7 @@ public final class PackageSigner {
         return HexFormat.of().formatHex(md.digest());
     }
 
-    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 (covers key_algo and key_format). */
+    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 ({@code chick-pkg-sig-v3}). */
     public static byte[] canonicalSigningPayload(
             String id,
             String version,
@@ -122,8 +148,25 @@ public final class PackageSigner {
             List<ChickPkgToml.SubpackageRef> subpackages,
             long signedAtEpochMs
     ) {
+        return canonicalSigningPayload(id, version, keyAlgo, keyFormat, keyScope, publicKeyB64,
+                ipnsId, "", filesDigest, subpackages, signedAtEpochMs);
+    }
+
+    public static byte[] canonicalSigningPayload(
+            String id,
+            String version,
+            String keyAlgo,
+            String keyFormat,
+            ChickPkgToml.KeyScope keyScope,
+            String publicKeyB64,
+            String ipnsId,
+            String delegatedIpns,
+            String filesDigest,
+            List<ChickPkgToml.SubpackageRef> subpackages,
+            long signedAtEpochMs
+    ) {
         StringBuilder sb = new StringBuilder();
-        sb.append("chick-pkg-sig-v2\n");
+        sb.append(PAYLOAD_HEADER).append('\n');
         appendField(sb, "id", id);
         appendField(sb, "version", version == null ? "" : version);
         appendField(sb, "key_algo", keyAlgo);
@@ -131,6 +174,7 @@ public final class PackageSigner {
         appendField(sb, "key_scope", keyScope.wireValue());
         appendField(sb, "public_key", publicKeyB64);
         appendField(sb, "ipns_id", ipnsId);
+        appendField(sb, "delegated_ipns", delegatedIpns == null ? "" : delegatedIpns);
         appendField(sb, "files_digest", filesDigest);
         appendField(sb, "signed_at", Long.toString(signedAtEpochMs));
         List<ChickPkgToml.SubpackageRef> sorted = new ArrayList<>(subpackages);
@@ -153,76 +197,161 @@ public final class PackageSigner {
     }
 
     /**
-     * Scans a local package directory, resolves key_scope (inheriting key's scope when omitted in chick-pkg.toml,
-     * rejecting explicit mismatch), signs canonical digest, and writes chick-pkg.sig.json.
+     * Scans a local package directory, enforces offline {@code publisher} key scope, optionally embeds
+     * {@code delegated_ipns} (2nd-tier package IPNS key {@code k51...}), signs canonical v3 payload,
+     * and writes {@code chick-pkg-sig.json}.
      */
     public static SignedEnvelope signLocalPackage(Path packageDir, ChickPkgKeyStore.KeyRecord key) throws IOException {
-        BgaClassifier.ClassifiedPackage scanned = BgaClassifier.scanLocalPackage(packageDir);
+        return signLocalPackage(packageDir, null, key, 0L, "");
+    }
+
+    public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord key,
+            long minPreviousSignedAt) throws IOException {
+        return signLocalPackage(packageDir, dataDir, key, minPreviousSignedAt, "");
+    }
+
+    public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord key,
+            long minPreviousSignedAt, String delegatedIpns) throws IOException {
+        if (key.keyScope() != ChickPkgToml.KeyScope.publisher) {
+            throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+        }
+        ChickPkgKeyStore.verifyKeyPair(key);
+        String cleanDelegated = validateDelegatedIpns(delegatedIpns, key.ipnsId());
+        var scanned = BgaClassifier.scanLocalPackage(packageDir, dataDir);
         ChickPkgToml meta = scanned.metadata();
-        ChickPkgToml.KeyScope effectiveScope;
-        if (meta.keyScope == null) {
-            effectiveScope = key.keyScope();
-        } else if (meta.keyScope != key.keyScope()) {
-            throw new IOException("key_scope mismatch: chick-pkg.toml declares '" + meta.keyScope.wireValue()
-                    + "' but key '" + key.name() + "' has scope '" + key.keyScope().wireValue() + "'");
-        } else {
-            effectiveScope = meta.keyScope;
+        if (meta.keyScope != null && meta.keyScope != ChickPkgToml.KeyScope.publisher) {
+            throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
         }
         String filesDigest = computeFilesDigest(scanned.files());
-        long now = System.currentTimeMillis();
+        Path sigPath = packageDir.toAbsolutePath().normalize().resolve(SIG_FILE_NAME);
+        long previous = minPreviousSignedAt;
+        if (Files.isRegularFile(sigPath, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                var json = JsonCodec.parseObject(Files.readString(sigPath));
+                Long timestamp = JsonCodec.asLong(json, "signed_at_epoch_ms");
+                if (timestamp != null) previous = Math.max(previous, timestamp);
+            } catch (IOException | IllegalArgumentException ignored) {
+                // A corrupt signature can be repaired by signing again.
+            }
+        }
+        if (previous == Long.MAX_VALUE) throw new IOException("Signature timestamp overflow");
+        long now = Math.max(System.currentTimeMillis(), previous + 1);
         byte[] payload = canonicalSigningPayload(
-                meta.id, meta.version, key.keyAlgo(), key.keyFormat(), effectiveScope,
-                key.publicKeyB64(), key.ipnsId(), filesDigest, meta.subpackages, now);
+                meta.id, meta.version, key.keyAlgo(), key.keyFormat(), ChickPkgToml.KeyScope.publisher,
+                key.publicKeyB64(), key.ipnsId(), cleanDelegated, filesDigest, meta.subpackages, now);
         byte[] sigBytes = ChickPkgKeyStore.sign(key, payload);
         SignedEnvelope env = new SignedEnvelope(
-                SIG_SCHEMA, meta.id, meta.version, key.keyAlgo(), key.keyFormat(), effectiveScope,
-                key.publicKeyB64(), key.ipnsId(), filesDigest, meta.subpackages,
+                SIG_SCHEMA, meta.id, meta.version, key.keyAlgo(), key.keyFormat(), ChickPkgToml.KeyScope.publisher,
+                key.publicKeyB64(), key.ipnsId(), cleanDelegated, filesDigest, meta.subpackages,
                 now, Base64.getEncoder().encodeToString(sigBytes));
-        AtomicFiles.writeAtomicDurable(packageDir.toAbsolutePath().normalize().resolve(SIG_FILE_NAME),
-                JsonCodec.stringifyPretty(env.toMap()));
+        AtomicFiles.writeAtomicDurable(sigPath, JsonCodec.stringifyPretty(env.toMap()));
+        var verification = verifyLocalPackage(packageDir, key.ipnsId(), cleanDelegated.isBlank() ? null : cleanDelegated);
+        if (!verification.valid() || !env.equals(parseEnvelope(Files.readString(sigPath))))
+            throw new IOException("Signature self-verification failed: " + verification.reason());
+        if (dataDir != null) {
+            try {
+                ChickPkgKeyStore.touchProfileUsage(dataDir, key.keyId(), PublisherProfileMeta.SyncState.LOCAL_ONLY);
+            } catch (IOException ignored) {
+                // Usage timestamp is non-critical metadata.
+            }
+        }
         return env;
     }
 
+    public static String validateDelegatedIpns(String delegatedIpns, String signerIpnsId) throws IOException {
+        if (delegatedIpns == null || delegatedIpns.isEmpty()) return "";
+        String clean = delegatedIpns.trim();
+        if (!clean.equals(delegatedIpns) || clean.isEmpty()) {
+            throw new IOException("Invalid delegated_ipns");
+        }
+        ChickPkgKeyStore.rawPublicKeyFromIpnsId(clean);
+        if (signerIpnsId != null && clean.equals(signerIpnsId)) {
+            throw new IOException("Delegated IPNS must not equal publisher signer key");
+        }
+        return clean;
+    }
+
+    public static SignedEnvelope canReuseExistingSignature(Path packageDir, BgaClassifier.ClassifiedPackage scan,
+            ChickPkgKeyStore.KeyRecord key) throws IOException {
+        return canReuseExistingSignature(packageDir, scan, key, "");
+    }
+
+    public static SignedEnvelope canReuseExistingSignature(Path packageDir, BgaClassifier.ClassifiedPackage scan,
+            ChickPkgKeyStore.KeyRecord key, String requestedDelegatedIpns) throws IOException {
+        if (key.keyScope() != ChickPkgToml.KeyScope.publisher) return null;
+        String wantedDelegated = requestedDelegatedIpns == null ? "" : requestedDelegatedIpns;
+        Path path = packageDir.resolve(SIG_FILE_NAME);
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        try {
+            var env = parseEnvelope(Files.readString(path));
+            if (!env.publicKeyB64().equals(key.publicKeyB64()) || !env.ipnsId().equals(key.ipnsId())
+                    || !env.keyAlgo().equals(key.keyAlgo()) || !env.keyFormat().equals(key.keyFormat())
+                    || env.keyScope() != ChickPkgToml.KeyScope.publisher
+                    || !env.delegatedIpns().equals(wantedDelegated)) return null;
+            return verifyScan(env, scan, key.ipnsId(), wantedDelegated.isBlank() ? null : wantedDelegated).valid()
+                    ? env : null;
+        } catch (IOException | IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
     public static SignedEnvelope parseEnvelope(String jsonText) throws IOException {
-        Map<String, Object> m = JsonCodec.parseObject(jsonText);
+        Map<String, Object> m;
+        try {
+            m = JsonCodec.parseObject(jsonText);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Malformed signature JSON", e);
+        }
         Long schema = JsonCodec.asLong(m, "schema");
         if (schema == null || schema != (long) SIG_SCHEMA) {
             throw new IOException("Unsupported signature schema: " + schema);
         }
         String id = requireText(m, "id");
-        String version = Optional.ofNullable(JsonCodec.asString(m, "version")).orElse("");
-        String keyAlgo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
-                .orElse(ChickPkgKeyStore.DEFAULT_KEY_ALGO).trim().toLowerCase(Locale.ROOT);
-        String keyFormat = Optional.ofNullable(JsonCodec.asString(m, "key_format"))
-                .orElse(ChickPkgKeyStore.DEFAULT_KEY_FORMAT).trim();
-        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(JsonCodec.asString(m, "key_scope"));
+        if (!(m.get("version") instanceof String version)) throw new IOException("Invalid signed version");
+        String keyAlgo = requireText(m, "key_algo");
+        String keyFormat = requireText(m, "key_format");
+        String rawScope = requireText(m, "key_scope");
+        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(rawScope);
+        if (!scope.wireValue().equals(rawScope)) throw new IOException("Invalid signed key_scope");
         String pubB64 = requireText(m, "public_key");
         String ipnsId = requireText(m, "ipns_id");
+        String delegatedIpns = "";
+        if (m.containsKey("delegated_ipns")) {
+            Object rawDelegated = m.get("delegated_ipns");
+            if (!(rawDelegated instanceof String s) || s.isEmpty()) {
+                throw new IOException("Invalid delegated_ipns");
+            }
+            delegatedIpns = validateDelegatedIpns(s, ipnsId);
+        }
         String filesDigest = requireText(m, "files_digest");
         Long signedAt = JsonCodec.asLong(m, "signed_at_epoch_ms");
+        if (signedAt == null || signedAt <= 0) throw new IOException("Invalid signature timestamp");
         String sigB64 = requireText(m, "signature");
         List<ChickPkgToml.SubpackageRef> subs = new ArrayList<>();
         List<Object> rawSubs = JsonCodec.asList(m, "subpackages");
-        if (rawSubs != null) {
-            for (Object item : rawSubs) {
-                if (!(item instanceof Map<?, ?> raw)) continue;
-                @SuppressWarnings("unchecked")
-                Map<String, Object> sm = (Map<String, Object>) raw;
-                subs.add(new ChickPkgToml.SubpackageRef(
-                        Optional.ofNullable(JsonCodec.asString(sm, "id")).orElse(""),
-                        Optional.ofNullable(JsonCodec.asString(sm, "path")).orElse(""),
-                        Optional.ofNullable(JsonCodec.asString(sm, "cid")).orElse(""),
-                        Optional.ofNullable(JsonCodec.asString(sm, "ipns")).orElse(""),
-                        Optional.ofNullable(JsonCodec.asString(sm, "public_key")).orElse("")
-                ));
+        if (rawSubs == null) throw new IOException("Invalid signed subpackages");
+        for (Object item : rawSubs) {
+            if (!(item instanceof Map<?, ?> raw)) throw new IOException("Invalid signed subpackage");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> sm = (Map<String, Object>) raw;
+            for (String k : List.of("cid", "ipns", "public_key")) {
+                if (!(sm.getOrDefault(k, "") instanceof String)) throw new IOException("Invalid signed " + k);
             }
+            subs.add(new ChickPkgToml.SubpackageRef(requireText(sm, "id"), requireText(sm, "path"),
+                    (String) sm.getOrDefault("cid", ""), (String) sm.getOrDefault("ipns", ""),
+                    (String) sm.getOrDefault("public_key", "")));
         }
-        return new SignedEnvelope(SIG_SCHEMA, id, version, keyAlgo, keyFormat, scope, pubB64, ipnsId, filesDigest, subs,
-                signedAt == null ? 0L : signedAt, sigB64);
+        return new SignedEnvelope(SIG_SCHEMA, id, version, keyAlgo, keyFormat, scope, pubB64, ipnsId,
+                delegatedIpns, filesDigest, subs, signedAt, sigB64);
     }
 
-    /** Verifies a local package directory against its chick-pkg.sig.json and optional trusted key/IPNS ID. */
+    /** Verifies a local package directory against its chick-pkg-sig.json and optional trusted key/IPNS ID. */
     public static VerificationResult verifyLocalPackage(Path packageDir, String trustedKeyOrIpns) throws IOException {
+        return verifyLocalPackage(packageDir, trustedKeyOrIpns, null);
+    }
+
+    public static VerificationResult verifyLocalPackage(Path packageDir, String trustedKeyOrIpns,
+            String expectedDelegatedIpns) throws IOException {
         Path root = packageDir.toAbsolutePath().normalize();
         BgaClassifier.ClassifiedPackage scanned = BgaClassifier.scanLocalPackage(root);
         Path sigFile = root.resolve(SIG_FILE_NAME);
@@ -231,9 +360,20 @@ public final class PackageSigner {
             return new VerificationResult(false, "Unsigned package (no " + SIG_FILE_NAME + ")",
                     "", "", sc, AuthoringState.INDEXED);
         }
-        SignedEnvelope env = parseEnvelope(Files.readString(sigFile, StandardCharsets.UTF_8));
-        String currentDigest = computeFilesDigest(scanned.files());
-        return verifyEnvelope(env, scanned.metadata().id, currentDigest, scanned.metadata().subpackages, trustedKeyOrIpns);
+        try {
+            return verifyScan(parseEnvelope(Files.readString(sigFile)), scanned, trustedKeyOrIpns, expectedDelegatedIpns);
+        } catch (IOException | IllegalArgumentException e) {
+            return new VerificationResult(false, Objects.toString(e.getMessage(), "Invalid signature"), "", "",
+                    Objects.requireNonNullElse(scanned.metadata().keyScope, ChickPkgToml.KeyScope.publisher),
+                    AuthoringState.INVALID);
+        }
+    }
+
+    private static VerificationResult verifyScan(SignedEnvelope env, BgaClassifier.ClassifiedPackage scan,
+            String trusted, String expectedDelegatedIpns) throws IOException {
+        var meta = scan.metadata();
+        return verifyEnvelope(env, meta.id, meta.version, meta.keyScope, computeFilesDigest(scan.files()),
+                meta.subpackages, trusted, expectedDelegatedIpns);
     }
 
     /** Verifies a parsed signature envelope against expected id, files digest, subpackages, and optional trusted key. */
@@ -244,9 +384,30 @@ public final class PackageSigner {
             List<ChickPkgToml.SubpackageRef> currentSubpackages,
             String trustedKeyOrIpns
     ) throws IOException {
-        if (!ChickPkgKeyStore.DEFAULT_KEY_ALGO.equalsIgnoreCase(env.keyAlgo())) {
-            return new VerificationResult(false, "Unsupported key_algo: " + env.keyAlgo(),
-                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+        return verifyEnvelope(env, expectedId, null, null, currentFilesDigest, currentSubpackages, trustedKeyOrIpns, null);
+    }
+
+    public static VerificationResult verifyEnvelope(SignedEnvelope env, String expectedId, String expectedVersion,
+            ChickPkgToml.KeyScope expectedScope, String currentFilesDigest,
+            List<ChickPkgToml.SubpackageRef> currentSubpackages, String trustedKeyOrIpns) throws IOException {
+        return verifyEnvelope(env, expectedId, expectedVersion, expectedScope, currentFilesDigest,
+                currentSubpackages, trustedKeyOrIpns, null);
+    }
+
+    public static VerificationResult verifyEnvelope(SignedEnvelope env, String expectedId, String expectedVersion,
+            ChickPkgToml.KeyScope expectedScope, String currentFilesDigest,
+            List<ChickPkgToml.SubpackageRef> currentSubpackages, String trustedKeyOrIpns,
+            String expectedDelegatedIpns) throws IOException {
+        if (!ChickPkgKeyStore.DEFAULT_KEY_FORMAT.equals(env.keyFormat()))
+            return invalid(env, "Unsupported key_format: " + env.keyFormat());
+        if (expectedVersion != null && !expectedVersion.equals(env.version()))
+            return invalid(env, "Signed version mismatch");
+        if (env.keyScope() != ChickPkgToml.KeyScope.publisher)
+            return invalid(env, ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+        if (expectedScope != null && expectedScope != env.keyScope())
+            return invalid(env, "Signed key_scope mismatch");
+        if (!ChickPkgKeyStore.DEFAULT_KEY_ALGO.equals(env.keyAlgo())) {
+            return invalid(env, "Unsupported key_algo: " + env.keyAlgo());
         }
         byte[] rawPub;
         byte[] sigBytes;
@@ -254,30 +415,43 @@ public final class PackageSigner {
             rawPub = Base64.getDecoder().decode(env.publicKeyB64());
             sigBytes = Base64.getDecoder().decode(env.signatureB64());
         } catch (IllegalArgumentException e) {
-            throw new IOException("Malformed base64 in signature envelope", e);
+            return invalid(env, "Malformed base64 in signature envelope");
         }
+        if (rawPub.length != 32) return invalid(env, "Invalid public key length");
         String derivedIpns = ChickPkgKeyStore.ipnsIdFromRawPublicKey(rawPub);
         if (!derivedIpns.equals(env.ipnsId())) {
-            return new VerificationResult(false, "Envelope ipns_id does not match public_key",
-                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+            return invalid(env, "Envelope ipns_id does not match public_key");
+        }
+        if (!env.delegatedIpns().isEmpty()) {
+            try {
+                validateDelegatedIpns(env.delegatedIpns(), env.ipnsId());
+            } catch (IOException e) {
+                return invalid(env, e.getMessage());
+            }
+        }
+        if (expectedDelegatedIpns != null && !expectedDelegatedIpns.isBlank()) {
+            if (expectedDelegatedIpns.equals(env.ipnsId())) {
+                return invalid(env, "Delegated IPNS must not equal publisher signer key");
+            }
+            if (!expectedDelegatedIpns.equals(env.delegatedIpns())) {
+                return invalid(env, "Delegated IPNS mismatch");
+            }
         }
         if (trustedKeyOrIpns != null && !trustedKeyOrIpns.isBlank()) {
             byte[] trusted = ChickPkgKeyStore.resolveTrustedPublicKey(trustedKeyOrIpns);
             if (!Arrays.equals(rawPub, trusted)) {
-                return new VerificationResult(false, "Signer public key does not match trusted key/IPNS",
-                        env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+                return invalid(env, "Signer public key does not match trusted key/IPNS");
             }
         }
         byte[] payload = canonicalSigningPayload(
                 env.id(), env.version(), env.keyAlgo(), env.keyFormat(), env.keyScope(),
-                env.publicKeyB64(), env.ipnsId(), env.filesDigest(), env.subpackages(), env.signedAtEpochMs());
+                env.publicKeyB64(), env.ipnsId(), env.delegatedIpns(), env.filesDigest(),
+                env.subpackages(), env.signedAtEpochMs());
         if (!ChickPkgKeyStore.verify(rawPub, payload, sigBytes)) {
-            return new VerificationResult(false, "Invalid Ed25519 signature",
-                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+            return invalid(env, "Invalid Ed25519 signature");
         }
         if (expectedId != null && !expectedId.equals(env.id())) {
-            return new VerificationResult(false, "Package id mismatch: expected " + expectedId + ", signed " + env.id(),
-                    env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+            return invalid(env, "Package id mismatch: expected " + expectedId + ", signed " + env.id());
         }
         if (currentFilesDigest != null && !currentFilesDigest.equalsIgnoreCase(env.filesDigest())) {
             return new VerificationResult(false, "Package files modified after signing (DIRTY)",
@@ -287,7 +461,7 @@ public final class PackageSigner {
             return new VerificationResult(false, "Subpackage references modified after signing (DIRTY)",
                     env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
         }
-        return new VerificationResult(true, "OK", env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.PUBLISHED);
+        return new VerificationResult(true, "OK", env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.SIGNED);
     }
 
     /**
@@ -318,7 +492,7 @@ public final class PackageSigner {
                         parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
             }
             return new VerificationResult(true, "Pinned subpackage CID verified by parent signature",
-                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.PUBLISHED);
+                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.SIGNED);
         }
         if (ref.isDynamic()) {
             if (childEnvelopeOrNull == null) {
@@ -354,8 +528,11 @@ public final class PackageSigner {
         if (!Files.isRegularFile(sigFile, LinkOption.NOFOLLOW_LINKS)) {
             return AuthoringState.INDEXED;
         }
-        VerificationResult res = verifyLocalPackage(root, null);
-        return res.valid() ? AuthoringState.PUBLISHED : AuthoringState.DIRTY;
+        return verifyLocalPackage(root, null).authoringState();
+    }
+
+    private static VerificationResult invalid(SignedEnvelope env, String reason) {
+        return new VerificationResult(false, reason, env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.INVALID);
     }
 
     private static boolean sameSubpackages(List<ChickPkgToml.SubpackageRef> a, List<ChickPkgToml.SubpackageRef> b) {
@@ -377,7 +554,7 @@ public final class PackageSigner {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
-            throw new AssertionError(e);
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 }

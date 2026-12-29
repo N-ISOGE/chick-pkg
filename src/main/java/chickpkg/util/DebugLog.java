@@ -17,6 +17,11 @@ public final class DebugLog {
     private static final int MAX_LINE_CHARS = 600;
     private static final long PID = ProcessHandle.current().pid();
     private static final Object LOCK = new Object();
+    private static final ThreadLocal<String> CORRELATION = new ThreadLocal<>();
+    private static final Pattern CONTROLS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}\\u202A-\\u202E\\u2066-\\u2069\\u200E\\u200F\\u061C]");
+    private static final Pattern QUERY_TOKEN = Pattern.compile("(?i)([?&](?:token|access_token|api_key|auth)=)[^&\\s]+");
+    // Header (X-API-Key: v), form (X-API-Key=v) and JSON ("X-API-Key":"v") spellings.
+    private static final Pattern API_KEY = Pattern.compile("(?i)(\"?X-API-Key\"?\\s*[:=]\\s*)(?:\"[^\"]*\"|\\S+)");
 
     private static final Pattern PEM_KEY = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*", Pattern.CASE_INSENSITIVE);
     private static final Pattern BEARER = Pattern.compile("(?i)\\bBearer\\s+[^\\s\"',}]+");
@@ -26,8 +31,18 @@ public final class DebugLog {
     private static volatile boolean enabled;
     private static volatile Path logFile;
     private static volatile String mode = "cli";
+    private static long droppedLines; // guarded by LOCK
 
     private DebugLog() {}
+
+    public static void setContext(String ctx) {
+        if (ctx == null || ctx.isBlank()) clearContext();
+        else CORRELATION.set(ctx);
+    }
+
+    public static void clearContext() { CORRELATION.remove(); }
+
+    public static String getContext() { return CORRELATION.get(); }
 
     public static void configure(Path dataDir, String runMode, boolean enable) {
         synchronized (LOCK) {
@@ -73,19 +88,27 @@ public final class DebugLog {
     private static void write(String event, String detail) {
         synchronized (LOCK) {
             if (!enabled || logFile == null) return;
-            try {
-                Path target = logFile;
+            Path target = logFile;
+            try (var ignored = AtomicFiles.acquireLock(target.resolveSibling("debug.log.lock"), 250L, 10L, null)) {
                 if (Files.isSymbolicLink(target)) return;
-                if (target.getParent() != null) Files.createDirectories(target.getParent());
-                rotateIfNeeded(target);
+                try {
+                    rotateIfNeeded(target);
+                } catch (IOException rotateFailed) {
+                    // e.g. a reader holds debug.log open on Windows: keep appending past the cap.
+                }
+                String context = sanitize(getContext());
                 String safeEvent = sanitize(event == null ? "event" : event);
-                String safeDetail = sanitize(detail == null ? "" : detail);
-                String line = Instant.now() + " [" + mode + ":" + PID + "] " + safeEvent
-                        + (safeDetail.isEmpty() ? "" : " " + safeDetail) + "\n";
+                String safeDetail = sanitize(detail);
+                String line = Instant.now() + " [" + sanitize(mode) + ":" + PID
+                        + (context.isEmpty() ? "" : " " + context) + "] " + safeEvent
+                        + (safeDetail.isEmpty() ? "" : " " + safeDetail)
+                        + (droppedLines > 0 ? " droppedLines=" + droppedLines : "") + "\n";
                 Files.writeString(target, line, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS);
+                droppedLines = 0;
             } catch (IOException ignored) {
-                // Diagnostic logging must never break normal operation.
+                // Diagnostic logging must never break normal operation; note the loss on the next line.
+                droppedLines++;
             }
         }
     }
@@ -104,7 +127,9 @@ public final class DebugLog {
 
     public static String sanitize(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        String flat = raw.replace('\r', ' ').replace('\n', ' ').replaceAll("\\p{Cntrl}", " ").trim();
+        String flat = CONTROLS.matcher(raw).replaceAll(" ").trim();
+        flat = QUERY_TOKEN.matcher(flat).replaceAll("$1[REDACTED]");
+        flat = API_KEY.matcher(flat).replaceAll("$1[REDACTED]");
         flat = PEM_KEY.matcher(flat).replaceAll("[REDACTED_KEY]");
         flat = PRIV_FIELD.matcher(flat).replaceAll("private_key=[REDACTED]");
         flat = AUTH_HEADER.matcher(flat).replaceAll("Authorization=[REDACTED]");

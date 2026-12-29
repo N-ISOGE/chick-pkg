@@ -365,6 +365,13 @@ public final class KuboClient implements AutoCloseable {
 
     public String addDirectory(Path rootDir, List<String> relativePaths, boolean pin,
             CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
+        return addDirectoryMeasured(rootDir, relativePaths, pin, cancel, progress, uploadProgress).cid();
+    }
+
+    public record DirectoryUpload(String cid, Map<String, String> streamedDigests, Map<String, Long> streamedSizes) {}
+
+    public DirectoryUpload addDirectoryMeasured(Path rootDir, List<String> relativePaths, boolean pin,
+            CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
         CancellationToken token = cancel == null ? new CancellationToken() : cancel;
         token.throwIfCancelled();
         String boundary = "chickpkg-" + UUID.randomUUID();
@@ -406,7 +413,9 @@ public final class KuboClient implements AutoCloseable {
                 lines.finishLine();
                 token.throwIfCancelled();
                 if (lines.root == null || lines.root.isBlank()) throw new IOException("Missing Kubo root CID");
-                return lines.root;
+                var stream = activeStream.get();
+                if (stream == null || !stream.finishedFiles()) throw new IOException("Incomplete directory upload");
+                return new DirectoryUpload(lines.root, stream.streamedDigests(), stream.streamedSizes());
             }
         } finally {
             try { cancelStream.close(); } catch (Exception ignored) {}
@@ -448,8 +457,30 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public String namePublish(String cid, String keyName, String lifetime) throws IOException {
-        var result = postJson("/api/v0/name/publish?arg=" + enc("/ipfs/" + cid)
-                + "&key=" + enc(keyName) + "&lifetime=" + enc(lifetime), DEFAULT_PUBLISH_TIMEOUT);
+        return namePublish(cid, keyName, lifetime, null);
+    }
+
+    public static final class RemoteOutcomeUnknownException extends IOException {
+        RemoteOutcomeUnknownException(IOException cause) {
+            super("IPNS response lost, remote outcome unknown", cause);
+        }
+    }
+
+    public String namePublish(String cid, String keyName, String lifetime, CancellationToken cancel) throws IOException {
+        String path = "/api/v0/name/publish?arg=" + enc("/ipfs/" + cid)
+                + "&key=" + enc(keyName) + "&lifetime=" + enc(lifetime);
+        var request = buildPost(path, DEFAULT_PUBLISH_TIMEOUT);
+        HttpResponse<String> response;
+        try {
+            response = sendRawCancellable(request, cancel, DEFAULT_PUBLISH_TIMEOUT);
+        } catch (CancelledException | java.net.ConnectException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new RemoteOutcomeUnknownException(e);
+        }
+        var result = responseJson(response, path);
+        if (result.containsKey("Value") && !("/ipfs/" + cid).equals(result.get("Value")))
+            throw new IOException("Published IPNS value does not match requested CID");
         String name = JsonCodec.asString(result, "Name");
         if (name == null || name.isBlank()) throw new IOException("Missing published IPNS name");
         return name;
