@@ -3,6 +3,7 @@ package chickpkg.pkg;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -14,11 +15,13 @@ import java.util.*;
 
 /**
  * On-demand protocol v1 chart download & append-diff coordinator extracted from {@link PackageService}.
- * Handles local chart index lookup, source resolution seam, zero-trace staging verification,
- * and atomic append-diff placement with rollback.
+ * Download order: local chart index, stored subscription indexes (lazy song-unit install),
+ * legacy IPFS hints, then not-found. Also serves the lock-free read-only chart lookup.
  */
-final class ChartDownloadService {
+public final class ChartDownloadService {
     private static final long MAX_CHART_BYTES = 16L * 1024 * 1024;
+    public static final int MAX_RESOLVE_CANDIDATES = 32;
+    private static final long TRANSIENT_RETRY_MS = 15L;
 
     private final PackageService service;
     private final Path dataDir;
@@ -32,23 +35,250 @@ final class ChartDownloadService {
         this.limits = limits;
     }
 
+    /** Lookup-only instance: never opens Kubo, takes the data lock, recovers the WAL or writes. */
+    public static ChartDownloadService readOnly(Path dataDir, Path gameBaseDir) {
+        return new ChartDownloadService(null, dataDir.toAbsolutePath().normalize(),
+                gameBaseDir.toAbsolutePath().normalize(), ChickPkgManifest.Limits.DEFAULT);
+    }
+
+    /** The write lock stayed held by another operation for the whole download backoff window. */
+    public static final class DataLockBusyException extends IOException {
+        DataLockBusyException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    public record Candidate(String packageId, String relativePath, String kind, String rootCid,
+            boolean signed, boolean stale) {
+        public Map<String, Object> toMap() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("packageId", packageId);
+            m.put("relativePath", relativePath);
+            m.put("kind", kind);
+            if (rootCid != null && !rootCid.isBlank()) m.put("rootCid", rootCid);
+            m.put("signed", signed);
+            m.put("stale", stale);
+            return m;
+        }
+    }
+
+    public record Resolution(String status, List<Candidate> candidates, boolean truncated) {
+        static final Resolution STALE_LOCAL = new Resolution("stale_local", List.of(), false);
+
+        public Resolution {
+            candidates = List.copyOf(candidates);
+        }
+
+        /** Keeps the first {@code max} candidates, marking the result truncated when any are dropped. */
+        public Resolution limit(int max) {
+            if (candidates.size() <= max) return this;
+            return new Resolution(status, candidates.subList(0, Math.max(0, max)), true);
+        }
+
+        public Map<String, Object> toMap() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("status", status);
+            m.put("candidates", candidates.stream().map(Candidate::toMap).toList());
+            if (truncated) m.put("truncated", true);
+            return m;
+        }
+    }
+
     private record ChartSource(String ipfsHint, String appendIpfsHint, List<String> parentMd5) {
         boolean isEmpty() {
             return (ipfsHint == null || ipfsHint.isBlank()) && (appendIpfsHint == null || appendIpfsHint.isBlank());
         }
     }
 
-    /** Thin source-resolution seam for on-demand song.download (future subscribed-manifest lazy lookup hooks here). */
-    private ChartSource resolveChartSource(
-            ChickPkgConfig cfg,
-            ChickPkgConfig.State state,
-            String sha256,
-            String md5,
-            String ipfsHint,
-            String appendIpfsHint,
-            List<String> parentMd5
-    ) {
-        return new ChartSource(ipfsHint, appendIpfsHint, parentMd5 == null ? List.of() : parentMd5);
+    private record IndexMatch(PackageIndexStore.StoredIndex stored, ChickPkgIndex.ChartEntry chart,
+            ChickPkgConfig.State.PackageRecord record) {}
+
+    /** Validates a hex hash parameter; blank means absent. */
+    public static String normalizeHash(String value, int hexLength, String field) {
+        if (value == null || value.isBlank()) return null;
+        String v = value.trim().toLowerCase(Locale.ROOT);
+        if (v.length() != hexLength || !v.chars().allMatch(c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            throw new IllegalArgumentException(field + " must be " + hexLength + " hex characters");
+        return v;
+    }
+
+    private static String lower(String hash) {
+        return hash == null || hash.isBlank() ? null : hash.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Enabled subscriptions in config.toml order, with signed packs first. Unreadable or invalid generations are skipped,
+     * except that {@code strict} rethrows filesystem errors so the read-only lookup can report staleness.
+     */
+    private List<PackageIndexStore.StoredIndex> orderedIndexes(ChickPkgConfig cfg, boolean strict) throws IOException {
+        if (!Files.isRegularFile(dataDir.resolve("config.toml"), LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(dataDir.resolve("indexes"), LinkOption.NOFOLLOW_LINKS)) return List.of();
+        var out = new ArrayList<PackageIndexStore.StoredIndex>();
+        for (var sub : cfg.subscriptions) {
+            if (!sub.enabled()) continue;
+            try {
+                PackageIndexStore.loadIndex(dataDir, sub.id()).ifPresent(out::add);
+            } catch (IOException | RuntimeException e) {
+                if (strict && isTransient(e)) throw e instanceof IOException io ? io : new IOException(e);
+                // An invalid generation never resolves a chart.
+            }
+        }
+        out.sort(Comparator.comparing(PackageIndexStore.StoredIndex::signed).reversed());
+        return out;
+    }
+
+    private static boolean isTransient(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof FileSystemException) return true;
+        }
+        return false;
+    }
+
+    /** Step 2: first direct chart match across stored subscription indexes, in deterministic priority order. */
+    private IndexMatch resolveChartSource(ChickPkgConfig cfg, ChickPkgConfig.State state, String sha256, String md5)
+            throws IOException {
+        String sha = lower(sha256);
+        String m = lower(md5);
+        if (sha == null && m == null) return null;
+        for (var stored : orderedIndexes(cfg, false)) {
+            var rec = state.packages.get(stored.id());
+            if (rec == null || rec.name == null || rec.name.isBlank() || !KuboClient.isValidCid(stored.rootCid())
+                    || !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
+            for (var chart : stored.index().charts()) {
+                if (sha != null ? sha.equals(chart.sha256()) : m.equals(chart.md5())) {
+                    if (!validGeneration(stored, rec)) break;
+                    return new IndexMatch(stored, chart, rec);
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean validGeneration(PackageIndexStore.StoredIndex stored, ChickPkgConfig.State.PackageRecord rec) {
+        try {
+            String delegation = PackageService.storedDelegation(rec);
+            if (!stored.signed()) return delegation.isEmpty() && rec.trustedIpnsId.isBlank()
+                    && rec.authenticatedPackageId.isBlank();
+            var signature = PackageIndexStore.loadSignature(dataDir, stored.id());
+            if (signature.isEmpty()) return false;
+            var env = PackageSigner.parseEnvelope(signature.get());
+            var index = stored.index();
+            String digest = PackageSigner.computeFilesDigest(index.toManifestFiles());
+            return digest.equals(env.filesDigest()) && digest.equals(stored.signedFilesDigest())
+                    && env.ipnsId().equals(stored.signerIpnsId())
+                    && (rec.trustedIpnsId.isBlank() || rec.trustedIpnsId.equals(env.ipnsId()))
+                    && (rec.authenticatedPackageId.isBlank() || rec.authenticatedPackageId.equals(env.id()))
+                    && (rec.signedFilesDigest.isBlank() || rec.signedFilesDigest.equals(digest))
+                    && rec.signedAtEpochMs <= env.signedAtEpochMs()
+                    && PackageSigner.verifyEnvelope(env, index.id(), index.version(), null, digest, null,
+                            rec.trustedIpnsId, delegation).valid();
+        } catch (IOException | IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static java.io.Closeable acquireDownloadLock(Path dataDir, KuboClient.CancellationToken cancel)
+            throws IOException {
+        try {
+            return AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled);
+        } catch (AtomicFiles.LockBusyException e) {
+            throw new DataLockBusyException("Data lock busy: another chick-pkg write still holds it after "
+                    + AtomicFiles.DEFAULT_LOCK_WAIT_MS + " ms", e);
+        } catch (java.io.InterruptedIOException e) {
+            if (cancel != null) cancel.throwIfCancelled();
+            throw e;
+        }
+    }
+
+    private static void sleep(long ms) throws IOException {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted waiting for data lock", ie);
+        }
+    }
+
+    private record Snapshot(ChickPkgConfig cfg, ChickPkgConfig.State state,
+            List<PackageIndexStore.StoredIndex> indexes) {}
+
+    /**
+     * Read-only chart lookup: takes no data lock, never recovers the WAL, never contacts Kubo and never writes.
+     * A pending transaction or a transient read failure reports {@code stale_local}.
+     *
+     * @throws IllegalArgumentException when neither hash is given or a hash is malformed
+     */
+    public Resolution resolveReadOnly(String sha256, String md5, boolean includeParent) throws IOException {
+        String sha = normalizeHash(sha256, 64, "sha256");
+        String m = normalizeHash(md5, 32, "md5");
+        if (sha == null && m == null) throw new IllegalArgumentException("sha256 or md5 is required");
+        Path journal = dataDir.resolve("tx.journal");
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) return Resolution.STALE_LOCAL;
+        Snapshot snap = null;
+        for (int attempt = 0; snap == null; attempt++) {
+            try {
+                var cfg = ChickPkgConfig.load(dataDir);
+                snap = new Snapshot(cfg, ChickPkgConfig.State.loadSnapshot(dataDir), orderedIndexes(cfg, true));
+            } catch (IOException e) {
+                // Windows atomic replacement can briefly deny access to a file being renamed.
+                if (!isTransient(e)) throw e;
+                if (attempt >= 2) return Resolution.STALE_LOCAL;
+                sleep(TRANSIENT_RETRY_MS);
+            }
+        }
+        var found = new ArrayList<Candidate>();
+        Path ipfsRoot = snap.cfg().resolveIpfsRoot(gameBaseDir);
+        for (var rec : snap.state().packages.values()) {
+            Path chart = localChart(ipfsRoot, rec, sha, m);
+            if (chart == null) continue;
+            String rel = rec.chartHashIndex.get(sha != null ? "sha256:" + sha : "md5:" + m);
+            found.add(new Candidate(rec.id, rel, "direct", rec.lastCid, !rec.signedFilesDigest.isBlank(), rec.stale));
+        }
+        boolean local = !found.isEmpty();
+        var parents = new ArrayList<Candidate>();
+        for (var stored : snap.indexes()) {
+            var rec = snap.state().packages.get(stored.id());
+            if (rec != null && !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
+            for (var c : stored.index().charts()) {
+                if (sha != null ? sha.equals(c.sha256()) : m.equals(c.md5())) {
+                    found.add(new Candidate(stored.id(), c.path(), "direct", stored.rootCid(), stored.signed(), stored.stale()));
+                } else if (sha == null && m != null && includeParent && c.orgMd5().contains(m)) {
+                    parents.add(new Candidate(stored.id(), c.path(), "parent", stored.rootCid(), stored.signed(), stored.stale()));
+                }
+            }
+        }
+        found.addAll(parents);
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) return Resolution.STALE_LOCAL;
+        String status = local ? "local_hit" : found.isEmpty() ? "not_found" : "index_hit";
+        return new Resolution(status, dedupe(found), false).limit(MAX_RESOLVE_CANDIDATES);
+    }
+
+    /** Drops repeated (packageId, relativePath, kind) rows, keeping the first (highest-priority) one. */
+    private static List<Candidate> dedupe(List<Candidate> candidates) {
+        var seen = new HashSet<String>();
+        var out = new ArrayList<Candidate>(candidates.size());
+        for (var c : candidates) {
+            if (seen.add(c.packageId() + "\0" + c.relativePath().toLowerCase(Locale.ROOT) + "\0" + c.kind())) out.add(c);
+        }
+        return out;
+    }
+
+    /** Installed chart located through the chart index and confirmed against the bytes on disk. */
+    private static Path localChart(Path ipfsRoot, ChickPkgConfig.State.PackageRecord rec, String sha256, String md5) {
+        String sha = lower(sha256);
+        String m = lower(md5);
+        // A requested SHA-256 is never satisfied through an MD5 index entry.
+        String rel = sha != null ? rec.chartHashIndex.get("sha256:" + sha)
+                : m != null ? rec.chartHashIndex.get("md5:" + m) : null;
+        if (rel == null || rec.name == null || rec.name.isBlank()) return null;
+        try {
+            Path dir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
+            Path p = PathSafety.resolveContained(dir, rel);
+            if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && matchesChartHash(p, sha, m))
+                return p.toAbsolutePath().normalize();
+        } catch (IOException ignored) {
+            // Unreadable or unsafe paths are not hits.
+        }
+        return null;
     }
 
     private static String shortHash(String hash) {
@@ -59,8 +289,10 @@ final class ChartDownloadService {
 
     /**
      * Handles an on-demand protocol v1 download request safely:
-     * - Fast-fails with NotFoundException (0 Kubo RPCs) when no local match or IPFS source exists
-     * - Verifies signed packages when chick-pkg.sig.json is present
+     * - Waits up to 2 s for the data lock, then fails with {@link DataLockBusyException}
+     * - Order: local chart index (0 RPC), stored subscription indexes (lazy song-unit PARTIAL_APPLY install),
+     *   legacy hints, then NotFoundException (0 Kubo RPCs) when no source exists
+     * - Verifies signed packages when chick-pkg-sig.json is present
      * - Verifies requested chart hash in staging BEFORE committing folder, state, pin, or MFS (zero trace on mismatch)
      * - On-demand CID downloads own their own cid-<prefix> folder (prevents remote manifest hijacking existing folders)
      * - appendIpfs stages all files, verifies requested chart hash first, indexes committed charts, and backs up collisions
@@ -75,7 +307,7 @@ final class ChartDownloadService {
             KuboClient.ProgressCallback progress
     ) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        try (AutoCloseable ignored = ChickPkgConfig.acquireDataLock(dataDir)) {
+        try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
             ChickPkgConfig cfg = service.config();
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
             PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
@@ -90,7 +322,14 @@ final class ChartDownloadService {
                 return new PackageService.DownloadOutcome(List.of(existing), List.of(existing));
             }
 
-            ChartSource source = resolveChartSource(cfg, state, sha256, md5, ipfsHint, appendIpfsHint, parentMd5);
+            IndexMatch indexed = resolveChartSource(cfg, state, sha256, md5);
+            if (indexed != null) {
+                DebugLog.log("download.route", "branch=index pkg=" + indexed.stored().id() + " sha256="
+                        + shortHash(sha256) + " md5=" + shortHash(md5));
+                return installSong(cfg, state, ipfsRoot, indexed, sha256, md5, cancel, progress);
+            }
+
+            ChartSource source = new ChartSource(ipfsHint, appendIpfsHint, parentMd5 == null ? List.of() : parentMd5);
             if (source.isEmpty()) {
                 DebugLog.logElapsed("download.route", t0, "branch=fast_not_found sha256=" + shortHash(sha256)
                         + " md5=" + shortHash(md5));
@@ -119,22 +358,30 @@ final class ChartDownloadService {
                     // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
                     String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
                     ChickPkgConfig.State.PackageRecord existingRec = state.packages.get(pkgId);
+                    if (existingRec != null && (!"ON_DEMAND".equals(existingRec.origin)
+                            || (!existingRec.lastCid.isBlank() && !cid.equals(existingRec.lastCid))))
+                        throw new IOException("On-demand package ID collision: " + pkgId);
+                    if (cfg.subscriptions.stream().anyMatch(sub -> pkgId.equalsIgnoreCase(sub.id())))
+                        throw new IOException("On-demand package ID conflicts with subscription: " + pkgId);
                     ChickPkgConfig.State.PackageRecord rec = existingRec == null
                             ? new ChickPkgConfig.State.PackageRecord()
                             : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
-                    if (existingRec == null || rec.origin == null || rec.origin.isBlank()) {
-                        rec.origin = "ON_DEMAND";
-                    }
+                    rec.origin = "ON_DEMAND";
                     rec.id = pkgId;
                     rec.name = pkgId;
+                    // A CID alias of an already delegated generation must retain both verification layers.
+                    if (existingRec != null && !"ipns".equals(parsed.kind())
+                            && !PackageService.storedDelegation(existingRec).isEmpty()) {
+                        resolvedIpfs = "ipns://" + PackageService.storedDelegation(existingRec);
+                        parsed = KuboClient.parseAddress(resolvedIpfs);
+                    }
+                    var trust = PackageService.sourceTrust(parsed, state, rec);
                     rec.address = resolvedIpfs;
-                    String trusted = "ipns".equals(parsed.kind()) && parsed.target().startsWith("k51")
-                            ? parsed.target() : rec.trustedIpnsId;
+                    rec.resolvedCid = cid;
+                    rec.resolvedAtEpochMs = System.currentTimeMillis();
                     var topLinks = kubo.listDir(cid, false);
-                    boolean signed = topLinks.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
-                    if (!signed && !trusted.isBlank()) throw new IOException("Missing signature for trusted package");
-                    PackageService.ResolvedPackage resolved = service.resolvePackageTree(
-                            kubo, cid, pkgId, pkgId, cancel, topLinks, signed ? rec : null, rec.subpackages, trusted, parsed);
+                    PackageService.ResolvedPackage resolved = service.resolveVerifiedPackageTree(
+                            kubo, cid, pkgId, cancel, topLinks, state, rec, trust, parsed);
                     ChickPkgManifest manifest = resolved.manifest();
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
@@ -174,7 +421,7 @@ final class ChartDownloadService {
                         throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
                     List<Path> diffCharts = stageAndCommitAppendIpfs(
-                            kubo, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
+                            kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
                     indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
                     allCharts.addAll(diffCharts);
                 }
@@ -196,6 +443,70 @@ final class ChartDownloadService {
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
         }
+    }
+
+    /**
+     * Lazy song-unit install: fetches only the files in the requested chart's song directory from the stored,
+     * verified generation root and applies them with PARTIAL_APPLY. Never queues library/added.
+     */
+    private PackageService.DownloadOutcome installSong(ChickPkgConfig cfg, ChickPkgConfig.State state, Path ipfsRoot,
+            IndexMatch match, String sha256, String md5, KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress) throws IOException {
+        var stored = match.stored();
+        var index = stored.index();
+        // Keep the WAL rollback snapshot independent of the in-progress record.
+        var rec = ChickPkgConfig.State.PackageRecord.fromMap(stored.id(), match.record().toMap());
+        String chartPath = match.chart().path();
+        String songDir = BgaClassifier.parentRel(chartPath);
+        var songDirs = new HashSet<String>();
+        for (var file : index.files()) {
+            if (file.category() == ChickPkgManifest.Category.CHART)
+                songDirs.add(BgaClassifier.parentRel(file.path()));
+        }
+        var songFiles = new LinkedHashMap<String, ChickPkgManifest.FileEntry>();
+        index.toManifestFiles().forEach((path, f) -> {
+            String owner = BgaClassifier.findClosestSongDir(BgaClassifier.parentRel(path), songDirs);
+            if (songDir.equals(owner) && !PathSafety.isReservedMetadataPath(path)) songFiles.put(path, f);
+        });
+        var charts = index.charts().stream().filter(c -> songFiles.containsKey(c.path()))
+                .map(c -> new ChickPkgManifest.ChartEntry(c.path(), c.md5(), c.sha256(), c.orgMd5(), null)).toList();
+        var previous = new LinkedHashMap<String, ChickPkgConfig.State.ManagedFile>();
+        rec.files.forEach((path, f) -> {
+            if (songFiles.containsKey(path)) previous.put(path, f);
+        });
+        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
+        var plan = ThreeWayDiff.compute(previous, songFiles, packageDir, cfg.includeBga, cfg.preserveOrig);
+        var subset = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(), rec.name, index.version(),
+                "", charts, songFiles, List.of());
+        WalUpdater.StagingVerifier verifier = payloadDir -> {
+            Path staged = PathSafety.resolveContained(payloadDir, chartPath);
+            Path chart = Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)
+                    ? staged : PathSafety.resolveContained(packageDir, chartPath);
+            if (!matchesChartHash(chart, sha256, md5))
+                throw new PackageService.NotFoundException("Indexed song did not contain requested chart hash");
+        };
+        WalUpdater.ApplyResult applied;
+        try (KuboClient kubo = service.openKubo(cfg)) {
+            var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+            try {
+                applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.seeding, cfg.includeBga,
+                        cancel, progress, verifier);
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    updater.recoverIfNeeded();
+                } catch (IOException | RuntimeException recovery) {
+                    failure.addSuppressed(recovery);
+                }
+                throw failure;
+            }
+        }
+        Path installed = PathSafety.resolveContained(packageDir, chartPath).toAbsolutePath().normalize();
+        if (!matchesChartHash(installed, sha256, md5))
+            throw new PackageService.NotFoundException("Installed song did not contain requested chart hash");
+        var all = new LinkedHashSet<Path>();
+        all.add(installed);
+        all.addAll(applied.addedOrUpdatedCharts());
+        return new PackageService.DownloadOutcome(List.of(installed), List.copyOf(all));
     }
 
     private void indexAppendedCharts(ChickPkgConfig.State state, Path ipfsRoot, Path baseDir, List<Path> diffCharts)
@@ -235,6 +546,7 @@ final class ChartDownloadService {
      */
     private List<Path> stageAndCommitAppendIpfs(
             KuboClient kubo,
+            ChickPkgConfig.State state,
             Path ipfsRoot,
             Path baseDir,
             String appendIpfsHint,
@@ -246,15 +558,16 @@ final class ChartDownloadService {
     ) throws IOException {
         PathSafety.rejectSymlinkOrReparsePoint(baseDir);
         KuboClient.ParsedAddress diffAddr = KuboClient.parseAddress(appendIpfsHint);
+        var candidate = new ChickPkgConfig.State.PackageRecord();
+        var trust = PackageService.sourceTrust(diffAddr, state, candidate);
         String diffCid = "cid".equals(diffAddr.kind()) ? diffAddr.target() : kubo.resolveName(diffAddr.target());
-        String stageName = ".staging-diff-" + diffCid.substring(0, Math.min(16, diffCid.length()));
-        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, stageName);
-        WalUpdater.deleteTree(stagingDir);
-        Files.createDirectories(stagingDir);
+        Path stagingDir = Files.createTempDirectory(ipfsRoot, ".staging-diff-");
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
             List<KuboClient.LsLink> links = kubo.listDir(diffCid, true);
+            boolean signed = links.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
+            if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
             long cumulative = 0;
             if (links.isEmpty()) {
                 Path tmp = stagingDir.resolve("single-payload");
@@ -267,16 +580,28 @@ final class ChartDownloadService {
                 stagedRelToFile.put(rel, finalStaged);
             } else {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-                service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                if (signed) {
+                    // Only authenticated descriptors may supply payload. Never append the source's own metadata.
+                    var manifest = service.verifiedManifest(kubo, diffCid, "append", cancel, links,
+                            state, candidate, trust);
+                    tree.putAll(manifest.files);
+                    tree.remove(ChickPkgToml.FILE_NAME);
+                } else {
+                    service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                }
                 PathSafety.checkCaseCollisions(tree.keySet());
-                for (String rel : tree.keySet()) {
+                for (var entry : tree.entrySet()) {
+                    String rel = entry.getKey();
+                    var descriptor = entry.getValue();
+                    if (signed && (descriptor.fileSize() < 0 || descriptor.sha256().isBlank()))
+                        throw new IOException("Incomplete signed file descriptor: " + rel);
                     if (cancel != null) cancel.throwIfCancelled();
                     long remaining = limits.maxPackageDownloadBytes() - cumulative;
                     Path staged = PathSafety.resolveContained(stagingDir, rel);
-                    long statSize = kubo.statFileSize(diffCid + "/" + rel);
+                    long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
                     KuboClient.CatResult res = kubo.catToFile(
                             diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
-                            statSize >= 0 ? statSize : null, null, cancel, progress);
+                            statSize >= 0 ? statSize : null, signed ? descriptor.sha256() : null, cancel, progress);
                     cumulative += res.bytes();
                     stagedRelToFile.put(rel, staged);
                 }
@@ -296,7 +621,7 @@ final class ChartDownloadService {
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(baseDir, stagedRelToFile, preserveOrig);
+            return commitAppend(baseDir, stagedRelToFile, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
         } finally {
             WalUpdater.deleteTree(stagingDir);
         }
@@ -309,14 +634,33 @@ final class ChartDownloadService {
         void run() throws IOException;
     }
 
-    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig)
-            throws IOException {
+    private static Set<String> managedPaths(ChickPkgConfig.State state, Path root, Path baseDir) throws IOException {
+        var paths = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for (var rec : state.packages.values()) {
+            if (rec.files.isEmpty()) continue;
+            Path owner = PathSafety.validateContainedChildDir(root, rec.name);
+            if (!baseDir.startsWith(owner)) continue;
+            for (String path : rec.files.keySet()) paths.add(owner.resolve(path).normalize().toString());
+        }
+        return paths;
+    }
+
+    private static void checkAppendTarget(Path target, Set<String> managed) throws IOException {
+        String name = target.getFileName().toString();
+        if (PathSafety.isReservedMetadataPath(name) || "chick-pkg.json".equalsIgnoreCase(name)
+                || managed.contains(target.toString()))
+            throw new PackageService.PolicyRefusedException("Refusing to overwrite managed file: " + name);
+    }
+
+    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig,
+            Set<String> managed) throws IOException {
         List<AppendMove> moves = new ArrayList<>();
         List<Path> charts = new ArrayList<>();
         Set<Path> backups = new HashSet<>();
         Set<Path> directories = new LinkedHashSet<>();
         for (var entry : staged.entrySet()) {
             Path target = PathSafety.resolveContained(baseDir, entry.getKey());
+            for (Path p = target; !p.equals(baseDir); p = p.getParent()) checkAppendTarget(p, managed);
             collectMissingParents(target.getParent(), directories);
             Path backup = null;
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
@@ -324,6 +668,7 @@ final class ChartDownloadService {
                     throw new PackageService.PolicyRefusedException("Refusing to overwrite existing file in base folder: " + entry.getKey());
                 }
                 backup = WalUpdater.nextOrigPath(target);
+                checkAppendTarget(backup, managed);
                 backups.add(backup);
             }
             moves.add(new AppendMove(entry.getValue(), target, backup));
@@ -381,17 +726,8 @@ final class ChartDownloadService {
 
     private static Path findExistingChart(ChickPkgConfig.State state, Path ipfsRoot, String sha256, String md5) {
         for (ChickPkgConfig.State.PackageRecord rec : state.packages.values()) {
-            String rel = null;
-            if (sha256 != null) rel = rec.chartHashIndex.get("sha256:" + sha256.toLowerCase(Locale.ROOT));
-            if (rel == null && md5 != null) rel = rec.chartHashIndex.get("md5:" + md5.toLowerCase(Locale.ROOT));
-            if (rel != null) {
-                try {
-                    Path p = PathSafety.resolveContained(ipfsRoot.resolve(rec.name), rel);
-                    if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && matchesChartHash(p, sha256, md5)) {
-                        return p.toAbsolutePath().normalize();
-                    }
-                } catch (IOException ignored) {}
-            }
+            Path p = localChart(ipfsRoot, rec, sha256, md5);
+            if (p != null) return p;
         }
         return null;
     }

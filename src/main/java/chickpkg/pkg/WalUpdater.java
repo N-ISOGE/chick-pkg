@@ -71,6 +71,25 @@ public final class WalUpdater {
         return dataDir.resolve("tx.journal");
     }
 
+    static Map<String, Object> parseJournal(String raw) throws IOException {
+        JsonCodec.VersionedObject parsed;
+        try {
+            parsed = JsonCodec.parseObjectWithExactIntField(raw, "schemaVersion");
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
+        }
+        Long version = parsed.exactIntValue();
+        if (!parsed.fieldPresent() || (version != 2L && version != 3L))
+            throw new IOException("Corrupt tx.journal: unsupported schemaVersion: " + version);
+        String stage = JsonCodec.asString(parsed.object(), "stage");
+        try {
+            Stage.valueOf(Objects.toString(stage, ""));
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Corrupt tx.journal stage: " + stage, e);
+        }
+        return parsed.object();
+    }
+
     /**
      * Recovers any incomplete transaction using strictly validated relative paths under ipfsRoot.
      * Refuses invalid journals without performing filesystem deletions.
@@ -80,33 +99,15 @@ public final class WalUpdater {
         Path jf = journalFile();
         if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) return false;
 
-        String raw = Files.readString(jf, StandardCharsets.UTF_8);
-        JsonCodec.VersionedObject parsed;
-        try {
-            parsed = JsonCodec.parseObjectWithExactIntField(raw, "schemaVersion");
-        } catch (IOException e) {
-            throw new IOException("Corrupt tx.journal refused: " + e.getMessage(), e);
-        }
-
-        Long version = parsed.exactIntValue();
-        if (!parsed.fieldPresent() || (version != 2L && version != 3L)) {
-            throw new IOException("Unsupported tx.journal schemaVersion: " + version);
-        }
-        Map<String, Object> j = parsed.object();
+        var j = parseJournal(Files.readString(jf, StandardCharsets.UTF_8));
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
         String stageStr = JsonCodec.asString(j, "stage");
         String rawPkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
-        if (stageStr == null || rawPkgName == null) {
-            throw new IOException("Invalid tx.journal missing stage or packageName");
-        }
-        Stage stage;
-        try {
-            stage = Stage.valueOf(stageStr);
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid tx.journal stage: " + stageStr);
-        }
+        if (pkgId != null) PackageIndexStore.invalidateStatCache(dataDir, pkgId);
+        if (rawPkgName == null) throw new IOException("Invalid tx.journal missing packageName");
+        Stage stage = Stage.valueOf(stageStr);
 
         // Reconstruct and validate roots strictly from trusted ipfsRoot + validated packageName
         String safePkgName = PathSafety.validatePackageName(rawPkgName);
@@ -116,7 +117,8 @@ public final class WalUpdater {
 
         if (stage == Stage.COMMITTED) {
             deleteTree(stagingDir);
-            var state = ChickPkgConfig.State.load(dataDir);
+            // Snapshot only: the journal overlay must not be persisted into state.json.
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             cleanupObsoleteBlobs(state, readStringList(j, "obsoleteBlobs"));
             var rec = state.packages.get(pkgId);
             if (rec != null) {
@@ -159,17 +161,25 @@ public final class WalUpdater {
         for (Path target : createdTargets) {
             ChickPkgConfig.deleteWithBackoff(target);
         }
+        int skippedIdentical = 0;
         for (var restore : restores.entrySet()) {
             Path target = restore.getKey();
+            Path backup = restore.getValue();
+            // An untouched target may be held open by the game; rewriting identical bytes would abort recovery.
+            if (sameContent(target, backup)) {
+                skippedIdentical++;
+                continue;
+            }
             Files.createDirectories(target.getParent());
             // Retain the source in case a later restore fails and recovery is retried.
-            ChickPkgConfig.copyWithBackoff(restore.getValue(), target);
+            ChickPkgConfig.copyWithBackoff(backup, target);
         }
 
         // Restore previous state.json entry (including subpackages) and sharedAssets if mutated
         ChickPkgConfig.State restoredState = null;
         if (pkgId != null && !pkgId.isBlank() && (j.containsKey("prevRecord") || j.containsKey("prevSharedAssets"))) {
-            ChickPkgConfig.State st = ChickPkgConfig.State.load(dataDir);
+            // Snapshot only: the journal overlay must not be persisted into state.json.
+            ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
             if (j.containsKey("prevRecord")) {
                 Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
                 if (prevRecMap == null) {
@@ -191,7 +201,7 @@ public final class WalUpdater {
         }
         List<String> createdBlobs = readStringList(j, "createdBlobs");
         if (!createdBlobs.isEmpty()) {
-            ChickPkgConfig.State st = restoredState != null ? restoredState : ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State st = restoredState != null ? restoredState : ChickPkgConfig.State.loadSnapshot(dataDir);
             cleanupObsoleteBlobs(st, createdBlobs);
         }
 
@@ -203,6 +213,7 @@ public final class WalUpdater {
         ChickPkgConfig.deleteWithBackoff(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
                 + " backups=" + restores.size()
+                + " skippedIdentical=" + skippedIdentical
                 + " createdRemoved=" + createdTargets.size()
                 + " action=rolled_back");
         return true;
@@ -234,24 +245,67 @@ public final class WalUpdater {
             String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
             ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
-        return apply(state, record, targetCid, manifest, null, plan, seeding, includeBga, cancel, progress, verifier);
+        return apply(state, record, targetCid, manifest, null, plan, seeding, includeBga, cancel, progress, verifier, null, false);
     }
 
     public ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
             String targetCid, PackageService.ResolvedPackage resolved, ThreeWayDiff.DiffPlan plan,
             ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
-        return apply(state, record, targetCid, resolved.manifest(), resolved, plan, seeding, includeBga, cancel, progress, verifier);
+        return apply(state, record, targetCid, resolved.manifest(), resolved, plan, seeding, includeBga, cancel, progress,
+                verifier, null, false);
+    }
+
+    ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, PackageService.ResolvedPackage resolved, ThreeWayDiff.DiffPlan plan,
+            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress, StagingVerifier verifier, String prefetchedToml) throws IOException {
+        return apply(state, record, targetCid, resolved.manifest(), resolved, plan, seeding, includeBga, cancel, progress,
+                verifier, prefetchedToml, false);
+    }
+
+    ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
+            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress, StagingVerifier verifier, String prefetchedToml) throws IOException {
+        return apply(state, record, targetCid, manifest, null, plan, seeding, includeBga, cancel, progress, verifier,
+                prefetchedToml, false);
+    }
+
+    /**
+     * PARTIAL_APPLY: installs a subset of a generation. Out-of-scope files, chart index entries,
+     * pins and the recorded policy stay as they are. Only managed files in this subset can gain pins.
+     */
+    ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, boolean includeBga,
+            KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress, StagingVerifier verifier)
+            throws IOException {
+        return applyPartial(state, record, targetCid, subset, plan, ChickPkgConfig.Seeding.none, includeBga,
+                cancel, progress, verifier);
+    }
+
+    ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding,
+            boolean includeBga, KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
+            StagingVerifier verifier) throws IOException {
+        var existingRec = state.packages.get(record.id);
+        if (existingRec != null && !existingRec.installRoot.isBlank()
+                && !ipfsRoot.equals(Path.of(existingRec.installRoot).toAbsolutePath().normalize()))
+            throw new IOException("Refusing partial install across different installRoot: "
+                    + existingRec.installRoot + " -> " + ipfsRoot);
+        return apply(state, record, targetCid, subset, null, plan, seeding, includeBga, cancel,
+                progress, verifier, null, true);
     }
 
     private ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
             String targetCid, ChickPkgManifest manifest, PackageService.ResolvedPackage resolved,
             ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding, boolean includeBga,
             KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
-            StagingVerifier verifier) throws IOException {
+            StagingVerifier verifier, String prefetchedToml, boolean partial) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         recoverIfNeeded();
         checkCancelled(cancel);
+        PackageIndexStore.invalidateStatCache(dataDir, record.id);
 
         String safePkgName = PathSafety.validatePackageName(record.name);
         PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
@@ -300,7 +354,15 @@ public final class WalUpdater {
             long remaining = limits.maxPackageDownloadBytes() - cumulative;
             long singleCap = Math.min(limits.maxSingleFileBytes(), remaining);
             KuboClient.CatResult res;
-            if (SharedAssetStore.isValidSha256(f.sha256()) && SharedAssetStore.hasValidBlob(ipfsRoot, f.sha256())) {
+            if (prefetchedToml != null && ChickPkgToml.FILE_NAME.equals(f.path())) {
+                Long expectedSize = f.fileSize() >= 0 ? f.fileSize() : null;
+                long size = prefetchedToml.getBytes(StandardCharsets.UTF_8).length;
+                String hash = ThreeWayDiff.sha256OfText(prefetchedToml);
+                if (size > singleCap || expectedSize == null || size != expectedSize || !hash.equals(f.sha256()))
+                    throw new IOException("Prefetched TOML does not match index");
+                ChickPkgConfig.writeAtomicDurable(stagedPath, prefetchedToml);
+                res = new KuboClient.CatResult(size, hash);
+            } else if (SharedAssetStore.isValidSha256(f.sha256()) && SharedAssetStore.hasValidBlob(ipfsRoot, f.sha256())) {
                 SharedAssetStore.linkOrCopyFromBlob(ipfsRoot, f.sha256(), stagedPath);
                 long sz = Files.size(stagedPath);
                 if (sz > singleCap) {
@@ -387,7 +449,8 @@ public final class WalUpdater {
                     || act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED) {
                 Path target = PathSafety.resolveContained(packageDir, act.path());
                 if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED) {
+                    if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED
+                            || act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE) {
                         var previous = prevAllFiles.get(act.path());
                         if (previous == null) {
                             previous = prevAllFiles.entrySet().stream()
@@ -452,20 +515,32 @@ public final class WalUpdater {
         Set<String> excludedBga = plan.excludedBgaPaths();
         boolean sameCid = targetCid.equals(record.lastCid);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
-        record.lastCid = targetCid;
-        record.includeBga = includeBga;
-        record.tracksExclusions = true;
+        if (partial) {
+            if (record.lastCid == null || record.lastCid.isBlank()) record.lastCid = targetCid;
+            boolean diverged = existingInState != null && existingInState.lastCid != null && !existingInState.lastCid.isBlank()
+                    && !existingInState.lastCid.equals(targetCid);
+            if (diverged || (!"FULL".equals(record.installedScope) && !"NON_BGA".equals(record.installedScope)))
+                record.installedScope = "PARTIAL";
+        } else {
+            record.lastCid = targetCid;
+            record.includeBga = includeBga;
+            record.tracksExclusions = true;
+            record.files.clear();
+        }
         record.lastSyncEpochMs = System.currentTimeMillis();
-        record.files.clear();
-        record.subpackages.clear();
-        if (resolved != null && !resolved.subpackages().isEmpty()) {
-            record.subpackages.putAll(resolved.subpackages());
+        Set<String> obsoleteBlobs;
+        if (!partial) {
+            record.subpackages.clear();
+            if (resolved != null && !resolved.subpackages().isEmpty()) {
+                record.subpackages.putAll(resolved.subpackages());
+            }
+            obsoleteBlobs = state.removeAssetOwnersForPackage(record.id);
+        } else {
+            obsoleteBlobs = new LinkedHashSet<>();
         }
 
         Map<String, PackageService.SubpackageFileSlot> childSlots = resolved == null ? Map.of() : resolved.childFileSlots();
         Map<String, String> fileOwnerKeys = resolved == null ? Map.of() : resolved.fileOwnerKeys();
-        Set<String> obsoleteBlobs = state.removeAssetOwnersForPackage(record.id);
-
         Map<String, ChickPkgConfig.State.ManagedFile> allFinalFiles = new LinkedHashMap<>();
         for (ChickPkgManifest.FileEntry f : manifest.files.values()) {
             var status = excludedBga.contains(f.path()) ? ChickPkgConfig.FileState.EXCLUDED_BY_POLICY
@@ -503,13 +578,13 @@ public final class WalUpdater {
             }
         }
 
-        record.chartHashIndex.clear();
+        if (!partial) record.chartHashIndex.clear();
         for (ChickPkgManifest.ChartEntry c : manifest.charts) {
             if (c.sha256() != null) record.chartHashIndex.put("sha256:" + c.sha256(), c.path());
             if (c.md5() != null) record.chartHashIndex.put("md5:" + c.md5(), c.path());
         }
         // For legacy packages without manifest charts[], index downloaded chart hashes directly
-        if (manifest.charts.isEmpty()) {
+        if (manifest.charts.isEmpty() && !partial) {
             for (var e : allFinalFiles.entrySet()) {
                 if (PathSafety.isChartPath(e.getKey()) && !e.getValue().sha256().isBlank()) {
                     record.chartHashIndex.put("sha256:" + e.getValue().sha256(), e.getKey());
@@ -524,15 +599,34 @@ public final class WalUpdater {
 
         Set<String> desired = new LinkedHashSet<>();
         if (seeding == ChickPkgConfig.Seeding.installed_only) {
-            desired.add(targetCid);
+            if (!partial) desired.add(targetCid);
             for (var entry : allFinalFiles.entrySet()) {
                 if (entry.getValue().state() == ChickPkgConfig.FileState.MANAGED && !preserved.contains(entry.getKey()))
                     desired.add(sourceCidPaths.getOrDefault(entry.getKey(), targetCid + "/" + entry.getKey()));
             }
         }
-        if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
-            warnings.add("full_pack pins all content including excluded BGA.");
-        PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid, desired, cancel, warnings);
+        // Pins are reconciled while the journal is still MOVED_NEW and before state.json is written, so a
+        // failure here leaves state.json untouched and the next recovery rolls the files back.
+        try {
+            if (partial) {
+                if (seeding == ChickPkgConfig.Seeding.full_pack) {
+                    String warning = "Partial install skipped full_pack seeding and MFS";
+                    warnings.add(warning);
+                    DebugLog.log("sync.partial", warning);
+                } else if (!desired.isEmpty()) {
+                    PinOwnership.addPartialPins(kubo, state, record, desired, cancel, warnings);
+                }
+            } else {
+                if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
+                    warnings.add("full_pack pins all content including excluded BGA.");
+                PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid,
+                        desired, cancel, warnings);
+            }
+        } catch (IOException | RuntimeException e) {
+            DebugLog.log("sync.apply", "pkg=" + record.id + " stage=MOVED_NEW pins=failed journal=retained err="
+                    + e.getClass().getSimpleName());
+            throw e;
+        }
         record.installRoot = ipfsRoot.toString();
         state.packages.put(record.id, record);
         state.save(dataDir);
@@ -549,8 +643,7 @@ public final class WalUpdater {
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
         ChickPkgConfig.deleteWithBackoff(journalFile());
-        int pinCount = seeding == ChickPkgConfig.Seeding.none ? 0
-                : (desired.isEmpty() ? 1 : desired.size());
+        int pinCount = !partial && seeding == ChickPkgConfig.Seeding.full_pack ? 1 : desired.size();
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);
 
@@ -602,6 +695,17 @@ public final class WalUpdater {
         if (createdBlobs != null && !createdBlobs.isEmpty()) j.put("createdBlobs", createdBlobs);
         if (obsoleteBlobs != null && !obsoleteBlobs.isEmpty()) j.put("obsoleteBlobs", obsoleteBlobs);
         ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
+    }
+
+    private static boolean sameContent(Path target, Path backup) {
+        try {
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return false;
+            if (Files.size(target) != Files.size(backup)) return false;
+            return ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(ThreeWayDiff.sha256OfFile(backup));
+        } catch (IOException e) {
+            // Unreadable target: fall back to restoring from the backup.
+            return false;
+        }
     }
 
     private static void checkCancelled(KuboClient.CancellationToken cancel) throws KuboClient.CancelledException {
