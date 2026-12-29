@@ -1,34 +1,28 @@
 package chickpkg.ui;
 
-import javafx.geometry.Pos;
-import javafx.scene.Node;
-import javafx.scene.control.Button;
-import javafx.scene.control.Control;
-import javafx.scene.control.Label;
-import javafx.scene.control.ProgressBar;
-import javafx.scene.layout.HBox;
-import javafx.scene.layout.Priority;
-import javafx.scene.layout.Region;
-import javafx.scene.layout.VBox;
-
+import javax.swing.*;
+import javax.swing.border.CompoundBorder;
+import javax.swing.border.EmptyBorder;
+import javax.swing.border.LineBorder;
+import java.awt.*;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Pure JavaFX view component rendered above the subscriptions/published tree to display
+ * Pure Swing view component rendered above the subscriptions/published tree to display
  * live package publish progress, cancellation, and outcome-specific recovery actions.
  */
 final class PublishBanner {
-    private final VBox container;
-    private final Label label;
-    private final ProgressBar progress;
-    private final HBox actionsRow;
-    private final Button cancelBtn;
-    private final Button retryIpnsBtn;
-    private final Button copyCidBtn;
-    private final Button addSubBtn;
-    private final Button retryBtn;
-    private final Button dismissBtn;
+    private final JPanel container;
+    private final JTextArea label;
+    private final JProgressBar progress;
+    private final JPanel actionsRow;
+    private final JButton cancelBtn;
+    private final JButton retryIpnsBtn;
+    private final JButton copyCidBtn;
+    private final JButton addSubBtn;
+    private final JButton retryBtn;
+    private final JButton dismissBtn;
 
     PublishBanner(
             Locale locale,
@@ -38,10 +32,17 @@ final class PublishBanner {
             Runnable onAddSub,
             Runnable onRetry
     ) {
-        label = new Label();
-        label.setWrapText(true);
-        progress = new ProgressBar(0);
-        progress.setMaxWidth(Double.MAX_VALUE);
+        label = new JTextArea();
+        label.setLineWrap(true);
+        label.setWrapStyleWord(true);
+        label.setEditable(false);
+        label.setOpaque(false);
+        label.setFocusable(false);
+        label.setBorder(BorderFactory.createEmptyBorder());
+        Font labelFont = UIManager.getFont("Label.font");
+        if (labelFont != null) label.setFont(labelFont);
+        progress = new JProgressBar(0, 100);
+        progress.setStringPainted(false);
 
         cancelBtn = button(PanelText.t(locale, "btn.cancel"), onCancel);
         retryIpnsBtn = button(PanelText.t(locale, "btn.retryIpns"), onRetryIpns);
@@ -50,77 +51,115 @@ final class PublishBanner {
         retryBtn = button(PanelText.t(locale, "btn.retry"), onRetry);
         dismissBtn = button(PanelText.t(locale, "btn.dismiss"), this::hide);
 
-        actionsRow = new HBox(6);
-        actionsRow.setAlignment(Pos.CENTER_LEFT);
-        HBox topRow = new HBox(8, label, spacer(), cancelBtn);
-        topRow.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(label, Priority.ALWAYS);
+        JPanel topRow = new JPanel(new BorderLayout(8, 0));
+        topRow.setOpaque(false);
+        topRow.add(label, BorderLayout.CENTER);
+        topRow.add(cancelBtn, BorderLayout.EAST);
 
-        container = new VBox(6, topRow, progress, actionsRow);
-        container.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 8;");
+        actionsRow = new JPanel();
+        actionsRow.setLayout(new BoxLayout(actionsRow, BoxLayout.X_AXIS));
+        actionsRow.setOpaque(false);
+
+        container = new JPanel();
+        container.setLayout(new BoxLayout(container, BoxLayout.Y_AXIS));
+        Color borderColor = UIManager.getColor("Component.borderColor");
+        if (borderColor == null) borderColor = new Color(180, 180, 180);
+        container.setBorder(new CompoundBorder(new LineBorder(borderColor, 1, true), new EmptyBorder(8, 8, 8, 8)));
+
+        topRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+        progress.setAlignmentX(Component.LEFT_ALIGNMENT);
+        actionsRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        container.add(topRow);
+        container.add(Box.createVerticalStrut(6));
+        container.add(progress);
+        container.add(Box.createVerticalStrut(6));
+        container.add(actionsRow);
         hide();
     }
 
-    Node node() {
+    JComponent node() {
         return container;
     }
 
     /** Buttons that trigger background worker actions and should be disabled while busy. */
-    List<Control> busyManagedButtons() {
+    List<JComponent> busyManagedButtons() {
         return List.of(retryIpnsBtn, addSubBtn, retryBtn);
     }
 
     void showProgress(String text, double value) {
-        label.setText(text);
-        progress.setProgress(value);
+        setLabelText(text);
+        if (value < 0) {
+            progress.setIndeterminate(true);
+        } else {
+            progress.setIndeterminate(false);
+            progress.setValue(Math.max(0, Math.min(100, (int) Math.round(value * 100.0))));
+        }
         progress.setVisible(true);
-        progress.setManaged(true);
         cancelBtn.setVisible(true);
-        cancelBtn.setManaged(true);
-        cancelBtn.setDisable(false);
-        actionsRow.getChildren().clear();
+        cancelBtn.setEnabled(true);
+        actionsRow.removeAll();
         actionsRow.setVisible(false);
-        actionsRow.setManaged(false);
         container.setVisible(true);
-        container.setManaged(true);
+        refresh();
     }
 
     void markCancelling(String text) {
-        cancelBtn.setDisable(true);
-        label.setText(text);
+        cancelBtn.setEnabled(false);
+        setLabelText(text);
+        refresh();
     }
 
     void showOutcome(String text, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
-        label.setText(text);
+        setLabelText(text);
         progress.setVisible(false);
-        progress.setManaged(false);
         cancelBtn.setVisible(false);
-        cancelBtn.setManaged(false);
-        actionsRow.getChildren().clear();
-        if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
-        if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
-        if (canRetry) actionsRow.getChildren().add(retryBtn);
-        actionsRow.getChildren().addAll(spacer(), dismissBtn);
+        actionsRow.removeAll();
+        boolean added = false;
+        if (canRetryIpns) {
+            actionsRow.add(retryIpnsBtn);
+            added = true;
+        }
+        if (hasCid) {
+            if (added) actionsRow.add(Box.createHorizontalStrut(6));
+            actionsRow.add(copyCidBtn);
+            actionsRow.add(Box.createHorizontalStrut(6));
+            actionsRow.add(addSubBtn);
+            added = true;
+        }
+        if (canRetry) {
+            if (added) actionsRow.add(Box.createHorizontalStrut(6));
+            actionsRow.add(retryBtn);
+        }
+        actionsRow.add(Box.createHorizontalGlue());
+        actionsRow.add(dismissBtn);
         actionsRow.setVisible(true);
-        actionsRow.setManaged(true);
         container.setVisible(true);
-        container.setManaged(true);
+        refresh();
     }
 
     void hide() {
         container.setVisible(false);
-        container.setManaged(false);
+        refresh();
     }
 
-    private static Button button(String text, Runnable handler) {
-        Button b = new Button(text);
-        b.setOnAction(e -> handler.run());
+    private void setLabelText(String text) {
+        label.setText(text == null ? "" : text);
+    }
+
+    private void refresh() {
+        container.revalidate();
+        container.repaint();
+        Container parent = container.getParent();
+        if (parent != null) {
+            parent.revalidate();
+            parent.repaint();
+        }
+    }
+
+    private static JButton button(String text, Runnable handler) {
+        JButton b = new JButton(text);
+        b.addActionListener(e -> handler.run());
         return b;
-    }
-
-    private static Region spacer() {
-        Region r = new Region();
-        HBox.setHgrow(r, Priority.ALWAYS);
-        return r;
     }
 }

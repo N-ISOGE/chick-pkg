@@ -2,7 +2,7 @@
 
 `chick-pkg` follows beatoraja 0.9.0's strictly process-isolated external tool architecture (zero host Java class contracts, zero host modifications):
 1. **External Song Downloader Protocol v1 (`--stdio`):** persistent NDJSON JSON-RPC 2.0 daemon (`capabilities: {"song.download": [1], "library.notify": [1]}`).
-2. **Standalone Settings & Publish Window (`tool.json` `"gui"`):** separate JavaFX 17 process (`chickpkg.Main --gui`) spawned by the launcher's **Open settings** button.
+2. **Standalone Settings & Publish Window (`tool.json` `"gui"`):** separate Swing process (`chickpkg.Main --gui`, standard Java 17 `java.desktop`, no JavaFX required) spawned by the launcher's **Open settings** button.
 3. **One-Shot Scripting CLI (`--cli`):** headless single-line JSON commands for automation.
 
 ---
@@ -132,7 +132,7 @@ Reconcile uses batched multi-arg `pin/ls?type=recursive|all&arg=...` (64 targets
 
 ## 6. CLI Reference (`--cli`)
 
-Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prints exactly one JSON object to stdout (`{"ok": true, ...}` or `{"ok": false, ...}` with non-zero exit code; `verify-sig` returns `valid` and `reason`). Separate launch modes: `--gui` (standalone JavaFX window) and `--stdio` (persistent JSON-RPC daemon).
+Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prints exactly one JSON object to stdout (`{"ok": true, ...}` or `{"ok": false, ...}` with non-zero exit code; `verify-sig` returns `valid` and `reason`). Separate launch modes: `--gui` (standalone Swing window) and `--stdio` (persistent JSON-RPC daemon).
 
 | Command | Purpose |
 | --- | --- |

@@ -12,8 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
-          distribution: liberica
-          java-package: jdk+fx
+          distribution: temurin
           java-version: '17'
       - name: Build, test, and package ZIP
         run: ./gradlew --no-daemon check distZip

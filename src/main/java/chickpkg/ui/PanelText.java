@@ -10,7 +10,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** JavaFX-free labels and formatting for the standalone GUI. */
+/** Toolkit-independent labels and formatting for the standalone Swing GUI. */
 public final class PanelText {
     private PanelText() {}
 

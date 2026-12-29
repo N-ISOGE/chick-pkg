@@ -21,7 +21,7 @@ import java.util.*;
 /**
  * Entrypoint for chick-pkg:
  * - --stdio : protocol v1 persistent JSON-RPC 2.0 daemon
- * - --gui   : standalone JavaFX 17 settings & publishing window
+ * - --gui   : standalone Swing settings & publishing window
  * - --cli   : one-shot JSON commands
  */
 public final class Main {

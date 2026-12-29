@@ -12,8 +12,6 @@ group = "bms.player.chickpkg"
 version = "0.1.0"
 
 java {
-    toolchain.languageVersion.set(JavaLanguageVersion.of(17))
-    // No --release: ct.sym hides the JDK-bundled javafx.* modules.
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
 }
@@ -34,6 +32,7 @@ dependencies {
 
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
+    options.release.set(17)
 }
 
 tasks.withType<AbstractArchiveTask>().configureEach {
@@ -146,6 +145,9 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
                 if (imp.startsWith("org.tomlj.") && pkg != "toml") {
                     violations += "$rel must not import TomlJ directly; use chickpkg.toml.TomlCodec ($imp)"
                 }
+                if (imp.startsWith("javafx.")) {
+                    violations += "$rel must not import JavaFX ($imp); use standard Java 17 Swing"
+                }
                 val internalPkg = if (imp.startsWith("chickpkg.")) imp.removePrefix("chickpkg.").substringBefore('.') else null
                 when (pkg) {
                     "util", "json", "toml" -> if (internalPkg != null && internalPkg != pkg) {
@@ -154,7 +156,7 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
                     "ipfs" -> if (internalPkg != null && internalPkg !in setOf("ipfs", "json", "util")) {
                         violations += "$rel cannot import higher layer $imp"
                     }
-                    "rpc" -> if (imp.startsWith("javafx.") || internalPkg == "ui") {
+                    "rpc" -> if (imp.startsWith("javafx.") || imp.startsWith("javax.swing.") || imp.startsWith("java.awt.") || internalPkg == "ui") {
                         violations += "$rel must stay headless (forbidden import $imp)"
                     }
                     "ui" -> if (internalPkg == "rpc") {

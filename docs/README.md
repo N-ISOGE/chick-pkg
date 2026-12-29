@@ -2,7 +2,7 @@
 
 ## English
 
-`chick-pkg` is a standalone external song-downloader and publisher plugin (`tools/chick-pkg/`) for beatoraja 0.9.0+. It follows beatoraja's process-isolated external tool model (zero host Java class contracts, zero host modifications): `--stdio` handles JSON-RPC downloads and `"gui"` launches the standalone JavaFX 17 settings and publishing window.
+`chick-pkg` is a standalone external song-downloader and publisher plugin (`tools/chick-pkg/`) for beatoraja 0.9.0+. It follows beatoraja's process-isolated external tool model (zero host Java class contracts, zero host modifications): `--stdio` handles JSON-RPC downloads and `"gui"` launches the standalone Swing settings and publishing window (standard Java 17, no JavaFX required).
 
 ### Installation & Setup
 

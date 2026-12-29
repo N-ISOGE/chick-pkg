@@ -8,7 +8,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 | Area | Design |
 | --- | --- |
-| **Host Integration** | Standard `tool.json` `"rpc"` (`--stdio` NDJSON v1) + `"gui"` (`--gui` standalone JavaFX 17 window) |
+| **Host Integration** | Standard `tool.json` `"rpc"` (`--stdio` NDJSON v1) + `"gui"` (`--gui` standalone Swing window, standard Java 17) |
 | **Sync & Safety** | 3-way OSTree diff, 4-stage WAL (`tx.journal` v3) with idempotent `ROLLED_BACK` cleanup, pre-commit zero-trace hash verification, junction-safe `deleteTree`, NTFS backoff |
 | **Kubo & Seeding** | Per-PeerID `state.json` v2, `OwnerKey` + resolved leaf-CID pin isolation, 64-arg batched `pin/ls`, CID-guarded `/chick-pkg/{sub,pub,ondemand}/<id>` MFS |
 | **Publishing** | Offline Ed25519 signing, single-stream 256 KiB buffered multipart upload (1 MiB UnixFS chunks) with live progress & cancel, CID preservation + `Retry IPNS only` |
@@ -22,7 +22,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 ## Entrypoints
 
-- `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
+- `chickpkg.Main --gui` — Standalone Swing settings, reconciliation, and publishing window on standard Java 17 (zero JavaFX, zero Kubo RPC on open).
 - `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`capabilities: song.download`, `library.notify`; RPC methods `download`, `initialize`, `shutdown`, and async control extensions).
 - `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-import-kubo`, `sign`, `verify-sig`, `publish`).
 
@@ -36,7 +36,7 @@ Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg
   tools/chick-pkg/
     tool.json                 # "gui" + "rpc" declarations
     lib/
-      chick-pkg.jar           # Java 17 + host JavaFX 17 (0 host classes)
+      chick-pkg.jar           # Standard Java 17 + Swing (0 host classes, 0 JavaFX)
       gson-2.15.0.jar         # Strict JSON codec (Apache-2.0)
       tomlj-2.2.0.jar         # TOML v1.0 codec (Apache-2.0; shades BSD-3-Clause ANTLR 4 runtime)
     licenses/
@@ -60,7 +60,7 @@ Full user and developer documentation lives under [`docs/`](docs/README.md):
 
 ## Build & Test
 
-Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `jdk+fx`):
+Requires standard Java 17+ (no JavaFX or custom JDK distribution required):
 
 ```bash
 ./gradlew --no-daemon check distZip
