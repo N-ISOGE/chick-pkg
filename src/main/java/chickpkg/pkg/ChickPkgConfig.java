@@ -372,6 +372,7 @@ public final class ChickPkgConfig {
             public String trustedIpnsId = "";
             public long signedAtEpochMs;
             public String authenticatedPackageId = "";
+            public String signedFilesDigest = "";
             public String keyScope = "";
             public PackageLifecycle lifecycle = PackageLifecycle.UNINSTALLED;
 
@@ -398,6 +399,7 @@ public final class ChickPkgConfig {
                 m.put("trustedIpnsId", trustedIpnsId);
                 m.put("signedAtEpochMs", signedAtEpochMs);
                 m.put("authenticatedPackageId", authenticatedPackageId);
+                if (!signedFilesDigest.isBlank()) m.put("signedFilesDigest", signedFilesDigest);
                 m.put("keyScope", keyScope);
                 m.put("lastCid", lastCid == null ? "" : lastCid);
                 m.put("directPins", List.copyOf(directPins));
@@ -424,6 +426,7 @@ public final class ChickPkgConfig {
                 Long signedAt = JsonCodec.asLong(pm, "signedAtEpochMs");
                 r.signedAtEpochMs = signedAt == null ? 0L : signedAt;
                 r.authenticatedPackageId = nonNull(JsonCodec.asString(pm, "authenticatedPackageId"));
+                r.signedFilesDigest = nonNull(JsonCodec.asString(pm, "signedFilesDigest"));
                 r.keyScope = nonNull(JsonCodec.asString(pm, "keyScope"));
                 r.lifecycle = PackageLifecycle.valueOf(nonBlank(JsonCodec.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));
@@ -508,6 +511,9 @@ public final class ChickPkgConfig {
             public boolean ipnsPublished;
             public String keyName = "";
             public long publishedAtEpochMs;
+            public String publishedFilesDigest = "";
+            public long signedAtEpochMs = 0L;
+            public String cidProfile = "";
 
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
@@ -520,6 +526,9 @@ public final class ChickPkgConfig {
                 m.put("ipnsPublished", ipnsPublished);
                 m.put("keyName", keyName);
                 m.put("publishedAtEpochMs", publishedAtEpochMs);
+                if (!publishedFilesDigest.isBlank()) m.put("publishedFilesDigest", publishedFilesDigest);
+                if (signedAtEpochMs > 0) m.put("signedAtEpochMs", signedAtEpochMs);
+                if (!cidProfile.isBlank()) m.put("cidProfile", cidProfile);
                 return m;
             }
 
@@ -534,6 +543,9 @@ public final class ChickPkgConfig {
                 r.ipnsPublished = Boolean.TRUE.equals(m.get("ipnsPublished"));
                 r.keyName = nonNull(JsonCodec.asString(m, "keyName"));
                 r.publishedAtEpochMs = number(m, "publishedAtEpochMs");
+                r.publishedFilesDigest = nonNull(JsonCodec.asString(m, "publishedFilesDigest"));
+                r.signedAtEpochMs = number(m, "signedAtEpochMs");
+                r.cidProfile = nonNull(JsonCodec.asString(m, "cidProfile"));
                 return r;
             }
         }

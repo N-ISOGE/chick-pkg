@@ -17,7 +17,7 @@ When reading a remote root, a Client MUST select the first applicable representa
 2. Otherwise a non-directory `chick-pkg.json` supplies the explicit index (section 3).
 3. Otherwise an unsigned, untrusted root MAY be read as a legacy plain tree. Its file set MUST be nonempty. The Client assigns `CHART` by chart extension and `OTHER` otherwise, with `preserve = false`, version `legacy` and locally supplied ID and name.
 
-Root metadata names are case-sensitive. A failure in the selected representation MUST stop processing. A signature requires a manifest, and a trusted source requires a signature. See [Signing and Trust](./02-signing-and-trust-spec.md). The standard publisher uploads the classified TOML tree plus `chick-pkg.sig.json`. It does not generate a JSON index.
+Root metadata names are case-sensitive when selecting a representation. Any other case spelling of `chick-pkg.toml` or `chick-pkg.sig.json` is a reserved path and is rejected (section 5.1). A failure in the selected representation MUST stop processing. A signature requires a manifest, and a trusted source requires a signature. See [Signing and Trust](./02-signing-and-trust-spec.md). The standard publisher uploads the classified TOML tree plus `chick-pkg.sig.json`. It does not generate a JSON index.
 
 Throughout this specification, regexes match the entire input unless stated otherwise. Trimming means Java `String.trim()`, blank testing means `String.isBlank()`, and lowercasing uses `Locale.ROOT`. Lengths of Java strings count UTF-16 code units.
 
@@ -29,39 +29,40 @@ Producers MUST emit TOML v1.0 in valid UTF-8. In the reference implementation, l
 
 Readers MUST reject null input and any syntax error, including duplicate definitions. The reference uses TomlJ and rejects the whole result when `hasErrors()` is true. It never uses a partial parse.
 
-The following types describe Producer output. A typed read treats an absent or wrong-type scalar or table as absent. A string list is an array from which the reader retains only string elements in order. A missing or non-array list yields `[]`. Unknown keys do not affect classification.
+Typed reads are **fail-closed**. A key that is present with the wrong TOML type MUST be rejected with an error and MUST NOT be treated as absent or replaced by its default. Only an absent key selects its default. A string list is an array whose elements are all strings. A present value that is not an array, or an array containing any non-string element, is an error. A table-valued key (`[bga]`, `[preserve]`, `[sabun]`, `[ignore]`) whose value is not a table is an error. Unknown root keys, and unknown keys inside `[bga]`, `[preserve]` and `[sabun]`, do not affect classification. Unknown keys inside `[ignore]` are rejected (below).
 
 | Root key | Type | Requirement or default |
 | --- | --- | --- |
 | `schema` | integer | Required. MUST equal `1` at full integer width. |
 | `id` | string | Required. MUST match `[a-z0-9][a-z0-9-]{0,63}` without trimming. |
 | `name` | string | Missing or blank selects `id`. Validate as a package name (section 4). |
-| `version` | string | Default `""`. Trim, then accept empty or require the version pattern below. |
-| `authors` | string list | A nonempty list takes precedence. Otherwise use `[meta].authors`, then `[]`. |
-| `event` | string | Fall back to `[meta].event`, then `""`. An explicit empty string wins. |
+| `version` | string | Default `""`. Not trimmed. Accept empty or require the version grammar below. |
+| `authors` | string list | Root key only. Default `[]`. |
+| `event` | string | Root key only. Default `""`. |
 | `preserve_stagefile` | boolean | Default `true`. Protect exact presentation references during automatic BGA detection. |
 | `absorb_nested` | boolean | Default `false`. Controls undeclared nested roots (section 5.1). |
-| `key_scope` | string | Missing or blank inherits the selected signing key's scope. Otherwise trim and lowercase, then require `publisher` or `package`. |
+| `key_scope` | string | Absent inherits the selected signing key's scope. When present it MUST be exactly the string `publisher` or `package`, with no trimming or case folding. A blank or differently spelled value is rejected, not inherited. |
 
-The exact version pattern is
+The legacy `[meta]` table is no longer read. A root document that supplies `authors` or `event` only under `[meta]` yields `[]` and `""`. The metadata editor removes those legacy entries when it rewrites the file (section 2.3).
+
+There is a single version grammar. The legacy compact `YYYYMMDD` form is not accepted. The exact pattern is
 
 ```regex
-(?:\d+-\d{1,2}-\d{1,2}|\d{8})(?:-[A-Za-z0-9._-]+)?
+\d+-(\d{1,2})-(\d{1,2})(?:-[A-Za-z0-9._-]+)?
 ```
 
-Digits are ASCII. Producers SHOULD use `<year>-<month>-<day>-<tag>` or omit the tag and its hyphen. The year has one or more digits. Month and day each have one or two. Legacy `YYYYMMDD` accepts the same optional suffix. The parser checks syntax only, including for impossible dates. A version MUST be quoted to encode a TOML string.
+Digits are ASCII. Producers SHOULD use `<year>-<month>-<day>-<tag>` or omit the tag and its hyphen, for example `2026-1-5-r1` or `2026-12-28`. Month and day are not zero-padded by requirement and each has one or two digits. After matching, the reader MUST require the month group to be in `1..12` and the day group to be in `1..31`. It does not check the number of days in a particular month or the year. A value outside those ranges, such as `2026-13-1` or `2026-1-0`, is rejected. A version MUST be quoted to encode a TOML string. The metadata editor requires a nonblank version (section 2.3).
 
 | Table | Key | String-list meaning (default `[]`) |
 | --- | --- | --- |
-| `[meta]` | `authors` | Legacy fallback. The other legacy field, `event`, is a scalar string. |
-| `[bga]` | `include`, `exclude` | Force or clear BGA selection after automatic classification. |
-| `[preserve]` | `paths` | Set the per-file `preserve` flag on matching paths. |
+| `[bga]` | `include`, `exclude` | Force or clear BGA selection after automatic classification. Each element is a glob (section 5.1.1). |
+| `[preserve]` | `paths` | Set the per-file `preserve` flag on matching paths. Each element is a glob. |
 | `[sabun]` | `org_md5` | Descriptive base-chart references. The TOML reader neither validates their hashes nor triggers an overlay merge. |
-| `[ignore]` | `patterns` | Additional exclusions. If the resulting list is empty, use `paths` in the same table. |
+| `[ignore]` | `patterns` | Additional exclusions. Each element is a glob. `patterns` is the only supported key. Any other key in `[ignore]`, including the former `paths`, MUST be rejected with `Only [ignore].patterns is supported`. There is no fallback between keys. |
 
 ### 2.2 Composition — `[[subpackages]]`
 
-Each array member MUST be a table. A missing or non-array `subpackages` value yields no references. Read string fields, trim each, and use the following rules.
+Each array member MUST be a table. A missing `subpackages` value yields no references. A present value that is not an array of tables is an error. Each field below MUST be a string when present (a wrong type is an error). Trim each and use the following rules.
 
 | Key | Rule |
 | --- | --- |
@@ -77,11 +78,13 @@ Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}
 
 After trimming, `ipns` and `public_key` MUST contain neither characters below U+0020 nor Java `Character.isWhitespace` characters. The CID check is lexical. TOML parsing checks the IPNS prefix only, deferring key derivation and comparison to chain verification.
 
-A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child. Both dynamic fields, when supplied, MUST identify the same key at verification.
+A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Both dynamic fields, when supplied, MUST identify the same key at verification.
 
 ### 2.3 Lossless editing
 
-The metadata editor MUST require nonblank `id`, `name` and `version`. It MUST parse an existing document before editing and reject a present schema other than integer `1`. It MAY supply a missing schema. It MUST update only `schema`, `id`, `name`, `version`, `authors`, `event` and `preserve_stagefile` at the root, removing the legacy `meta.authors` and `meta.event` entries. It MAY remove an emptied parent table only when no elements or attached comments remain.
+The metadata editor MUST require nonblank `id`, `name` and `version`. It MUST parse an existing document before editing and reject a present schema other than integer `1`. It MAY supply a missing schema. It MUST update only `schema`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile` and, when the caller supplies a value, `absorb_nested` at the root, removing the legacy `meta.authors` and `meta.event` entries. An omitted `absorb_nested` leaves the existing key untouched. When `event` is null or blank the editor MUST remove the root `event` key instead of writing `event = ""`. It MAY remove an emptied parent table only when no elements or attached comments remain.
+
+A metadata reader (`meta-get`, `PackagePublisher.readMetadata`) reports `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested` and `source_sha256`, the SHA-256 of the file's UTF-8 text. For a folder without `chick-pkg.toml` it reports `exists = false`, suggested defaults (`absorb_nested = false`, `event = ""`, `version` equal to today's local date as `<year>-<month>-<day>` without padding followed by `-r1`) and an empty `source_sha256`. An editor MAY pass the earlier `source_sha256` back as the expected hash. The save MUST then fail with `Metadata changed since it was loaded` when the current file's hash differs. The editor MUST also re-check the hash immediately before the atomic write and fail with `Metadata changed while saving` on a mismatch.
 
 Editors MUST preserve unrelated keys, tables, ordering, comments and blank lines. TomlJ uses `Keep.LAYOUT`, skips unchanged values and emits CRLF if the original contains CRLF, otherwise LF. This permits changes to the spelling of edited values and normalization of mixed line endings. Before replacement, the editor MUST reparse the serialization and compare the requested metadata with the parsed values. It MUST refuse a mismatch, write atomically on success and reparse the saved file. Any byte change to the indexed TOML affects its hash.
 
@@ -110,7 +113,7 @@ Each `files` member MUST be an object with these fields.
 
 | Member | Type | Rule |
 | --- | --- | --- |
-| `path` | string | Required normalized relative path (section 4). Reject duplicates and case collisions. |
+| `path` | string | Required normalized relative path (section 4). Reject duplicates and case collisions. Reject a reserved metadata path (section 5.1) with `Reserved metadata path in payload`. |
 | `fileSize` | integer | Required byte count, at least zero and subject to section 3.3. |
 | `sha256` | string | Required SHA-256 of the file bytes. |
 | `category` | string | Emit `chart`, `audio`, `bga` or `other`. Trim and lowercase on input. Map the first three to `CHART`, `AUDIO`, `BGA`. All other or absent values yield `OTHER`. |
@@ -160,18 +163,37 @@ A filesystem operation MUST resolve paths strictly below its trusted base. Inspe
 
 ### 5.1 Boundaries and two-tier ignores
 
-A local Producer MUST start at a directory containing a regular `chick-pkg.toml`. The walk checks each encountered entry for links before skipping it. The Producer MUST exclude a declared subpackage directory by relative path, ignoring case, even if `absorb_nested = true`. An undeclared subdirectory containing a regular `chick-pkg.toml` is a separate root by default. With absorption enabled, traverse its contents under the parent's rules and omit its own TOML. The local scan excludes nested `chick-pkg.toml` files case-insensitively.
+**Package inclusion boundary.** A local Producer MUST start at a directory containing a regular `chick-pkg.toml`. The package contains every regular file below that root, at any depth, regardless of whether a chart file exists beside it. That includes charts, audio, static images, video, a root `README` and other author-bundled extras. The root `chick-pkg.toml` is also an indexed file. The only exclusions are the built-in and author ignores below, nested package roots and declared subpackage directories (below), and the signature file. Empty directories hold no files and are not preserved. The song directories of section 5.2 decide only which directory *owns* a file for automatic BGA classification. They are not an inclusion filter.
+
+**Reserved root metadata names.** A path that equals `chick-pkg.toml` or `chick-pkg.sig.json` ignoring case is a *reserved metadata path* (`PathSafety.isReservedMetadataPath`). The same predicate applies to the TOML scan, to a JSON manifest and to remote trees. At the package root only the exact lowercase regular files `chick-pkg.toml` and `chick-pkg.sig.json` are legitimate. A local root entry that matches a reserved name case-insensitively but is a directory, a non-regular file or any other spelling (for example `CHICK-PKG.SIG.JSON` or `Chick-Pkg.toml`) MUST fail the scan with `Non-canonical reserved metadata path`. A remote root listing that contains such an entry MUST be rejected with `Reserved metadata path`. A remote tree walk or a JSON `files[].path` that yields a reserved path as ordinary payload MUST be rejected with `Reserved metadata path in payload`. The exact lowercase `chick-pkg.toml` and `chick-pkg.sig.json` files at the root of a TOML tree are handled as metadata, never as payload.
+
+**Data directory isolation.** A local scan that is given the plugin data directory MUST fail with `Package and data directories must not overlap` when either directory lies inside the other. The check compares both the lexical absolute paths and the real paths (the nearest existing ancestor of a not-yet-created data directory is resolved first). It is therefore bidirectional: the data directory MUST NOT be a descendant of the package directory, and the package directory MUST NOT be a descendant of the data directory. Signing, publishing and `scan-local` supply the data directory. A scan without one skips only this check.
+
+The walk checks each encountered entry for links before skipping it. The Producer MUST exclude a declared subpackage directory by relative path, ignoring case, even if `absorb_nested = true`. An undeclared subdirectory containing a regular `chick-pkg.toml` is a separate root by default. With absorption enabled, traverse its contents under the parent's rules and omit its own TOML. The local scan excludes nested `chick-pkg.toml` files case-insensitively.
 
 Apply the following exclusions before song discovery.
 
 1. **Built-in.** Skip dot-directories and files named `.DS_Store`, `Thumbs.db` or `desktop.ini`, or starting with `._` or `.beatoraja-`, ignoring case. The local walk also omits `chick-pkg.sig.json` at every depth, ignoring case. Other dot-files are eligible.
-2. **Author.** Exclude paths matching any effective `[ignore]` glob, except the exact root path `chick-pkg.toml`. A later inclusion or preservation rule MUST NOT restore an ignored path.
+2. **Author.** Exclude paths matching any `[ignore].patterns` glob, except the exact root path `chick-pkg.toml`. A later inclusion or preservation rule MUST NOT restore an ignored path.
 
-Remote TOML traversal skips declared directories and applies the same nested-root policy. It detects nested roots ignoring case, but excludes signature files and absorbed TOML files only on exact lowercase matches. Producers MUST NOT publish files whose names differ from `chick-pkg.toml` or `chick-pkg.sig.json` only by letter case.
+Remote TOML traversal skips declared directories and applies the same nested-root policy. It detects nested roots ignoring case, but excludes signature files and absorbed TOML files only on exact lowercase matches. The reserved-name rules above reject any root-level case variant. Producers MUST NOT publish files whose names differ from `chick-pkg.toml` or `chick-pkg.sig.json` only by letter case.
 
 Remote traversal normalizes paths, limits entries and checks case collisions before the classifier filters ignored paths. The classifier checks collisions again after filtering. Producers SHOULD publish only the retained files and the canonical root signature.
 
-For all glob lists, skip blank patterns, trim each remaining pattern and convert backslashes to slashes. Match the whole root-relative path with the default filesystem's Java NIO `glob:` matcher. Invalid glob syntax raises `PatternSyntaxException` during classification. Case behavior depends on that filesystem. Producers SHOULD use consistent case and test their patterns on target platforms.
+#### 5.1.1 Glob dialect
+
+`[ignore].patterns`, `[bga].include`, `[bga].exclude` and `[preserve].paths` share one portable glob dialect (`GlobMatcher`). It does not use the host filesystem or Java NIO `glob:` matching, so a package yields the same index and `files_digest` on Windows, Linux and macOS. A pattern is matched against the **whole** normalized root-relative path, which always uses `/` separators.
+
+- **Case.** The pattern and the path are lowercased with `Locale.ROOT` before matching. Matching is always case-insensitive.
+- **Separator.** `/` is the only separator. A backslash is never a separator. It is the escape character.
+- **`*`** matches any run of zero or more characters other than `/`. **`?`** matches exactly one character other than `/`.
+- **`**`** crosses directory boundaries only when it forms a whole path segment, meaning it is at the start of the pattern or follows `/`, and it is followed by `/` or ends the pattern. A segment `**/` matches zero or more complete leading directories, so `**/x` matches both the root file `x` and `a/b/x`. A trailing `**` matches everything below its prefix, including nested paths. A `**` that is not a whole segment, such as `a**b` or `**.psd`, behaves as two `*` and does not cross `/`.
+- **Trailing `/`.** A pattern that ends with `/` is treated as that pattern followed by `**`. `Extras/` therefore matches every path below the directory `extras`, but not a file named `extras`.
+- **Character classes.** `[abc]`, ranges such as `[a-z]` and negation with a leading `!` as in `[!b]` match exactly one character other than `/`. Inside a class a backslash escapes the next character. A missing closing `]` is an error.
+- **Escapes.** `\` followed by any character matches that character literally. Use `\[SP\]` to match a folder named `[SP]` and `\*` for a literal asterisk. A trailing lone `\` is an error.
+- **Errors.** An empty pattern, an unclosed class or a dangling escape MUST fail the scan with an `IOException` of the form `Invalid glob in <field> '<pattern>': <reason>`, where `<field>` is `[ignore].patterns`, `[bga].include`, `[bga].exclude` or `[preserve].paths`. Blank patterns are not skipped. Patterns are not trimmed, so surrounding whitespace is part of the pattern.
+
+Because `*` never crosses `/`, `*.psd` matches only files at the package root. Use `**/*.psd` for every depth. Matching is a linear-time dynamic program over code points and does not backtrack.
 
 ### 5.2 Leaf song directory reverse-tracing
 
@@ -199,13 +221,12 @@ The automatic classifier MUST consider only `.mp4`, `.m4v`, `.wmv`, `.webm`, `.m
 
 ## 6. Conformance and test vectors
 
-The following inputs MUST parse independently. The TOML entry for `extra` creates an unresolved boundary. Expect `name = "demo"`, inherited signing scope, `authors = ["Team"]` and child path `extra`. Verification of that child MUST fail.
+The following inputs MUST parse independently. The TOML entry for `extra` creates an unresolved boundary. Expect `name = "demo"`, inherited signing scope, `authors = ["Team"]` and child path `extra`. Verification of that child MUST fail, and publishing this package MUST be refused.
 
 ```toml
 schema = 1
 id = "demo"
 version = "2026-1-5-r1"
-[meta]
 authors = ["Team"]
 [[subpackages]]
 id = "extra"
@@ -228,8 +249,14 @@ For the JSON vector, the file bytes are ASCII `abc` without a newline. Expect `n
 
 | Independent input or change | Expected result |
 | --- | --- |
-| TOML version `"20260105"` or `"20260105-r1"` | Accept both. |
+| TOML version `"2026-1-5"`, `"2026-01-05-r1"` or `"2026-12-28-r1"` | Accept each. |
+| TOML version `"20260105"`, `"20260105-r1"`, `"2026-13-1"`, `"2026-1-0"` or `" 2026-1-5"` | Reject each. |
 | TOML ID `"Demo"`, version `"1.0.0"` or duplicate `schema` | Reject each. |
+| `[ignore]` with `patterns = "private/**"` (string, not array), `patterns = ["a", 1]`, or a key other than `patterns` such as `paths` | Reject each. |
+| `key_scope = ""`, `"Package"`, `" package"` or `1` | Reject each. Only the exact strings `publisher` and `package` are accepted. |
+| Glob `**/X` against `x` and `a/b/x`; `Extras/` against `EXTRAS/sub/notes`; `**/\[sp\]/*.TMP` against `a/[SP]/z.tmp`; `**/[!b]1.pNg` against `a/[SP]/A1.PNG` | Match each. |
+| Glob `*.psd` against `art/a.psd`; `[` or `a\` as a pattern | The first does not match. The other two fail the scan with `Invalid glob`. |
+| A root entry named `CHICK-PKG.SIG.JSON` or `Chick-Pkg.toml`, or a JSON `files[].path` of `chick-pkg.toml` in any case | Reject each. |
 | Child with both nonempty `cid` and `ipns` | Reject before checking either identifier. |
 | JSON `{"schemaVersion":1,"id":"x","files":[],"files":[]}` | Reject duplicate key. |
 | JSON `fileSize` set to `4294967297` with default limits | Reject a file over 4 GiB. |

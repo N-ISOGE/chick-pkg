@@ -181,6 +181,45 @@ public final class PanelText {
         put("pub.cancelled", "Publish cancelled", "公開がキャンセルされました", "게시 취소됨");
         put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
         put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 발행 완료: %s");
+        put("pub.stage.waiting", "Waiting", "待機中", "대기 중");
+        put("pub.stage.signing", "Signing", "署名中", "서명 중");
+        put("pub.stage.uploading", "Uploading", "アップロード中", "업로드 중");
+        put("pub.stage.mfs", "MFS", "MFS", "MFS");
+        put("pub.stage.ipns", "IPNS", "IPNS", "IPNS");
+        put("pub.stage.done", "Done", "完了", "완료");
+        put("pub.stage.partial", "Partial", "一部完了", "부분 완료");
+        put("pub.stage.failed", "Failed", "失敗", "실패");
+        put("pub.stage.cancelled", "Cancelled", "キャンセル", "취소됨");
+        put("pub.d.uploading", "%d/%d · %s / %s", "%d/%d · %s / %s", "%d/%d · %s / %s");
+        put("pub.d.ok", "CID %s", "CID %s", "CID %s");
+        put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 발행됨");
+        put("pub.d.warnMfs", "CID %s (MFS note: %s)", "CID %s (MFS 注意: %s)", "CID %s (MFS 주의: %s)");
+        put("pub.partialCancelled", "CID uploaded (%s), IPNS publish cancelled",
+                "CID アップロード完了 (%s)、IPNS 公開はキャンセルされました",
+                "CID 업로드 완료 (%s), IPNS 발행이 취소되었습니다");
+        put("pub.partialUnknown", "CID uploaded (%s), IPNS outcome unknown: %s (retry to verify)",
+                "CID アップロード完了 (%s)、IPNS の結果が不明です: %s (再試行して確認してください)",
+                "CID 업로드 완료 (%s), IPNS 결과를 알 수 없습니다: %s (재시도하여 확인하세요)");
+        put("btn.copyCid", "Copy CID", "CID をコピー", "CID 복사");
+        put("btn.dismissRow", "×", "×", "×");
+        put("chk.absorb", "Absorb nested roots", "ネストされたルートを吸収", "중첩 루트 흡수");
+        put("tip.absorb", "Treat undeclared sub-folders that contain their own chick-pkg.toml as part of this package instead of separate roots.",
+                "宣言されていないサブフォルダーが独自の chick-pkg.toml を持つ場合、別ルートではなくこのパッケージの一部として扱います。",
+                "선언되지 않은 하위 폴더에 자체 chick-pkg.toml이 있어도 별도 루트가 아니라 이 패키지의 일부로 취급합니다.");
+        put("prompt.authors", "One author per line", "1行に1人ずつ入力", "한 줄에 한 명씩 입력");
+        put("st.saveTomlFirst", "chick-pkg.toml has unsaved or unscanned changes. Scan the folder and click 'Save chick-pkg.toml' before publishing.",
+                "chick-pkg.toml に未保存または未スキャンの変更があります。公開前にフォルダーをスキャンし「chick-pkg.toml を保存」を押してください。",
+                "chick-pkg.toml에 저장되지 않았거나 스캔하지 않은 변경 사항이 있습니다. 게시하기 전에 폴더를 스캔하고 'chick-pkg.toml 저장'을 누르세요.");
+        put("st.scanFirst", "Scan this folder first so chick-pkg.toml can be saved safely.",
+                "chick-pkg.toml を安全に保存するため、先にこのフォルダーをスキャンしてください。",
+                "chick-pkg.toml을 안전하게 저장하려면 먼저 이 폴더를 스캔하세요.");
+        put("lbl.keyScope", "Key scope", "鍵の用途", "키 범위");
+        put("scope.publisher", "publisher · multi-package signing", "publisher · 複数パッケージの署名",
+                "publisher · 여러 패키지 서명");
+        put("scope.package", "package · 1:1 package signing + IPNS", "package · パッケージ 1:1 署名 + IPNS",
+                "package · 패키지 1:1 서명 + IPNS");
+        put("lbl.peerId", "PeerID: %s", "PeerID: %s", "PeerID: %s");
+        put("peer.unknown", "(unknown)", "(不明)", "(알 수 없음)");
         put("st.keyImported", "Key imported to Kubo: %s", "Kubo に鍵を取り込みました: %s", "Kubo로 키를 가져왔습니다: %s");
         put("st.error", "Error: %s", "エラー: %s", "오류: %s");
         put("err.source", "Enter a DNSLink, IPNS name, or CID", "DNSLink・IPNS 名・CID を入力してください",

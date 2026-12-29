@@ -6,17 +6,17 @@ This document describes the modular architecture of `chick-pkg` under beatoraja 
 
 ## 1. Module Map & Enforced Layer Boundaries
 
-`chick-pkg` is a Java 17 standalone plugin (bundling only two runtime JARs — `gson-2.15.0` under Apache-2.0 and `tomlj-2.2.0` under Apache-2.0 with a shaded BSD-3-Clause ANTLR 4 runtime — with zero transitive runtime JARs, and zero `bms/player/beatoraja/` class references, enforced by `verifyJarExcludesHostApi`, `verifyDistZip`, and `verifyArchitectureBoundaries`) organized into **6 cohesive modules + zero-domain Leaf utilities (25 Java files)**:
+`chick-pkg` is a Java 17 standalone plugin (bundling only two runtime JARs — `gson-2.15.0` under Apache-2.0 and `tomlj-2.2.0` under Apache-2.0 with a shaded BSD-3-Clause ANTLR 4 runtime — with zero transitive runtime JARs, and zero `bms/player/beatoraja/` class references, enforced by `verifyJarExcludesHostApi`, `verifyDistZip`, and `verifyArchitectureBoundaries`) organized into **6 cohesive modules + zero-domain Leaf utilities (26 Java files)**:
 
 | Layer / Module | Package / Classes | Responsibility | Enforced Boundary |
 | --- | --- | --- | --- |
 | **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.JsonCodec`, `chickpkg.toml.TomlCodec`, `chickpkg.ipfs.PathSafety` | Atomic durable writes & NTFS backoff retries, `chick-pkg.lock`, opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid>]`), encapsulated Gson (`Strictness.STRICT`) & TomlJ (lossless layout/comment-preserving) codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package; `com.google.gson.*` is confined to `chickpkg.json` and `org.tomlj.*` to `chickpkg.toml` (`verifyArchitectureBoundaries`). |
-| **M1. Standalone GUI (`--gui`)** | `chickpkg.ui` (`ChickPkgGui`, `PublishBanner`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView` + collapsible `PublishBanner` (live progress, cancel, outcome recovery), Policy, collapsed Publish, and `Debug log` / status / `Close` footer. | Runs in its own JVM process; zero Kubo RPC on open; single serialized daemon worker; cannot import `chickpkg.rpc`. |
+| **M1. Standalone GUI (`--gui`)** | `chickpkg.ui` (`ChickPkgGui`, `PublishBanner`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView`, Policy, collapsed Publish (with scrollable multi-job `PublishBanner` above Step 1, `absorb_nested`, newline authors, unsaved-form guard, key-scope dialog, endpoint+PeerID export snapshot), and 2-row footer (wrapping variable-height status row + priority `Debug log`/`Close` row). | Runs in its own JVM process; zero Kubo RPC on open; single serialized daemon worker; cannot import `chickpkg.rpc`. |
 | **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`download`, `library/added`, control RPCs), `--gui` standalone window, and `--cli` one-shot JSON scripting commands. | `stdout` strictly NDJSON/JSON; logs strictly on `stderr` (or opt-in `debug.log`). `chickpkg.rpc` cannot import `javafx.*` or `chickpkg.ui`. |
-| **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgManifest`, `BgaClassifier`, `ThreeWayDiff`) | `./chick-pkg.toml` parsing (`<year>-<month>-<day>-<tag>` with legacy `YYYYMMDD` compatibility), leaf chart reverse-tracing at any depth, video-only BGA classification, 2-tier ignores, 3-way SHA-256 diff planning. | Pure classification and diff planning with no Kubo RPC mutations. |
-| **M4. Identity & Trust** | `chickpkg.crypto` (`ChickPkgKeyStore`, `PackageSigner`) | Plugin-owned Ed25519 keystore (`<dataDir>/keys/`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` (`SIG_SCHEMA = 1`, v2 length-prefixed payload), rollback & subpackage chain verification. | Uses `util.AtomicFiles` directly; forbidden from importing `ChickPkgConfig` (`verifyArchitectureBoundaries`). |
+| **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgManifest`, `BgaClassifier`, `GlobMatcher`, `ThreeWayDiff`) | `./chick-pkg.toml` fail-closed typed parsing (single `<year>-<month>-<day>[-<tag>]` version grammar), OS-independent `GlobMatcher` (`/` separator, case-insensitive, `\` escapes, `**` segments) shared by `[ignore].patterns`, `[bga].include`/`exclude` and `[preserve].paths`, leaf chart reverse-tracing for BGA ownership at any depth, video-only BGA classification, 2-tier ignores, reserved-metadata-path and data-directory overlap guards, 3-way SHA-256 diff planning. | Pure classification and diff planning with no Kubo RPC mutations. |
+| **M4. Identity & Trust** | `chickpkg.crypto` (`ChickPkgKeyStore`, `PackageSigner`) | Plugin-owned Ed25519 keystore (`<dataDir>/keys/`, key-pair consistency check, reserved `self` name, `package`-key `bound_package_id`), `k51...` CIDv1 derivation, `chick-pkg.sig.json` (`SIG_SCHEMA = 1`, v2 length-prefixed payload, signature reuse, monotonic `signed_at`, post-sign self-verification), `AuthoringState` (`DRAFT`/`INDEXED`/`SIGNED`/`DIRTY`/`INVALID`), rollback & subpackage chain verification. | Uses `util.AtomicFiles` directly; forbidden from importing `ChickPkgConfig` (`verifyArchitectureBoundaries`). |
 | **M5. Domain Core (State, WAL, Pin/MFS, Sync, Download, Publish)** | `chickpkg.pkg` (`ChickPkgConfig`, `PackageService`, `ChartDownloadService`, `WalUpdater`, `PinOwnership`, `PackagePublisher`) | `config.toml` & `state.json` v2 (per-PeerID Kubo tracking, `OwnerKey`, `resolvedPins`, `installRoot`, `keyExportPendingPeerId`, `.v1.bak`, fail-closed `schemaVersion`), local 4-stage WAL + idempotent `ROLLED_BACK` recovery (`WalUpdater`), remote Kubo pin/MFS guard (`PinOwnership`), subscription sync/reconcile/remove (`PackageService`), on-demand chart download & append diffs (`ChartDownloadService`), and signing/streaming upload/IPNS publishing (`PackagePublisher`). | Clean separation of local file WAL (`WalUpdater`) vs remote Kubo pins/MFS (`PinOwnership`) vs on-demand downloads (`ChartDownloadService`). |
-| **M6. IPFS / Kubo Transport** | `chickpkg.ipfs` (`KuboClient`, `MultipartDirectoryStream`, `PathSafety`) | POST-only Kubo HTTP RPC v0 client (loopback discovery, single-stream 256 KiB buffered `MultipartDirectoryStream`, 64-arg batched `findMissingPins`, `pinType`, `pinAddResolved`, `filesStat`/`filesRmIfMatches`/`mfsLinkPathChecked`, `tryPeerId`, `namePublish`, idle watchdog, bulk log noise suppression). | `chickpkg.ipfs` may import only `chickpkg.json` and `chickpkg.util` (never higher layers). |
+| **M6. IPFS / Kubo Transport** | `chickpkg.ipfs` (`KuboClient`, `MultipartDirectoryStream`, `PathSafety`) | POST-only Kubo HTTP RPC v0 client (loopback discovery, single-stream 256 KiB buffered `MultipartDirectoryStream` that records a per-file SHA-256 and size while uploading with `pin=false`, 64-arg batched `findMissingPins`, `pinType`, `pinAddResolved`, `filesStat`/`filesRmIfMatches`/`mfsLinkPathChecked`, `tryPeerId`, `namePublish` (verifies the returned `Name`/`Value`; a lost response is `RemoteOutcomeUnknownException`), idle watchdog, bulk log noise suppression). | `chickpkg.ipfs` may import only `chickpkg.json` and `chickpkg.util` (never higher layers). |
 
 ```mermaid
 flowchart TB
@@ -185,8 +185,33 @@ classDiagram
     class PackagePublisher {
         +readMetadata(dir) Map
         +writeMetadataToml(...) Path
-        +publish(..., approval, cancel, log, progress) PublishResult
+        +publish(..., approval, cancel, log, progress, allowRepublishOverwrite) PublishResult
         +publishIpnsOnly(..., approval, cancel, log) String
+    }
+
+    class PackageSigner {
+        +signLocalPackage(dir, dataDir, key, minPreviousSignedAt) SignedEnvelope
+        +canReuseExistingSignature(dir, scan, key) SignedEnvelope
+        +verifyLocalPackage(dir, trusted) VerificationResult
+        +verifyEnvelope(env, id, version, scope, digest, subs, trusted) VerificationResult
+        +evaluateAuthoringState(dir) AuthoringState
+    }
+
+    class ChickPkgKeyStore {
+        +generateKey(dataDir, name, scope) KeyRecord
+        +loadKey(dataDir, name) KeyRecord
+        +verifyKeyPair(key) void
+        +bindPackageId(dataDir, keyName, packageId) KeyRecord
+    }
+
+    class BgaClassifier {
+        +scanLocalPackage(root, dataDir) ClassifiedPackage
+        ~classify(meta, paths, ...) ClassifiedPackage
+    }
+
+    class GlobMatcher {
+        ~compile(field, patterns) List~GlobMatcher~
+        ~matches(path) boolean
     }
 
     class PinOwnership {
@@ -235,6 +260,8 @@ classDiagram
         +listDir(cid, resolveType) List~LsLink~
         +catToFile(...) CatResult
         +addDirectory(..., uploadProgress) String
+        +addDirectoryMeasured(..., pin, ..., uploadProgress) DirectoryUpload
+        +namePublish(cid, keyName, lifetime, cancel) String
         +findMissingPins(targets, recursiveOnly, cancel) Set~String~
         +pinType(cidOrPath) PinKind
         +pinAddResolved(cidOrPath, recursive, cancel) List~String~
@@ -259,6 +286,11 @@ classDiagram
     ChartDownloadService --> WalUpdater
     PackagePublisher --> PinOwnership
     PackagePublisher --> KuboClient
+    PackagePublisher --> PackageSigner
+    PackagePublisher --> BgaClassifier
+    PackageSigner --> ChickPkgKeyStore
+    PackageSigner --> BgaClassifier
+    BgaClassifier --> GlobMatcher
     WalUpdater --> PinOwnership
     WalUpdater --> KuboClient
     PinOwnership --> KuboClient
@@ -317,19 +349,23 @@ sequenceDiagram
         Gui->>Gui: probeForKeyExport() + confirmKeyExport() if remote / changed / pending / unknown peer
     end
     Gui->>Pub: publish(..., approval, token, progress)
-    Pub->>KS: loadKey(keyName)
-    Pub->>Signer: signLocalPackage(dir, key) -> chick-pkg.sig.json
-    Pub->>Kubo: POST /api/v0/add (256 KiB single-stream MultipartDirectoryStream, pin=keep)
-    Kubo-->>Pub: root CID (streaming UploadProgress updates PublishBanner every >=180ms)
+    Pub->>KS: loadKey(keyName) + verifyKeyPair (IPNS needs a package-scope key)
+    Pub->>Signer: scanLocalPackage + canReuseExistingSignature, else signLocalPackage(dir, dataDir, key, lastSignedAt)
+    Note over Signer: signed_at = max(now, prev + 1); package key bound to id; post-sign self-verification
+    Pub->>Kubo: POST /api/v0/add (256 KiB single-stream MultipartDirectoryStream, pin=false)
+    Kubo-->>Pub: root CID + streamed per-file SHA-256 and sizes (UploadProgress updates PublishBanner every >=180ms)
+    Pub->>Pub: compare streamed hashes with the signed index and sig.json bytes (abort before any commit)
+    Note over Pub,Pin: data lock: republish guard, then pin/add + release old pin + MFS link + state.json commit
     Pub->>Pin: replacePins + safeMfsLink(/chick-pkg/pub/<id>) [files/stat + filesRmIfMatches guard]
-    Pub->>Pub: Persist state.json v2 (published.<id>, ipnsPublished=false) BEFORE IPNS
+    Pub->>Pub: Persist state.json v2 (published.<id> with publishedFilesDigest, signedAtEpochMs, cidProfile; ipnsPublished=false) BEFORE IPNS
     opt publishIpns == true
-        Pub->>Kubo: key/list -> (if absent: verifyKeyExportTarget + key/import) -> name/publish
+        Pub->>Kubo: key/list -> (if absent: verifyKeyExportTarget + key/import) -> name/publish (serialized per IPNS ID)
+        Kubo-->>Pub: Name (must equal ipns_id) and Value (must equal /ipfs/cid)
         alt IPNS succeeds
             Pub->>Pub: Update state.json (ipnsPublished=true, clear keyExportPendingPeerId)
             Pub-->>Gui: PublishResult (ipnsPublished=true)
         else IPNS fails or cancelled
-            Pub-->>Gui: PartialPublishException (preserves uploaded CID & MFS)
+            Pub-->>Gui: PartialPublishException (reason CANCELLED / REMOTE_OUTCOME_UNKNOWN / FAILED; preserves uploaded CID & MFS)
             Gui-->>Author: PublishBanner shows "Retry IPNS only" -> PackagePublisher.publishIpnsOnly()
         end
     end
@@ -363,6 +399,34 @@ flowchart LR
         D5["PEER_CHANGED"]
     end
 ```
+
+### 5.1b Publisher Two-Axis State (Authoring × Publication)
+
+The local authoring state (derived from the files and `chick-pkg.sig.json`) and the publication state (derived from the saved `PublishedRecord`) are independent. A package can be `DIRTY` locally while its last upload is `PUBLISHED_IPNS`. Files excluded by ignore rules never cause `DIRTY`.
+
+```mermaid
+stateDiagram-v2
+    state "Axis 1: local AuthoringState (files_digest vs signature)" as Local {
+        [*] --> DRAFT : no chick-pkg.toml
+        DRAFT --> INDEXED : chick-pkg.toml created
+        INDEXED --> SIGNED : sign
+        SIGNED --> DIRTY : indexed file / metadata changed
+        SIGNED --> INVALID : signature corrupt, key or scope mismatch
+        DIRTY --> SIGNED : re-sign
+        INVALID --> SIGNED : re-sign
+    }
+    state "Axis 2: PublishState (PublishedRecord)" as Remote {
+        [*] --> UNPUBLISHED
+        UNPUBLISHED --> UPLOADING : publish()
+        UPLOADING --> CID_COMMITTED : verified upload, pin + MFS + state.json commit
+        CID_COMMITTED --> PUBLISHED_CID : IPNS not requested
+        CID_COMMITTED --> PUBLISHED_IPNS : IPNS ok
+        CID_COMMITTED --> PARTIAL_CID_ONLY : IPNS failed / cancelled / outcome unknown
+        PARTIAL_CID_ONLY --> PUBLISHED_IPNS : publishIpnsOnly()
+    }
+```
+
+`PartialPublishException.reason()` maps the failure to `PublishOutcomeReason` `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` (IPNS request sent, response lost) or `FAILED`.
 
 ### 5.2 Package Lifecycle & 4-Stage Local WAL (`tx.journal` v3)
 

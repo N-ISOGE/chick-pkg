@@ -45,8 +45,14 @@ public final class ChickPkgKeyStore {
             String publicKeyB64,
             String ipnsId,
             String privateKeyPkcs8B64,
-            long createdAtEpochMs
+            long createdAtEpochMs,
+            String boundPackageId
     ) {
+        public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
+                String publicKeyB64, String ipnsId, String privateKeyPkcs8B64, long createdAtEpochMs) {
+            this(name, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, privateKeyPkcs8B64, createdAtEpochMs, "");
+        }
+
         public KeyRecord(
                 String name,
                 ChickPkgToml.KeyScope keyScope,
@@ -68,6 +74,7 @@ public final class ChickPkgKeyStore {
             m.put("public_key", publicKeyB64);
             m.put("ipns_id", ipnsId);
             m.put("created_at_epoch_ms", createdAtEpochMs);
+            if (!boundPackageId.isBlank()) m.put("bound_package_id", boundPackageId);
             return m;
         }
 
@@ -85,7 +92,7 @@ public final class ChickPkgKeyStore {
     }
 
     public static String validateKeyName(String name) throws IOException {
-        if (name == null || !KEY_NAME_PATTERN.matcher(name.trim()).matches()) {
+        if (name == null || "self".equalsIgnoreCase(name.trim()) || !KEY_NAME_PATTERN.matcher(name.trim()).matches()) {
             throw new IOException("Invalid key name (expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}): " + name);
         }
         return name.trim();
@@ -124,7 +131,7 @@ public final class ChickPkgKeyStore {
             stored.put("private_key_pkcs8", privB64);
             stored.put("created_at_epoch_ms", now);
 
-            writeNewKeyAtomically(file, JsonCodec.stringifyPretty(stored));
+            writeKeyAtomically(file, JsonCodec.stringifyPretty(stored), false);
             return new KeyRecord(cleanName, DEFAULT_KEY_ALGO, DEFAULT_KEY_FORMAT, effectiveScope, pubB64, ipnsId, privB64, now);
         } catch (IOException e) {
             throw e;
@@ -133,8 +140,8 @@ public final class ChickPkgKeyStore {
         }
     }
 
-    /** Writes key bytes into a restrictive temp file first, then moves without REPLACE_EXISTING so existing keys cannot be clobbered. */
-    private static void writeNewKeyAtomically(Path target, String content) throws IOException {
+    /** Restrict the temporary file before writing secrets. Only a locked binding update may replace a key. */
+    private static void writeKeyAtomically(Path target, String content, boolean replace) throws IOException {
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp." + UUID.randomUUID());
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         boolean moved = false;
@@ -145,10 +152,11 @@ public final class ChickPkgKeyStore {
                 while (bb.hasRemaining()) ch.write(bb);
                 ch.force(true);
             }
-            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            if (replace) {
+                AtomicFiles.moveWithBackoff(tmp, target);
+            } else if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 throw new FileAlreadyExistsException(target.toString());
-            }
-            Files.move(tmp, target); // deliberately NO REPLACE_EXISTING
+            } else Files.move(tmp, target);
             moved = true;
         } finally {
             if (!moved) {
@@ -166,7 +174,12 @@ public final class ChickPkgKeyStore {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Key not found in keystore: " + cleanName);
         }
-        Map<String, Object> m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+        Map<String, Object> m;
+        try {
+            m = JsonCodec.parseObject(Files.readString(file, StandardCharsets.UTF_8));
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Malformed keystore entry: " + cleanName, e);
+        }
         String algo = Optional.ofNullable(JsonCodec.asString(m, "key_algo"))
                 .orElse(Optional.ofNullable(JsonCodec.asString(m, "algorithm")).orElse(DEFAULT_KEY_ALGO))
                 .trim().toLowerCase(Locale.ROOT);
@@ -177,22 +190,50 @@ public final class ChickPkgKeyStore {
         String pubB64 = JsonCodec.asString(m, "public_key");
         String privB64 = JsonCodec.asString(m, "private_key_pkcs8");
         String ipnsId = JsonCodec.asString(m, "ipns_id");
-        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parse(JsonCodec.asString(m, "key_scope"));
+        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parseOptional(JsonCodec.asString(m, "key_scope"));
+        if (scope == null) throw new IOException("Invalid keystore key_scope");
         Long created = JsonCodec.asLong(m, "created_at_epoch_ms");
         if (pubB64 == null || privB64 == null || ipnsId == null) {
             throw new IOException("Corrupt keystore entry: " + cleanName);
         }
-        byte[] rawPub;
+        if (!(m.getOrDefault("bound_package_id", "") instanceof String bound)
+                || (!bound.isEmpty() && (scope != ChickPkgToml.KeyScope.package_scope
+                    || !bound.matches("[a-z0-9][a-z0-9-]{0,63}"))))
+            throw new IOException("Invalid bound_package_id");
+        var key = new KeyRecord(cleanName, algo, format, scope, pubB64, ipnsId, privB64, created == null ? 0L : created, bound);
+        verifyKeyPair(key);
+        return key;
+    }
+
+    public static void verifyKeyPair(KeyRecord key) throws IOException {
+        validateKeyName(key.name());
+        if (!DEFAULT_KEY_FORMAT.equals(key.keyFormat())) throw new IOException("Unsupported key format");
+        byte[] probe = "chick-pkg Ed25519 key pair check".getBytes(StandardCharsets.UTF_8);
         try {
-            rawPub = Base64.getDecoder().decode(pubB64);
+            byte[] pub = Base64.getDecoder().decode(key.publicKeyB64());
+            if (!ipnsIdFromRawPublicKey(pub).equals(key.ipnsId()) || !verify(pub, probe, sign(key, probe)))
+                throw new IOException("Ed25519 key pair mismatch: " + key.name());
         } catch (IllegalArgumentException e) {
-            throw new IOException("Corrupt base64 public_key in keystore entry: " + cleanName, e);
+            throw new IOException("Invalid public key encoding", e);
         }
-        String recomputed = ipnsIdFromRawPublicKey(rawPub);
-        if (!recomputed.equals(ipnsId)) {
-            throw new IOException("Keystore IPNS ID mismatch for key: " + cleanName);
+    }
+
+    public static KeyRecord bindPackageId(Path dataDir, String keyName, String packageId) throws IOException {
+        if (packageId == null || !packageId.matches("[a-z0-9][a-z0-9-]{0,63}"))
+            throw new IOException("Invalid package id");
+        try (var ignored = AtomicFiles.acquireDataLock(dataDir)) {
+            var key = loadKey(dataDir, keyName);
+            if (key.keyScope() != ChickPkgToml.KeyScope.package_scope) throw new IOException("Expected package key");
+            if (packageId.equals(key.boundPackageId())) return key;
+            if (!key.boundPackageId().isBlank()) throw new IOException("Key already bound to " + key.boundPackageId());
+            Path path = PathSafety.resolveContained(keysDir(dataDir), key.name() + ".json");
+            var stored = key.toPublicMap();
+            stored.put("schema", 1);
+            stored.put("private_key_pkcs8", key.privateKeyPkcs8B64());
+            stored.put("bound_package_id", packageId);
+            writeKeyAtomically(path, JsonCodec.stringifyPretty(stored), true);
+            return loadKey(dataDir, keyName);
         }
-        return new KeyRecord(cleanName, algo, format, scope, pubB64, ipnsId, privB64, created == null ? 0L : created);
     }
 
     public static List<KeyRecord> listKeys(Path dataDir) throws IOException {
@@ -212,7 +253,8 @@ public final class ChickPkgKeyStore {
     }
 
     /** Formats a stored PKCS#8 Ed25519 private key as PEM for Kubo /api/v0/key/import?format=pem-pkcs8-cleartext. */
-    public static String toPkcs8Pem(KeyRecord rec) {
+    public static String toPkcs8Pem(KeyRecord rec) throws IOException {
+        verifyKeyPair(rec);
         byte[] der = Base64.getDecoder().decode(rec.privateKeyPkcs8B64());
         String body = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
         return "-----BEGIN PRIVATE KEY-----\n" + body + "\n-----END PRIVATE KEY-----\n";

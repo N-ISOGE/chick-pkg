@@ -103,7 +103,7 @@ enabled = true
 - **Bidirectional CID guard:** Both MFS overwrite (`PinOwnership.safeMfsLink`) and MFS removal (`PinOwnership.safeMfsRemove`) check `/api/v0/files/stat` first and re-verify immediately before removal (`KuboClient.filesRmIfMatches`) against the `mfsCid` recorded in `state.json` v2 for that `peerId`. On mismatch, MFS modification is blocked and `DRIFT_MFS` is reported.
 
 ### Hybrid SoT & `state.json` v2 (`schemaVersion: 2`)
-- **Local SoT (`packages.<id>`, `published.<id>`):** installed files, `installRoot`, 3-way baselines, WAL lifecycle, signature/rollback trust (`authenticatedPackageId`, `signedAtEpochMs`), and published local metadata. Owned solely by `state.json`.
+- **Local SoT (`packages.<id>`, `published.<id>`):** installed files, `installRoot`, 3-way baselines, WAL lifecycle, signature/rollback trust (`authenticatedPackageId`, `signedAtEpochMs`, `signedFilesDigest`), and published local metadata (including the additive `publishedFilesDigest`, `signedAtEpochMs` and `cidProfile` of each publication). Owned solely by `state.json`.
 - **Per-PeerID Kubo Tracking (`kuboPeers.<peerId>.{packages, published}`):** `{ pinnedCid, directPins, resolvedPins, mfsPath, mfsCid }` isolated per Kubo PeerID so switching nodes never conflates pins across daemons.
 - **Safe Migration & Guardrails:**
   - Read-only loads migrate v1 snapshots in memory without writing disk.
@@ -125,14 +125,15 @@ Reconcile uses batched multi-arg `pin/ls?type=recursive|all&arg=...` (64 targets
 
 ### File 3-Way Tracking & Authoring / Runtime States
 - **File (client 3-way SHA-256):** `MANAGED`, `MODIFIED_BY_USER`, `EXCLUDED_BY_POLICY`, `USER_DELETED`, `UNTRACKED` (packaging-ignored files never enter the index).
-- **Authoring (publisher):** `DRAFT` → `INDEXED` → `PUBLISHED` → `DIRTY`.
+- **Authoring (publisher, local axis):** `DRAFT` → `INDEXED` → `SIGNED`, then `DIRTY` (a valid signature no longer covers the current files or subpackages) or `INVALID` (corrupt, unsupported, untrusted or mismatching signature). Re-signing returns both to `SIGNED`.
+- **Publication (remote axis, independent of authoring):** `UNPUBLISHED` → `UPLOADING` → `CID_COMMITTED` → `PUBLISHED_CID` / `PARTIAL_CID_ONLY` / `PUBLISHED_IPNS`; a failed publish reports `PublishOutcomeReason` `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` or `FAILED`. A package can be `DIRTY` locally while `PUBLISHED_IPNS` remotely.
 - **Runtime:** Job (`ACCEPTED` → `RUNNING` → `SUCCEEDED` / `FAILED` / `CANCELLED`), Kubo (`ONLINE` / `DEGRADED` / `OFFLINE`), Seeding (`UNPINNED` / `PINNED_INSTALLED` / `PINNED_FULL`).
 
 ---
 
 ## 6. CLI Reference (`--cli`)
 
-Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prints exactly one JSON object to stdout (`{"ok": true, ...}` or `{"ok": false, ...}` with non-zero exit code; `verify-sig` returns `valid` and `reason`). Separate launch modes: `--gui` (standalone JavaFX window) and `--stdio` (persistent JSON-RPC daemon).
+Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prints exactly one JSON object to stdout (`{"ok": true, ...}` or `{"ok": false, ...}` with non-zero exit code; `verify-sig` returns `valid`, `reason` and `authoring_state`). A `publish` that already stored its CID but failed a later step (IPNS) returns `{"ok": false, "partial": true, "reason": "CANCELLED|REMOTE_OUTCOME_UNKNOWN|FAILED", "partialResult": {...}, "error": "..."}` with the committed `cid` in `partialResult`. Separate launch modes: `--gui` (standalone JavaFX window) and `--stdio` (persistent JSON-RPC daemon).
 
 | Command | Purpose |
 | --- | --- |
@@ -143,13 +144,14 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
 | `--cli unpin --id <id> [--scope both\|subscription_only\|published_only]` | Removes pins and CID-verified MFS entry for the target package within the requested scope. |
 | `--cli config-get` / `--cli config-set` | Exports or atomically writes `config.toml` via JSON stdin (`kubo`, `policy`, `subscriptions`); `config-set` updates only these managed sections and, via TomlJ, preserves existing on-disk comments, blank lines, and unknown keys/tables in `config.toml`. |
-| `--cli scan-local --dir <path>` | Dry-runs local package classification (`chick-pkg.toml`, leaf charts, video BGA, ignores). |
-| `--cli meta-get --dir <path>` / `--cli meta-save --dir <path>` | Reads (or suggests) and atomically writes `chick-pkg.toml` metadata via JSON stdin. |
-| `--cli key-gen --name <name> [--scope publisher\|package]` | Generates an Ed25519 key in `<dataDir>/keys/`. |
+| `--cli scan-local --dir <path>` | Dry-runs local package classification (`chick-pkg.toml`, leaf charts, video BGA, ignores) and reports `authoring_state`. Fails if the data directory and package folder overlap. |
+| `--cli meta-get --dir <path>` / `--cli meta-save --dir <path>` | Reads (or suggests) and atomically writes `chick-pkg.toml` metadata via JSON stdin. `meta-get` also returns `absorb_nested` and `source_sha256`. `meta-save` takes `id`, `name`, `version`, `authors` (array), `preserve_stagefile`, optional `event` (blank = key removed), optional `absorb_nested` and optional `source_sha256` (the value from `meta-get`; the save fails if the file changed since). |
+| `--cli key-gen --name <name> [--scope publisher\|package]` | Generates an Ed25519 key in `<dataDir>/keys/` (default scope `publisher`; the name `self` is reserved). |
 | `--cli key-list` | Lists keystore entries (`key_algo`, `key_format`, `key_scope`, public key, `ipns_id`). |
 | `--cli key-import-kubo --name <name> [--confirm-peer <peerId>]` | Imports a keystore key into Kubo (idempotent; loopback or HTTPS+Bearer only; `--confirm-peer` required for remote/changed peers). |
-| `--cli sign --dir <path> --key <name>` | Signs a local package and writes `chick-pkg.sig.json`. |
-| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json` locally. |
-| `--cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--lifetime 8760h] [--confirm-peer <peerId>]` | Signs, uploads to Kubo (`cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`), pins & links `/chick-pkg/pub/<id>` unless `--no-mfs` (disables both pin and MFS), and optionally publishes IPNS. |
+| `--cli sign --dir <path> --key <name>` | Signs a local package and writes `chick-pkg.sig.json`; reports `authoring_state: "SIGNED"`. A `package` key is bound to the package `id` on first use. |
+| `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg.sig.json` locally (`id`, `version`, `key_scope`, `files_digest`, `subpackages`). `authoring_state` is `SIGNED`, `DIRTY`, `INVALID` or `INDEXED`; any non-`SIGNED` result exits `1`. |
+| `--cli publish --dir <path> --key <name> [--no-mfs] [--ipns] [--allow-republish-change] [--lifetime 8760h] [--confirm-peer <peerId>]` | Signs (or reuses a still-valid signature), uploads to Kubo with `pin=false` (`cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`), verifies the streamed per-file SHA-256 against the signed index, then pins & links `/chick-pkg/pub/<id>` unless `--no-mfs` (disables both pin and MFS), and optionally publishes IPNS. `--ipns` requires a `package` key. `--allow-republish-change` permits changing the recorded key or folder of an already published `id`. |
+| `--cli publish-ipns-only --id <id> --cid <cid> --key <name> [--lifetime 8760h] [--confirm-peer <peerId>]` | Publishes an already uploaded and recorded CID to IPNS without re-uploading. Refuses a CID, key or key binding that does not match the stored publication. |
 
 See also: [Overview & Setup](README.md), [Architecture & UML](architecture-uml.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table Rules](legacy-table-ipfs.md).

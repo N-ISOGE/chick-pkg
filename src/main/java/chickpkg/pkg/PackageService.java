@@ -563,6 +563,7 @@ public final class PackageService {
                     throw new IOException("Kubo already has a different key named '" + key.name() + "'");
                 }
                 String confirmedPeer = verifyKeyExportTarget(kubo, cfg, state, approval);
+                ChickPkgKeyStore.verifyKeyPair(key);
                 String id = kubo.keyImportPkcs8Pem(key.name(), ChickPkgKeyStore.toPkcs8Pem(key));
                 if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
                 if (!confirmedPeer.isBlank()) {
@@ -868,6 +869,11 @@ public final class PackageService {
     ChickPkgManifest readManifest(KuboClient kubo, String rootCid, String fallbackId, String fallbackName,
             KuboClient.CancellationToken cancel, List<KuboClient.LsLink> topLinks,
             ChickPkgConfig.State.PackageRecord signedRecord, String trusted) throws IOException {
+        for (var link : topLinks) {
+            if (PathSafety.isReservedMetadataPath(link.name()) && (link.isDirectory()
+                    || !(ChickPkgToml.FILE_NAME.equals(link.name()) || PackageSigner.SIG_FILE_NAME.equals(link.name()))))
+                throw new IOException("Reserved metadata path: " + link.name());
+        }
         if (topLinks.stream().anyMatch(l -> ChickPkgToml.FILE_NAME.equals(l.name()) && !l.isDirectory())) {
             var meta = ChickPkgToml.parse(kubo.catString(rootCid + "/" + ChickPkgToml.FILE_NAME,
                     KuboClient.MAX_MANIFEST_BYTES, cancel));
@@ -894,7 +900,7 @@ public final class PackageService {
             }
             var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, meta.id, meta.name, meta.version,
                     "", List.of(), files, result.cp932Warnings());
-            if (signedRecord != null) verifyRemote(kubo, rootCid, manifest, meta.subpackages, signedRecord, trusted, cancel);
+            if (signedRecord != null) verifyRemote(kubo, rootCid, manifest, meta.keyScope, meta.subpackages, signedRecord, trusted, cancel);
             return manifest;
         }
         boolean hasManifest = topLinks.stream().anyMatch(l -> "chick-pkg.json".equals(l.name()) && !l.isDirectory());
@@ -902,9 +908,7 @@ public final class PackageService {
             String raw = kubo.catString(rootCid + "/chick-pkg.json", KuboClient.MAX_MANIFEST_BYTES, cancel);
             var manifest = ChickPkgManifest.parse(raw, limits);
             if (signedRecord != null) {
-                if (manifest.files.containsKey(PackageSigner.SIG_FILE_NAME))
-                    throw new IOException("Manifest must not install its own signature as payload");
-                verifyRemote(kubo, rootCid, manifest, List.of(), signedRecord, trusted, cancel);
+                verifyRemote(kubo, rootCid, manifest, null, List.of(), signedRecord, trusted, cancel);
             }
             return manifest;
         }
@@ -931,21 +935,25 @@ public final class PackageService {
     }
 
     private static void verifyRemote(KuboClient kubo, String cid, ChickPkgManifest manifest,
-            List<ChickPkgToml.SubpackageRef> children, ChickPkgConfig.State.PackageRecord candidate,
+            ChickPkgToml.KeyScope scope, List<ChickPkgToml.SubpackageRef> children,
+            ChickPkgConfig.State.PackageRecord candidate,
             String trusted, KuboClient.CancellationToken cancel) throws IOException {
         if (!candidate.trustedIpnsId.isBlank() && trusted.startsWith("k51") && !candidate.trustedIpnsId.equals(trusted))
             throw new IOException("Signer key changed from previously trusted IPNS ID");
         var json = kubo.catString(cid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel);
         try {
             var envelope = PackageSigner.parseEnvelope(json);
-            var result = PackageSigner.verifyEnvelope(envelope, manifest.id,
+            var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version, scope,
                     PackageSigner.computeFilesDigest(manifest.files), children, trusted);
             if (!result.valid()) throw new IOException("Signature verification failed: " + result.reason());
-            if (!envelope.version().equals(manifest.version)) throw new IOException("Signed version mismatch");
             if (!candidate.authenticatedPackageId.isBlank() && !candidate.authenticatedPackageId.equals(envelope.id()))
                 throw new IOException("Signed package ID differs from previously authenticated package ID");
             if (candidate.signedAtEpochMs > 0 && envelope.signedAtEpochMs() < candidate.signedAtEpochMs)
                 throw new IOException("Signed package rollback rejected: signed_at older than installed version");
+            if (candidate.signedAtEpochMs == envelope.signedAtEpochMs() && !cid.equals(candidate.lastCid)
+                    && !envelope.filesDigest().equals(candidate.signedFilesDigest))
+                throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
+            candidate.signedFilesDigest = envelope.filesDigest();
             candidate.trustedIpnsId = result.ipnsId();
             candidate.keyScope = result.keyScope().wireValue();
             candidate.signedAtEpochMs = envelope.signedAtEpochMs();
@@ -973,6 +981,10 @@ public final class PackageService {
         for (KuboClient.LsLink link : links) {
             String rawRel = prefix.isEmpty() ? link.name() : prefix + "/" + link.name();
             String rel = PathSafety.normalizeRelativePath(rawRel);
+            if (PathSafety.isReservedMetadataPath(rel)
+                    && (meta == null || link.isDirectory()
+                        || !(ChickPkgToml.FILE_NAME.equals(rel) || PackageSigner.SIG_FILE_NAME.equals(rel))))
+                throw new IOException("Reserved metadata path in payload: " + rel);
             boolean isDir = link.isDirectory();
             if (link.isUnknownType()) {
                 // Defensive fallback if an endpoint ignores resolve-type=true

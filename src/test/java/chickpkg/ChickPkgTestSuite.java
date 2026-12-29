@@ -69,7 +69,261 @@ public final class ChickPkgTestSuite {
         run("Round 5 publish stages, partial IPNS preservation, and publishIpnsOnly", ChickPkgTestSuite::testRound5PublishRecovery);
         run("Design review P0/P1 regressions (shared leaf CID, WAL rollback, Remove guards, .orig collision, peer gate, on-demand sig)", ChickPkgTestSuite::testDesignReviewP0Regressions);
         run("Gson Strictness.STRICT & TomlJ lossless layout preservation (Group 30)", ChickPkgTestSuite::testGsonTomlJCodecs);
+        run("Author and publisher lifecycle (Group 31)", ChickPkgTestSuite::testAuthorPublisherEpic);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
+    }
+
+    private static void testAuthorPublisherEpic() throws Exception {
+        String base = "schema=1\nid='epic'\n";
+        for (String bad : List.of("name=1", "version=true", "event=2", "key_scope=1", "key_scope=''",
+                "absorb_nested='true'", "preserve_stagefile=1", "authors=['valid',2]", "version='20000101-r1'",
+                "version='2026-99-99'", "version='2026-1-0'", "bga=1", "preserve=[]", "sabun=false", "ignore=1",
+                "[ignore]\npatterns='private/**'", "[ignore]\npatterns=['private/**',1]", "[ignore]\npaths=['*']",
+                "[bga]\ninclude=1", "[bga]\nexclude=[false]", "[preserve]\npaths='x'", "[sabun]\norg_md5=[2]",
+                "[[subpackages]]\nid='child'\ncid=5"))
+            expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(base + bad));
+        for (String bad : List.of("schema=1.0\nid='epic'", "schema=1\nid=1"))
+            expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(bad));
+        for (String name : List.of("CHICK-PKG.SIG.JSON", "Chick-pkg.Toml", "chick-pkg.sig.json", "chick-pkg.toml")) {
+            check(PathSafety.isReservedMetadataPath(name) && !PathSafety.isReservedMetadataPath("nested/" + name),
+                    "root metadata only");
+            expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1, "id", "epic", "files", List.of(Map.of("path", name, "fileSize", 0))))));
+        }
+
+        Path root = Files.createTempDirectory("author-publisher");
+        try {
+            Path data = Files.createDirectory(root.resolve("data"));
+            Path pack = Files.createDirectory(root.resolve("source"));
+            Path toml = pack.resolve(ChickPkgToml.FILE_NAME);
+            Path sig = pack.resolve(PackageSigner.SIG_FILE_NAME);
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DRAFT, "draft");
+            String rules = base + """
+                    [ignore]
+                    patterns=['**/X','Extras/','**/\\[sp\\]/*.TMP']
+                    [bga]
+                    include=['**/\\[SP\\]/[a-z]?.png']
+                    exclude=['**/B[12].PNG']
+                    [preserve]
+                    paths=['**/[!b]1.pNg']
+                    """;
+            Files.writeString(toml, rules);
+            for (String rel : List.of("x", "a/b/x", "EXTRAS/sub/notes", "a/[SP]/z.tmp",
+                    "a/[SP]/A1.PNG", "a/[SP]/b2.png", "README")) {
+                Files.createDirectories(pack.resolve(rel).getParent());
+                Files.writeString(pack.resolve(rel), rel);
+            }
+            var scan = BgaClassifier.scanLocalPackage(pack, data);
+            check(scan.songDirs().isEmpty() && scan.files().keySet().equals(Set.of(
+                    ChickPkgToml.FILE_NAME, "a/[SP]/A1.PNG", "a/[SP]/b2.png", "README")), "portable ignore and extras");
+            var a = scan.files().get("a/[SP]/A1.PNG");
+            var b = scan.files().get("a/[SP]/b2.png");
+            check(a.category() == ChickPkgManifest.Category.BGA && a.preserve()
+                    && b.category() == ChickPkgManifest.Category.OTHER && !b.preserve(), "portable include/exclude/preserve");
+            String digest = PackageSigner.computeFilesDigest(scan.files());
+            Files.writeString(pack.resolve("x"), "ignored edit");
+            check(digest.equals(PackageSigner.computeFilesDigest(BgaClassifier.scanLocalPackage(pack).files())),
+                    "ignored edit leaves digest unchanged");
+            for (String bad : List.of("[", "[z-a]", "x\\")) {
+                Files.writeString(toml, base + "[ignore]\npatterns=['" + bad + "']");
+                expectIOException("[ignore].patterns", () -> BgaClassifier.scanLocalPackage(pack));
+            }
+            Files.writeString(toml, rules);
+            Path variant = Files.writeString(pack.resolve("CHICK-PKG.SIG.JSON"), "{}");
+            expectIOException("reserved metadata", () -> BgaClassifier.scanLocalPackage(pack));
+            Files.delete(variant);
+            expectIOException("overlap", () -> BgaClassifier.scanLocalPackage(pack, root));
+            expectIOException("overlap", () -> BgaClassifier.scanLocalPackage(pack, pack.resolve("missing/data")));
+            expectIOException("overlap", () -> BgaClassifier.scanLocalPackage(pack, pack));
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INDEXED, "indexed");
+
+            expectIOException("Invalid key name", () -> ChickPkgKeyStore.generateKey(data, "SeLf", null));
+            var author = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            var key = ChickPkgKeyStore.generateKey(data, "release", ChickPkgToml.KeyScope.package_scope);
+            var broken = ChickPkgKeyStore.generateKey(data, "broken", ChickPkgToml.KeyScope.package_scope);
+            Path stored = data.resolve("keys/broken.json");
+            Files.writeString(stored, Files.readString(stored).replace(broken.privateKeyPkcs8B64(), key.privateKeyPkcs8B64()));
+            expectIOException("key pair mismatch", () -> ChickPkgKeyStore.loadKey(data, "broken"));
+            expectIOException("requires a package key", () -> PackagePublisher.publish(data, root, pack, "author", true,
+                    null, null, null));
+            Files.writeString(toml, rules + "[[subpackages]]\nid='child'\n");
+            expectIOException("unresolved", () -> PackagePublisher.publish(data, root, pack, "release", false,
+                    null, null, null));
+            Files.writeString(toml, rules);
+            long future = System.currentTimeMillis() + 86400000L;
+            var first = PackageSigner.signLocalPackage(pack, data, key, future);
+            var second = PackageSigner.signLocalPackage(pack, data, key, 0L);
+            check(first.signedAtEpochMs() == future + 1 && second.signedAtEpochMs() == future + 2, "clock rollback");
+            var bound = ChickPkgKeyStore.loadKey(data, "release");
+            check("epic".equals(bound.boundPackageId()) && "epic".equals(bound.toPublicMap().get("bound_package_id")),
+                    "binding persisted");
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.SIGNED, "signed");
+            check(PackageSigner.verifyLocalPackage(pack, author.ipnsId()).authoringState()
+                    == PackageSigner.AuthoringState.INVALID, "wrong trusted key");
+            for (String changed : List.of(rules.replace("'epic'", "'other'"), "version='2026-1-2'\n" + rules,
+                    "key_scope='publisher'\n" + rules)) {
+                Files.writeString(toml, changed);
+                check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID, "identity changed");
+            }
+            Files.writeString(toml, rules.replace("'epic'", "'other'"));
+            expectIOException("already bound", () -> PackageSigner.signLocalPackage(pack, data, key, 0L));
+            expectIOException("already bound", () -> PackagePublisher.publish(data, root, pack, "release", true,
+                    null, null, null));
+            Files.writeString(toml, rules + "[[subpackages]]\nid='child'\n");
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY, "changed subpackages");
+            Files.writeString(toml, rules);
+            for (String invalid : List.of("{", JsonCodec.stringify(second.toMap()).replace("ed25519", "unknown"),
+                    JsonCodec.stringify(second.toMap()).replace(second.signatureB64(), "%%%%"))) {
+                Files.writeString(sig, invalid);
+                check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID, "corrupt signature");
+            }
+            check(cli(data, 1, "verify-sig", "--dir", pack.toString()).contains("INVALID"), "CLI invalid");
+            PackagePublisher.writeMetadataToml(pack, "epic", "Epic", "2026-1-1", List.of("A,B"), "Event", true, true);
+            var read = PackagePublisher.readMetadata(pack);
+            check(Boolean.TRUE.equals(read.get("absorb_nested")) && sha256(Files.readString(toml)).equals(read.get("source_sha256")),
+                    "source revision");
+            PackagePublisher.writeMetadataToml(pack, "epic", "Epic", "2026-1-1", List.of("A,B"), " ", true);
+            check(!TomlCodec.parse(Files.readString(toml)).containsKey("event") && ChickPkgToml.parse(Files.readString(toml)).absorbNested,
+                    "blank event removed and absorb_nested preserved");
+            expectIOException("changed", () -> PackagePublisher.writeMetadataToml(pack, "epic", "Epic", "2026-1-1",
+                    List.of(), "", true, false, (String) read.get("source_sha256")));
+            testEpicPublication(root, data, pack, bound);
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testEpicPublication(Path root, Path data, Path pack, ChickPkgKeyStore.KeyRecord key) throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var uploads = new AtomicInteger();
+        var pins = new AtomicInteger();
+        var pinnedUpload = new AtomicBoolean();
+        var failure = new java.util.concurrent.atomic.AtomicReference<>("upload");
+        var bodies = new ConcurrentHashMap<String, String>();
+        server.createContext("/api/v0/", ex -> {
+            var query = parseQuery(ex.getRequestURI().getRawQuery());
+            switch (ex.getRequestURI().getPath()) {
+                case "/api/v0/add" -> {
+                    uploads.incrementAndGet();
+                    if (!"false".equals(first(query, "pin"))) pinnedUpload.set(true);
+                    if ("upload".equals(failure.get())) {
+                        ex.getRequestBody().readNBytes(32);
+                        sendText(ex, 500, "upload interrupted");
+                        return;
+                    }
+                    String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    String boundary = body.substring(0, body.indexOf("\r\n"));
+                    String content = body.replace(boundary, "--boundary");
+                    String cid = bodies.computeIfAbsent(content, ignored -> "b" + String.valueOf((char) ('a' + bodies.size())).repeat(58));
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "", "Hash", cid)));
+                }
+                case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"test-peer\"}");
+                case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                case "/api/v0/pin/add" -> { pins.incrementAndGet(); sendText(ex, 200, "{}"); }
+                case "/api/v0/pin/rm" -> { pins.decrementAndGet(); sendText(ex, 200, "{}"); }
+                case "/api/v0/files/stat" -> sendText(ex, 500, "file does not exist");
+                case "/api/v0/files/mkdir" -> sendText(ex, 200, "{}");
+                case "/api/v0/files/cp" -> sendText(ex, "link".equals(failure.get()) ? 500 : 200, "{}");
+                case "/api/v0/key/list" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Keys",
+                        List.of(Map.of("Name", key.name(), "Id", key.ipnsId())))));
+                case "/api/v0/name/publish" -> {
+                    if ("disconnect".equals(failure.get())) {
+                        ex.close();
+                        return;
+                    }
+                    sendText(ex, 200, JsonCodec.stringify(Map.of(
+                            "Name", "name".equals(failure.get()) ? "other" : key.ipnsId(),
+                            "Value", "value".equals(failure.get()) ? "/ipfs/" + ROOT_CID : first(query, "arg"))));
+                }
+                default -> sendText(ex, 404, "");
+            }
+        });
+        server.start();
+        try {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            cfg.save(data);
+            TestBody seeded = () -> PackagePublisher.publish(data, root, pack, key.name(), false, null, null, null);
+            expectThrows(IOException.class, "mid-upload failure", seeded);
+            check(uploads.get() == 1 && !pinnedUpload.get() && pins.get() == 0, "no pin during failed upload");
+            failure.set("link");
+            expectThrows(IOException.class, "MFS link failure", seeded);
+            check(pins.get() == 0 && ChickPkgConfig.State.load(data).published.isEmpty(), "undo new pin on commit failure");
+            failure.set("");
+            Path sig = pack.resolve(PackageSigner.SIG_FILE_NAME);
+            Path payload = pack.resolve("README");
+            for (Path target : List.of(payload, sig)) {
+                String original = Files.readString(target);
+                var changed = new AtomicBoolean();
+                PackagePublisher.PublishProgress mutate = (stage, done, total, bytes, length, detail) -> {
+                    if (stage != PackagePublisher.PublishStage.UPLOADING) return;
+                    try {
+                        if (done == 0 && changed.compareAndSet(false, true)) Files.writeString(target, original + " ");
+                        if (done == total && bytes > 0) Files.writeString(target, original);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                };
+                expectIOException("changed while uploading", () -> PackagePublisher.publish(data, root, pack, key.name(),
+                        true, false, null, null, null, null, mutate));
+                check(changed.get() && Files.readString(target).equals(original) && pins.get() == 0,
+                        "detect temporary streamed changes even after restoration");
+            }
+            var result = PackagePublisher.publish(data, root, pack, key.name(), false, false, null, null, null);
+            String original = Files.readString(sig);
+            var env = PackageSigner.parseEnvelope(original);
+            Files.writeString(pack.resolve("x"), "ignored");
+            var again = PackagePublisher.publish(data, root, pack.resolve("."), key.name(), false, false, null, null, null);
+            var record = ChickPkgConfig.State.load(data).published.get("epic");
+            check(result.cid().equals(again.cid()) && original.equals(Files.readString(sig))
+                    && record.signedAtEpochMs == env.signedAtEpochMs() && record.publishedFilesDigest.equals(env.filesDigest())
+                    && record.cidProfile.equals("kubo-v0-rawleaves-cidv1-1m"), "unchanged publication and stored signature");
+            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, "author",
+                    false, false, null, null, null));
+            Path copy = Files.createDirectory(root.resolve("copy"));
+            Files.copy(pack.resolve(ChickPkgToml.FILE_NAME), copy.resolve(ChickPkgToml.FILE_NAME));
+            expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, copy, key.name(),
+                    false, false, null, null, null));
+
+            var token = new KuboClient.CancellationToken();
+            var cancelled = expectThrows(PackagePublisher.PartialPublishException.class, "cancel IPNS",
+                    () -> PackagePublisher.publish(data, root, pack, key.name(), false, true, null, null, token, null,
+                            (stage, d, t, b, n, detail) -> {
+                                if (stage == PackagePublisher.PublishStage.IPNS_PUBLISHING) token.cancel();
+                            }));
+            check(cancelled.reason() == PackagePublisher.PublishOutcomeReason.CANCELLED, "cancel reason");
+            failure.set("disconnect");
+            var lost = expectThrows(PackagePublisher.PartialPublishException.class, "IPNS response lost",
+                    () -> PackagePublisher.publish(data, root, pack, key.name(), false, true, null, null, null));
+            check(lost.reason() == PackagePublisher.PublishOutcomeReason.REMOTE_OUTCOME_UNKNOWN, "unknown remote outcome");
+            failure.set("name");
+            var partial = JsonCodec.parseObject(cli(data, 1, "publish", "--dir", pack.toString(), "--key", key.name(),
+                    "--no-mfs", "--ipns"));
+            check(Boolean.FALSE.equals(partial.get("ok")) && Boolean.TRUE.equals(partial.get("partial"))
+                    && "FAILED".equals(partial.get("reason")) && partial.get("error").toString().contains("IPNS name")
+                    && result.cid().equals(JsonCodec.asObject(partial, "partialResult").get("cid")), "CLI partial response");
+            failure.set("value");
+            int before = uploads.get();
+            expectIOException("IPNS value", () -> PackagePublisher.publishIpnsOnly(data, root, "epic", result.cid(),
+                    key.name(), null, null, null, null));
+            check(!ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "mismatched value rejected");
+            failure.set("");
+            var retry = JsonCodec.parseObject(cli(data, 0, "publish-ipns-only", "--id", "epic", "--cid", result.cid(),
+                    "--key", key.name(), "--lifetime", "24h", "--confirm-peer", "test-peer"));
+            check(uploads.get() == before && key.ipnsId().equals(retry.get("ipnsId")), "IPNS-only retry");
+            Files.writeString(payload, "changed");
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY
+                    && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "independent local and IPNS state");
+            Files.writeString(sig, "{");
+            check(PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID
+                    && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "invalid local and published IPNS");
+            cli(data, 0, "publish", "--dir", copy.toString(), "--key", "author", "--allow-republish-change", "--no-mfs");
+            var replaced = ChickPkgConfig.State.load(data).published.get("epic");
+            check(replaced.keyName.equals("author") && Path.of(replaced.localDir).equals(copy)
+                    && replaced.signedAtEpochMs > record.signedAtEpochMs && !pinnedUpload.get(), "confirmed replacement");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private interface TestBody { void run() throws Exception; }
@@ -111,7 +365,7 @@ public final class ChickPkgTestSuite {
             schema = 1
             id = 'sample'
             name = "Sample #1" # comment
-            version = '20000101-r1'
+            version = '2000-01-01-r1'
             authors = ["One", "Two"]
             [bga]
             include = ["extra.png"]
@@ -128,15 +382,15 @@ public final class ChickPkgTestSuite {
         expectThrows(IOException.class, "invalid value", () -> TomlCodec.parse("a=unquoted"));
         var meta = ChickPkgToml.parse(META);
         check(meta.name.equals("Sample #1") && meta.authors.size() == 2 && meta.preserveStagefile, "metadata");
-        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-12-28-r1")).version.equals("2026-12-28-r1"),
+        check(ChickPkgToml.parse(META.replace("2000-01-01-r1", "2026-12-28-r1")).version.equals("2026-12-28-r1"),
                 "hyphenated date version format");
-        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-1-5-r1")).version.equals("2026-1-5-r1"),
+        check(ChickPkgToml.parse(META.replace("2000-01-01-r1", "2026-1-5-r1")).version.equals("2026-1-5-r1"),
                 "variable-digit date version format without zero padding");
-        check(ChickPkgToml.parse(META.replace("20000101-r1", "2026-1-5")).version.equals("2026-1-5"),
+        check(ChickPkgToml.parse(META.replace("2000-01-01-r1", "2026-1-5")).version.equals("2026-1-5"),
                 "variable-digit date version without tag");
-        check(meta.version.equals("20000101-r1"), "legacy YYYYMMDD-<tag> remains accepted");
+        check(meta.version.equals("2000-01-01-r1"), "hyphenated date and tag");
         for (String bad : List.of(META.replace("sample", "BAD"), META.replace("schema = 1", "schema = 2"),
-                META.replace("20000101-r1", "v1")))
+                META.replace("2000-01-01-r1", "v1")))
             expectThrows(IOException.class, "invalid metadata", () -> ChickPkgToml.parse(bad));
         Path data = Files.createTempDirectory("config");
         try {
@@ -329,7 +583,7 @@ public final class ChickPkgTestSuite {
             check(parent.keyScope() == ChickPkgToml.KeyScope.publisher
                     && signedChild.keyScope() == ChickPkgToml.KeyScope.package_scope, "scopes");
             check(PackageSigner.verifyLocalPackage(pack, publisher.publicKeyB64()).valid()
-                    && PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.PUBLISHED, "published");
+                    && PackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.SIGNED, "signed");
             check(PackageSigner.verifySubpackageChain(parent, "fixed", ROOT_CID, null, null).valid()
                     && !PackageSigner.verifySubpackageChain(parent, "fixed", "wrong", null, null).valid(), "pinned CID");
             check(PackageSigner.verifySubpackageChain(parent, "child", null, signedChild, signedChild.filesDigest()).valid(),
@@ -363,9 +617,10 @@ public final class ChickPkgTestSuite {
     }
 
     private static void testAuthorCli() throws Exception {
-        Path root = Files.createTempDirectory("author-cli");
+        Path parent = Files.createTempDirectory("author-cli");
         try {
-            Path dir = Files.createDirectory(root.resolve("pack"));
+            Path root = Files.createDirectory(parent.resolve("data"));
+            Path dir = Files.createDirectory(parent.resolve("pack"));
             Files.writeString(dir.resolve("chick-pkg.toml"), "key_scope='package'\n" + META);
             var generated = cli(root, 0, "key-gen", "--name", "test", "--scope", "package");
             var listed = cli(root, 0, "key-list");
@@ -378,7 +633,7 @@ public final class ChickPkgTestSuite {
             var missing = JsonCodec.parseObject(cli(root, 2, "sign", "--dir"));
             check(Boolean.FALSE.equals(missing.get("ok")) && missing.containsKey("error"), "missing option value");
             var signed = JsonCodec.parseObject(cli(root, 0, "sign", "--dir", dir.toString(), "--key", "test"));
-            check(Boolean.TRUE.equals(signed.get("ok")) && "PUBLISHED".equals(signed.get("authoring_state"))
+            check(Boolean.TRUE.equals(signed.get("ok")) && "SIGNED".equals(signed.get("authoring_state"))
                     && key.ipnsId().equals(signed.get("ipns_id")),
                     "sign result");
             var scan = JsonCodec.parseObject(cli(root, 0, "scan-local", "--dir", dir.toString()));
@@ -392,15 +647,16 @@ public final class ChickPkgTestSuite {
             check(Boolean.FALSE.equals(dirty.get("ok")) && Boolean.FALSE.equals(dirty.get("valid"))
                     && "DIRTY".equals(dirty.get("authoring_state")), "verify invalid");
         } finally {
-            WalUpdater.deleteTree(root);
+            WalUpdater.deleteTree(parent);
         }
     }
 
     private static void testPublisher() throws Exception {
-        Path data = Files.createTempDirectory("publisher");
+        Path parent = Files.createTempDirectory("publisher");
+        Path data = Files.createDirectory(parent.resolve("data"));
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
-            Path pack = Files.createDirectory(data.resolve("My Pack"));
+            Path pack = Files.createDirectory(parent.resolve("My Pack"));
             Path song = Files.createDirectory(pack.resolve("[artist] ★Song★"));
             Path chart = Files.writeString(song.resolve("chart.bms"), "#TITLE Test\n");
             Files.writeString(pack.resolve(".DS_Store"), "excluded");
@@ -413,7 +669,7 @@ public final class ChickPkgTestSuite {
             check(Files.notExists(toml) && defaults.equals(Map.of("ok", true, "exists", false,
                     "id", "my-pack", "name", "My Pack", "authors", List.of(), "event", "",
                     "version", today.format(DateTimeFormatter.ofPattern("y-M-d")) + "-r1",
-                    "preserve_stagefile", true)), "metadata suggestions without writing");
+                    "preserve_stagefile", true, "absorb_nested", false, "source_sha256", "")), "metadata suggestions without writing");
             var fields = new LinkedHashMap<String, Object>(Map.of("id", "test-pack", "name", "Test",
                     "version", revision, "authors", authors, "event", event, "preserve_stagefile", false));
             var saved = JsonCodec.parseObject(cliWithInput(data, 0, JsonCodec.stringify(fields),
@@ -422,6 +678,8 @@ public final class ChickPkgTestSuite {
             var existing = JsonCodec.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
             fields.put("ok", true);
             fields.put("exists", true);
+            fields.put("absorb_nested", false);
+            fields.put("source_sha256", ThreeWayDiff.sha256OfFile(toml));
             check(existing.equals(fields), "saved metadata CLI round trip");
             fields.put("authors", List.of(42));
             var rejected = JsonCodec.parseObject(cliWithInput(data, 1, JsonCodec.stringify(fields),
@@ -436,7 +694,7 @@ public final class ChickPkgTestSuite {
                     && meta.ignorePatterns.equals(List.of("*.tmp")), "metadata round trip");
             expectThrows(IOException.class, "invalid id", () -> PackagePublisher.writeMetadataToml(
                     pack, "Bad", "Test", meta.version, authors, event, true));
-            var key = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
+            var key = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.package_scope);
             var calls = new CopyOnWriteArrayList<String>();
             String prefix = "/proxy/api/v0/";
             server.createContext(prefix, ex -> {
@@ -448,7 +706,7 @@ public final class ChickPkgTestSuite {
                 switch (method) {
                     case "add" -> {
                         if (!"true".equals(first(q, "wrap-with-directory")) || !"1".equals(first(q, "cid-version"))
-                                || !"true".equals(first(q, "raw-leaves")) || !"true".equals(first(q, "pin"))
+                                || !"true".equals(first(q, "raw-leaves")) || !"false".equals(first(q, "pin"))
                                 || !"size-1048576".equals(first(q, "chunker"))
                                 || !body.contains("filename=\"%5Bartist%5D%20%E2%98%85Song%E2%98%85/chart.bms\"")
                                 || !body.contains("#TITLE Test") || !body.contains("filename=\"chick-pkg.sig.json\"")
@@ -460,6 +718,8 @@ public final class ChickPkgTestSuite {
                                 + "{\"Name\":\"\",\"Hash\":\"" + ROOT_CID + "\"}");
                     }
                     case "id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", "publisher")));
+                    case "pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    case "pin/add" -> sendText(ex, 200, "{}");
                     case "files/stat" -> sendText(ex, 500, "file does not exist");
                     case "files/mkdir" -> sendText(ex, "/chick-pkg/pub".equals(first(q, "arg"))
                             && "true".equals(first(q, "parents")) ? 200 : 400, "");
@@ -485,7 +745,7 @@ public final class ChickPkgTestSuite {
             var messages = new ArrayList<String>();
             var result = PackagePublisher.publish(data, data, pack, "author", true, null,
                     new KuboClient.CancellationToken(), messages::add);
-            check(calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
+            check(calls.equals(List.of("add", "id", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
                     "publish sequence: " + calls);
             var publication = ChickPkgConfig.State.load(data);
             var pins = publication.kuboPeers.get("publisher").published.get(meta.id);
@@ -505,7 +765,7 @@ public final class ChickPkgTestSuite {
                     && "author".equals(output.get("keyName")) && JsonCodec.asLong(output, "fileCount") == result.fileCount()
                     && JsonCodec.asLong(output, "totalBytes") > 0
                     && Boolean.FALSE.equals(output.get("ipnsPublished"))
-                    && calls.equals(List.of("add", "id", "files/stat", "files/mkdir", "files/cp")),
+                    && calls.equals(List.of("add", "id", "pin/add", "files/stat", "files/mkdir", "files/cp")),
                     "CID-only CLI publish");
             calls.clear();
             try (var client = new PackageService(data, data).openKubo()) {
@@ -525,7 +785,7 @@ public final class ChickPkgTestSuite {
                     new ChickPkgConfig.Subscription(meta.id, "Updated", updated, true))), "subscription replaced");
         } finally {
             server.stop(0);
-            WalUpdater.deleteTree(data);
+            WalUpdater.deleteTree(parent);
         }
     }
 
@@ -2776,7 +3036,7 @@ public final class ChickPkgTestSuite {
             Files.writeString(packDir.resolve("song.bms"), "#TITLE R5PublishTest\n");
             PackagePublisher.writeMetadataToml(packDir, "pack-r5", "Pack R5", "2026-12-28-r1",
                     List.of("Author"), "Event", true);
-            var key = ChickPkgKeyStore.generateKey(dataDir, "r5key", ChickPkgToml.KeyScope.publisher);
+            var key = ChickPkgKeyStore.generateKey(dataDir, "r5key", ChickPkgToml.KeyScope.package_scope);
 
             String uploadedCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lr5";
             String foreignCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lf5";
@@ -2797,6 +3057,8 @@ public final class ChickPkgTestSuite {
                                 + "{\"Name\":\"\",\"Hash\":\"" + uploadedCid + "\"}\n");
                     }
                     case "id" -> sendText(ex, 200, "{\"ID\":\"PeerR5\"}");
+                    case "pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    case "pin/add" -> sendText(ex, 200, "{}");
                     case "files/stat" -> {
                         String h = arg == null ? null : mfs.get(arg);
                         if (h == null) sendText(ex, 500, "file does not exist");

@@ -14,24 +14,26 @@ Authors write ~7 lines of metadata once; chart discovery, video-only BGA classif
 schema = 1
 id = "sample-pack"            # lowercase [a-z0-9][a-z0-9-]{0,63}
 name = "Sample Pack"          # display name (subscription folder name is configured per subscription; on-demand uses cid-<prefix>)
-version = "2026-12-28-r1"     # <year>-<month>-<day>-<tag> (no forced 0-padding, e.g. 2026-1-5-r1; optional in parser, required by metadata writer; legacy YYYYMMDD-<tag> accepted)
+version = "2026-12-28-r1"     # <year>-<month>-<day>[-<tag>], no forced 0-padding (e.g. 2026-1-5-r1); month 1-12, day 1-31; the old YYYYMMDD form is no longer accepted
 authors = ["Author / Team"]
-event = "Sample Event"
+event = "Sample Event"        # optional; omitted from the file when left blank
 preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP as normal files
 ```
+
+Every field is type-checked strictly: a value of the wrong TOML type (for example `authors = "me"`, `preserve_stagefile = "yes"` or `[ignore] patterns = "private/**"`) is an error, never silently replaced by a default. The root `authors` and `event` keys are the only place they are read. A legacy `[meta]` table is ignored, and saving the metadata removes it.
 
 ### Optional Sections (Exceptions Only)
 
 ```toml
 absorb_nested = false             # true = absorb subfolders that have their own chick-pkg.toml
-key_scope = "publisher"           # publisher | package; omit to inherit signing key scope
+key_scope = "publisher"           # exactly "publisher" or "package"; omit to inherit the signing key's scope
 
 [bga]
 include = ["bonus/movie/*.png"]   # force extra files to be treated as BGA
 exclude = ["song01/title.mp4"]    # force files to remain normal files
 
 [ignore]
-patterns = ["work/**", "*.psd"]   # extra exclusions at packaging/index time
+patterns = ["work/**", "**/*.psd"]   # extra exclusions at packaging/index time ("patterns" is the only key)
 
 [preserve]
 paths = ["song01/custom.bms"]     # never overwrite a locally modified copy
@@ -49,7 +51,24 @@ id = "live-pack"
 ipns = "k51..."                   # dynamic tracking (or public_key = "...")
 ```
 
-Globs are relative to the package root with `/` separators. Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both).
+Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
+
+### Glob Rules
+
+`[ignore].patterns`, `[bga].include`, `[bga].exclude` and `[preserve].paths` all use the same portable glob dialect, so the index (and the signed digest) comes out identical on Windows, Linux and macOS:
+
+| Rule | Behavior |
+| --- | --- |
+| Separator | Always `/`, matched against the whole path relative to the package root. A backslash is the escape character, not a separator. |
+| Case | Always case-insensitive (`**/Readme.TXT` matches `docs/readme.txt`). |
+| `*`, `?` | One run of characters, or exactly one character, **within a single path segment** (never `/`). `*.psd` therefore matches root files only; use `**/*.psd` for every depth. |
+| `**` | As a whole segment (`**/x`, `a/**/x`, trailing `a/**`) it crosses directories. `**/x` matches both `x` and `a/b/x`. |
+| Trailing `/` | `Extras/` means everything below the `Extras` folder (same as `Extras/**`). |
+| `[abc]`, `[a-z]`, `[!b]` | One character (never `/`), optionally a range or negated. |
+| `\` escape | Matches the next character literally: `**/\[SP\]/*.png` matches a folder literally named `[SP]`. |
+| Mistakes | An empty pattern, an unclosed `[`, or a trailing `\` stops the scan with `Invalid glob in <section> '<pattern>'`. |
+
+`[ignore]` accepts `patterns` only. A leftover `paths = [...]` key in `[ignore]` is rejected rather than ignored. The root `chick-pkg.toml` itself can never be ignored.
 
 ---
 
@@ -70,7 +89,8 @@ my-pack/
 | Situation | Rule |
 | --- | --- |
 | Package root | Folder containing `chick-pkg.toml`. |
-| Chart nodes | Any folder containing a chart file at any nesting depth (nested leaf folders are retained). |
+| What is packaged | **Every regular file** below the root, at any depth (charts, audio, images, video, a root `README`, other extras), minus the ignore rules below. Empty folders are not kept. A file does not need a chart beside it to be included. |
+| Chart nodes | Any folder containing a chart file at any nesting depth (nested leaf folders are retained). Chart nodes only decide which folder *owns* a file for automatic BGA detection; they are not an inclusion filter. |
 | Same filename across songs (`bga.mp4`) | `#BMPxx`, `#VIDEOFILE`, `#STAGEFILE` resolve strictly relative to the referencing chart's folder. |
 | Author-bundled extras (`.bms_`, `.xxx`, `readme.txt`) | Preserved as regular files. |
 | Nested `chick-pkg.toml` | Excluded as an independent package by default; set `absorb_nested = true` to absorb. |
@@ -82,9 +102,11 @@ Filenames are preserved exactly as authored (including valid special characters 
 - Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`)
 - Forbidden characters (`< > : " / \ | ? *`, control chars) or trailing dot/space
 - Case-insensitive (NTFS) path collisions
+- Reserved metadata names: `chick-pkg.toml` and `chick-pkg.sig.json` in **any letter case** (`CHICK-PKG.SIG.JSON`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase files may sit at the package root, and they are metadata, not payload. The same rule applies to a `chick-pkg.json` file list and to packages read from IPFS.
+- The plugin data directory (`--data-dir`) must not be inside the package folder, and the package folder must not be inside the data directory. Either overlap stops the scan with `Package and data directories must not overlap`.
 
 ### 2-Tier Ignore
-Default built-in ignores always skip dot-directories (`.git/`, etc.), `chick-pkg.sig.json`, and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns`. Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
+Default built-in ignores always skip dot-directories (`.git/`, etc.), `chick-pkg.sig.json`, and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns` (see [Glob Rules](#glob-rules)). Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
 
 ---
 
