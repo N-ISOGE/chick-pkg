@@ -42,6 +42,9 @@ public final class KuboClient implements AutoCloseable {
             .connectTimeout(Duration.ofSeconds(3))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
+    private static final ScheduledExecutorService SHARED_WATCHDOG = createSharedWatchdog();
+    private static final ArrayBlockingQueue<byte[]> READ_BUFFER_POOL = new ArrayBlockingQueue<>(8);
+    private static final int READ_BUFFER_SIZE = 64 * 1024;
     private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}");
     private static final Pattern IPFS_PATH = Pattern.compile("(?:^|/)ipfs/([^/?#]+)");
     private static final Pattern IPNS_PATH = Pattern.compile("(?:^|/)ipns/([^/?#]+)");
@@ -53,6 +56,17 @@ public final class KuboClient implements AutoCloseable {
     public static final Duration DEFAULT_PUBLISH_TIMEOUT = Duration.ofMinutes(5);
     public static final Duration DEFAULT_STREAM_IDLE_TIMEOUT = Duration.ofSeconds(30);
     public static final long MAX_MANIFEST_BYTES = 16L * 1024 * 1024;
+    public static final long MAX_CONTROL_RESPONSE_BYTES = MAX_MANIFEST_BYTES;
+
+    private static ScheduledExecutorService createSharedWatchdog() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "chickpkg-kubo-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
 
     public record VersionInfo(String version, String commit, URI endpoint) {}
 
@@ -121,7 +135,6 @@ public final class KuboClient implements AutoCloseable {
     private final String hostPort;
     private final String bearerToken;
     private final HttpClient http;
-    private final ScheduledExecutorService watchdog;
     private final Duration controlTimeout;
     private final Duration streamIdleTimeout;
 
@@ -161,11 +174,6 @@ public final class KuboClient implements AutoCloseable {
         this.controlTimeout = controlTimeout;
         this.streamIdleTimeout = streamIdleTimeout;
         this.http = SHARED_HTTP;
-        this.watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "chickpkg-kubo-watchdog");
-            t.setDaemon(true);
-            return t;
-        });
     }
 
     public URI endpoint() { return endpoint; }
@@ -439,10 +447,22 @@ public final class KuboClient implements AutoCloseable {
         AddResponse(BiConsumer<Integer, String> progress) { this.progress = progress; }
 
         void accept(byte[] bytes, int length) throws IOException {
+            int start = 0;
             for (int i = 0; i < length; i++) {
-                if (bytes[i] == '\n') finishLine();
-                else if (line.size() >= 1024 * 1024) throw new IOException("Oversized Kubo add response line");
-                else line.write(bytes[i]);
+                if (bytes[i] == '\n') {
+                    int chunkLen = i - start;
+                    if (chunkLen > 0) {
+                        if (line.size() + chunkLen > 1024 * 1024) throw new IOException("Oversized Kubo add response line");
+                        line.write(bytes, start, chunkLen);
+                    }
+                    finishLine();
+                    start = i + 1;
+                }
+            }
+            int remaining = length - start;
+            if (remaining > 0) {
+                if (line.size() + remaining > 1024 * 1024) throw new IOException("Oversized Kubo add response line");
+                line.write(bytes, start, remaining);
             }
         }
 
@@ -476,7 +496,7 @@ public final class KuboClient implements AutoCloseable {
         String path = "/api/v0/name/publish?arg=" + enc("/ipfs/" + cid)
                 + "&key=" + enc(keyName) + "&lifetime=" + enc(lifetime);
         var request = buildPost(path, DEFAULT_PUBLISH_TIMEOUT);
-        HttpResponse<String> response;
+        RawResponse response;
         try {
             response = sendRawCancellable(request, cancel, DEFAULT_PUBLISH_TIMEOUT);
         } catch (CancelledException | java.net.ConnectException e) {
@@ -517,7 +537,7 @@ public final class KuboClient implements AutoCloseable {
                 ? mfsPath.substring(0, mfsPath.length() - 1) : mfsPath;
     }
 
-    private static boolean missingMfsEntry(HttpResponse<String> res) {
+    private static boolean missingMfsEntry(RawResponse res) {
         if (res.statusCode() == 404) return true;
         String msg = res.body().toLowerCase(Locale.ROOT);
         return res.statusCode() == 500 && (msg.contains("does not exist") || msg.contains("not found"));
@@ -749,8 +769,15 @@ public final class KuboClient implements AutoCloseable {
     public byte[] catBytes(String cidPath, long limit, CancellationToken cancel) throws IOException {
         HttpRequest req = buildPost("/api/v0/cat?arg=" + enc(cidPath), controlTimeout);
         HttpResponse<InputStream> res = sendStream(req, cancel);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        long contentLengthHeader = res.headers().firstValueAsLong("Content-Length").orElse(-1L);
         try (InputStream in = res.body()) {
+            if (contentLengthHeader > limit) {
+                throw new IOException("Content exceeds limit of " + limit + " bytes (Content-Length=" + contentLengthHeader + ")");
+            }
+            int initialCap = contentLengthHeader >= 0
+                    ? (int) Math.min(contentLengthHeader, Math.min(limit, Integer.MAX_VALUE - 8))
+                    : 4096;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(initialCap);
             streamWithWatchdog(in, cancel, (buf, n) -> {
                 if (out.size() + n > limit) {
                     throw new IOException("Content exceeds limit of " + limit + " bytes");
@@ -758,8 +785,8 @@ public final class KuboClient implements AutoCloseable {
                 out.write(buf, 0, n);
             });
             checkStreamErrorHeaders(res);
+            return out.toByteArray();
         }
-        return out.toByteArray();
     }
 
     public CatResult catToFile(
@@ -771,30 +798,54 @@ public final class KuboClient implements AutoCloseable {
             CancellationToken cancel,
             ProgressCallback progress
     ) throws IOException {
-        Files.createDirectories(destFile.getParent());
+        return catToFile(cidPath, destFile, maxBytes, expectedSize, expectedSha256, cancel, progress, true);
+    }
+
+    public CatResult catToFile(
+            String cidPath,
+            Path destFile,
+            long maxBytes,
+            Long expectedSize,
+            String expectedSha256,
+            CancellationToken cancel,
+            ProgressCallback progress,
+            boolean durable
+    ) throws IOException {
         HttpRequest req = buildPost("/api/v0/cat?arg=" + enc(cidPath), controlTimeout);
         HttpResponse<InputStream> res = sendStream(req, cancel);
         long contentLengthHeader = res.headers().firstValueAsLong("Content-Length").orElse(-1L);
         MessageDigest digest = sha256Digest();
         long[] written = {0L};
-        try (InputStream in = res.body();
-             FileChannel ch = FileChannel.open(destFile,
-                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            streamWithWatchdog(in, cancel, (buf, n) -> {
-                written[0] += n;
-                if (written[0] > maxBytes) {
-                    throw new IOException("File exceeds maximum allowed size (" + maxBytes + " bytes): " + cidPath);
+        try (InputStream in = res.body()) {
+            if (contentLengthHeader >= 0) {
+                if (contentLengthHeader > maxBytes) {
+                    throw new IOException("File exceeds maximum allowed size (" + maxBytes + " bytes): " + cidPath
+                            + " (Content-Length=" + contentLengthHeader + ")");
                 }
-                digest.update(buf, 0, n);
-                ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
-                while (bb.hasRemaining()) ch.write(bb);
-                if (progress != null) progress.onBytes(written[0]);
-            });
-            checkStreamErrorHeaders(res);
-            ch.force(true);
-        } catch (IOException | RuntimeException e) {
-            try { Files.deleteIfExists(destFile); } catch (IOException ignored) {}
-            throw e;
+                if (expectedSize != null && expectedSize >= 0 && contentLengthHeader != expectedSize) {
+                    throw new IOException("Size mismatch for " + cidPath + ": expected " + expectedSize
+                            + ", Content-Length=" + contentLengthHeader);
+                }
+            }
+            Files.createDirectories(destFile.getParent());
+            try (FileChannel ch = FileChannel.open(destFile,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                streamWithWatchdog(in, cancel, (buf, n) -> {
+                    written[0] += n;
+                    if (written[0] > maxBytes) {
+                        throw new IOException("File exceeds maximum allowed size (" + maxBytes + " bytes): " + cidPath);
+                    }
+                    digest.update(buf, 0, n);
+                    ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                    while (bb.hasRemaining()) ch.write(bb);
+                    if (progress != null) progress.onBytes(written[0]);
+                });
+                checkStreamErrorHeaders(res);
+                if (durable) ch.force(true);
+            } catch (IOException | RuntimeException e) {
+                try { Files.deleteIfExists(destFile); } catch (IOException ignored) {}
+                throw e;
+            }
         }
         String actualSha = HexFormat.of().formatHex(digest.digest());
         if (contentLengthHeader >= 0 && written[0] != contentLengthHeader) {
@@ -858,7 +909,7 @@ public final class KuboClient implements AutoCloseable {
                 chunk.add(t);
                 idx++;
             }
-            HttpResponse<String> res = sendRaw(buildPost(query.toString(), controlTimeout));
+            RawResponse res = sendRaw(buildPost(query.toString(), controlTimeout));
             if (res.statusCode() == 200) {
                 Map<String, Object> obj = responseJson(res, "pin/ls");
                 Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
@@ -920,7 +971,7 @@ public final class KuboClient implements AutoCloseable {
     private Map<String, Object> pinKeys(String cid, String type) throws IOException {
         if (cid == null || cid.isBlank()) throw new IOException("Missing pin target");
         HttpRequest req = buildPost("/api/v0/pin/ls?arg=" + enc(cid) + "&type=" + type, controlTimeout);
-        HttpResponse<String> res = sendRaw(req);
+        RawResponse res = sendRaw(req);
         if (res.statusCode() == 500 && res.body() != null && res.body().toLowerCase(Locale.ROOT).contains("not pinned")) {
             return Map.of();
         }
@@ -966,7 +1017,7 @@ public final class KuboClient implements AutoCloseable {
 
     public void pinRemove(String cidOrPath, boolean recursive) throws IOException {
         HttpRequest req = buildPost("/api/v0/pin/rm?arg=" + enc(cidOrPath) + "&recursive=" + recursive, controlTimeout);
-        HttpResponse<String> res = sendRaw(req);
+        RawResponse res = sendRaw(req);
         if (res.statusCode() == 200) return;
         if (res.statusCode() == 500 && res.body() != null && res.body().toLowerCase(Locale.ROOT).contains("not pinned")) {
             return;
@@ -1025,10 +1076,12 @@ public final class KuboClient implements AutoCloseable {
         return postJson(pathAndQuery, timeout, null);
     }
 
+    private record RawResponse(int statusCode, String body) {}
+
     private Map<String, Object> postJson(String pathAndQuery, Duration timeout, CancellationToken cancel)
             throws IOException {
         HttpRequest req = buildPost(pathAndQuery, timeout);
-        HttpResponse<String> res;
+        RawResponse res;
         if (cancel == null) {
             res = sendRaw(req);
         } else {
@@ -1045,7 +1098,7 @@ public final class KuboClient implements AutoCloseable {
         return responseJson(res, pathAndQuery);
     }
 
-    private static Map<String, Object> responseJson(HttpResponse<String> res, String pathAndQuery) throws IOException {
+    private static Map<String, Object> responseJson(RawResponse res, String pathAndQuery) throws IOException {
         if (res.statusCode() != 200) {
             throw new KuboHttpException("Kubo HTTP " + res.statusCode() + " at " + pathAndQuery + ": " + truncate(res.body()));
         }
@@ -1081,40 +1134,48 @@ public final class KuboClient implements AutoCloseable {
         DebugLog.log(event, "host=" + hostPort + " path=" + path + " status=" + status + " elapsedMs=" + ms);
     }
 
-    private HttpResponse<String> sendRaw(HttpRequest req) throws IOException {
+    private RawResponse sendRaw(HttpRequest req) throws IOException {
+        return sendRaw(req, MAX_CONTROL_RESPONSE_BYTES);
+    }
+
+    private RawResponse sendRaw(HttpRequest req, long maxBytes) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         String path = req.uri().getPath();
         try {
-            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            String body = readBoundedResponse(res, path, maxBytes, null);
             logKuboResponse("kubo.http", t0, path, res.statusCode());
-            return res;
+            return new RawResponse(res.statusCode(), body);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             throw new IOException("Interrupted calling Kubo", e);
-        } catch (ProtocolException e) {
+        } catch (IOException e) {
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
             if (isTrailerProtocolError(e)) {
                 throw new IOException("Kubo stream trailer error (X-Stream-Error): " + e.getMessage(), e);
             }
             throw e;
-        } catch (IOException e) {
-            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
-            throw e;
         }
     }
 
-    private HttpResponse<String> sendRawCancellable(HttpRequest req, CancellationToken cancel, Duration timeout)
+    private RawResponse sendRawCancellable(HttpRequest req, CancellationToken cancel, Duration timeout)
+            throws IOException {
+        return sendRawCancellable(req, cancel, timeout, MAX_CONTROL_RESPONSE_BYTES);
+    }
+
+    private RawResponse sendRawCancellable(HttpRequest req, CancellationToken cancel, Duration timeout, long maxBytes)
             throws IOException {
         if (cancel != null) cancel.throwIfCancelled();
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         String path = req.uri().getPath();
-        CompletableFuture<HttpResponse<String>> fut = http.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        CompletableFuture<HttpResponse<InputStream>> fut = http.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
         AutoCloseable reg = cancel == null ? () -> {} : cancel.onCancel(() -> fut.cancel(true));
         try {
-            HttpResponse<String> res = fut.get(timeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
+            HttpResponse<InputStream> res = fut.get(timeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
+            String body = readBoundedResponse(res, path, maxBytes, cancel);
             logKuboResponse("kubo.http", t0, path, res.statusCode());
-            return res;
+            return new RawResponse(res.statusCode(), body);
         } catch (CancellationException e) {
             DebugLog.logElapsed("kubo.http.cancelled", t0, "host=" + hostPort + " path=" + path);
             throw new CancelledException();
@@ -1129,13 +1190,41 @@ public final class KuboClient implements AutoCloseable {
             throw new IOException("Timed out calling Kubo");
         } catch (ExecutionException e) {
             DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e.getCause());
-            if (e.getCause() instanceof ProtocolException pe && isTrailerProtocolError(pe)) {
-                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + pe.getMessage(), pe);
+            if (isTrailerProtocolError(e.getCause())) {
+                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + e.getCause().getMessage(), e.getCause());
             }
             if (e.getCause() instanceof IOException io) throw io;
             throw new IOException("Kubo request error: " + e.getCause(), e.getCause());
+        } catch (IOException e) {
+            DebugLog.logError("kubo.http host=" + hostPort + " path=" + path, t0, e);
+            if (isTrailerProtocolError(e)) {
+                throw new IOException("Kubo stream trailer error (X-Stream-Error): " + e.getMessage(), e);
+            }
+            throw e;
         } finally {
             try { reg.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private String readBoundedResponse(HttpResponse<InputStream> res, String path, long maxBytes, CancellationToken cancel)
+            throws IOException {
+        long contentLengthHeader = res.headers().firstValueAsLong("Content-Length").orElse(-1L);
+        try (InputStream in = res.body()) {
+            if (contentLengthHeader > maxBytes) {
+                throw new IOException("Kubo response at " + path + " exceeds limit of " + maxBytes
+                        + " bytes (Content-Length=" + contentLengthHeader + ")");
+            }
+            int initialCap = contentLengthHeader >= 0
+                    ? (int) Math.min(contentLengthHeader, Math.min(maxBytes, 1024 * 1024))
+                    : 4096;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(initialCap);
+            streamWithWatchdog(in, cancel, (buf, n) -> {
+                if (out.size() + n > maxBytes) {
+                    throw new IOException("Kubo response at " + path + " exceeds limit of " + maxBytes + " bytes");
+                }
+                out.write(buf, 0, n);
+            });
+            return out.toString(StandardCharsets.UTF_8);
         }
     }
 
@@ -1194,7 +1283,7 @@ public final class KuboClient implements AutoCloseable {
         AtomicBoolean timedOut = new AtomicBoolean(false);
         long idleNanos = streamIdleTimeout.toNanos();
         long checkMs = Math.max(50L, Math.min(500L, streamIdleTimeout.toMillis() / 4));
-        ScheduledFuture<?> guard = watchdog.scheduleAtFixedRate(() -> {
+        ScheduledFuture<?> guard = SHARED_WATCHDOG.scheduleAtFixedRate(() -> {
             if (System.nanoTime() - lastActivityNanos.get() > idleNanos) {
                 timedOut.set(true);
                 try { in.close(); } catch (IOException ignored) {}
@@ -1203,8 +1292,9 @@ public final class KuboClient implements AutoCloseable {
         AutoCloseable cancelReg = cancel == null ? () -> {} : cancel.onCancel(() -> {
             try { in.close(); } catch (IOException ignored) {}
         });
+        byte[] buf = READ_BUFFER_POOL.poll();
+        if (buf == null) buf = new byte[READ_BUFFER_SIZE];
         try {
-            byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (cancel != null) cancel.throwIfCancelled();
@@ -1224,6 +1314,7 @@ public final class KuboClient implements AutoCloseable {
             if (cancel != null && cancel.isCancelled()) throw new CancelledException();
             throw e;
         } finally {
+            READ_BUFFER_POOL.offer(buf);
             guard.cancel(false);
             try { cancelReg.close(); } catch (Exception ignored) {}
         }
@@ -1256,7 +1347,7 @@ public final class KuboClient implements AutoCloseable {
 
     @Override
     public void close() {
-        watchdog.shutdownNow();
+        // SHARED_HTTP and SHARED_WATCHDOG are process-wide daemons; closing a client must not shut them down.
     }
 
     public static final class CancelledException extends IOException {
