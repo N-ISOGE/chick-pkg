@@ -13,6 +13,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -97,24 +100,44 @@ public final class AtomicFiles {
         }
     }
 
+    // Closing even an unlocked second descriptor can drop this process's POSIX record lock.
+    private static final Set<Path> LOCKS = ConcurrentHashMap.newKeySet();
+
     public static Closeable acquireLock(Path lockFile, long maxWaitMs, long stepMs, BooleanSupplier cancelled)
             throws IOException {
         if (maxWaitMs < 0 || stepMs <= 0) throw new IllegalArgumentException("Invalid lock wait interval");
         Files.createDirectories(lockFile.toAbsolutePath().getParent());
-        FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        Path key = lockFile.toFile().getCanonicalFile().toPath();
+        FileChannel channel = null;
+        boolean reserved = false;
         long start = System.nanoTime();
         try {
             while (true) {
                 if (Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean()))
                     throw new InterruptedIOException("Cancelled waiting for " + lockFile.getFileName());
-                boolean local = false;
-                try {
-                    FileLock lock = channel.tryLock();
-                    if (lock != null) return () -> {
-                        try { lock.release(); } finally { channel.close(); }
-                    };
-                } catch (OverlappingFileLockException busy) {
-                    local = true;
+                if (!reserved && LOCKS.add(key)) {
+                    reserved = true;
+                    channel = FileChannel.open(key, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                }
+                boolean local = !reserved;
+                if (reserved) {
+                    try {
+                        FileLock lock = channel.tryLock();
+                        if (lock != null) {
+                            FileChannel held = channel;
+                            AtomicBoolean closed = new AtomicBoolean();
+                            return () -> {
+                                if (!closed.compareAndSet(false, true)) return;
+                                try {
+                                    try { lock.release(); } finally { held.close(); }
+                                } finally {
+                                    LOCKS.remove(key);
+                                }
+                            };
+                        }
+                    } catch (OverlappingFileLockException busy) {
+                        local = true;
+                    }
                 }
                 long remaining = maxWaitMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 if (remaining <= 0) throw new LockBusyException(lockFile, local);
@@ -126,7 +149,13 @@ public final class AtomicFiles {
                 }
             }
         } catch (IOException | RuntimeException | Error failure) {
-            try { channel.close(); } catch (IOException close) { failure.addSuppressed(close); }
+            try {
+                if (channel != null) channel.close();
+            } catch (IOException close) {
+                failure.addSuppressed(close);
+            } finally {
+                if (reserved) LOCKS.remove(key);
+            }
             throw failure;
         }
     }

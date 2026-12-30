@@ -132,7 +132,7 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
         root.put("id", id);
         root.put("version", version);
         var chartList = new ArrayList<Map<String, Object>>();
-        for (var c : charts) {
+        for (var c : charts.stream().sorted(Comparator.comparing(ChartEntry::path, String::compareTo)).toList()) {
             var item = new LinkedHashMap<String, Object>();
             item.put("path", c.path());
             item.put("md5", c.md5());
@@ -142,7 +142,7 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
         }
         root.put("charts", chartList);
         var payload = new ArrayList<Map<String, Object>>();
-        for (var f : files) {
+        for (var f : files.stream().sorted(Comparator.comparing(FileEntry::path, String::compareTo)).toList()) {
             var item = new LinkedHashMap<String, Object>();
             item.put("path", f.path());
             item.put("fileSize", f.fileSize());

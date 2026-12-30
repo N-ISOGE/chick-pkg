@@ -105,7 +105,7 @@ public final class ChickPkgConfig {
     public static ChickPkgConfig load(Path dataDir) throws IOException {
         Path toml = dataDir.resolve("config.toml");
         if (Files.isRegularFile(toml, LinkOption.NOFOLLOW_LINKS)) {
-            return fromMap(TomlCodec.parse(Files.readString(toml, StandardCharsets.UTF_8)));
+            return fromMap(TomlCodec.parse(Files.readString(toml, StandardCharsets.UTF_8)), true);
         }
         Path file = dataDir.resolve("config.json");
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
@@ -153,6 +153,10 @@ public final class ChickPkgConfig {
     }
 
     public static ChickPkgConfig fromMap(Map<String, Object> root) throws IOException {
+        return fromMap(root, false);
+    }
+
+    private static ChickPkgConfig fromMap(Map<String, Object> root, boolean stored) throws IOException {
         ChickPkgConfig cfg = new ChickPkgConfig();
         if (!(root.getOrDefault("kubo", Map.of()) instanceof Map<?, ?> k)
                 || !(root.getOrDefault("policy", Map.of()) instanceof Map<?, ?> p)
@@ -189,8 +193,12 @@ public final class ChickPkgConfig {
         Set<String> names = new HashSet<>();
         for (Object item : subs) {
             if (!(item instanceof Map<?, ?> sub)) throw new IOException("Invalid subscription");
-            String id = field(sub, "id", "").trim();
-            String name = PathSafety.validatePackageName(nonBlank(field(sub, "name", ""), id));
+            String rawId = field(sub, "id", "");
+            // Preserve historical lookup keys on disk. New input reaches saveLocked unchanged.
+            String id = stored ? rawId.trim() : rawId;
+            String name = nonBlank(field(sub, "name", ""), id);
+            // A missing legacy name defaults to its ID. Keep that entry inspectable and removable.
+            if (!name.equals(id) || isSafeSubscriptionId(id)) name = PathSafety.validatePackageName(name);
             String source = field(sub, "source", "").trim();
             if (id.isBlank() || source.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
                     || !names.add(name.toLowerCase(Locale.ROOT)))
@@ -238,6 +246,15 @@ public final class ChickPkgConfig {
         }
         root.put("subscriptions", subs);
         return root;
+    }
+
+    static boolean isSafeSubscriptionId(String id) {
+        try {
+            validateNewSubscriptionId(id);
+            return true;
+        } catch (IOException invalid) {
+            return false;
+        }
     }
 
     public static void validateNewSubscriptionId(String id) throws IOException {
@@ -799,7 +816,7 @@ public final class ChickPkgConfig {
 
         public PackagePinView packagePinView(String peerId, PackageRecord record) {
             if (record == null) return PackagePinView.UNPINNED;
-            if (!kuboPeers.isEmpty()) {
+            if (!kuboPeers.isEmpty() || !nonNull(peerId).isBlank()) {
                 PeerKuboState peer = peerId == null || peerId.isBlank() ? null : kuboPeers.get(peerId);
                 PeerPinRecord pins = peer == null ? null : peer.packages.get(record.id);
                 if (pins == null) return PackagePinView.UNPINNED;
@@ -852,8 +869,36 @@ public final class ChickPkgConfig {
             return false;
         }
 
+        private static String normalizeMfsPathForOverlap(String path) {
+            if (path == null) return "";
+            String p = path.trim();
+            if (p.isEmpty()) return "";
+            while (p.length() > 1 && p.endsWith("/")) {
+                p = p.substring(0, p.length() - 1);
+            }
+            return p;
+        }
+
+        private static boolean mfsPathsOverlap(String a, String b) {
+            if (a.isEmpty() || b.isEmpty()) return false;
+            if (a.equals(b)) return true;
+            if ("/".equals(a)) return b.startsWith("/");
+            if ("/".equals(b)) return a.startsWith("/");
+            return b.startsWith(a + "/") || a.startsWith(b + "/");
+        }
+
+        boolean hasMfsAncestorOrDescendant(String peerId, OwnerKey exclude, String mfsPath) {
+            String target = normalizeMfsPathForOverlap(mfsPath);
+            return anyOther(peerId, exclude, r -> {
+                String other = normalizeMfsPathForOverlap(r.mfsPath);
+                return !target.equals(other) && mfsPathsOverlap(target, other);
+            });
+        }
+
         public boolean isMfsPathUsedByOther(String peerId, OwnerKey exclude, String mfsPath) {
-            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
+            String target = normalizeMfsPathForOverlap(mfsPath);
+            return !target.isEmpty() && anyOther(peerId, exclude,
+                    r -> mfsPathsOverlap(target, normalizeMfsPathForOverlap(r.mfsPath)));
         }
 
         public final Map<String, PackageRecord> packages = new LinkedHashMap<>();

@@ -480,7 +480,7 @@ public final class Main {
         out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
         if (Boolean.FALSE.equals(resp.get("valid"))
-                || ("verify-offline".equals(cmd) || "inspect".equals(cmd)) && Boolean.FALSE.equals(resp.get("ok")))
+                || Set.of("verify-offline", "inspect", "unpin", "remove").contains(cmd) && Boolean.FALSE.equals(resp.get("ok")))
             System.exit(1);
     }
 

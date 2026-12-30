@@ -306,14 +306,12 @@ public final class KuboClient implements AutoCloseable {
 
     public enum NodeState { ONLINE, DEGRADED, OFFLINE }
 
-    private enum DiagnosticProbe { HEALTHY, UNSUPPORTED, UNHEALTHY }
-
     public Map<String, Object> healthCheck() throws IOException {
         String version = "";
         NodeState state;
         try {
             version = version().version();
-            state = diagnosticHealthy() == DiagnosticProbe.UNHEALTHY ? NodeState.DEGRADED : NodeState.ONLINE;
+            state = diagnosticHealthy() ? NodeState.ONLINE : NodeState.DEGRADED;
         } catch (IOException | IllegalArgumentException e) {
             if (Thread.currentThread().isInterrupted()) throw new IOException(e);
             state = e instanceof KuboHttpException || e instanceof IllegalArgumentException
@@ -323,17 +321,15 @@ public final class KuboClient implements AutoCloseable {
                 "endpoint", endpoint.toString(), "nodeState", state.name());
     }
 
-    private DiagnosticProbe diagnosticHealthy() throws IOException {
+    private boolean diagnosticHealthy() throws IOException {
         var response = sendRaw(buildPost("/api/v0/diag/healthy", controlTimeout));
-        int statusCode = response.statusCode();
-        if (statusCode == 404 || statusCode == 405 || statusCode == 501) return DiagnosticProbe.UNSUPPORTED;
         String body = response.body().trim();
-        boolean healthy = statusCode == 200 && !body.equalsIgnoreCase("false");
+        boolean healthy = response.statusCode() == 200 && !body.equalsIgnoreCase("false");
         if (healthy && body.startsWith("{")) {
             var status = JsonCodec.parseObject(body);
             healthy = !Boolean.FALSE.equals(status.get("Healthy")) && !Boolean.FALSE.equals(status.get("healthy"));
         }
-        return healthy ? DiagnosticProbe.HEALTHY : DiagnosticProbe.UNHEALTHY;
+        return healthy;
     }
 
     public String keyImportPkcs8Pem(String keyName, String pemText) throws IOException {
@@ -643,8 +639,15 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public String resolveName(String nameOrPath) throws IOException {
+        return resolveName(nameOrPath, false, null);
+    }
+
+    public String resolveName(String nameOrPath, boolean nocache, CancellationToken cancel) throws IOException {
         String arg = nameOrPath.startsWith("/ipns/") ? nameOrPath : "/ipns/" + nameOrPath;
-        Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg), DEFAULT_RESOLVE_TIMEOUT);
+        var request = buildPost("/api/v0/name/resolve?arg=" + enc(arg) + (nocache ? "&nocache=true" : ""),
+                DEFAULT_RESOLVE_TIMEOUT);
+        var obj = responseJson(cancel == null ? sendRaw(request)
+                : sendRawCancellable(request, cancel, DEFAULT_RESOLVE_TIMEOUT), "name/resolve");
         String path = JsonCodec.asString(obj, "Path");
         if (path == null) throw new IOException("Missing Path in /api/v0/name/resolve response");
         ParsedAddress parsed = parseAddress(path);
@@ -652,6 +655,19 @@ public final class KuboClient implements AutoCloseable {
             throw new IOException("name/resolve did not return an /ipfs/ CID: " + path);
         }
         return parsed.target();
+    }
+
+    /** UnixFS files can have child blocks. Only a typed link or stat identifies a directory. */
+    public boolean isDirectory(LsLink link) throws IOException {
+        if (link.isFile()) return false;
+        if (link.isDirectory()) return true;
+        if (link.isUnknownType() && isValidCid(link.hash())) {
+            var stat = postJson("/api/v0/files/stat?arg=" + enc("/ipfs/" + link.hash()), controlTimeout);
+            String type = JsonCodec.asString(stat, "Type");
+            if ("file".equals(type)) return false;
+            if ("directory".equals(type)) return true;
+        }
+        throw new IOException("Unverified UnixFS type: " + link.name());
     }
 
     /** Default fast listing with size=false&resolve-type=false. */
@@ -837,6 +853,14 @@ public final class KuboClient implements AutoCloseable {
             }
         }
         return missing;
+    }
+
+    /** Single-target pin/ls reports the resolved CID as the key, even for a path argument. */
+    public Optional<String> resolvedPinCid(String path) throws IOException {
+        var keys = pinKeys(path, false);
+        if (keys.size() != 1) return Optional.empty();
+        String cid = keys.keySet().iterator().next();
+        return isValidCid(cid) ? Optional.of(cid) : Optional.empty();
     }
 
     public PinKind pinType(String cidOrPath) throws IOException {
