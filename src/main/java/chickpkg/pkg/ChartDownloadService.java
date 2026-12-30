@@ -632,9 +632,12 @@ public final class ChartDownloadService {
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(baseDir, stagedRelToFile, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
+            return commitAppend(dataDir, ipfsRoot, baseDir, stagingDir, stagedRelToFile, preserveOrig,
+                    managedPaths(state, ipfsRoot, baseDir));
         } finally {
-            WalUpdater.deleteTree(stagingDir);
+            if (!ChickPkgConfig.hasPendingJournal(dataDir)) {
+                WalUpdater.deleteTree(stagingDir);
+            }
         }
     }
 
@@ -645,13 +648,16 @@ public final class ChartDownloadService {
         void run() throws IOException;
     }
 
-    private static Set<String> managedPaths(ChickPkgConfig.State state, Path root, Path baseDir) throws IOException {
+    private static Set<String> managedPaths(ChickPkgConfig.State state, Path root, Path baseDir) {
         var paths = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        Path normBase = baseDir.toAbsolutePath().normalize();
         for (var rec : state.packages.values()) {
-            if (rec.files.isEmpty()) continue;
-            Path owner = PathSafety.validateContainedChildDir(root, rec.name);
-            if (!baseDir.startsWith(owner)) continue;
-            for (String path : rec.files.keySet()) paths.add(owner.resolve(path).normalize().toString());
+            if (rec.files.isEmpty() || rec.name == null || rec.name.isBlank()) continue;
+            try {
+                Path owner = PathSafety.validateContainedChildDir(root, rec.name).toAbsolutePath().normalize();
+                if (!normBase.equals(owner) && !normBase.startsWith(owner)) continue;
+                for (String path : rec.files.keySet()) paths.add(owner.resolve(path).normalize().toString());
+            } catch (IOException ignored) {}
         }
         return paths;
     }
@@ -663,8 +669,8 @@ public final class ChartDownloadService {
             throw new PackageService.PolicyRefusedException("Refusing to overwrite managed file: " + name);
     }
 
-    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig,
-            Set<String> managed) throws IOException {
+    private static List<Path> commitAppend(Path dataDir, Path ipfsRoot, Path baseDir, Path stagingDir,
+            Map<String, Path> staged, boolean preserveOrig, Set<String> managed) throws IOException {
         List<AppendMove> moves = new ArrayList<>();
         List<Path> charts = new ArrayList<>();
         Set<Path> backups = new HashSet<>();
@@ -691,8 +697,60 @@ public final class ChartDownloadService {
                 throw new IOException("Append conflicts with backup: " + move.target());
             }
         }
-        applyAppend(moves, directories);
+
+        Path normRoot = ipfsRoot.toAbsolutePath().normalize();
+        String stagingDirName = stagingDir.getFileName().toString();
+        List<String> createdTargetRels = new ArrayList<>();
+        List<Map<String, Object>> origBackupEntries = new ArrayList<>();
+        for (AppendMove move : moves) {
+            String targetRel = relativeToRoot(normRoot, move.target());
+            if (move.backup() == null) {
+                createdTargetRels.add(targetRel);
+            } else {
+                Map<String, Object> pair = new LinkedHashMap<>();
+                pair.put("target", targetRel);
+                pair.put("backup", relativeToRoot(normRoot, move.backup()));
+                origBackupEntries.add(pair);
+            }
+        }
+        List<String> createdDirRels = new ArrayList<>();
+        for (Path dir : directories) {
+            createdDirRels.add(relativeToRoot(normRoot, dir));
+        }
+
+        Path journalFile = dataDir.toAbsolutePath().normalize().resolve("tx.journal");
+        WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.MOVED_NEW, stagingDirName,
+                createdTargetRels, createdDirRels, origBackupEntries);
+        boolean rollbackIncomplete = false;
+        try {
+            applyAppend(moves, directories);
+        } catch (IOException | RuntimeException failure) {
+            rollbackIncomplete = failure.getSuppressed().length > 0;
+            if (!rollbackIncomplete) {
+                try {
+                    WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.ROLLED_BACK, stagingDirName,
+                            List.of(), List.of(), List.of());
+                    WalUpdater.deleteTree(stagingDir);
+                    ChickPkgConfig.deleteWithBackoff(journalFile);
+                } catch (IOException | RuntimeException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+        WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.COMMITTED, stagingDirName,
+                List.of(), List.of(), List.of());
+        WalUpdater.deleteTree(stagingDir);
+        ChickPkgConfig.deleteWithBackoff(journalFile);
         return charts;
+    }
+
+    private static String relativeToRoot(Path normRoot, Path path) throws IOException {
+        Path norm = path.toAbsolutePath().normalize();
+        if (!norm.startsWith(normRoot) || norm.equals(normRoot)) {
+            throw new IOException("Append path escapes ipfsRoot: " + path);
+        }
+        return PathSafety.normalizeRelativePath(normRoot.relativize(norm).toString().replace('\\', '/'));
     }
 
     private static void collectMissingParents(Path parent, Set<Path> directories) throws IOException {
@@ -717,10 +775,10 @@ public final class ChartDownloadService {
             for (AppendMove move : moves) {
                 Path target = move.target();
                 if (move.backup() != null) {
-                    Files.move(target, move.backup());
+                    ChickPkgConfig.moveWithBackoff(target, move.backup());
                     undo.push(() -> ChickPkgConfig.moveWithBackoff(move.backup(), target));
                 }
-                Files.move(move.staged(), target);
+                ChickPkgConfig.moveWithBackoff(move.staged(), target);
                 if (move.backup() == null) undo.push(() -> ChickPkgConfig.deleteWithBackoff(target));
             }
         } catch (IOException | RuntimeException failure) {

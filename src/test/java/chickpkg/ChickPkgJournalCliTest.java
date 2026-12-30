@@ -74,6 +74,114 @@ final class ChickPkgJournalCliTest {
         var saved = JsonCodec.parseObject(Files.readString(snapshot));
         check(node.peerId.equals(saved.get("lastActivePeerId")) && !JsonCodec.asObject(saved, "packages").containsKey("pending")
                 && raw.equals(Files.readString(journal)), "writer saves only the snapshot");
+        Files.deleteIfExists(journal);
+
+        // Existing package record must stay intact when corrupt backups, createdTargets, or prevRecord are rejected.
+        var existingState = new State();
+        var existingRec = new State.PackageRecord();
+        existingRec.id = "pending";
+        existingRec.name = "Pack";
+        existingRec.lastCid = CID;
+        existingState.packages.put("pending", existingRec);
+        existingState.save(data);
+
+        List<Map<String, Object>> corruptPayloadVariants = new ArrayList<>();
+        for (Object badList : Arrays.asList("not-a-list", 42, Map.of("a", "b"), List.of(123),
+                List.of("../escape.bms"), List.of("/abs/path.bms"), List.of("a/../../escape.bms"))) {
+            var badBackups = new LinkedHashMap<String, Object>();
+            badBackups.put("schemaVersion", 3);
+            badBackups.put("stage", "MOVED_NEW");
+            badBackups.put("packageId", "pending");
+            badBackups.put("packageName", "Pack");
+            badBackups.put("backups", badList);
+            corruptPayloadVariants.add(badBackups);
+
+            var badCreated = new LinkedHashMap<String, Object>();
+            badCreated.put("schemaVersion", 3);
+            badCreated.put("stage", "MOVED_NEW");
+            badCreated.put("packageId", "pending");
+            badCreated.put("packageName", "Pack");
+            badCreated.put("createdTargets", badList);
+            corruptPayloadVariants.add(badCreated);
+        }
+        for (Object badPrev : Arrays.asList("bad", 99, List.of(), true)) {
+            var badPrevTx = new LinkedHashMap<String, Object>();
+            badPrevTx.put("schemaVersion", 3);
+            badPrevTx.put("stage", "MOVED_NEW");
+            badPrevTx.put("packageId", "pending");
+            badPrevTx.put("packageName", "Pack");
+            badPrevTx.put("prevRecord", badPrev);
+            corruptPayloadVariants.add(badPrevTx);
+        }
+        // Corrupt append journals must also fail closed and be quarantinable.
+        var badKind = new LinkedHashMap<String, Object>();
+        badKind.put("schemaVersion", 3);
+        badKind.put("kind", "unknown");
+        badKind.put("stage", "MOVED_NEW");
+        corruptPayloadVariants.add(badKind);
+
+        for (Object badStaging : Arrays.asList("", "Pack", "../escape", ".staging-diff-a/b", 7)) {
+            var badAppend = new LinkedHashMap<String, Object>();
+            badAppend.put("schemaVersion", 3);
+            badAppend.put("kind", "append");
+            badAppend.put("stage", "MOVED_NEW");
+            badAppend.put("stagingDir", badStaging);
+            corruptPayloadVariants.add(badAppend);
+        }
+        var badAppendOrig = new LinkedHashMap<String, Object>();
+        badAppendOrig.put("schemaVersion", 3);
+        badAppendOrig.put("kind", "append");
+        badAppendOrig.put("stage", "MOVED_NEW");
+        badAppendOrig.put("stagingDir", ".staging-diff-123");
+        badAppendOrig.put("origBackups", List.of(Map.of("target", "../escape.bms", "backup", "base/a.orig")));
+        corruptPayloadVariants.add(badAppendOrig);
+
+        node.calls.clear();
+        for (var badTx : corruptPayloadVariants) {
+            String badRaw = JsonCodec.stringify(badTx);
+            Files.writeString(journal, badRaw);
+            expectIOException("Corrupt tx.journal", updater::recoverIfNeeded);
+            expectIOException("Corrupt tx.journal", () -> State.load(data));
+            expectIOException("Corrupt tx.journal", () -> svc.acknowledgePeer(node.peerId));
+            expectIOException("Corrupt tx.journal", () -> svc.unpinSubscription("missing"));
+            check(node.calls.isEmpty(), "corrupt payload blocked before Kubo");
+            Path moved = PackageService.quarantineCorruptJournal(data);
+            check(Files.notExists(journal) && Files.readString(moved).equals(badRaw), "quarantine corrupt payload");
+            check(CID.equals(State.load(data).packages.get("pending").lastCid),
+                    "existing package record preserved after corrupt journal");
+        }
+
+        // Valid journals with null backups/createdTargets/prevRecord and valid append journals refuse quarantine.
+        var nullFieldsTx = new LinkedHashMap<String, Object>();
+        nullFieldsTx.put("schemaVersion", 3);
+        nullFieldsTx.put("stage", "ROLLED_BACK");
+        nullFieldsTx.put("packageId", "pending");
+        nullFieldsTx.put("packageName", "Pack");
+        nullFieldsTx.put("backups", null);
+        nullFieldsTx.put("createdTargets", null);
+        nullFieldsTx.put("prevRecord", null);
+        Files.writeString(journal, JsonCodec.stringify(nullFieldsTx));
+        expectIOException("Refusing to quarantine valid", () -> PackageService.quarantineCorruptJournal(data));
+        check(State.load(data).packages.get("pending").lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING,
+                "null fields valid ROLLED_BACK journal accepted");
+        Files.deleteIfExists(journal);
+
+        var validAppend = new LinkedHashMap<String, Object>();
+        validAppend.put("schemaVersion", 3);
+        validAppend.put("kind", "append");
+        validAppend.put("stage", "MOVED_NEW");
+        validAppend.put("ipfsRoot", data.resolve("old-root").toString());
+        validAppend.put("stagingDir", ".staging-diff-valid");
+        validAppend.put("createdTargets", List.of("Pack/diff.bms"));
+        validAppend.put("createdDirs", List.of("Pack/sub"));
+        validAppend.put("origBackups", List.of(Map.of("target", "Pack/a.bms", "backup", "Pack/a.bms.orig")));
+        Files.writeString(journal, JsonCodec.stringify(validAppend));
+        expectIOException("Restore previous ipfs_root", updater::recoverIfNeeded);
+        expectIOException("Refusing to quarantine valid", () -> PackageService.quarantineCorruptJournal(data));
+        var loadedWithAppend = State.load(data);
+        check(loadedWithAppend.packages.size() == 1 && loadedWithAppend.packages.containsKey("pending"),
+                "valid append journal does not synthesize package record");
+        Files.deleteIfExists(journal);
     }
 
     private static void generations(Path data, OpKubo node) throws Exception {

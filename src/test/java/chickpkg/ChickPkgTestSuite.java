@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("WAL Stage 2 TOCTOU/.orig tracking and appendIpfs WAL recovery (Group 40)",
+                ChickPkgTestSuite::testWalStage2AndAppendRecovery);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5729,6 +5731,232 @@ public final class ChickPkgTestSuite {
                 server.stop(0);
             }
         } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testWalStage2AndAppendRecovery() throws Exception {
+        String cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String cidV2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+        String contentV1 = "#TITLE v1\n";
+        String userEditedV1 = "#TITLE user-edited\n";
+        String contentV2 = "#TITLE v2\n";
+        String newFileV2 = "#TITLE new-upstream\n";
+        String localAppeared = "#TITLE local-appeared\n";
+
+        HttpServer server = startContentServer(Map.of(
+                cidV1 + "/s/a.bms", contentV1,
+                cidV2 + "/s/a.bms", contentV2,
+                cidV2 + "/s/new.bms", newFileV2,
+                ROOT_CID + "/extra.bms", "#TITLE AppendExtra\n",
+                ROOT_CID + "/sub/nested.txt", "nested"
+        ), Map.of(
+                ROOT_CID, List.of(
+                        Map.of("Name", "extra.bms", "Hash", ROOT_CID, "Type", 2),
+                        Map.of("Name", "sub", "Hash", cidV2, "Type", 1)
+                ),
+                cidV2, List.of(
+                        Map.of("Name", "nested.txt", "Hash", cidV2, "Type", 2)
+                )
+        ));
+        Path root = Files.createTempDirectory("chickpkg-wal-stage2-append-");
+        try (KuboClient kubo = new KuboClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "")) {
+            // 1. DOWNLOAD_NEW Stage 2 TOCTOU guard + no stray .orig before TOCTOU checks pass
+            Path dataDir = root.resolve("data-wal");
+            Path ipfsRoot = root.resolve("ipfs-wal");
+            ChickPkgConfig.State state = new ChickPkgConfig.State();
+            ChickPkgConfig.State.PackageRecord rec = new ChickPkgConfig.State.PackageRecord();
+            rec.id = "p1";
+            rec.name = "PackOne";
+            rec.address = cidV1;
+            ChickPkgManifest m1 = new ChickPkgManifest(1, "p1", "PackOne", "1", "", List.of(),
+                    Map.of("s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", contentV1.length(), sha256(contentV1),
+                            ChickPkgManifest.Category.CHART, false)),
+                    List.of());
+            WalUpdater normalUpdater = new WalUpdater(dataDir, ipfsRoot, kubo);
+            ThreeWayDiff.DiffPlan p1 = ThreeWayDiff.compute(rec.files, m1.files, ipfsRoot.resolve("PackOne"), true, true);
+            normalUpdater.apply(state, rec, cidV1, m1, p1, ChickPkgConfig.Seeding.none, true, null, null);
+
+            // Modify s/a.bms locally so v2 plans BACKUP_ORIG_AND_UPDATE for s/a.bms and DOWNLOAD_NEW for s/new.bms.
+            Path packDir = ipfsRoot.resolve("PackOne");
+            Files.writeString(packDir.resolve("s/a.bms"), userEditedV1);
+            ChickPkgManifest m2 = new ChickPkgManifest(1, "p1", "PackOne", "2", "", List.of(),
+                    Map.of(
+                            "s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", contentV2.length(), sha256(contentV2),
+                                    ChickPkgManifest.Category.CHART, false),
+                            "s/new.bms", new ChickPkgManifest.FileEntry("s/new.bms", newFileV2.length(), sha256(newFileV2),
+                                    ChickPkgManifest.Category.CHART, false)
+                    ),
+                    List.of());
+            ThreeWayDiff.DiffPlan p2 = ThreeWayDiff.compute(rec.files, m2.files, packDir, true, true);
+
+            // Simulate a local file appearing at DOWNLOAD_NEW path during Stage 1 staging.
+            expectIOException("Local file appeared during staging", () -> normalUpdater.apply(
+                    state, rec, cidV2, m2, p2, ChickPkgConfig.Seeding.none, true, null, null,
+                    payloadDir -> Files.writeString(packDir.resolve("s/new.bms"), localAppeared)));
+            check(localAppeared.equals(Files.readString(packDir.resolve("s/new.bms"))),
+                    "G40: DOWNLOAD_NEW TOCTOU guard preserves local file");
+            check(Files.notExists(packDir.resolve("s/a.bms.orig")),
+                    "G40: TOCTOU failure aborts before writing .orig backup");
+            check(normalUpdater.recoverIfNeeded(), "G40: recovery cleans STAGING journal after TOCTOU failure");
+            check(localAppeared.equals(Files.readString(packDir.resolve("s/new.bms"))),
+                    "G40: recovery leaves appeared local file untouched");
+            Files.delete(packDir.resolve("s/new.bms"));
+
+            // 2. BACKUP_ORIG_AND_UPDATE tracks .orig in plannedCreatedRels and cleans it up on rollback
+            WalUpdater crashBeforeMoved = new WalUpdater(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+                if (next == WalUpdater.Stage.MOVED_NEW) throw new IOException("Crash after BACKUP_OLD .orig copy");
+            });
+            ThreeWayDiff.DiffPlan p2Retry = ThreeWayDiff.compute(rec.files, m2.files, packDir, true, true);
+            expectThrows(IOException.class, "crash after BACKUP_OLD",
+                    () -> crashBeforeMoved.apply(state, rec, cidV2, m2, p2Retry, ChickPkgConfig.Seeding.none, true, null, null));
+            check(Files.isRegularFile(packDir.resolve("s/a.bms.orig")), "G40: .orig written in Stage 2");
+            var journalJson = JsonCodec.parseObject(Files.readString(normalUpdater.journalFile()));
+            check(JsonCodec.asList(journalJson, "createdTargets").contains("s/a.bms.orig"),
+                    "G40: .orig tracked in journal createdTargets");
+            check(normalUpdater.recoverIfNeeded(), "G40: Stage 2 rollback ran");
+            check(Files.notExists(packDir.resolve("s/a.bms.orig")), "G40: Stage 2 rollback deleted .orig copy");
+            check(userEditedV1.equals(Files.readString(packDir.resolve("s/a.bms"))),
+                    "G40: Stage 2 rollback preserved user-edited file");
+
+            // Also verify crash right before COMMITTED cleans up .orig and restores file + state
+            WalUpdater crashBeforeCommit = new WalUpdater(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+                if (next == WalUpdater.Stage.COMMITTED) throw new IOException("Crash before COMMITTED");
+            });
+            ThreeWayDiff.DiffPlan p2CommitCrash = ThreeWayDiff.compute(rec.files, m2.files, packDir, true, true);
+            expectThrows(IOException.class, "crash before COMMITTED",
+                    () -> crashBeforeCommit.apply(state, rec, cidV2, m2, p2CommitCrash, ChickPkgConfig.Seeding.none, true, null, null));
+            check(normalUpdater.recoverIfNeeded(), "G40: Stage 3 rollback ran");
+            check(Files.notExists(packDir.resolve("s/a.bms.orig")), "G40: Stage 3 rollback deleted .orig copy");
+            check(Files.notExists(packDir.resolve("s/new.bms")), "G40: Stage 3 rollback deleted new file");
+            check(userEditedV1.equals(Files.readString(packDir.resolve("s/a.bms"))),
+                    "G40: Stage 3 rollback restored user-edited file");
+
+            // Clean commit preserves .orig backup as expected
+            ChickPkgConfig.State cleanState = ChickPkgConfig.State.load(dataDir);
+            ChickPkgConfig.State.PackageRecord cleanRec = cleanState.packages.get("p1");
+            ThreeWayDiff.DiffPlan p2Clean = ThreeWayDiff.compute(cleanRec.files, m2.files, packDir, true, true);
+            normalUpdater.apply(cleanState, cleanRec, cidV2, m2, p2Clean, ChickPkgConfig.Seeding.none, true, null, null);
+            check(contentV2.equals(Files.readString(packDir.resolve("s/a.bms"))), "G40: clean commit updated s/a.bms");
+            check(userEditedV1.equals(Files.readString(packDir.resolve("s/a.bms.orig"))),
+                    "G40: clean commit keeps .orig backup");
+
+            // 3. ChartDownloadService.managedPaths skips blank and invalid legacy names
+            Path appendRoot = root.resolve("append-legacy");
+            Path appendData = appendRoot.resolve("data");
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            cfg.preserveOrig = true;
+            cfg.save(appendData);
+            Path appendIpfsRoot = cfg.resolveIpfsRoot(appendRoot);
+            Path base = Files.createDirectories(appendIpfsRoot.resolve("base"));
+            Files.writeString(base.resolve("parent.bms"), "parent");
+
+            var appendState = new ChickPkgConfig.State();
+            var baseRec = new ChickPkgConfig.State.PackageRecord();
+            baseRec.id = baseRec.name = "base";
+            baseRec.chartHashIndex.put("md5:" + md5("parent"), "parent.bms");
+            baseRec.files.put("parent.bms", new ChickPkgConfig.State.ManagedFile(
+                    sha256("parent"), 6, ChickPkgManifest.Category.CHART, false, ChickPkgConfig.FileState.MANAGED));
+            appendState.packages.put(baseRec.id, baseRec);
+
+            var blankLegacy = new ChickPkgConfig.State.PackageRecord();
+            blankLegacy.id = "legacy-blank";
+            blankLegacy.name = "   ";
+            blankLegacy.files.put("x.bms", new ChickPkgConfig.State.ManagedFile(
+                    sha256("x"), 1, ChickPkgManifest.Category.CHART, false, ChickPkgConfig.FileState.MANAGED));
+            appendState.packages.put(blankLegacy.id, blankLegacy);
+
+            var invalidLegacy = new ChickPkgConfig.State.PackageRecord();
+            invalidLegacy.id = "legacy-bad";
+            invalidLegacy.name = "../escape";
+            invalidLegacy.files.put("y.bms", new ChickPkgConfig.State.ManagedFile(
+                    sha256("y"), 1, ChickPkgManifest.Category.CHART, false, ChickPkgConfig.FileState.MANAGED));
+            appendState.packages.put(invalidLegacy.id, invalidLegacy);
+            appendState.save(appendData);
+
+            new PackageService(appendData, appendRoot).downloadByRequest(
+                    sha256("#TITLE AppendExtra\n"), null, null, ROOT_CID, List.of(md5("parent")), null, null);
+            check("#TITLE AppendExtra\n".equals(Files.readString(base.resolve("extra.bms"))),
+                    "G40: appendIpfs succeeds despite blank/invalid legacy package names");
+            check("nested".equals(Files.readString(base.resolve("sub/nested.txt"))),
+                    "G40: appendIpfs created nested file");
+            check(Files.notExists(appendData.resolve("tx.journal")),
+                    "G40: appendIpfs cleans up tx.journal after commit");
+
+            // 4. appendIpfs WAL crash recovery: restore .orig, remove partial files/empty dirs, clean .staging-diff-*
+            Path recoverData = root.resolve("append-recover-data");
+            Path recoverIpfs = Files.createDirectories(root.resolve("append-recover-ipfs"));
+            Path recoverBase = Files.createDirectories(recoverIpfs.resolve("base"));
+            Path partialDir = Files.createDirectories(recoverBase.resolve("newdir/nested"));
+            Path partialFile = Files.writeString(partialDir.resolve("partial.bms"), "partial");
+            Path collideTarget = Files.writeString(recoverBase.resolve("collide.bms"), "new-diff-content");
+            Path collideOrig = Files.writeString(recoverBase.resolve("collide.bms.orig"), "original-content");
+            Path leakedStaging = Files.createDirectories(recoverIpfs.resolve(".staging-diff-leaked99"));
+            Files.writeString(leakedStaging.resolve("leftover.bms"), "staged");
+
+            Map<String, Object> appendJournal = new LinkedHashMap<>();
+            appendJournal.put("schemaVersion", 3);
+            appendJournal.put("kind", "append");
+            appendJournal.put("stage", "MOVED_NEW");
+            appendJournal.put("pending", "RECOVERY_PENDING");
+            appendJournal.put("ipfsRoot", recoverIpfs.toAbsolutePath().normalize().toString());
+            appendJournal.put("stagingDir", ".staging-diff-leaked99");
+            appendJournal.put("createdTargets", List.of("base/newdir/nested/partial.bms"));
+            appendJournal.put("createdDirs", List.of("base/newdir", "base/newdir/nested"));
+            appendJournal.put("origBackups", List.of(Map.of(
+                    "target", "base/collide.bms",
+                    "backup", "base/collide.bms.orig"
+            )));
+            Files.createDirectories(recoverData);
+            Path recoverJournalFile = recoverData.resolve("tx.journal");
+            Files.writeString(recoverJournalFile, JsonCodec.stringifyPretty(appendJournal));
+
+            WalUpdater appendUpdater = new WalUpdater(recoverData, recoverIpfs, null);
+            check(appendUpdater.recoverIfNeeded(), "G40: append crash recovery ran");
+            check("original-content".equals(Files.readString(collideTarget)),
+                    "G40: append recovery restored .orig backup");
+            check(Files.notExists(collideOrig), "G40: append recovery removed .orig backup after restore");
+            check(Files.notExists(partialFile), "G40: append recovery deleted partial diff file");
+            check(Files.notExists(recoverBase.resolve("newdir")),
+                    "G40: append recovery deleted empty created directories");
+            check(Files.notExists(leakedStaging), "G40: append recovery deleted leaked .staging-diff-* dir");
+            check(Files.notExists(recoverJournalFile), "G40: append recovery removed tx.journal");
+
+            // 5. appendIpfs COMMITTED journal cleanup preserves committed files and removes staging + journal
+            Path committedStaging = Files.createDirectories(recoverIpfs.resolve(".staging-diff-done1"));
+            Files.writeString(committedStaging.resolve("tmp.bms"), "tmp");
+            Path committedFile = Files.writeString(recoverBase.resolve("keep.bms"), "keep");
+            appendJournal.put("stage", "COMMITTED");
+            appendJournal.put("pending", "CLEANUP_PENDING");
+            appendJournal.put("stagingDir", ".staging-diff-done1");
+            appendJournal.put("createdTargets", List.of("base/keep.bms"));
+            appendJournal.put("createdDirs", List.of());
+            appendJournal.put("origBackups", List.of());
+            Files.writeString(recoverJournalFile, JsonCodec.stringifyPretty(appendJournal));
+            check(appendUpdater.recoverIfNeeded(), "G40: COMMITTED append cleanup ran");
+            check("keep".equals(Files.readString(committedFile)), "G40: COMMITTED cleanup preserves committed file");
+            check(Files.notExists(committedStaging) && Files.notExists(recoverJournalFile),
+                    "G40: COMMITTED cleanup removes staging dir and journal");
+
+            // 6. Blocked append recovery retains tx.journal and succeeds idempotently once unblocked
+            Path blockedStaging = Files.createDirectories(recoverIpfs.resolve(".staging-diff-retry1"));
+            Path blockedTarget = Files.createDirectory(recoverBase.resolve("blocked-as-dir"));
+            appendJournal.put("stage", "MOVED_NEW");
+            appendJournal.put("pending", "RECOVERY_PENDING");
+            appendJournal.put("stagingDir", ".staging-diff-retry1");
+            appendJournal.put("createdTargets", List.of("base/blocked-as-dir"));
+            Files.writeString(recoverJournalFile, JsonCodec.stringifyPretty(appendJournal));
+            expectIOException("Refusing to delete directory", appendUpdater::recoverIfNeeded);
+            check(Files.isRegularFile(recoverJournalFile) && Files.isDirectory(blockedStaging),
+                    "G40: failed append recovery retains tx.journal and staging dir");
+            Files.delete(blockedTarget);
+            Files.writeString(blockedTarget, "now-a-file");
+            check(appendUpdater.recoverIfNeeded(), "G40: retry append recovery succeeds idempotently");
+            check(Files.notExists(blockedTarget) && Files.notExists(blockedStaging) && Files.notExists(recoverJournalFile),
+                    "G40: retry cleaned target, staging, and journal");
+        } finally {
+            server.stop(0);
             WalUpdater.deleteTree(root);
         }
     }
