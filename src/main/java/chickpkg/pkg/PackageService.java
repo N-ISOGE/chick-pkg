@@ -2,6 +2,7 @@ package chickpkg.pkg;
 
 import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.pkg.ChickPkgConfig.SourceKind;
 import chickpkg.pkg.ChickPkgConfig.SubscriptionMode;
@@ -423,9 +424,9 @@ public final class PackageService {
         } else if (!previousCid.isEmpty() && !sameIndex) {
             PackageIndexStore.deletePackageArtifacts(dataDir, rec.id);
         }
-        // Apply-layer warnings carry no UI key; they are shown verbatim rather than parsed by prefix.
+        // Apply-layer warnings arrive structured from their source; nothing is parsed back from English text.
         List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
-        applied.warnings().forEach(w -> allWarnings.add(LocalizedMessage.fallbackOnly(w)));
+        allWarnings.addAll(applied.warningMessages());
         return new SyncSummary(
                 sub.id(),
                 rec.name,
@@ -525,7 +526,7 @@ public final class PackageService {
             if (!trust.trustedSigner().isBlank() && !trust.trustedSigner().equals(envelope.ipnsId()))
                 throw new IOException("Signer key changed from previously trusted IPNS ID");
             var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version,
-                    meta == null ? null : meta.keyScope, PackageSigner.computeFilesDigest(manifest.files),
+                    meta == null ? null : meta.keyScope, LocalPackageSigner.computeFilesDigest(manifest.files),
                     meta == null ? (index == null ? List.of() : null) : meta.subpackages,
                     trust.trustedSigner(), trust.expectedDelegatedIpns());
             if (!result.valid()) throw new IOException("Signature verification failed: " + result.reason());
@@ -689,7 +690,7 @@ public final class PackageService {
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
                 String expectedDelegatedIpns = storedDelegation(rec);
                 var result = PackageSigner.verifyEnvelope(signature, index.id(), index.version(), null,
-                        PackageSigner.computeFilesDigest(index.toManifestFiles()), null,
+                        LocalPackageSigner.computeFilesDigest(index.toManifestFiles()), null,
                         rec.trustedIpnsId, expectedDelegatedIpns);
                 if (!result.valid()) return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, result.reason());
                 if (stored.signedAtEpochMs() != signature.signedAtEpochMs()
@@ -857,7 +858,8 @@ public final class PackageService {
                     previousPins.addAll(pins.directPins);
                     previousPins.addAll(pins.resolvedPins.values());
                     removed |= !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
-                    PinOwnership.replacePins(kubo, state, peerId, entry.owner(), pins, "", Set.of(), null, warnings);
+                    PinOwnership.replacePins(kubo, state, peerId, entry.owner(), pins, "", Set.of(), null,
+                            LocalizedMessage.fallbackSink(warnings));
                     if (!pins.mfsPath.isBlank()) {
                         try {
                             if (PinOwnership.removeLink(kubo, state, peerId, entry.owner(), pins)) unlinked = true;
@@ -952,7 +954,8 @@ public final class PackageService {
                             id);
                     var pins = PinOwnership.packagePins(state, peerId, rec);
                     pinsRemoved = !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
-                    PinOwnership.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null, warnings);
+                    PinOwnership.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null,
+                            LocalizedMessage.fallbackSink(warnings));
                     if (!pins.directPins.isEmpty()) pinsRemoved = false;
                     if (!pins.mfsPath.isBlank()) {
                         if (PinOwnership.removeLink(kubo, state, peerId, owner, pins)) mfsRemoved = true;
@@ -1023,7 +1026,7 @@ public final class PackageService {
     private static boolean isConnectivityFailure(IOException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
-                    || t instanceof java.net.http.HttpTimeoutException || t instanceof javax.net.ssl.SSLException) {
+                    || KuboClient.isHttpTimeout(t) || t instanceof javax.net.ssl.SSLException) {
                 return true;
             }
             String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
@@ -1153,7 +1156,7 @@ public final class PackageService {
 
     public boolean importKeyToKubo(ChickPkgKeyStore.KeyRecord key, KeyExportApproval approval) throws IOException {
         if (key == null) throw new IOException("Key is required");
-        if (key.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+        if (key.keyScope() != KeyScope.package_scope) {
             throw new IOException(ChickPkgKeyStore.ERR_PUBLISHER_OFFLINE_ONLY);
         }
         boolean alreadyPresent;
@@ -1200,9 +1203,18 @@ public final class PackageService {
             String pinnedCid, String mfsPath, String mfsCid, String actualMfsCid,
             EnumSet<DriftKind> drifts, List<String> details, String installedScope,
             List<LocalizedMessage> detailMessages) {
-        /** {@code detailMessages} parallels {@code details} (same order, same mutability); not part of toMap(). */
+        /** {@code detailMessages} parallels {@code details} (same order) and is immutable; not part of toMap(). */
         public PackageReconcileEntry {
-            detailMessages = detailMessages == null ? fallbackDetails(details) : detailMessages;
+            detailMessages = List.copyOf(detailMessages == null ? fallbackDetails(details) : detailMessages);
+        }
+
+        /** Same entry plus one drift and its detail (the RECHECK pass after the audit). */
+        PackageReconcileEntry withDetail(DriftKind drift, LocalizedMessage message) {
+            drifts.add(drift);
+            details.add(message.fallback());
+            return new PackageReconcileEntry(id, name, origin, lifecycle, localStatus, localDrift, seedingState,
+                    lastCid, pinnedCid, mfsPath, mfsCid, actualMfsCid, drifts, details, installedScope,
+                    appended(detailMessages, message));
         }
 
         public PackageReconcileEntry(String id, String name, String origin, String lifecycle,
@@ -1255,9 +1267,17 @@ public final class PackageService {
             String localStatus, boolean localDrift, String cid, String pinnedCid,
             String mfsPath, String actualMfsCid, String keyName, String ipnsId,
             EnumSet<DriftKind> drifts, List<String> details, List<LocalizedMessage> detailMessages) {
-        /** {@code detailMessages} parallels {@code details} (same order, same mutability); not part of toMap(). */
+        /** {@code detailMessages} parallels {@code details} (same order) and is immutable; not part of toMap(). */
         public PublishedReconcileEntry {
-            detailMessages = detailMessages == null ? fallbackDetails(details) : detailMessages;
+            detailMessages = List.copyOf(detailMessages == null ? fallbackDetails(details) : detailMessages);
+        }
+
+        /** Same entry plus one drift and its detail (the RECHECK pass after the audit). */
+        PublishedReconcileEntry withDetail(DriftKind drift, LocalizedMessage message) {
+            drifts.add(drift);
+            details.add(message.fallback());
+            return new PublishedReconcileEntry(id, name, version, localDir, localStatus, localDrift, cid, pinnedCid,
+                    mfsPath, actualMfsCid, keyName, ipnsId, drifts, details, appended(detailMessages, message));
         }
 
         public PublishedReconcileEntry(
@@ -1310,6 +1330,12 @@ public final class PackageService {
             result.put("keyDetails", keyDetails);
             return result;
         }
+    }
+
+    private static List<LocalizedMessage> appended(List<LocalizedMessage> messages, LocalizedMessage message) {
+        var out = new ArrayList<>(messages);
+        out.add(message);
+        return out;
     }
 
     private static List<LocalizedMessage> fallbackDetails(List<String> details) {
@@ -1547,25 +1573,23 @@ public final class PackageService {
                 // Reload without the transient journal lifecycle overlay. Merge only audit metadata.
                 var snapshot = ChickPkgConfig.State.loadSnapshot(dataDir);
                 boolean journalChanged = journalPresent != Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
-                for (var entry : packages) {
+                for (int i = 0; i < packages.size(); i++) {
+                    var entry = packages.get(i);
                     var latest = snapshot.packages.get(entry.id());
                     if (journalChanged || latest == null || !Objects.equals(entry.lastCid(), latest.lastCid)
                             || !Objects.equals(entry.installedScope(), latest.installedScope)
                             || !Objects.equals(state.packages.get(entry.id()).resolvedCid, latest.resolvedCid)) {
-                        entry.drifts().add(DriftKind.RECHECK);
-                        String msg = "RECHECK: package or transaction changed during audit";
-                        entry.details().add(msg);
-                        entry.detailMessages().add(LocalizedMessage.of("msg.reconcile.recheckPackage", msg));
+                        packages.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
+                                "msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit")));
                     }
                 }
-                for (var entry : published) {
+                for (int i = 0; i < published.size(); i++) {
+                    var entry = published.get(i);
                     var latest = snapshot.published.get(entry.id());
                     if (latest == null || !entry.cid().equals(latest.cid)
                             || latest.ipnsPublished != state.published.get(entry.id()).ipnsPublished) {
-                        entry.drifts().add(DriftKind.RECHECK);
-                        String msg = "RECHECK: publication changed during audit";
-                        entry.details().add(msg);
-                        entry.detailMessages().add(LocalizedMessage.of("msg.reconcile.recheckPublication", msg));
+                        published.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
+                                "msg.reconcile.recheckPublication", "RECHECK: publication changed during audit")));
                     }
                 }
                 if (overrideCfg == null) {

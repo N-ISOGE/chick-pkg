@@ -17,8 +17,8 @@ import java.nio.file.attribute.FileTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
-import static chickpkg.pkg.ChickPkgToml.KeyScope.package_scope;
-import static chickpkg.pkg.ChickPkgToml.KeyScope.publisher;
+import static chickpkg.crypto.KeyScope.package_scope;
+import static chickpkg.crypto.KeyScope.publisher;
 
 /** Group 35. Run with the test runtime classpath alongside ChickPkgTestSuite. */
 public final class ChickPkgTest {
@@ -103,7 +103,7 @@ public final class ChickPkgTest {
                 "--ipns-key", duplicate.keyId());
         check(collision.get("error").toString().contains("Package already bound"), "reverse binding check");
 
-        var envelope = PackageSigner.signLocalPackage(source, pub);
+        var envelope = LocalPackageSigner.signLocalPackage(source, pub);
         var fields = new LinkedHashMap<>(envelope.toMap());
         fields.put("delegated_ipns", "");
         refused("Invalid delegated_ipns", () -> PackageSigner.parseEnvelope(JsonCodec.stringify(fields)));
@@ -410,7 +410,7 @@ public final class ChickPkgTest {
         void sign(String cid, Path dir, ChickPkgKeyStore.KeyRecord key, String delegation) throws IOException {
             var scan = BgaClassifier.scanLocalPackage(dir);
             Files.writeString(dir.resolve(ChickPkgIndex.FILE_NAME), ChickPkgIndex.fromScan(scan, dir).toJson());
-            PackageSigner.signLocalPackage(dir, null, key, 0, delegation);
+            LocalPackageSigner.signLocalPackage(dir, null, key, 0, delegation);
             var contents = new ConcurrentHashMap<String, String>();
             try (var entries = Files.list(dir)) {
                 for (var file : entries.toList()) contents.put(file.getFileName().toString(), Files.readString(file));

@@ -20,6 +20,7 @@ import java.util.*;
 public final class ChickPkgConfig {
     public static final String DEFAULT_KUBO_ENDPOINT = "http://127.0.0.1:5001";
     public static final String DEFAULT_IPFS_ROOT = "ipfs";
+    public static final String UI_LOCALE_AUTO = "auto";
 
     public enum SubscriptionMode { full_install, index_only }
     public enum SourceKind { snapshot, subscription }
@@ -78,6 +79,8 @@ public final class ChickPkgConfig {
     public boolean localNodeOnly = true;
     public String trustlessGateway = "";
     public List<Subscription> subscriptions = new ArrayList<>();
+    /** {@code [ui] locale}: {@value #UI_LOCALE_AUTO} or a language tag; stored in config.toml only, not in toMap(). */
+    public String uiLocale = UI_LOCALE_AUTO;
 
     public static boolean isToolBundleDir(Path dir) {
         if (dir == null) return false;
@@ -160,8 +163,10 @@ public final class ChickPkgConfig {
         ChickPkgConfig cfg = new ChickPkgConfig();
         if (!(root.getOrDefault("kubo", Map.of()) instanceof Map<?, ?> k)
                 || !(root.getOrDefault("policy", Map.of()) instanceof Map<?, ?> p)
-                || !(root.getOrDefault("subscriptions", List.of()) instanceof List<?> subs))
+                || !(root.getOrDefault("subscriptions", List.of()) instanceof List<?> subs)
+                || !(root.getOrDefault("ui", Map.of()) instanceof Map<?, ?> ui))
             throw new IOException("Invalid configuration tables");
+        cfg.uiLocale = nonBlank(field(ui, "locale", UI_LOCALE_AUTO).trim(), UI_LOCALE_AUTO);
         cfg.setEndpoint(field(k, "rpc_url", ""));
         if (!cfg.automatic) {
             try {
@@ -328,6 +333,20 @@ public final class ChickPkgConfig {
         }
     }
 
+    /**
+     * Replaces the configuration with {@code root} (the {@link #toMap} JSON shape) under the data lock. That shape
+     * has no {@code ui} table, so when {@code root} omits {@code ui.locale} the stored {@code [ui] locale} is kept
+     * instead of being reset to {@value #UI_LOCALE_AUTO}.
+     */
+    public static void replace(Path dataDir, Map<String, Object> root) throws IOException {
+        ChickPkgConfig cfg = fromMap(root);
+        boolean hasLocale = root.get("ui") instanceof Map<?, ?> ui && ui.containsKey("locale");
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+            if (!hasLocale) cfg.uiLocale = load(dataDir).uiLocale;
+            cfg.saveLocked(dataDir);
+        }
+    }
+
     // Caller holds the data lock throughout the read-modify-write operation.
     void saveLocked(Path dataDir) throws IOException {
         // Legacy IDs may be retained, but never introduced through a new save or edit.
@@ -342,9 +361,13 @@ public final class ChickPkgConfig {
         Path configFile = dataDir.resolve("config.toml");
         String existing = Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readString(configFile, StandardCharsets.UTF_8) : null;
+        // [ui] is written only when the locale changes, so existing files keep their exact layout.
+        String locale = nonBlank(uiLocale == null ? "" : uiLocale.trim(), UI_LOCALE_AUTO);
         String out = TomlCodec.updateConfigDocument(existing, TomlCodec.asTable(expected, "kubo"),
-                TomlCodec.asTable(expected, "policy"), TomlCodec.asTableArray(expected, "subscriptions"));
-        if (!fromMap(TomlCodec.parse(out)).toMap(null).equals(expected)) {
+                TomlCodec.asTable(expected, "policy"), TomlCodec.asTableArray(expected, "subscriptions"),
+                locale.equals(previous.uiLocale) ? null : Map.of("locale", locale));
+        ChickPkgConfig written = fromMap(TomlCodec.parse(out));
+        if (!written.toMap(null).equals(expected) || !written.uiLocale.equals(locale)) {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
         if (hasPendingJournal(dataDir)) {

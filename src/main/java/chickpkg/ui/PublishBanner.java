@@ -27,7 +27,7 @@ final class PublishBanner {
     enum Kind { PUBLISH, SYNC }
 
     /** Localized stage/outcome shown next to the row title. */
-    enum Stage { WAITING, SIGNING, UPLOADING, MFS, IPNS, DONE, PARTIAL, FAILED, CANCELLED }
+    enum Stage { WAITING, SIGNING, UPLOADING, MFS, IPNS, DONE, DONE_UNVERIFIED, PARTIAL, FAILED, CANCELLED }
 
     private static final double MAX_LIST_HEIGHT = 180;
 

@@ -1,6 +1,5 @@
 package chickpkg.crypto;
 
-import chickpkg.pkg.ChickPkgToml;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -16,7 +15,7 @@ public record PublisherProfileMeta(
         String kuboKeyName,
         String keyAlgo,
         String keyFormat,
-        ChickPkgToml.KeyScope keyScope,
+        KeyScope keyScope,
         String publicKeyB64,
         String ipnsId,
         String boundPackageId,
@@ -32,21 +31,21 @@ public record PublisherProfileMeta(
         kuboKeyName = (kuboKeyName == null || kuboKeyName.isBlank()) ? keyId : kuboKeyName.trim();
         keyAlgo = (keyAlgo == null || keyAlgo.isBlank()) ? ChickPkgKeyStore.DEFAULT_KEY_ALGO : keyAlgo;
         keyFormat = (keyFormat == null || keyFormat.isBlank()) ? ChickPkgKeyStore.DEFAULT_KEY_FORMAT : keyFormat;
-        keyScope = keyScope == null ? ChickPkgToml.KeyScope.publisher : keyScope;
+        keyScope = keyScope == null ? KeyScope.publisher : keyScope;
         publicKeyB64 = Objects.requireNonNull(publicKeyB64, "publicKeyB64");
         ipnsId = Objects.requireNonNull(ipnsId, "ipnsId");
         boundPackageId = boundPackageId == null ? "" : boundPackageId;
         syncState = syncState == null
-                ? (keyScope == ChickPkgToml.KeyScope.publisher ? SyncState.LOCAL_ONLY : SyncState.PENDING_SYNC)
+                ? (keyScope == KeyScope.publisher ? SyncState.LOCAL_ONLY : SyncState.PENDING_SYNC)
                 : syncState;
     }
 
     public boolean isPublisher() {
-        return keyScope == ChickPkgToml.KeyScope.publisher;
+        return keyScope == KeyScope.publisher;
     }
 
     public boolean isPackageKey() {
-        return keyScope == ChickPkgToml.KeyScope.package_scope;
+        return keyScope == KeyScope.package_scope;
     }
 
     /** Public metadata map (safe for CLI/RPC output — never includes private key material). */

@@ -1,6 +1,7 @@
 package chickpkg.pkg;
 
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
@@ -239,7 +240,7 @@ public final class PackagePublisher {
         PublishProgress stage = progress == null ? (s, d, t, b, tb, m) -> {} : progress;
         token.throwIfCancelled();
         var publisherKey = ChickPkgKeyStore.loadKey(dataDir, publisherKeyRef);
-        if (publisherKey.keyScope() != ChickPkgToml.KeyScope.publisher) {
+        if (publisherKey.keyScope() != KeyScope.publisher) {
             throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
         }
         ChickPkgKeyStore.KeyRecord ipnsKey = null;
@@ -249,7 +250,7 @@ public final class PackagePublisher {
                 throw new IOException("IPNS publishing requires a package key (--ipns-key)");
             }
             ipnsKey = ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
-            if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+            if (ipnsKey.keyScope() != KeyScope.package_scope) {
                 throw new IOException("IPNS publishing requires a package key");
             }
             requestedDelegatedIpns = ipnsKey.ipnsId();
@@ -275,15 +276,15 @@ public final class PackagePublisher {
         if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
         AtomicFiles.writeAtomicDurable(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME), indexText);
         long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
-        var signature = PackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
+        var signature = LocalPackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
-            signature = PackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
+            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
         }
         token.throwIfCancelled();
         String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
         if (!signature.equals(PackageSigner.parseEnvelope(signatureText))
-                || !signature.filesDigest().equals(PackageSigner.computeFilesDigest(scan.files())))
+                || !signature.filesDigest().equals(LocalPackageSigner.computeFilesDigest(scan.files())))
             throw new IOException("Package changed while signing");
         var paths = new ArrayList<>(scan.files().keySet());
         paths.add(ChickPkgIndex.FILE_NAME);
@@ -444,7 +445,8 @@ public final class PackagePublisher {
         var prior = newPin ? kubo.pinType(pub.cid) : KuboClient.PinKind.RECURSIVE;
         token.throwIfCancelled();
         try {
-            PinOwnership.replacePins(kubo, state, peerId, owner, pins, keep ? pub.cid : "", Set.of(), token, warnings);
+            PinOwnership.replacePins(kubo, state, peerId, owner, pins, keep ? pub.cid : "", Set.of(), token,
+                    LocalizedMessage.fallbackSink(warnings));
             if (keep) {
                 String expected = path.equals(oldPath) ? oldLink : "";
                 if (!state.isMfsPathUsedByOther(peerId, owner, path)
@@ -506,7 +508,7 @@ public final class PackagePublisher {
         Consumer<String> report = log == null ? ignored -> {} : log;
         token.throwIfCancelled();
         var ipnsKey = ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
-        if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+        if (ipnsKey.keyScope() != KeyScope.package_scope) {
             throw new IOException("IPNS publishing requires a package key");
         }
         if (!ipnsKey.boundPackageId().isBlank() && packageId != null && !packageId.isBlank()
@@ -546,7 +548,7 @@ public final class PackagePublisher {
 
     private static ChickPkgConfig.State.PublishedRecord requireCurrentPublication(ChickPkgConfig.State state,
             String packageId, String cid, ChickPkgKeyStore.KeyRecord ipnsKey) throws IOException {
-        if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+        if (ipnsKey.keyScope() != KeyScope.package_scope) {
             throw new IOException("IPNS publishing requires a package key");
         }
         if (!ipnsKey.boundPackageId().isBlank() && !ipnsKey.boundPackageId().equals(packageId)) {
@@ -564,7 +566,7 @@ public final class PackagePublisher {
     private static boolean publishIpnsWithKubo(Path dataDir, ChickPkgConfig cfg, KuboClient kubo,
             String packageId, String cid, ChickPkgKeyStore.KeyRecord ipnsKey, String ipnsLifetime,
             PackageService.KeyExportApproval approval, KuboClient.CancellationToken token) throws IOException {
-        if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+        if (ipnsKey.keyScope() != KeyScope.package_scope) {
             throw new IOException("IPNS publishing requires a package key");
         }
         token.throwIfCancelled();

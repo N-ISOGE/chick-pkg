@@ -1,5 +1,7 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.KeyScope;
+import chickpkg.crypto.PackageSigner.SubpackageEntry;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.toml.TomlCodec;
@@ -19,44 +21,6 @@ public final class ChickPkgToml {
     private static final Pattern ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
     private static final Pattern VERSION_PATTERN = Pattern.compile("\\d+-(\\d{1,2})-(\\d{1,2})(?:-[A-Za-z0-9._-]+)?");
 
-    public enum KeyScope {
-        publisher, package_scope;
-
-        public String wireValue() {
-            return this == publisher ? "publisher" : "package";
-        }
-
-        public static KeyScope parse(String raw) throws IOException {
-            if (raw == null || raw.isBlank()) return publisher;
-            return parseOptional(raw);
-        }
-
-        /** Returns null when omitted/blank so callers can inherit the signing key's scope. */
-        public static KeyScope parseOptional(String raw) throws IOException {
-            if (raw == null || raw.isBlank()) return null;
-            String v = raw.trim().toLowerCase(Locale.ROOT);
-            if ("publisher".equals(v)) return publisher;
-            if ("package".equals(v)) return package_scope;
-            throw new IOException("Invalid key_scope (expected 'publisher' or 'package'): " + raw);
-        }
-    }
-
-    /**
-     * Compositional subpackage reference:
-     * - Fixed snapshot: cid is set (parent signature covers exact child CID)
-     * - Dynamic tracking: ipns or publicKey is set (child updates verified by chained signature)
-     */
-    public record SubpackageRef(
-            String id,
-            String path,
-            String cid,
-            String ipns,
-            String publicKey
-    ) {
-        public boolean isPinned() { return cid != null && !cid.isBlank(); }
-        public boolean isDynamic() { return !isPinned() && ((ipns != null && !ipns.isBlank()) || (publicKey != null && !publicKey.isBlank())); }
-    }
-
     public final int schema;
     public final String id;
     public final String name;
@@ -72,7 +36,7 @@ public final class ChickPkgToml {
     public final List<String> preserveGlobs;
     public final List<String> sabunTargetOrgMd5;
     public final List<String> ignorePatterns;
-    public final List<SubpackageRef> subpackages;
+    public final List<SubpackageEntry> subpackages;
 
     public ChickPkgToml(
             int schema,
@@ -106,7 +70,7 @@ public final class ChickPkgToml {
             List<String> preserveGlobs,
             List<String> sabunTargetOrgMd5,
             List<String> ignorePatterns,
-            List<SubpackageRef> subpackages
+            List<SubpackageEntry> subpackages
     ) {
         this.schema = schema;
         this.id = id;
@@ -161,7 +125,7 @@ public final class ChickPkgToml {
         if (root.get("ignore") instanceof Map<?, ?> ignore && !Set.of("patterns").containsAll(ignore.keySet()))
             throw new IOException("Only [ignore].patterns is supported");
 
-        List<SubpackageRef> subpackages = new ArrayList<>();
+        List<SubpackageEntry> subpackages = new ArrayList<>();
         Object rawSubs = root.get("subpackages");
         if (rawSubs != null && !(rawSubs instanceof List<?>))
             throw new IOException("Expected [[subpackages]] table array");
@@ -210,7 +174,7 @@ public final class ChickPkgToml {
                 if (!seenIds.add(subId) || !seenPaths.add(subPath.toLowerCase(Locale.ROOT))) {
                     throw new IOException("Duplicate subpackage id or path: " + subId + " (" + subPath + ")");
                 }
-                subpackages.add(new SubpackageRef(subId, subPath, subCid, subIpns, subPub));
+                subpackages.add(new SubpackageEntry(subId, subPath, subCid, subIpns, subPub));
             }
         }
 

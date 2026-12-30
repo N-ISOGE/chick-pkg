@@ -11,8 +11,8 @@ import java.nio.file.Path;
 import java.util.concurrent.Callable;
 
 /**
- * JavaFX-free decisions behind the standalone window: share address, Kubo action gating, sync outcome
- * and the explicit Kubo check / peer-accept flows. Public only so the test suite outside this package can
+ * JavaFX-free decisions behind the standalone window: share address, Kubo action gating, post-sync local refresh
+ * and the explicit Kubo check / peer-accept flows (the sync state machine itself is {@link SyncFlowModel}). Public only so the test suite outside this package can
  * exercise it; not an API for other callers.
  */
 public final class GuiHelpers {
@@ -45,8 +45,6 @@ public final class GuiHelpers {
         return "PINNED_INSTALLED".equals(state) || "PINNED_FULL".equals(state);
     }
 
-    public enum SyncRowStatus { COMPLETED, COMPLETED_UNCHECKED, CANCELLED, FAILED }
-
     public record SyncRefresh<T>(T value, Exception error) {}
 
     /** A failed local read after commit is a warning, even if cancellation raced with the read. */
@@ -56,21 +54,6 @@ public final class GuiHelpers {
         } catch (Exception e) {
             return new SyncRefresh<>(null, e);
         }
-    }
-
-    /**
-     * A finished sync stays completed even when the follow-up Kubo check was cancelled or failed; only a
-     * sync that did not finish is shown as cancelled or failed.
-     */
-    public static SyncRowStatus syncRowStatus(boolean syncCompleted, boolean cancelRequested, Throwable error) {
-        if (syncCompleted) return error == null ? SyncRowStatus.COMPLETED : SyncRowStatus.COMPLETED_UNCHECKED;
-        return cancelRequested || error instanceof KuboClient.CancelledException
-                ? SyncRowStatus.CANCELLED : SyncRowStatus.FAILED;
-    }
-
-    /** The post-sync Kubo check runs only after a completed sync the user has not asked to cancel. */
-    public static boolean shouldCheckAfterSync(boolean syncCompleted, boolean cancelRequested) {
-        return syncCompleted && !cancelRequested;
     }
 
     /**

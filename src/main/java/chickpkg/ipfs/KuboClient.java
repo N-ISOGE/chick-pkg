@@ -15,6 +15,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -168,6 +169,11 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public URI endpoint() { return endpoint; }
+
+    /** True for this client's HTTP request timeout, so callers classify failures without java.net.http types. */
+    public static boolean isHttpTimeout(Throwable t) {
+        return t instanceof HttpTimeoutException;
+    }
 
     public static boolean isLoopbackUri(URI uri) {
         if (uri == null) return false;

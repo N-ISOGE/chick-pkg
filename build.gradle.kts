@@ -107,9 +107,6 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
     doLast {
         val srcRoot = file("src/main/java/chickpkg")
         val importRegex = Regex("""(?m)^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)\s*;""")
-        val gsonFqn = Regex("""\bcom\.google\.gson\.""")
-        val tomljFqn = Regex("""\borg\.tomlj\.""")
-        val uiFqn = Regex("""\b(?:javafx|chickpkg\.ui)\.""")
         // Blank out comments, string/char literals and text blocks (newlines kept) so only real code is scanned.
         fun stripJavaNoise(src: String): String {
             val out = StringBuilder(src.length)
@@ -150,50 +147,90 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
             }
             return out.toString()
         }
-        val violations = mutableListOf<String>()
-        srcRoot.walkTopDown().filter { it.isFile && it.extension == "java" }.forEach { f ->
-            val rel = f.relativeTo(srcRoot).invariantSeparatorsPath
-            val pkg = if ('/' in rel) rel.substringBefore('/') else ""
-            val code = stripJavaNoise(f.readText(Charsets.UTF_8))
-            val imports = importRegex.findAll(code).map { it.groupValues[1] }.toList()
-            // Fully qualified references in code (imports already checked below) must not bypass the codec wrappers.
-            val body = importRegex.replace(code, "")
-            if (pkg != "json" && gsonFqn.containsMatchIn(body)) {
-                violations += "$rel must not reference com.google.gson.* directly; use chickpkg.json.JsonCodec"
-            }
-            if (pkg != "toml" && tomljFqn.containsMatchIn(body)) {
-                violations += "$rel must not reference org.tomlj.* directly; use chickpkg.toml.TomlCodec"
-            }
-            if (pkg == "pkg" && uiFqn.containsMatchIn(body)) {
-                violations += "$rel must stay UI-free (no javafx.* / chickpkg.ui.* references)"
-            }
-            for (imp in imports) {
-                if (imp.startsWith("com.google.gson.") && pkg != "json") {
-                    violations += "$rel must not import Gson directly; use chickpkg.json.JsonCodec ($imp)"
+        // "com . google . gson . Gson" is legal Java: join qualified names so whitespace (or a blanked comment)
+        // around '.' cannot hide a reference from the import / FQN scans.
+        val dotSpacing = Regex("""\s*\.\s*""")
+        val packageName = Regex("""(?m)^\s*package\s+([\w.]+)\s*;""")
+        val sources = srcRoot.walkTopDown().filter { it.isFile && it.extension == "java" }
+            .map { it to dotSpacing.replace(stripJavaNoise(it.readText(Charsets.UTF_8)), ".") }.toList()
+        // Graph nodes come from the declared packages (chickpkg.<node>[.sub]), so new packages are checked too.
+        val internalPackages = sources.mapNotNull { (_, code) ->
+            packageName.find(code)?.groupValues?.get(1)?.removePrefix("chickpkg.")
+                ?.takeIf { it != "chickpkg" }?.substringBefore('.')
+        }.toSortedSet()
+        // Layer DAG: leaf (util, json, toml) <- ipfs <- crypto <- pkg <- {rpc, ui} <- Main.
+        val leaves = setOf("util", "json", "toml")
+        // Pure UI helpers and presentation models: unit-testable without starting the JavaFX toolkit.
+        val pureUi = setOf("PanelText.java", "PackageTreeRow.java", "GuiHelpers.java", "PublishFlowModel.java",
+            "SyncFlowModel.java", "LocaleResolver.java")
+        // A banned name ending in '.' is a package prefix; otherwise it is one exact type.
+        fun bannedFor(pkg: String, fileName: String): List<String> = buildList {
+            add("bms.player.beatoraja.")
+            if (pkg != "json") add("com.google.gson.")
+            if (pkg != "toml") add("org.tomlj.")
+            when (pkg) {
+                in leaves -> {
+                    internalPackages.filter { it != pkg }.forEach { add("chickpkg.$it.") }
+                    addAll(listOf("chickpkg.Main", "javafx.", "java.net.http."))
                 }
-                if (imp.startsWith("org.tomlj.") && pkg != "toml") {
-                    violations += "$rel must not import TomlJ directly; use chickpkg.toml.TomlCodec ($imp)"
+                "ipfs" -> {
+                    internalPackages.filter { it !in setOf("ipfs", "json", "util") }.forEach { add("chickpkg.$it.") }
+                    addAll(listOf("chickpkg.Main", "javafx."))
                 }
-                val internalPkg = if (imp.startsWith("chickpkg.")) imp.removePrefix("chickpkg.").substringBefore('.') else null
-                when (pkg) {
-                    "util", "json", "toml" -> if (internalPkg != null && internalPkg != pkg) {
-                        violations += "$rel must be a leaf package (forbidden import $imp)"
-                    }
-                    "ipfs" -> if (internalPkg != null && internalPkg !in setOf("ipfs", "json", "util")) {
-                        violations += "$rel cannot import higher layer $imp"
-                    }
-                    "rpc", "pkg" -> if (imp.startsWith("javafx.") || internalPkg == "ui") {
-                        violations += "$rel must stay headless (forbidden import $imp)"
-                    }
-                    "ui" -> if (internalPkg == "rpc") {
-                        violations += "$rel cannot depend on rpc layer ($imp)"
-                    }
-                    "crypto" -> if (imp == "chickpkg.pkg.ChickPkgConfig") {
-                        violations += "$rel must use util.AtomicFiles instead of ChickPkgConfig"
-                    }
+                // TUF-lite: offline signing keys never meet the network client, the UI or the orchestration layers.
+                "crypto" -> addAll(listOf("chickpkg.pkg.", "chickpkg.ui.", "chickpkg.rpc.", "chickpkg.Main",
+                    "chickpkg.ipfs.KuboClient", "javafx.", "java.net.http."))
+                "pkg" -> addAll(listOf("javafx.", "chickpkg.ui.", "chickpkg.rpc.", "java.net.http.", "chickpkg.Main"))
+                "rpc" -> addAll(listOf("javafx.", "chickpkg.ui.", "chickpkg.crypto.", "java.net.http.", "chickpkg.Main"))
+                "ui" -> {
+                    addAll(listOf("chickpkg.rpc.", "java.net.http.", "chickpkg.Main"))
+                    if (fileName in pureUi) add("javafx.")
                 }
+                // Main reaches the GUI only through ChickPkgGui.launch so --stdio / --cli never load JavaFX.
+                "" -> add("javafx.")
             }
         }
+        // Normalizes "a.b.C" / "a.b.*" / static "a.b.C.m" to a dotted prefix "a.b.C." / "a.b.".
+        fun dotted(name: String) = if (name.endsWith(".*")) name.removeSuffix("*") else "$name."
+        fun importHits(imp: String, banned: String): Boolean {
+            val i = dotted(imp)
+            val b = if (banned.endsWith(".")) banned else "$banned."
+            return i.startsWith(b) || (imp.endsWith(".*") && b.startsWith(i))
+        }
+        fun fqnRegex(banned: String) =
+            Regex("""\b""" + Regex.escape(banned) + if (banned.endsWith(".")) "" else """\b""")
+        val internalRef = Regex("""\bchickpkg\.([a-z][a-z0-9_]*)\.""")
+        val violations = mutableListOf<String>()
+        val edges = sortedMapOf<String, MutableSet<String>>()
+        sources.forEach { (f, code) ->
+            val rel = f.relativeTo(srcRoot).invariantSeparatorsPath
+            val pkg = if ('/' in rel) rel.substringBefore('/') else ""
+            val imports = importRegex.findAll(code).map { it.groupValues[1] }.toList()
+            // Fully qualified references in code must not bypass the import rules.
+            val body = packageName.replace(importRegex.replace(code, ""), "")
+            for (banned in bannedFor(pkg, f.name)) {
+                imports.filter { importHits(it, banned) }.forEach { violations += "$rel must not import $it ($banned)" }
+                if (fqnRegex(banned).containsMatchIn(body)) violations += "$rel must not reference $banned by FQN"
+            }
+            val node = pkg.ifEmpty { "Main" }
+            val targets = imports.mapNotNull { internalRef.find(dotted(it))?.groupValues?.get(1) } +
+                internalRef.findAll(body).map { it.groupValues[1] }
+            edges.getOrPut(node) { sortedSetOf() }.addAll(targets.filter { it != pkg && it in internalPackages })
+        }
+        // The internal package graph must stay a DAG, independent of the per-layer rules above.
+        val visiting = mutableSetOf<String>()
+        val done = mutableSetOf<String>()
+        fun visit(node: String, path: List<String>) {
+            if (node in done) return
+            if (!visiting.add(node)) {
+                violations += "Package dependency cycle: " + (path + node).joinToString(" -> ")
+                return
+            }
+            edges[node].orEmpty().forEach { visit(it, path + node) }
+            visiting.remove(node)
+            done.add(node)
+        }
+        edges.keys.forEach { visit(it, emptyList()) }
         check(violations.isEmpty()) { "Architecture boundary violations:\n" + violations.joinToString("\n") }
     }
 }

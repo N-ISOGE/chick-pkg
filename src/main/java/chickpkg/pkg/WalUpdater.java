@@ -35,13 +35,30 @@ public final class WalUpdater {
         StagingVerifier NONE = dir -> {};
     }
 
+    /**
+     * {@code warningMessages} carry UI keys from the source; {@code warnings} keeps their English fallback text
+     * for CLI/JSON and legacy callers.
+     */
     public record ApplyResult(
             List<Path> addedOrUpdatedCharts,
             int downloadedFiles,
             int deletedFiles,
             int origBackups,
-            List<String> warnings
-    ) {}
+            List<String> warnings,
+            List<LocalizedMessage> warningMessages
+    ) {
+        public ApplyResult {
+            addedOrUpdatedCharts = List.copyOf(addedOrUpdatedCharts);
+            warnings = List.copyOf(warnings);
+            warningMessages = List.copyOf(warningMessages);
+        }
+
+        public ApplyResult(List<Path> addedOrUpdatedCharts, int downloadedFiles, int deletedFiles, int origBackups,
+                List<LocalizedMessage> warningMessages) {
+            this(addedOrUpdatedCharts, downloadedFiles, deletedFiles, origBackups,
+                    warningMessages.stream().map(LocalizedMessage::fallback).toList(), warningMessages);
+        }
+    }
 
     private final Path dataDir;
     private final Path ipfsRoot;
@@ -309,7 +326,8 @@ public final class WalUpdater {
         List<String> backupRels = new ArrayList<>();
         List<String> plannedCreatedRels = new ArrayList<>();
         List<Path> addedCharts = new ArrayList<>();
-        List<String> warnings = new ArrayList<>(plan.warnings());
+        // Three-way diff warnings carry no UI key yet; they are shown verbatim.
+        List<LocalizedMessage> warnings = new ArrayList<>(plan.warnings().stream().map(LocalizedMessage::fallbackOnly).toList());
         Map<String, KuboClient.CatResult> downloadedResults = new LinkedHashMap<>();
         int downloaded = 0;
         int deleted = 0;
@@ -531,15 +549,17 @@ public final class WalUpdater {
         try {
             if (partial) {
                 if (seeding == ChickPkgConfig.Seeding.full_pack) {
-                    String warning = "Partial install skipped full_pack seeding and MFS";
+                    var warning = LocalizedMessage.of("msg.sync.partialSkippedFullPack",
+                            "Partial install skipped full_pack seeding and MFS");
                     warnings.add(warning);
-                    DebugLog.log("sync.partial", warning);
+                    DebugLog.log("sync.partial", warning.fallback());
                 } else if (!desired.isEmpty()) {
                     PinOwnership.addPartialPins(kubo, state, record, desired, cancel, warnings);
                 }
             } else {
                 if (seeding == ChickPkgConfig.Seeding.full_pack && !includeBga)
-                    warnings.add("full_pack pins all content including excluded BGA.");
+                    warnings.add(LocalizedMessage.of("msg.sync.fullPackIncludesBga",
+                            "full_pack pins all content including excluded BGA."));
                 PinOwnership.reconcilePins(kubo, state, record, seeding == ChickPkgConfig.Seeding.none ? "" : targetCid,
                         desired, cancel, warnings);
             }
@@ -565,7 +585,7 @@ public final class WalUpdater {
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);
 
-        return new ApplyResult(List.copyOf(addedCharts), downloaded, deleted, origBackups, List.copyOf(warnings));
+        return new ApplyResult(addedCharts, downloaded, deleted, origBackups, warnings);
     }
 
     private void writeJournal(

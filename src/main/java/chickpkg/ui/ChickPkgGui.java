@@ -1,16 +1,17 @@
 package chickpkg.ui;
 
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.pkg.BgaClassifier;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.ChickPkgConfig.Seeding;
-import chickpkg.pkg.ChickPkgToml;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.WalUpdater;
+import chickpkg.ui.PublishFlowModel.PublishedInfo;
 import chickpkg.util.DebugLog;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleStringProperty;
@@ -77,7 +78,7 @@ public final class ChickPkgGui {
 
     private Local local;
     private PackageService.ReconcileReport report;
-    private PublishedInfo lastPublish;
+    private final PublishFlowModel publishFlow = new PublishFlowModel();
     private final Set<String> expanded = new HashSet<>();
     /** Optimistic-concurrency token and form snapshot captured when chick-pkg.toml was last scanned or saved. */
     private String loadedSourceSha256 = "";
@@ -109,37 +110,19 @@ public final class ChickPkgGui {
     private record PublishRequest(String folder, String publisherKeyId, String ipnsKeyId,
             String ipnsKeyName, boolean keep, boolean ipns) {}
 
-    private record PublishedInfo(String id, String name, String cid, String ipnsId, boolean ipnsPublished,
-            String publisherKeyId, String ipnsKeyId, String ipnsKeyName) {
-        static PublishedInfo from(PackagePublisher.PublishResult res, String fallbackPublisherKeyId,
-                String fallbackIpnsKeyId, String fallbackIpnsKeyName) {
-            String pubKey = (res.keyId() != null && !res.keyId().isBlank())
-                    ? res.keyId() : Objects.toString(fallbackPublisherKeyId, "");
-            String ipnsKey = (res.ipnsKeyId() != null && !res.ipnsKeyId().isBlank())
-                    ? res.ipnsKeyId() : Objects.toString(fallbackIpnsKeyId, "");
-            String ipnsName = (res.ipnsKeyName() != null && !res.ipnsKeyName().isBlank())
-                    ? res.ipnsKeyName() : Objects.toString(fallbackIpnsKeyName, "");
-            return new PublishedInfo(res.id(), res.name(), res.cid(), Objects.toString(res.ipnsId(), ""),
-                    res.ipnsPublished(), pubKey, ipnsKey, ipnsName);
-        }
+    /** A committed publication; a failed post-commit local refresh is only a warning (see {@code refresh}). */
+    private record PublishOutcome(PackagePublisher.PublishResult result, GuiHelpers.SyncRefresh<Local> refresh,
+            Throwable ipnsError, PackagePublisher.PublishOutcomeReason reason) {}
 
-        PublishedInfo withIpnsPublished(String newIpnsId) {
-            return new PublishedInfo(id, name, cid, Objects.toString(newIpnsId, ""), true,
-                    publisherKeyId, ipnsKeyId, ipnsKeyName);
-        }
-    }
-
-    private record PublishOutcome(PackagePublisher.PublishResult result, Local local, Throwable ipnsError,
-            PackagePublisher.PublishOutcomeReason reason) {}
-
-    /** A completed sync plus its follow-up check; {@code checkError} is set when that check did not finish. */
+    /** A committed sync plus its follow-up check (state and check error are in {@link SyncJob#flow}). */
     private record SyncOutcome(List<PackageService.SyncSummary> results, PackageService.ReconcileReport report,
-            GuiHelpers.SyncRefresh<Local> refresh, Throwable checkError) {}
+            GuiHelpers.SyncRefresh<Local> refresh) {}
 
     /** One sync run shown as a banner row; Retry starts a new run for the same target. */
     private static final class SyncJob {
         final String target;
         final String displayName;
+        final SyncFlowModel flow = new SyncFlowModel();
         volatile KuboClient.CancellationToken token;
         volatile boolean cancelRequested;
 
@@ -174,12 +157,12 @@ public final class ChickPkgGui {
 
     public ChickPkgGui() {}
 
-    /** Starts the JavaFX runtime and shows the standalone settings window. */
-    public static void launch(Path dataDir, Path gameRoot) {
-        Locale loc = Locale.getDefault() == null ? Locale.ENGLISH : Locale.getDefault();
+    /** Starts the JavaFX runtime and shows the standalone settings window; {@code localeTag} is {@code --locale}. */
+    public static void launch(Path dataDir, Path gameRoot, String localeTag) {
         Path resolvedData = dataDir == null ? ChickPkgConfig.defaultDataDir() : dataDir.toAbsolutePath().normalize();
         Path resolvedGame = gameRoot == null ? Path.of("").toAbsolutePath().normalize()
                 : gameRoot.toAbsolutePath().normalize();
+        Locale loc = LocaleResolver.forProcess(localeTag, resolvedData, resolvedGame).resolve();
         Platform.startup(() -> {
             Platform.setImplicitExit(true);
             ChickPkgGui gui = new ChickPkgGui();
@@ -463,6 +446,10 @@ public final class ChickPkgGui {
 
     private Node publishCard() {
         folderField = new TextField();
+        // Switching packages must never leave another folder's CID offered for Copy / Add to subscriptions.
+        folderField.textProperty().addListener((o, a, b) -> {
+            if (publishFlow.folderSelected(b)) showPublishResult();
+        });
         Button browse = new Button(t("btn.browse"));
         browse.setOnAction(e -> chooseDirectory(folderField, gameRoot));
         Button scan = action(t("btn.scan"), this::scanFolder);
@@ -538,8 +525,8 @@ public final class ChickPkgGui {
         cidField.setEditable(false);
         publishCopyBtn = new Button(t("btn.copy"));
         publishCopyBtn.setMinWidth(Region.USE_PREF_SIZE);
-        publishCopyBtn.setOnAction(e -> copyShareAddress(lastPublish));
-        publishAddSubBtn = action(t("btn.addSub"), () -> addPublishedSubscription(lastPublish));
+        publishCopyBtn.setOnAction(e -> copyShareAddress(publishFlow.lastPublish()));
+        publishAddSubBtn = action(t("btn.addSub"), () -> addPublishedSubscription(publishFlow.lastPublish()));
         HBox cidRow = new HBox(6, cidField, publishCopyBtn, publishAddSubBtn);
         HBox.setHgrow(cidField, Priority.ALWAYS);
         GridPane step3 = grid();
@@ -1188,19 +1175,18 @@ public final class ChickPkgGui {
             token.throwIfCancelled();
             var results = new PackageService(dataDir, gameRoot).syncSubscriptions(target, token, progress);
             DebugLog.logElapsed("gui.sync", t0, "target=" + Objects.toString(target, "*") + " count=" + results.size());
-            // The sync is committed from here on: a later cancel only skips the follow-up check.
+            // The sync is committed from here on: a later cancel or check failure only leaves it unverified.
             PackageService.ReconcileReport rep = null;
-            Throwable checkError = null;
-            if (GuiHelpers.shouldCheckAfterSync(true, job.cancelRequested)) {
+            if (job.flow.syncCommitted(job.cancelRequested)) {
+                Throwable checkError = null;
                 try {
                     rep = new PackageService(dataDir, gameRoot).reconcile(null, false, token);
                 } catch (IOException | RuntimeException e) {
                     checkError = e;
                 }
-            } else {
-                checkError = new KuboClient.CancelledException();
+                job.flow.reconciled(rep, checkError);
             }
-            return new SyncOutcome(results, rep, GuiHelpers.refreshAfterSync(this::readLocal), checkError);
+            return new SyncOutcome(results, rep, GuiHelpers.refreshAfterSync(this::readLocal));
         }, outcome -> {
             if (outcome.refresh().error() == null) {
                 applyChecked(new Checked(outcome.report(), outcome.refresh().value()), gen);
@@ -1208,30 +1194,36 @@ public final class ChickPkgGui {
                 report = null;
                 rebuildTree();
             }
-            var state = GuiHelpers.syncRowStatus(true, job.cancelRequested, outcome.checkError());
             List<String> notes = new ArrayList<>();
             for (var s : outcome.results()) {
                 String warnings = PanelText.formatMessages(locale, s.warningMessages(), "; ");
                 if (!warnings.isBlank()) notes.add(s.name() + ": " + warnings);
             }
-            if (state == GuiHelpers.SyncRowStatus.COMPLETED_UNCHECKED) {
-                notes.add(outcome.checkError() instanceof KuboClient.CancelledException ? t("sync.checkSkipped")
-                        : t("sync.checkFailed", PanelText.message(outcome.checkError())));
+            boolean unverified = job.flow.outcome() == SyncFlowModel.State.DONE_UNVERIFIED;
+            if (unverified) {
+                Throwable checkError = job.flow.error();
+                var checked = job.flow.report();
+                notes.add(checkError instanceof KuboClient.CancelledException ? t("sync.checkSkipped")
+                        : checkError == null && checked != null
+                                ? t("sync.checkIncomplete", PanelText.badge(locale, checked.nodeState().name(),
+                                        checked.kuboVersion(), checked.peerId(), checked.peerChanged()))
+                                : t("sync.checkFailed", PanelText.message(checkError)));
             }
             if (outcome.refresh().error() != null) {
                 notes.add(t("sync.refreshFailed", PanelText.message(outcome.refresh().error())));
             }
-            String summary = t("st.synced", outcome.results().size());
-            bannerRow.showSyncOutcome(PublishBanner.Stage.DONE, String.join("\n", notes), false);
+            String summary = t(unverified ? "sync.doneUnverified" : "st.synced", outcome.results().size());
+            bannerRow.showSyncOutcome(unverified ? PublishBanner.Stage.DONE_UNVERIFIED : PublishBanner.Stage.DONE,
+                    String.join("\n", notes), false);
             status(notes.isEmpty() ? summary : summary + " · " + String.join(" · ", notes));
         }, err -> {
             // Neither cancellation nor failure triggers another Kubo request; only local files are re-read.
-            var state = GuiHelpers.syncRowStatus(false, job.cancelRequested, err);
-            boolean cancelled = state == GuiHelpers.SyncRowStatus.CANCELLED;
+            boolean cancelled = job.flow.syncAborted(job.cancelRequested, err) == SyncFlowModel.State.CANCELLED;
             String msg = cancelled ? t("sync.cancelled") : t("sync.failed", PanelText.message(err));
             bannerRow.showSyncOutcome(cancelled ? PublishBanner.Stage.CANCELLED : PublishBanner.Stage.FAILED,
                     cancelled ? "" : PanelText.message(err), true);
             status(msg);
+            job.flow.localRefresh();
             reloadLocal(false);
         });
     }
@@ -1406,6 +1398,7 @@ public final class ChickPkgGui {
     private void scanFolder() {
         String folder = folderField.getText().trim();
         if (folder.isEmpty()) return;
+        if (publishFlow.folderSelected(folder)) showPublishResult();
         submit(null, token -> {
             Path dir = Path.of(folder);
             var meta = PackagePublisher.readMetadata(dir);
@@ -1484,7 +1477,7 @@ public final class ChickPkgGui {
                 "", t("prompt.publisherKeyName"));
         if (name == null) return;
         submit(null, token -> {
-            var created = ChickPkgKeyStore.generateKey(dataDir, name, ChickPkgToml.KeyScope.publisher, "");
+            var created = ChickPkgKeyStore.generateKey(dataDir, name, KeyScope.publisher, "");
             return Map.entry(created.meta(), readLocal());
         }, done -> {
             local = done.getValue();
@@ -1502,7 +1495,7 @@ public final class ChickPkgGui {
                 suggested, t("prompt.packIpnsKeyName"));
         if (name == null) return;
         submit(null, token -> {
-            var created = ChickPkgKeyStore.generateKey(dataDir, name, ChickPkgToml.KeyScope.package_scope, boundId);
+            var created = ChickPkgKeyStore.generateKey(dataDir, name, KeyScope.package_scope, boundId);
             return Map.entry(created.meta(), readLocal());
         }, done -> {
             local = done.getValue();
@@ -2010,10 +2003,9 @@ public final class ChickPkgGui {
         job.result = null;
         job.token = null;
         job.cancelRequested = false;
-        // A new attempt must not leave the previous result offered for Copy / Add to subscriptions.
-        lastPublish = null;
-        cidField.clear();
-        updatePublishResultButtons();
+        // Stage 1 (CID issuance) starts; a result of another folder is cleared, one of the same folder is kept.
+        publishFlow.started(folder);
+        showPublishResult();
         if (job.row == null) job.row = publishBanner.addRow(displayName, job);
         var row = job.row;
         row.showProgress(PublishBanner.Stage.WAITING, "", -1.0);
@@ -2055,7 +2047,10 @@ public final class ChickPkgGui {
                     label = t("st.publishing"); pct = -1.0;
                 }
             }
-            fx(() -> row.showProgress(rowStage, rowDetail, pct));
+            fx(() -> {
+                publishFlow.progressed(stage);
+                row.showProgress(rowStage, rowDetail, pct);
+            });
             status(label);
         };
         submit(t("st.publishing"), token -> {
@@ -2073,33 +2068,38 @@ public final class ChickPkgGui {
                 DebugLog.logElapsed("gui.publish", t0, "id=" + result.id() + " cid=" + result.cid()
                         + " ipns=" + result.ipnsPublished() + " mfs=" + result.mfsPath()
                         + " warnings=" + result.warnings().size());
-                return new PublishOutcome(result, readLocal(), null, PackagePublisher.PublishOutcomeReason.OK);
+                // The CID is committed from here on: a failed local re-read must not turn it into FAILED.
+                return new PublishOutcome(result, GuiHelpers.refreshAfterSync(this::readLocal), null,
+                        PackagePublisher.PublishOutcomeReason.OK);
             } catch (PackagePublisher.PartialPublishException partial) {
                 DebugLog.logElapsed("gui.publish.partial", t0, "id=" + partial.partialResult().id()
                         + " cid=" + partial.partialResult().cid() + " err=" + PanelText.message(partial.getCause()));
-                return new PublishOutcome(partial.partialResult(), readLocal(),
+                return new PublishOutcome(partial.partialResult(), GuiHelpers.refreshAfterSync(this::readLocal),
                         partial.getCause() == null ? partial : partial.getCause(), partial.reason());
             }
         }, done -> {
             var res = done.result();
             var info = PublishedInfo.from(res, req.publisherKeyId(), req.ipnsKeyId(), req.ipnsKeyName());
             job.result = info;
-            lastPublish = info;
-            cidField.setText(res.cid());
-            updatePublishResultButtons();
-            applyLocal(done.local(), false);
-            boolean ipnsActive = hasActiveIpns(info);
+            var stage = publishFlow.committed(folder, info, ipns, done.ipnsError() != null);
+            showPublishResult();
+            // A failed post-commit re-read keeps the committed result and only adds a warning.
+            Exception refreshError = done.refresh().error();
+            String refreshNote = refreshError == null ? ""
+                    : " · " + t("pub.refreshFailed", PanelText.message(refreshError));
+            if (refreshError == null) applyLocal(done.refresh().value(), false);
+            boolean ipnsActive = info.hasActiveIpns();
             if (done.ipnsError() != null) {
                 String detail = partialDetail(res.cid(), done.reason(), done.ipnsError());
                 row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, ipnsActive, false);
-                status(displayName + " · " + detail);
+                status(displayName + " · " + detail + refreshNote);
                 return;
             }
-            if (ipns && !res.ipnsPublished()) {
+            if (stage == PublishFlowModel.Stage.PARTIAL) {
                 // IPNS_STALE: the CID is committed but the IPNS pointer was deliberately not updated.
                 String detail = t("pub.ipnsStale", shortCid(res.cid()));
                 row.showOutcome(PublishBanner.Stage.PARTIAL, detail, !info.ipnsKeyId().isBlank(), true, ipnsActive, false);
-                status(displayName + " · " + detail);
+                status(displayName + " · " + detail + refreshNote);
                 return;
             }
             if (ipns) peerChangedUnconfirmed = false;
@@ -2107,15 +2107,19 @@ public final class ChickPkgGui {
                 String warnings = String.join("; ", res.warnings());
                 row.showOutcome(PublishBanner.Stage.DONE, t("pub.d.warnMfs", shortCid(res.cid()), warnings),
                         false, true, ipnsActive, false);
-                status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings));
+                status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings) + refreshNote);
             } else {
                 row.showOutcome(PublishBanner.Stage.DONE,
                         t(res.ipnsPublished() ? "pub.d.okIpns" : "pub.d.ok", shortCid(res.cid())),
                         false, true, ipnsActive, false);
-                status(t("st.published", res.cid()));
+                status(t("st.published", res.cid()) + refreshNote);
             }
         }, err -> {
-            boolean cancelled = err instanceof KuboClient.CancelledException;
+            // Before the CID commit: a cancel clears the Step 3 result, a failure keeps the previous one. A user
+            // cancel wins over the error type (e.g. InterruptedIOException while waiting for the data lock).
+            boolean cancelled = publishFlow.aborted(job.cancelRequested || err instanceof KuboClient.CancelledException)
+                    == PublishFlowModel.Stage.CANCELLED;
+            showPublishResult();
             row.showOutcome(cancelled ? PublishBanner.Stage.CANCELLED : PublishBanner.Stage.FAILED,
                     cancelled ? "" : PanelText.message(err), false, false, false, true);
             status(displayName + " · " + (cancelled ? t("pub.cancelled") : t("pub.failed", PanelText.message(err))));
@@ -2163,16 +2167,16 @@ public final class ChickPkgGui {
                 String ipnsId = done.getKey();
                 var updated = pub.withIpnsPublished(ipnsId);
                 job.result = updated;
-                lastPublish = updated;
-                cidField.setText(updated.cid());
-                updatePublishResultButtons();
+                publishFlow.ipnsRetried(updated);
+                showPublishResult();
                 applyLocal(done.getValue(), false);
                 String msg = t("pub.ipnsRetried", ipnsId);
-                row.showOutcome(PublishBanner.Stage.DONE, msg, false, true, hasActiveIpns(updated), false);
+                row.showOutcome(PublishBanner.Stage.DONE, msg, false, true, updated.hasActiveIpns(), false);
                 status(msg);
             }, err -> {
+                publishFlow.ipnsRetryFailed();
                 String detail = partialDetail(pub.cid(), reasonOf(err), err);
-                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, true, true, hasActiveIpns(pub), false);
+                row.showOutcome(PublishBanner.Stage.PARTIAL, detail, true, true, pub.hasActiveIpns(), false);
                 status(job.displayName + " · " + detail);
             });
         });
@@ -2187,28 +2191,26 @@ public final class ChickPkgGui {
         status(t("pub.cancelling"));
     }
 
-    private static String shareAddress(PublishedInfo pub) {
-        return pub == null ? "" : GuiHelpers.resolveShareAddress(pub.cid(), pub.ipnsId(), pub.ipnsPublished());
-    }
-
-    private static boolean hasActiveIpns(PublishedInfo pub) {
-        return pub != null && GuiHelpers.hasActiveIpns(pub.ipnsId(), pub.ipnsPublished());
-    }
-
     /** Step 3 Copy and the banner's Copy both copy the share address: ipns://… while IPNS is active, else the CID. */
     private void copyShareAddress(PublishedInfo pub) {
-        String address = shareAddress(pub);
+        String address = pub == null ? "" : pub.shareAddress();
         if (address.isBlank()) return;
         copyTextToClipboard(address);
         status(t("st.copied", address.startsWith("ipns://") ? address : shortCid(address)));
     }
 
-    /** Step 3 actions exist only for a finished result of the latest attempt. */
+    /** Renders the Step 3 CID field and actions from {@link #publishFlow}. */
+    private void showPublishResult() {
+        if (cidField != null) cidField.setText(publishFlow.cidText());
+        updatePublishResultButtons();
+    }
+
+    /** Step 3 actions exist only for a committed CID of the selected folder. */
     private void updatePublishResultButtons() {
         if (publishCopyBtn == null || publishAddSubBtn == null) return;
-        boolean has = lastPublish != null;
+        boolean has = publishFlow.lastPublish() != null;
         publishCopyBtn.setDisable(!has);
-        publishCopyBtn.setText(t(hasActiveIpns(lastPublish) ? "btn.copyIpns" : "btn.copy"));
+        publishCopyBtn.setText(t(publishFlow.hasActiveIpns() ? "btn.copyIpns" : "btn.copy"));
         publishAddSubBtn.setDisable(busy > 0 || !has);
     }
 
@@ -2226,7 +2228,7 @@ public final class ChickPkgGui {
 
     private void addPublishedSubscription(PublishedInfo pub) {
         if (pub == null) return;
-        String source = shareAddress(pub);
+        String source = pub.shareAddress();
         boolean exists = local != null && local.cfg().subscriptions.stream().anyMatch(s -> s.id().equals(pub.id()));
         if (exists && !confirm(t("dlg.replaceSub", pub.id(), source))) return;
         submit(null, token -> {

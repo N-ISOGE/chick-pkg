@@ -233,7 +233,7 @@ public final class BgaClassifier {
     static Set<String> declaredSubpackagePathsLower(ChickPkgToml meta) {
         if (meta == null || meta.subpackages.isEmpty()) return Set.of();
         Set<String> declared = new HashSet<>(meta.subpackages.size());
-        for (ChickPkgToml.SubpackageRef ref : meta.subpackages) {
+        for (PackageSigner.SubpackageEntry ref : meta.subpackages) {
             declared.add(ref.path().toLowerCase(Locale.ROOT));
         }
         return declared;
