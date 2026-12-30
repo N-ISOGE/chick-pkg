@@ -105,7 +105,7 @@ public final class ChickPkgConfig {
     public static ChickPkgConfig load(Path dataDir) throws IOException {
         Path toml = dataDir.resolve("config.toml");
         if (Files.isRegularFile(toml, LinkOption.NOFOLLOW_LINKS)) {
-            return fromMap(TomlCodec.parse(Files.readString(toml, StandardCharsets.UTF_8)));
+            return fromMap(TomlCodec.parse(Files.readString(toml, StandardCharsets.UTF_8)), true);
         }
         Path file = dataDir.resolve("config.json");
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
@@ -153,6 +153,10 @@ public final class ChickPkgConfig {
     }
 
     public static ChickPkgConfig fromMap(Map<String, Object> root) throws IOException {
+        return fromMap(root, false);
+    }
+
+    private static ChickPkgConfig fromMap(Map<String, Object> root, boolean stored) throws IOException {
         ChickPkgConfig cfg = new ChickPkgConfig();
         if (!(root.getOrDefault("kubo", Map.of()) instanceof Map<?, ?> k)
                 || !(root.getOrDefault("policy", Map.of()) instanceof Map<?, ?> p)
@@ -189,8 +193,12 @@ public final class ChickPkgConfig {
         Set<String> names = new HashSet<>();
         for (Object item : subs) {
             if (!(item instanceof Map<?, ?> sub)) throw new IOException("Invalid subscription");
-            String id = field(sub, "id", "").trim();
-            String name = PathSafety.validatePackageName(nonBlank(field(sub, "name", ""), id));
+            String rawId = field(sub, "id", "");
+            // Preserve historical lookup keys on disk. New input reaches saveLocked unchanged.
+            String id = stored ? rawId.trim() : rawId;
+            String name = nonBlank(field(sub, "name", ""), id);
+            // A missing legacy name defaults to its ID. Keep that entry inspectable and removable.
+            if (!name.equals(id) || isSafeSubscriptionId(id)) name = PathSafety.validatePackageName(name);
             String source = field(sub, "source", "").trim();
             if (id.isBlank() || source.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
                     || !names.add(name.toLowerCase(Locale.ROOT)))
@@ -220,20 +228,33 @@ public final class ChickPkgConfig {
         policyMap.put("preserve_orig", preserveOrig);
         policyMap.put("ipfs_root", ipfsRoot);
         root.put("policy", policyMap);
+        if (state != null) {
+            root.put("last_active_peer_id", nonNull(state.lastActivePeerId));
+        }
         List<Map<String, Object>> subs = new ArrayList<>();
         for (Subscription sub : subscriptions) {
             var item = sub.toMap();
             if (state != null) {
                 var rec = state.packages.get(sub.id());
+                var pinView = state.packagePinView(rec);
                 item.put("lifecycle", lifecycleOf(sub, rec).name());
-                item.put("seeding_state", rec == null ? "UNPINNED" : rec.seedingState().name());
+                item.put("seeding_state", pinView.seedingState().name());
                 item.put("last_cid", rec == null ? "" : nonNull(rec.lastCid));
-                item.put("pinned_cid", rec == null ? "" : nonNull(rec.pinnedCid));
+                item.put("pinned_cid", pinView.pinnedCid());
             }
             subs.add(item);
         }
         root.put("subscriptions", subs);
         return root;
+    }
+
+    static boolean isSafeSubscriptionId(String id) {
+        try {
+            validateNewSubscriptionId(id);
+            return true;
+        } catch (IOException invalid) {
+            return false;
+        }
     }
 
     public static void validateNewSubscriptionId(String id) throws IOException {
@@ -689,6 +710,11 @@ public final class ChickPkgConfig {
                         && mfsPath.isBlank() && mfsCid.isBlank();
             }
 
+            public SeedingState seedingState() {
+                if (!nonNull(pinnedCid).isBlank() && !directPins.contains(pinnedCid)) return SeedingState.PINNED_FULL;
+                return directPins.isEmpty() ? SeedingState.UNPINNED : SeedingState.PINNED_INSTALLED;
+            }
+
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("pinnedCid", pinnedCid);
@@ -780,6 +806,26 @@ public final class ChickPkgConfig {
         public final Map<String, LegacyPinRecord> legacyUnattributed = new LinkedHashMap<>();
         private final Map<String, Object> extraFields = new LinkedHashMap<>();
 
+        public record PackagePinView(String pinnedCid, List<String> directPins, SeedingState seedingState) {
+            public static final PackagePinView UNPINNED = new PackagePinView("", List.of(), SeedingState.UNPINNED);
+        }
+
+        public PackagePinView packagePinView(PackageRecord record) {
+            return packagePinView(lastActivePeerId, record);
+        }
+
+        public PackagePinView packagePinView(String peerId, PackageRecord record) {
+            if (record == null) return PackagePinView.UNPINNED;
+            if (!kuboPeers.isEmpty() || !nonNull(peerId).isBlank()) {
+                PeerKuboState peer = peerId == null || peerId.isBlank() ? null : kuboPeers.get(peerId);
+                PeerPinRecord pins = peer == null ? null : peer.packages.get(record.id);
+                if (pins == null) return PackagePinView.UNPINNED;
+                return new PackagePinView(nonNull(pins.pinnedCid), List.copyOf(pins.directPins), pins.seedingState());
+            }
+            if (legacyUnattributed.containsKey(record.id)) return PackagePinView.UNPINNED;
+            return new PackagePinView(nonNull(record.pinnedCid), List.copyOf(record.directPins), record.seedingState());
+        }
+
         public PeerKuboState peerState(String peerId) {
             if (peerId == null || peerId.isBlank()) return null;
             return kuboPeers.computeIfAbsent(peerId, key -> new PeerKuboState());
@@ -823,8 +869,36 @@ public final class ChickPkgConfig {
             return false;
         }
 
+        private static String normalizeMfsPathForOverlap(String path) {
+            if (path == null) return "";
+            String p = path.trim();
+            if (p.isEmpty()) return "";
+            while (p.length() > 1 && p.endsWith("/")) {
+                p = p.substring(0, p.length() - 1);
+            }
+            return p;
+        }
+
+        private static boolean mfsPathsOverlap(String a, String b) {
+            if (a.isEmpty() || b.isEmpty()) return false;
+            if (a.equals(b)) return true;
+            if ("/".equals(a)) return b.startsWith("/");
+            if ("/".equals(b)) return a.startsWith("/");
+            return b.startsWith(a + "/") || a.startsWith(b + "/");
+        }
+
+        boolean hasMfsAncestorOrDescendant(String peerId, OwnerKey exclude, String mfsPath) {
+            String target = normalizeMfsPathForOverlap(mfsPath);
+            return anyOther(peerId, exclude, r -> {
+                String other = normalizeMfsPathForOverlap(r.mfsPath);
+                return !target.equals(other) && mfsPathsOverlap(target, other);
+            });
+        }
+
         public boolean isMfsPathUsedByOther(String peerId, OwnerKey exclude, String mfsPath) {
-            return mfsPath != null && !mfsPath.isBlank() && anyOther(peerId, exclude, r -> mfsPath.equals(r.mfsPath));
+            String target = normalizeMfsPathForOverlap(mfsPath);
+            return !target.isEmpty() && anyOther(peerId, exclude,
+                    r -> mfsPathsOverlap(target, normalizeMfsPathForOverlap(r.mfsPath)));
         }
 
         public final Map<String, PackageRecord> packages = new LinkedHashMap<>();
