@@ -1,5 +1,6 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PackageSigner.SubpackageEntry;
 import chickpkg.ipfs.KuboClient;
@@ -144,6 +145,9 @@ public final class ChickPkgToml {
                 }
                 String rawPath = field(sm, "path", String.class, subId).trim();
                 String subPath = PathSafety.normalizeRelativePath(rawPath);
+                if (PathSafety.isReservedMetadataPath(subPath)) {
+                    throw new IOException("Subpackage path must not use reserved metadata name: " + subPath);
+                }
                 String subCid = field(sm, "cid", String.class, "").trim();
                 String subIpns = field(sm, "ipns", String.class, "").trim();
                 String subPub = field(sm, "public_key", String.class, "").trim();
@@ -153,27 +157,38 @@ public final class ChickPkgToml {
                 if (!subCid.isEmpty() && !KuboClient.isValidCid(subCid)) {
                     throw new IOException("Invalid subpackage cid: " + subCid);
                 }
+                byte[] ipnsRawPub = null;
                 if (!subIpns.isEmpty()) {
                     validateNoControlOrPipe(subIpns, "subpackage ipns");
-                    if (!subIpns.startsWith("k51")) {
-                        throw new IOException("Subpackage ipns must be a k51... libp2p-key CIDv1: " + subIpns);
-                    }
+                    ipnsRawPub = ChickPkgKeyStore.rawPublicKeyFromIpnsId(subIpns);
                 }
+                byte[] decodedPub = null;
                 if (!subPub.isEmpty()) {
                     validateNoControlOrPipe(subPub, "subpackage public_key");
-                    byte[] decoded;
                     try {
-                        decoded = Base64.getDecoder().decode(subPub);
+                        decodedPub = Base64.getDecoder().decode(subPub);
                     } catch (IllegalArgumentException e) {
                         throw new IOException("Invalid base64 subpackage public_key", e);
                     }
-                    if (decoded.length != 32) {
+                    if (decodedPub.length != 32) {
                         throw new IOException("Subpackage public_key must decode to 32 bytes");
                     }
                 }
-                if (!seenIds.add(subId) || !seenPaths.add(subPath.toLowerCase(Locale.ROOT))) {
-                    throw new IOException("Duplicate subpackage id or path: " + subId + " (" + subPath + ")");
+                if (ipnsRawPub != null && decodedPub != null && !Arrays.equals(ipnsRawPub, decodedPub)) {
+                    throw new IOException("Subpackage '" + subId + "' ipns and public_key do not refer to the same key");
                 }
+                if (!seenIds.add(subId)) {
+                    throw new IOException("Duplicate subpackage id: " + subId);
+                }
+                String lowerPath = subPath.toLowerCase(Locale.ROOT);
+                for (String existing : seenPaths) {
+                    if (existing.equals(lowerPath)
+                            || existing.startsWith(lowerPath + "/")
+                            || lowerPath.startsWith(existing + "/")) {
+                        throw new IOException("Overlapping or duplicate subpackage path: " + subId + " (" + subPath + ")");
+                    }
+                }
+                seenPaths.add(lowerPath);
                 subpackages.add(new SubpackageEntry(subId, subPath, subCid, subIpns, subPub));
             }
         }
@@ -216,8 +231,8 @@ public final class ChickPkgToml {
     private static void validateNoControlOrPipe(String value, String label) throws IOException {
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c < 0x20 || Character.isWhitespace(c)) {
-                throw new IOException("Invalid whitespace or control character in " + label);
+            if (c < 0x20 || c == 0x7F || c == '|' || Character.isWhitespace(c)) {
+                throw new IOException("Invalid control, whitespace, or pipe character in " + label);
             }
         }
     }

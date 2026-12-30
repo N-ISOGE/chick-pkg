@@ -9,7 +9,7 @@
 
 ## 1. Host Protocol v1 (`--stdio`)
 
-- **Transport:** UTF-8 (no BOM) NDJSON over stdin/stdout (1 MiB output frame cap). `stdout` carries strictly JSON-RPC 2.0 frames; diagnostic logs go to `stderr` (and optionally `<dataDir>/debug.log` when `debug_log = true`).
+- **Transport:** UTF-8 (no BOM) NDJSON over stdin/stdout (1 MiB output frame cap). `stdout` carries strictly JSON-RPC 2.0 frames; diagnostic logs go to `stderr` (and optionally `<dataDir>/debug.log` when `debug_log = true`). Non-object, non-null `params` (arrays, strings, numbers, booleans) are rejected before dispatch with `-32602` (`params must be a JSON object`) on requests and ignored silently on notifications (`id == null`); omitted or `null` `params` are treated as `{}`.
 - **`initialize`:**
   - Validates `protocolVersion == 1` (an error disables the downloader without restart loops).
   - Returns `recoveryPending` without replaying the WAL. Drains pending charts for `library/added` only when `params.capabilities.libraryAdded == true` and no journal is pending.

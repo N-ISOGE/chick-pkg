@@ -68,18 +68,18 @@ Each array member MUST be a table. A missing `subpackages` value yields no refer
 | Key | Rule |
 | --- | --- |
 | `id` | Required. Apply the root ID regex after trimming. IDs MUST be unique. |
-| `path` | Use the trimmed child ID only when `path` is absent. Reject non-string values and explicitly blank strings. Normalize per section 4. Normalized paths MUST be unique after lowercasing. |
+| `path` | Use the trimmed child ID only when `path` is absent. Reject non-string values and explicitly blank strings. Normalize per section 4 and reject reserved metadata paths (section 5.1). Normalized paths MUST be unique and non-overlapping after lowercasing: neither an exact duplicate nor an ancestor/descendant directory prefix (at `/` boundaries, e.g., `packs/a` vs `packs/a/b`, in either order). Sibling prefixes without a `/` boundary (e.g., `packs/a` vs `packs/ab`) remain valid. |
 | `cid` | Default `""`. A nonempty value pins an exact snapshot and MUST match the CID pattern below. |
-| `ipns` | Default `""`. A nonempty value MUST start with literal `k51`. |
+| `ipns` | Default `""`. A nonempty value MUST decode as a canonical lowercase base36 `k51...` Ed25519 libp2p-key CIDv1 (`ChickPkgKeyStore.rawPublicKeyFromIpnsId`). |
 | `public_key` | Default `""`. A nonempty value MUST decode as Java basic Base64 to exactly 32 bytes. |
 
 ```regex
 Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}
 ```
 
-After trimming, `ipns` and `public_key` MUST contain neither characters below U+0020 nor Java `Character.isWhitespace` characters. The CID check is lexical. TOML parsing checks the IPNS prefix only, deferring key derivation and comparison to chain verification.
+After trimming, `ipns` and `public_key` MUST NOT contain characters below U+0020, U+007F (DEL), `|`, or Java `Character.isWhitespace` characters. The CID check is lexical. When both `ipns` and `public_key` are nonempty, the parser MUST decode both to 32-byte raw Ed25519 public keys and reject a mismatch before signing or publishing.
 
-A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Both dynamic fields, when supplied, MUST identify the same key at verification.
+A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Both dynamic fields, when supplied, MUST identify the same key at both parse time and chain verification.
 
 ### 2.3 Lossless editing
 
@@ -152,13 +152,13 @@ A Producer MUST use UTF-8 paths relative to the root with `/` separators. Reader
 
 1. Reject null or blank paths. Convert every `\` to `/`. Reject leading `/` (including UNC forms) and drive prefixes matching `^[A-Za-z]:.*`.
 2. Split on `/`, retaining empty segments. Reject empty, `.` and `..` segments, including repeated or trailing separators.
-3. Reject any segment ending in a period or ASCII space. Reject U+0000 through U+001F and any of `< > : " | ? *`. The colon ban includes Windows alternate data streams.
+3. Reject null segments and any segment ending in a period or ASCII space. Reject U+0000 through U+001F, U+007F (DEL), and any of `< > : " / \ | ? *`. The colon ban includes Windows alternate data streams; the separator ban applies to direct single-segment validation as well.
 4. Reject any segment matching `(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?`, including device names with extensions. Rejoin the accepted segments with `/`.
-5. Reject file paths that collide after lowercasing the whole normalized path. A Client SHOULD warn when a retained file path cannot be encoded as CP932 (MS932). This check MUST NOT reject the file. An unavailable encoder produces no warning.
+5. Reject file paths that collide after lowercasing the whole normalized path, any file-vs-directory prefix collision in either order (e.g., `song` vs `Song/chart.bms`), and any case-variant ancestor directory segment at root or nested depths (e.g., `Song/chart.bms` vs `song/bga.mp4`, while distinct files sharing identically cased parent directories remain valid). A Client SHOULD warn when a retained file path cannot be encoded as CP932 (MS932). This check MUST NOT reject the file. An unavailable encoder produces no warning.
 
 Readers MUST trim surrounding whitespace from a **package name** before validation. The trimmed name MUST have 1–128 UTF-16 code units, pass the segment rules and never begin with `.`. It also forbids both separators and Java `\p{Cntrl}` characters. The 128-unit limit applies to package names. `PathSafety` sets no numeric length or depth cap for ordinary relative paths.
 
-A filesystem operation MUST resolve paths strictly below its trusted base. Inspect the base and each existing component without following links. Reject symbolic links and entries reported as `isOther()`, including junctions exposed as reparse points. Check normalized containment and verify that the deepest existing component's real path stays within the real base. For an existing package directory, its real path MUST be a strict descendant of the trusted directory.
+A filesystem operation MUST resolve paths strictly below its trusted base. Direct-child directory resolution (`validateContainedChildDir`) MUST validate the child name as a single segment and require the normalized child's parent to equal the normalized trusted base (`root.equals(child.getParent())`). Inspect the base and each existing component without following links. Reject symbolic links and entries reported as `isOther()`, including junctions exposed as reparse points. Check normalized containment and verify that the deepest existing component's real path stays within the real base. For an existing package directory, its real path MUST be a strict descendant of the trusted directory.
 
 ## 5. Deriving the TOML file index
 

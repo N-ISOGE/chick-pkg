@@ -158,9 +158,16 @@ public final class StdioDaemon {
         }
         String method = JsonCodec.asString(msg, "method");
         Object id = msg.get("id");
-        Map<String, Object> params = JsonCodec.asObject(msg, "params");
-
         if (method == null) return;
+
+        Object rawParams = msg.get("params");
+        if (rawParams != null && !(rawParams instanceof Map<?, ?>)) {
+            if (id != null) {
+                sendError(id, ERR_INVALID_PARAMS, "params must be a JSON object", null);
+            }
+            return;
+        }
+        Map<String, Object> params = JsonCodec.asObject(msg, "params");
 
         switch (method) {
             case "initialize" -> handleInitialize(id, params);

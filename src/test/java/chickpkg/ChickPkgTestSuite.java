@@ -92,6 +92,12 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("PathSafety segment, direct-child containment, and directory collision hardening",
+                ChickPkgTestSuite::testPathSafetyHardening);
+        run("ChickPkgToml subpackage key, pipe/DEL, reserved path, and overlap hardening",
+                ChickPkgTestSuite::testChickPkgTomlSubpackageHardening);
+        run("StdioDaemon non-object JSON-RPC params rejection and notification suppression",
+                ChickPkgTestSuite::testStdioDaemonNonObjectParams);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5728,6 +5734,214 @@ public final class ChickPkgTestSuite {
             } finally {
                 server.stop(0);
             }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testPathSafetyHardening() throws Exception {
+        expectThrows(IOException.class, "null segment", () -> PathSafety.validateSegment(null, "null"));
+        expectThrows(IOException.class, "forward slash in segment", () -> PathSafety.validateSegment("a/b", "a/b"));
+        expectThrows(IOException.class, "backslash in segment", () -> PathSafety.validateSegment("a\\b", "a\\b"));
+        expectThrows(IOException.class, "DEL 0x7F in segment", () -> PathSafety.validateSegment("bad\u007Fname", "del"));
+        expectThrows(IOException.class, "DEL 0x7F in relative path", () -> PathSafety.normalizeRelativePath("song/bad\u007F.bms"));
+
+        PathSafety.validateSegment(".staging-my-pack", ".staging-my-pack");
+
+        Path root = Files.createTempDirectory("chickpkg-pathsafety-");
+        try {
+            Path trustedRoot = Files.createDirectory(root.resolve("ipfs"));
+            Path outside = Files.createDirectory(root.resolve("outside"));
+            Path staged = PathSafety.validateContainedChildDir(trustedRoot, ".staging-my-pack");
+            check(staged.equals(trustedRoot.toAbsolutePath().normalize().resolve(".staging-my-pack")),
+                    "dot-prefixed staging dir accepted");
+            expectThrows(IOException.class, "multi-segment forward slash child",
+                    () -> PathSafety.validateContainedChildDir(trustedRoot, "a/b"));
+            expectThrows(IOException.class, "multi-segment backslash child",
+                    () -> PathSafety.validateContainedChildDir(trustedRoot, "a\\b"));
+            expectThrows(IOException.class, "null child dir",
+                    () -> PathSafety.validateContainedChildDir(trustedRoot, null));
+            expectThrows(IOException.class, "DEL child dir",
+                    () -> PathSafety.validateContainedChildDir(trustedRoot, "pack\u007F"));
+
+            boolean symlinkCreated = false;
+            try {
+                Files.createSymbolicLink(trustedRoot.resolve("symdir"), outside);
+                symlinkCreated = true;
+            } catch (UnsupportedOperationException | IOException ignored) {
+                // Environments without symlink privilege still enforce segment/parent containment above.
+            }
+            if (symlinkCreated) {
+                expectThrows(IOException.class, "symlink escape via multi-segment child",
+                        () -> PathSafety.validateContainedChildDir(trustedRoot, "symdir/newchild"));
+                expectThrows(IOException.class, "direct symlink child",
+                        () -> PathSafety.validateContainedChildDir(trustedRoot, "symdir"));
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+
+        // File-vs-directory prefix collisions in both orders
+        expectThrows(IOException.class, "file before dir collision",
+                () -> PathSafety.checkCaseCollisions(List.of("song", "Song/chart.bms")));
+        expectThrows(IOException.class, "dir before file collision",
+                () -> PathSafety.checkCaseCollisions(List.of("Song/chart.bms", "song")));
+        expectThrows(IOException.class, "nested file before dir collision",
+                () -> PathSafety.checkCaseCollisions(List.of("a/b", "A/B/chart.bms")));
+        expectThrows(IOException.class, "nested dir before file collision",
+                () -> PathSafety.checkCaseCollisions(List.of("A/B/chart.bms", "a/b")));
+
+        // Case-variant ancestor directory segments at root and nested depths
+        expectThrows(IOException.class, "root dir case collision",
+                () -> PathSafety.checkCaseCollisions(List.of("Song/chart.bms", "song/bga.mp4")));
+        expectThrows(IOException.class, "nested dir case collision",
+                () -> PathSafety.checkCaseCollisions(List.of("pack/Sub/chart.bms", "pack/sub/bga.mp4")));
+
+        // Valid sibling files sharing identically cased parent directories
+        PathSafety.checkCaseCollisions(List.of(
+                "Song/chart.bms",
+                "Song/bga.mp4",
+                "Song/sub/a.wav",
+                "Song/sub/b.wav"
+        ));
+    }
+
+    private static void testChickPkgTomlSubpackageHardening() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-toml-sub-");
+        try {
+            Path dataDir = Files.createDirectory(root.resolve("data"));
+            var key1 = ChickPkgKeyStore.generateKey(dataDir, "SubKey1", KeyScope.publisher, null);
+            var key2 = ChickPkgKeyStore.generateKey(dataDir, "SubKey2", KeyScope.publisher, null);
+            String base = "schema = 1\nid = 'parent'\n";
+
+            // Pipe and DEL (0x7F) rejected with field label
+            expectIOException("subpackage ipns", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\nipns = 'k51bad|value'\n"));
+            expectIOException("subpackage ipns", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\nipns = \"" + key1.ipnsId() + "\\u007F\"\n"));
+            expectIOException("subpackage public_key", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npublic_key = 'abc|def'\n"));
+            expectIOException("subpackage public_key", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npublic_key = \"" + key1.publicKeyB64() + "\\u007F\"\n"));
+
+            // Malformed k51 strings rejected via canonical rawPublicKeyFromIpnsId
+            for (String badIpns : List.of("k51UPPER", "k51short", "k51" + "0".repeat(59), "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")) {
+                expectThrows(IOException.class, "malformed k51: " + badIpns, () -> ChickPkgToml.parse(base
+                        + "[[subpackages]]\nid = 'c1'\nipns = '" + badIpns + "'\n"));
+            }
+
+            // Mismatched ipns and public_key rejected; matching pair accepted
+            expectThrows(IOException.class, "mismatched ipns and public_key", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key2.publicKeyB64() + "'\n"));
+            ChickPkgToml matched = ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key1.publicKeyB64() + "'\n");
+            check(matched.subpackages.size() == 1
+                    && matched.subpackages.get(0).ipns().equals(key1.ipnsId())
+                    && matched.subpackages.get(0).publicKey().equals(key1.publicKeyB64()),
+                    "matching ipns and public_key accepted");
+
+            // Reserved metadata paths rejected
+            for (String reserved : List.of("chick-pkg.toml", "CHICK-PKG-SIG.JSON", "chick-pkg-index.json", "chick-pkg.sig.json", "chick-pkg.toml/sub")) {
+                expectThrows(IOException.class, "reserved subpackage path: " + reserved, () -> ChickPkgToml.parse(base
+                        + "[[subpackages]]\nid = 'c1'\npath = '" + reserved + "'\n"));
+            }
+
+            // Nested overlapping paths rejected in both orders (case-insensitive)
+            expectThrows(IOException.class, "nested overlap parent then child", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npath = 'packs/a'\n"
+                    + "[[subpackages]]\nid = 'c2'\npath = 'packs/a/b'\n"));
+            expectThrows(IOException.class, "nested overlap child then parent", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npath = 'packs/a/b'\n"
+                    + "[[subpackages]]\nid = 'c2'\npath = 'packs/a'\n"));
+            expectThrows(IOException.class, "nested overlap case-insensitive", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npath = 'Packs/A'\n"
+                    + "[[subpackages]]\nid = 'c2'\npath = 'packs/a/b'\n"));
+            expectThrows(IOException.class, "exact duplicate case-insensitive", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npath = 'Packs/A'\n"
+                    + "[[subpackages]]\nid = 'c2'\npath = 'packs/a'\n"));
+
+            // Sibling prefixes without '/' boundary remain valid, and unresolved subpackages remain valid
+            ChickPkgToml siblings = ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\npath = 'packs/a'\n"
+                    + "[[subpackages]]\nid = 'c2'\npath = 'packs/ab'\n");
+            check(siblings.subpackages.size() == 2 && siblings.hasUnresolvedSubpackages(),
+                    "sibling prefixes and unresolved subpackages accepted");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testStdioDaemonNonObjectParams() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-rpc-params-");
+        Path dataDir = root.resolve("data");
+        Path gameDir = root.resolve("game");
+        Files.createDirectories(gameDir.resolve("ipfs"));
+        ChickPkgConfig cfg = new ChickPkgConfig();
+        cfg.kuboEndpoint = "http://127.0.0.1:1";
+        cfg.save(dataDir);
+
+        try {
+            StringBuilder input = new StringBuilder();
+            // Non-object params across methods and JSON types (array, string, number, boolean)
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pack.syncNow\",\"params\":[]}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pack.reconcile\",\"params\":\"sub-1\"}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":123}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"chart.resolve\",\"params\":true}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"pack.syncNow\",\"params\":\"bad\"}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"pack.reconcile\",\"params\":false}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":[]}\n");
+            // Notifications (no id) with non-object params -> silently ignored, no error emitted
+            input.append("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":[]}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":\"bad\"}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"method\":\"pack.syncNow\",\"params\":42}\n");
+            // Valid omitted and null params still work
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"initialize\"}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":null}\n");
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"chart.resolve\",\"params\":null}\n");
+            // Clean shutdown with null params
+            input.append("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"shutdown\",\"params\":null}\n");
+
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            ByteArrayInputStream inBuf = new ByteArrayInputStream(input.toString().getBytes(StandardCharsets.UTF_8));
+
+            StdioDaemon daemon = new StdioDaemon(dataDir, gameDir, inBuf, outBuf,
+                    new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            daemon.run();
+
+            String[] lines = outBuf.toString(StandardCharsets.UTF_8).split("\n");
+            Map<Long, Map<String, Object>> responses = new LinkedHashMap<>();
+            int notifications = 0;
+            for (String l : lines) {
+                if (l.isBlank()) continue;
+                Map<String, Object> msg = JsonCodec.parseObject(l);
+                Long id = JsonCodec.asLong(msg, "id");
+                if (id != null) {
+                    responses.put(id, msg);
+                } else {
+                    notifications++;
+                }
+            }
+            check(notifications == 0, "no jobStatus or error notifications emitted for invalid params");
+            check(responses.size() == 11, "exactly 11 responses for 11 requests (notifications silent)");
+            for (long reqId = 1; reqId <= 7; reqId++) {
+                Map<String, Object> err = JsonCodec.asObject(responses.get(reqId), "error");
+                check(err != null
+                        && Long.valueOf(StdioDaemon.ERR_INVALID_PARAMS).equals(JsonCodec.asLong(err, "code"))
+                        && "params must be a JSON object".equals(JsonCodec.asString(err, "message")),
+                        "request " + reqId + " rejected with -32602 params must be a JSON object");
+            }
+            check(Long.valueOf(1L).equals(JsonCodec.asLong(JsonCodec.asObject(responses.get(8L), "result"), "maxConcurrent")),
+                    "initialize with omitted params succeeds");
+            check(Long.valueOf(1L).equals(JsonCodec.asLong(JsonCodec.asObject(responses.get(9L), "result"), "maxConcurrent")),
+                    "initialize with null params succeeds");
+            Map<String, Object> resolveErr = JsonCodec.asObject(responses.get(10L), "error");
+            check(resolveErr != null
+                    && Long.valueOf(StdioDaemon.ERR_INVALID_PARAMS).equals(JsonCodec.asLong(resolveErr, "code"))
+                    && "sha256 or md5 is required".equals(JsonCodec.asString(resolveErr, "message")),
+                    "chart.resolve with null params reaches method validation");
+            check(JsonCodec.asObject(responses.get(11L), "result") != null,
+                    "shutdown with null params succeeds");
         } finally {
             WalUpdater.deleteTree(root);
         }

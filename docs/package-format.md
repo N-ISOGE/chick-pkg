@@ -53,7 +53,7 @@ ipns = "k51..."                   # dynamic tracking (or public_key = "...")
 
 Only a `publisher` key can sign a package. The parser recognizes `key_scope = "package"`, but signing rejects it. To delegate an IPNS pointer, use `--ipns-key` with a separate `package` key.
 
-Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
+Each `[[subpackages]]` entry needs a unique `id` and a unique, non-overlapping `path` (case-insensitive `/` directory boundaries, so `packs/a` and `packs/a/b` are rejected while `packs/a` and `packs/ab` are valid; reserved metadata names are rejected), and sets either `cid` or `ipns`/`public_key` (never both). `ipns` must decode as a canonical `k51...` Ed25519 libp2p-key CIDv1, neither `ipns` nor `public_key` may contain whitespace, control characters (`< 0x20` or `0x7F`), or `|`, and when both are present they must match the same 32-byte key. An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
 
 ### Glob Rules
 
@@ -102,8 +102,8 @@ my-pack/
 Filenames are preserved exactly as authored (including valid special characters and mojibake filenames referenced by charts; BMS headers parse UTF-8 with CP932 fallback). Only unsafe paths are rejected:
 - `..` traversal or absolute paths, symlinks
 - Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`)
-- Forbidden characters (`< > : " / \ | ? *`, control chars) or trailing dot/space
-- Case-insensitive (NTFS) path collisions
+- Forbidden characters (`< > : " / \ | ? *`, control chars `U+0000–U+001F` and `U+007F`) or trailing dot/space
+- Case-insensitive (NTFS) path collisions, including file-vs-directory prefix collisions (`song` vs `Song/chart.bms`) and case-variant ancestor directories (`Song/chart.bms` vs `song/bga.mp4`)
 - Reserved metadata names: `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` in **any letter case** (`CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase files may sit at the package root, and they are metadata, not payload. The same rule applies to a `chick-pkg.json` file list, to the derived `chick-pkg-index.json` file list and to packages read from IPFS.
 - The plugin data directory (`--data-dir`) must not be inside the package folder, and the package folder must not be inside the data directory. Either overlap stops the scan with `Package and data directories must not overlap`.
 
