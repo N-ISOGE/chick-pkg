@@ -327,8 +327,7 @@ public final class PackagePublisher {
             // Persist CID, pins, and MFS BEFORE IPNS publish so an IPNS failure never loses the uploaded CID.
             stage.onStage(PublishStage.MFS_LINKING, paths.size(), paths.size(), finalTotalBytes, finalTotalBytes, cid);
             try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
-                ChickPkgConfig.State.load(dataDir);
-                var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+                var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
                 var latest = state.published.get(meta.id);
                 checkRepublish(latest, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
                 if (latest != null && (latest.signedAtEpochMs > signature.signedAtEpochMs()
@@ -607,8 +606,7 @@ public final class PackagePublisher {
         if (!ipnsId.equals(kubo.namePublish(cid, kuboKeyName, lifetime, token)))
             throw new IOException("Published IPNS name does not match signing key");
         try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
             var pub = state.published.get(packageId);
             if (pub == null || !cid.equals(pub.cid) || !matchesPublishedIpnsKey(pub, ipnsKey)) {
                 DebugLog.log("publish.ipns", "IPNS_STALE id=" + packageId + " cid=" + cid);

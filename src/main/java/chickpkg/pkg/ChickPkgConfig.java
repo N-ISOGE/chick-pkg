@@ -860,6 +860,27 @@ public final class ChickPkgConfig {
                     || r.directPins.contains(cid) || r.resolvedPins.containsValue(cid));
         }
 
+        boolean isCidPinnedOutside(String peerId, Set<OwnerKey> excluded, String cid) {
+            if (cid == null || cid.isBlank()) return false;
+            if (peerId == null || peerId.isBlank()) return true;
+            if (legacyOwns(cid)) return true;
+            var peer = kuboPeers.get(peerId);
+            if (peer == null) return false;
+            for (var e : peer.packages.entrySet()) {
+                boolean skip = excluded.stream().anyMatch(o -> !o.isPublished() && e.getKey().equals(o.id()));
+                var r = e.getValue();
+                if (!skip && (cid.equals(r.pinnedCid) || r.directPins.contains(cid)
+                        || r.resolvedPins.containsValue(cid))) return true;
+            }
+            for (var e : peer.published.entrySet()) {
+                boolean skip = excluded.stream().anyMatch(o -> o.isPublished() && e.getKey().equals(o.id()));
+                var r = e.getValue();
+                if (!skip && (cid.equals(r.pinnedCid) || r.directPins.contains(cid)
+                        || r.resolvedPins.containsValue(cid))) return true;
+            }
+            return false;
+        }
+
         public boolean isCidPinnedByAny(String peerId, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (isCidPinnedByOther(peerId, (OwnerKey) null, cid)) return true;
@@ -948,6 +969,19 @@ public final class ChickPkgConfig {
                         rec.lifecycle = ("COMMITTED".equals(stageStr) || "ROLLED_BACK".equals(stageStr))
                                 ? PackageLifecycle.CLEANUP_PENDING : PackageLifecycle.RECOVERY_PENDING;
                     }
+                } catch (NoSuchFileException ignored) {
+                    return loadSnapshot(dataDir);
+                }
+            }
+            return state;
+        }
+
+        public static State loadSnapshotValidated(Path dataDir) throws IOException {
+            State state = loadSnapshot(dataDir);
+            Path journal = dataDir.resolve("tx.journal");
+            if (Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    WalUpdater.parseJournal(Files.readString(journal, StandardCharsets.UTF_8));
                 } catch (NoSuchFileException ignored) {
                     return loadSnapshot(dataDir);
                 }

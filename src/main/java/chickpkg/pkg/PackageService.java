@@ -667,61 +667,146 @@ public final class PackageService {
         }
     }
 
-    /** Verify the local generation first, then read installed bytes without consulting the stat cache or Kubo. */
-    public OfflineVerifyResult verifyOffline(String id, OfflineVerifyMode mode) throws IOException {
-        Objects.requireNonNull(mode, "mode");
-        if (Files.notExists(dataDir.resolve("state.json"), LinkOption.NOFOLLOW_LINKS))
-            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
-        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            var cfg = config();
-            var rec = ChickPkgConfig.State.load(dataDir).packages.get(id);
-            ChickPkgIndex index;
-            try {
-                var stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
-                var raw = PackageIndexStore.loadSignature(dataDir, id);
-                if (stored == null || !stored.signed() || raw.isEmpty())
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing signed generation");
-                var signature = PackageSigner.parseEnvelope(raw.get());
-                if (!stored.signedFilesDigest().equals(signature.filesDigest()))
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
-                index = stored.index();
-                if (rec == null || !rec.resolvedCid.isBlank() && !stored.rootCid().equals(rec.resolvedCid))
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
-                String expectedDelegatedIpns = storedDelegation(rec);
-                var result = PackageSigner.verifyEnvelope(signature, index.id(), index.version(), null,
-                        PackageSigner.computeFilesDigest(index.toManifestFiles()), null,
-                        rec.trustedIpnsId, expectedDelegatedIpns);
-                if (!result.valid()) return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, result.reason());
-                if (stored.signedAtEpochMs() != signature.signedAtEpochMs()
-                        || !stored.signerIpnsId().equals(signature.ipnsId()))
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Signer metadata mismatch");
-                if (!rec.trustedIpnsId.isBlank() && !rec.trustedIpnsId.equals(signature.ipnsId())
-                        || !rec.authenticatedPackageId.isBlank() && !rec.authenticatedPackageId.equals(index.id())
-                        || rec.signedAtEpochMs > signature.signedAtEpochMs()
-                        || !rec.signedFilesDigest.isBlank() && !rec.signedFilesDigest.equals(signature.filesDigest()))
-                    return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Generation disagrees with trusted state");
-            } catch (IOException | IllegalArgumentException e) {
-                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Invalid signed metadata: " + e.getMessage());
-            }
-            Path root = cfg.resolveIpfsRoot(gameBaseDir);
-            if (!rec.installRoot.isBlank() && !root.equals(Path.of(rec.installRoot).toAbsolutePath().normalize()))
-                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Installation root changed");
-            if (rec.lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING
-                    || rec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING)
-                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
-            Path dir = PathSafety.validateContainedChildDir(root, PathSafety.validatePackageName(rec.name));
-            return verifyInstalled(id, mode, index, rec, dir);
+    private static final long TRANSIENT_RETRY_MS = 15L;
+
+    private static boolean isTransient(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof FileSystemException) return true;
+        }
+        return false;
+    }
+
+    private static void sleepTransient() throws IOException {
+        try {
+            Thread.sleep(TRANSIENT_RETRY_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new java.io.InterruptedIOException("Interrupted while retrying snapshot read");
         }
     }
 
-    private static OfflineVerifyResult verifyInstalled(String id, OfflineVerifyMode mode, ChickPkgIndex index,
+    private record ConfigStateSnapshot(ChickPkgConfig cfg, ChickPkgConfig.State state) {}
+
+    private ConfigStateSnapshot loadConfigAndStateWithRetry() throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return new ConfigStateSnapshot(ChickPkgConfig.load(dataDir), ChickPkgConfig.State.loadSnapshot(dataDir));
+            } catch (IOException e) {
+                if (!isTransient(e)) throw e;
+                if (attempt >= 2) return null;
+                sleepTransient();
+            }
+        }
+    }
+
+    private ChickPkgConfig.State loadStateSnapshotWithRetry() throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return ChickPkgConfig.State.loadSnapshot(dataDir);
+            } catch (IOException e) {
+                if (!isTransient(e)) throw e;
+                if (attempt >= 2) return null;
+                sleepTransient();
+            }
+        }
+    }
+
+    private static boolean generationChanged(ChickPkgConfig.State.PackageRecord before,
+            ChickPkgConfig.State.PackageRecord after) {
+        return after == null
+                || !Objects.equals(before.resolvedCid, after.resolvedCid)
+                || !Objects.equals(before.signedFilesDigest, after.signedFilesDigest)
+                || before.lifecycle != after.lifecycle;
+    }
+
+    /** Verify the local generation first, then read installed bytes without acquiring L0, consulting the stat cache, or contacting Kubo. */
+    public OfflineVerifyResult verifyOffline(String id, OfflineVerifyMode mode) throws IOException {
+        Objects.requireNonNull(mode, "mode");
+        Path journal = dataDir.resolve("tx.journal");
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        if (Files.notExists(dataDir.resolve("state.json"), LinkOption.NOFOLLOW_LINKS))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
+        var snap = loadConfigAndStateWithRetry();
+        if (snap == null)
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        var cfg = snap.cfg();
+        var rec = snap.state().packages.get(id);
+        ChickPkgIndex index;
+        Map<String, ChickPkgManifest.FileEntry> manifestFiles;
+        try {
+            PackageIndexStore.StoredIndex stored = null;
+            Optional<String> raw = Optional.empty();
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
+                    raw = PackageIndexStore.loadSignature(dataDir, id);
+                    break;
+                } catch (IOException e) {
+                    if (!isTransient(e)) throw e;
+                    if (attempt >= 2)
+                        return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+                    sleepTransient();
+                }
+            }
+            if (stored == null || !stored.signed() || raw.isEmpty())
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing signed generation");
+            var signature = PackageSigner.parseEnvelope(raw.get());
+            if (!stored.signedFilesDigest().equals(signature.filesDigest()))
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
+            index = stored.index();
+            if (rec == null || !rec.resolvedCid.isBlank() && !stored.rootCid().equals(rec.resolvedCid))
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
+            manifestFiles = index.toManifestFiles();
+            String expectedDelegatedIpns = storedDelegation(rec);
+            var result = PackageSigner.verifyEnvelope(signature, index.id(), index.version(), null,
+                    PackageSigner.computeFilesDigest(manifestFiles), null,
+                    rec.trustedIpnsId, expectedDelegatedIpns);
+            if (!result.valid()) return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, result.reason());
+            if (stored.signedAtEpochMs() != signature.signedAtEpochMs()
+                    || !stored.signerIpnsId().equals(signature.ipnsId()))
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Signer metadata mismatch");
+            if (!rec.trustedIpnsId.isBlank() && !rec.trustedIpnsId.equals(signature.ipnsId())
+                    || !rec.authenticatedPackageId.isBlank() && !rec.authenticatedPackageId.equals(index.id())
+                    || rec.signedAtEpochMs > signature.signedAtEpochMs()
+                    || !rec.signedFilesDigest.isBlank() && !rec.signedFilesDigest.equals(signature.filesDigest()))
+                return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Generation disagrees with trusted state");
+        } catch (IOException | IllegalArgumentException e) {
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Invalid signed metadata: " + e.getMessage());
+        }
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        var midState = loadStateSnapshotWithRetry();
+        if (midState == null)
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        if (generationChanged(rec, midState.packages.get(id)))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Package generation changed during verification");
+        Path root = cfg.resolveIpfsRoot(gameBaseDir);
+        if (!rec.installRoot.isBlank() && !root.equals(Path.of(rec.installRoot).toAbsolutePath().normalize()))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Installation root changed");
+        if (rec.lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING
+                || rec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING)
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        Path dir = PathSafety.validateContainedChildDir(root, PathSafety.validatePackageName(rec.name));
+        var outcome = verifyInstalled(id, mode, manifestFiles, rec, dir);
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        var afterState = loadStateSnapshotWithRetry();
+        if (afterState == null)
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
+        if (generationChanged(rec, afterState.packages.get(id)))
+            return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Package generation changed during verification");
+        return outcome;
+    }
+
+    private static OfflineVerifyResult verifyInstalled(String id, OfflineVerifyMode mode,
+            Map<String, ChickPkgManifest.FileEntry> files,
             ChickPkgConfig.State.PackageRecord rec, Path dir) {
         var drift = new ArrayList<String>();
         var missing = new ArrayList<String>();
         var tampered = new ArrayList<String>();
         boolean installedOnly = mode == OfflineVerifyMode.INSTALLED_ONLY;
         int checked = 0;
-        var files = index.toManifestFiles();
         for (var file : files.values()) {
             if (mode == OfflineVerifyMode.NON_BGA && file.category() == ChickPkgManifest.Category.BGA) continue;
             String path = file.path();
@@ -743,8 +828,8 @@ public final class PackageService {
                 if (Files.notExists(actual, LinkOption.NOFOLLOW_LINKS)) {
                     missing.add(path);
                 } else if (!Files.isRegularFile(actual, LinkOption.NOFOLLOW_LINKS)
-                        || !ThreeWayDiff.sha256OfFile(actual).equalsIgnoreCase(file.sha256())
-                        || Files.size(actual) != file.fileSize()) {
+                        || Files.size(actual) != file.fileSize()
+                        || !ThreeWayDiff.sha256OfFile(actual).equalsIgnoreCase(file.sha256())) {
                     tampered.add(path);
                 } else {
                     checked++;
@@ -788,26 +873,193 @@ public final class PackageService {
         return unpinTarget(id, UnpinScope.BOTH);
     }
 
+    private record PinSnapshot(ChickPkgConfig.State.OwnerKey owner, String pinnedCid, List<String> directPins,
+            Map<String, String> resolvedPins, String mfsPath, String mfsCid, boolean isOrphan) {
+        static PinSnapshot of(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins, boolean isOrphan) {
+            return new PinSnapshot(
+                    owner,
+                    Objects.toString(pins.pinnedCid, ""),
+                    List.copyOf(pins.directPins),
+                    Map.copyOf(pins.resolvedPins),
+                    Objects.toString(pins.mfsPath, ""),
+                    Objects.toString(pins.mfsCid, ""),
+                    isOrphan);
+        }
+
+        boolean samePins(PeerPinRecord live) {
+            return Objects.equals(pinnedCid, Objects.toString(live.pinnedCid, ""))
+                    && Objects.equals(directPins, live.directPins);
+        }
+
+        boolean sameMfs(PeerPinRecord live) {
+            return Objects.equals(mfsPath, Objects.toString(live.mfsPath, ""))
+                    && Objects.equals(mfsCid, Objects.toString(live.mfsCid, ""));
+        }
+    }
+
+    private record PinReleaseOutcome(PinSnapshot snapshot, boolean hadPins, Set<String> previousPins,
+            List<String> retainedPins, Map<String, String> retainedResolved,
+            boolean mfsRemoved, boolean mfsDriftBlocked, boolean mfsShouldClear) {}
+
+    private static int pathDepth(String path) {
+        return (int) path.chars().filter(c -> c == '/').count();
+    }
+
+    private static String resolvePinUnlocked(KuboClient kubo, String path, Map<String, String> resolved) {
+        if (KuboClient.isValidCid(path)) return path;
+        String cid = resolved.get(path);
+        if (KuboClient.isValidCid(cid)) return cid;
+        try {
+            return kubo.resolvedPinCid(path).orElse(null);
+        } catch (IOException e) {
+            DebugLog.log("pin.resolve", "path=" + path + " error=" + e.getMessage());
+            return null;
+        }
+    }
+
+    private List<PinReleaseOutcome> releasePinsUnlocked(KuboClient kubo, String peerId, List<PinSnapshot> targets,
+            List<String> warnings, boolean swallowMfsIoError) throws IOException {
+        // Phase 1 (unlocked): resolve any non-CID obsolete paths to their actual CIDs.
+        var resolvedPerTarget = new ArrayList<Map<String, String>>(targets.size());
+        var orderedPerTarget = new ArrayList<List<String>>(targets.size());
+        for (var target : targets) {
+            var obsolete = new LinkedHashSet<>(target.directPins());
+            if (!target.pinnedCid().isBlank()) obsolete.add(target.pinnedCid());
+            var ordered = new ArrayList<>(obsolete);
+            ordered.sort(Comparator.comparingInt(PackageService::pathDepth).reversed());
+            orderedPerTarget.add(ordered);
+            var resolved = new LinkedHashMap<String, String>();
+            for (String path : ordered) {
+                String cid = resolvePinUnlocked(kubo, path, target.resolvedPins());
+                if (cid != null) resolved.put(path, cid);
+            }
+            resolvedPerTarget.add(resolved);
+        }
+
+        // Phase 2 (short L0): check latest ownership & MFS overlap before any destructive Kubo RPC.
+        var sharedPathsPerTarget = new ArrayList<Set<String>>(targets.size());
+        var mfsOverlapBlocked = new boolean[targets.size()];
+        var mfsUsedByOther = new boolean[targets.size()];
+        var targetOwners = new HashSet<ChickPkgConfig.State.OwnerKey>();
+        for (var t : targets) targetOwners.add(t.owner());
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+            var latest = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+            for (int i = 0; i < targets.size(); i++) {
+                var target = targets.get(i);
+                var resolved = resolvedPerTarget.get(i);
+                var sharedPaths = new HashSet<String>();
+                for (String path : orderedPerTarget.get(i)) {
+                    String cid = resolved.get(path);
+                    if (cid != null && (latest.isCidPinnedOutside(peerId, targetOwners, path)
+                            || latest.isCidPinnedOutside(peerId, targetOwners, cid))) {
+                        sharedPaths.add(path);
+                    }
+                }
+                sharedPathsPerTarget.add(sharedPaths);
+                if (!target.mfsPath().isBlank()) {
+                    if (latest.hasMfsAncestorOrDescendant(peerId, target.owner(), target.mfsPath())) {
+                        DebugLog.log("mfs.rm", "path=" + target.mfsPath() + " outcome=overlap_blocked");
+                        mfsOverlapBlocked[i] = true;
+                    } else if (latest.isMfsPathUsedByOther(peerId, target.owner(), target.mfsPath())) {
+                        mfsUsedByOther[i] = true;
+                    }
+                }
+            }
+        }
+
+        // Phase 3 (unlocked): execute Kubo pin/rm and CID-guarded MFS removal outside L0.
+        var outcomes = new ArrayList<PinReleaseOutcome>(targets.size());
+        var alreadyUnpinnedCids = new HashSet<String>();
+        for (int i = 0; i < targets.size(); i++) {
+            var target = targets.get(i);
+            var ordered = orderedPerTarget.get(i);
+            var resolved = resolvedPerTarget.get(i);
+            var sharedPaths = sharedPathsPerTarget.get(i);
+
+            var previousPins = new LinkedHashSet<String>();
+            if (!target.pinnedCid().isBlank()) previousPins.add(target.pinnedCid());
+            previousPins.addAll(target.directPins());
+            previousPins.addAll(target.resolvedPins().values());
+            boolean hadPins = !target.pinnedCid().isBlank() || !target.directPins().isEmpty();
+
+            var retained = new LinkedHashSet<String>();
+            var retainedResolved = new LinkedHashMap<String, String>();
+            for (String path : ordered) {
+                String cid = resolved.get(path);
+                if (cid == null) {
+                    retained.add(path);
+                    warnings.add("Unpin withheld: unresolved CID for " + path);
+                    continue;
+                }
+                if (sharedPaths.contains(path) || alreadyUnpinnedCids.contains(cid)) continue;
+                KuboClient.PinKind actual = kubo.pinType(cid);
+                if (actual == KuboClient.PinKind.RECURSIVE) {
+                    kubo.pinRemove(cid, true);
+                    alreadyUnpinnedCids.add(cid);
+                } else if (actual == KuboClient.PinKind.DIRECT) {
+                    kubo.pinRemove(cid, false);
+                    alreadyUnpinnedCids.add(cid);
+                } else if (actual == KuboClient.PinKind.UNKNOWN) {
+                    retained.add(path);
+                    retainedResolved.put(path, cid);
+                    warnings.add("Unpin withheld: unknown pin type for " + path);
+                }
+            }
+
+            boolean mfsRemoved = false, mfsBlocked = false, mfsClear = false;
+            if (!target.mfsPath().isBlank()) {
+                if (mfsOverlapBlocked[i]) {
+                    mfsBlocked = true;
+                } else if (mfsUsedByOther[i]) {
+                    mfsRemoved = true;
+                    mfsClear = true;
+                } else {
+                    try {
+                        if (PinOwnership.safeMfsRemove(kubo, target.mfsPath(), target.mfsCid())) {
+                            mfsRemoved = true;
+                            mfsClear = true;
+                        } else {
+                            mfsBlocked = true;
+                        }
+                    } catch (IOException e) {
+                        if (!swallowMfsIoError) throw e;
+                        warnings.add("MFS removal failed: " + e.getMessage());
+                    }
+                }
+            }
+            outcomes.add(new PinReleaseOutcome(target, hadPins, previousPins, new ArrayList<>(retained),
+                    retainedResolved, mfsRemoved, mfsBlocked, mfsClear));
+        }
+        return outcomes;
+    }
+
     public UnpinResult unpinTarget(String id, UnpinScope scope) throws IOException {
         Objects.requireNonNull(scope, "scope");
         boolean includeSub = scope != UnpinScope.PUBLISHED_ONLY;
         boolean includePub = scope != UnpinScope.SUBSCRIPTION_ONLY;
+
+        ChickPkgConfig cfg;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
             var rec = includeSub ? state.packages.get(id) : null;
             boolean hasPub = includePub && state.published.containsKey(id);
             if (rec == null && !hasPub && (!includeSub
                     || state.kuboPeers.values().stream().noneMatch(p -> p.packages.containsKey(id))))
                 return new UnpinResult(id, false, false, false, "Unknown target");
-            try (var kubo = openKubo(config())) {
-                String peerId;
-                try {
-                    peerId = kubo.tryPeerId().orElse("");
-                } catch (IOException unavailable) {
-                    return new UnpinResult(id, false, false, false, "Peer unavailable: " + unavailable.getMessage());
-                }
-                if (peerId.isBlank()) {
+            cfg = config();
+        }
+
+        try (var kubo = openKubo(cfg)) {
+            String peerId;
+            try {
+                peerId = kubo.tryPeerId().orElse("");
+            } catch (IOException unavailable) {
+                return new UnpinResult(id, false, false, false, "Peer unavailable: " + unavailable.getMessage());
+            }
+            if (peerId.isBlank()) {
+                try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                    var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+                    var rec = includeSub ? state.packages.get(id) : null;
                     // Forget only the unscoped display mirror. Quarantined ownership stays protected.
                     if (rec != null && state.kuboPeers.isEmpty() && state.lastActivePeerId.isBlank()
                             && state.legacyUnattributed.containsKey(id)) {
@@ -815,68 +1067,103 @@ public final class PackageService {
                         rec.directPins.clear();
                         state.save(dataDir);
                     }
-                    return new UnpinResult(id, false, false, false, "Peer unavailable, scoped records retained");
                 }
+                return new UnpinResult(id, false, false, false, "Peer unavailable, scoped records retained");
+            }
+
+            var targets = new ArrayList<PinSnapshot>();
+            try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+                var rec = includeSub ? state.packages.get(id) : null;
+                boolean hasPub = includePub && state.published.containsKey(id);
                 if (rec != null && !PinOwnership.safeOwnerId(rec))
                     return new UnpinResult(id, false, false, false, "Unsafe legacy ID; ownership retained");
-                var peer = state.peerState(peerId);
-                var orphan = includeSub && rec == null ? peer.packages.get(id) : null;
+                var peer = state.kuboPeers.get(peerId);
+                var orphan = includeSub && rec == null && peer != null ? peer.packages.get(id) : null;
                 if (orphan != null && !PathSafety.validatePackageName(id).equals(id))
                     throw new IOException("Unsafe orphan ID; ownership retained");
                 if (rec == null && !hasPub && orphan == null)
                     return new UnpinResult(id, false, false, false, "Unknown target", false, false, true, "UNKNOWN");
-                record UnpinTargetEntry(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins) {}
-                var targets = new ArrayList<UnpinTargetEntry>();
                 if (rec != null) {
                     var owner = new ChickPkgConfig.State.OwnerKey(
                             "ON_DEMAND".equals(rec.origin)
                                     ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
                                     : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                             id);
-                    var pins = PinOwnership.packagePins(state, peerId, rec);
-                    targets.add(new UnpinTargetEntry(owner, pins));
-                    if (!pins.pinnedCid.isBlank() || !pins.directPins.isEmpty()) {
-                        rec.pinnedCid = "";
-                        rec.directPins.clear();
-                    }
+                    var pins = peer != null && peer.packages.containsKey(id)
+                            ? peer.packages.get(id) : new PeerPinRecord();
+                    targets.add(PinSnapshot.of(owner, pins, false));
                 } else if (orphan != null) {
-                    targets.add(new UnpinTargetEntry(
-                            new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, id), orphan));
+                    targets.add(PinSnapshot.of(
+                            new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, id),
+                            orphan, true));
                 }
-                if (hasPub && peer.published.containsKey(id)) {
-                    targets.add(new UnpinTargetEntry(
+                if (hasPub && peer != null && peer.published.containsKey(id)) {
+                    targets.add(PinSnapshot.of(
                             new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, id),
-                            peer.published.get(id)));
+                            peer.published.get(id), false));
                 }
-                boolean removed = false, unlinked = false, blocked = false;
-                var previousPins = new LinkedHashSet<String>();
-                var warnings = new ArrayList<String>();
-                for (var entry : targets) {
-                    var pins = entry.pins();
-                    if (!pins.pinnedCid.isBlank()) previousPins.add(pins.pinnedCid);
-                    previousPins.addAll(pins.directPins);
-                    previousPins.addAll(pins.resolvedPins.values());
-                    removed |= !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
-                    PinOwnership.replacePins(kubo, state, peerId, entry.owner(), pins, "", Set.of(), null, warnings);
-                    if (!pins.mfsPath.isBlank()) {
-                        try {
-                            if (PinOwnership.removeLink(kubo, state, peerId, entry.owner(), pins)) unlinked = true;
-                            else blocked = true;
-                        } catch (IOException e) {
-                            warnings.add("MFS removal failed: " + e.getMessage());
-                        }
+            }
+
+            var warnings = new ArrayList<String>();
+            var outcomes = releasePinsUnlocked(kubo, peerId, targets, warnings, true);
+
+            // Final short L0: recheck target records did not change concurrently, commit and compute result.
+            boolean removed = false, unlinked = false, blocked = false;
+            var previousPins = new LinkedHashSet<String>();
+            try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+                var peer = state.peerState(peerId);
+                var committedPins = new ArrayList<PeerPinRecord>();
+                for (var outcome : outcomes) {
+                    var snap = outcome.snapshot();
+                    previousPins.addAll(outcome.previousPins());
+                    removed |= outcome.hadPins();
+                    unlinked |= outcome.mfsRemoved();
+                    blocked |= outcome.mfsDriftBlocked();
+
+                    PeerPinRecord live;
+                    if (snap.owner().isPublished()) {
+                        live = peer.published.get(id);
+                    } else if (snap.isOrphan()) {
+                        live = peer.packages.get(id);
+                    } else {
+                        live = peer.packages.computeIfAbsent(id, k -> new PeerPinRecord());
                     }
+                    if (live == null) continue;
+                    if (snap.samePins(live)) {
+                        live.pinnedCid = "";
+                        live.directPins = new ArrayList<>(outcome.retainedPins());
+                        live.resolvedPins = new LinkedHashMap<>(outcome.retainedResolved());
+                        if (!snap.owner().isPublished() && !snap.isOrphan()) {
+                            var rec = state.packages.get(id);
+                            if (rec != null && outcome.hadPins()) {
+                                rec.pinnedCid = "";
+                                rec.directPins.clear();
+                            }
+                        }
+                    } else {
+                        warnings.add("Concurrent pin update detected; kept latest state");
+                    }
+                    if (outcome.mfsShouldClear() && snap.sameMfs(live)) {
+                        live.mfsPath = "";
+                        live.mfsCid = "";
+                    }
+                    if (snap.isOrphan() && live.isEmpty()) {
+                        peer.packages.remove(id);
+                    }
+                    committedPins.add(live);
                 }
-                if (orphan != null && orphan.isEmpty()) peer.packages.remove(id);
                 if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
                 state.save(dataDir);
-                boolean released = !targets.isEmpty() && targets.stream().allMatch(entry -> entry.pins().isEmpty());
+
+                boolean released = !targets.isEmpty() && committedPins.stream().allMatch(PeerPinRecord::isEmpty);
                 if (blocked) warnings.add("DRIFT_MFS: overlapping or foreign entry retained");
                 String warning = String.join("; ", warnings);
                 boolean shared = previousPins.stream().anyMatch(cid -> state.isCidPinnedByOther(peerId, null, cid));
                 String seeding = blocked ? "DRIFT_MFS" : !released ? "UNKNOWN"
                         : shared ? "SHARED" : "UNPINNED";
-                boolean pinsReleased = removed && targets.stream().allMatch(e -> e.pins().directPins.isEmpty());
+                boolean pinsReleased = removed && committedPins.stream().allMatch(p -> p.directPins.isEmpty());
                 return new UnpinResult(id, pinsReleased, unlinked, blocked, warning,
                         released && warning.isBlank(), released, true, seeding);
             }
@@ -891,31 +1178,120 @@ public final class PackageService {
         return removeSubscription(id, allowOffline, expectedDir, true);
     }
 
+    private static void moveToRemoving(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(src, dst);
+        }
+    }
+
     public RemoveResult removeSubscription(String id, boolean allowOffline, Path expectedDir, boolean releasePins)
             throws IOException {
         if (id == null || id.isBlank()) throw new IOException("Subscription ID is required");
+        ChickPkgConfig initialCfg;
+        boolean safeId;
+        boolean hasKuboState;
+        ChickPkgConfig.State.OwnerKey owner = null;
+
+        // Short L0 #1: verify tx.journal absence and snapshot config & Kubo ownership requirement.
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Pending transaction journal exists; run sync or recovery before removing subscriptions");
             }
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+            initialCfg = ChickPkgConfig.load(dataDir);
+            var sub = initialCfg.subscriptions.stream().filter(s -> id.equals(s.id())).findFirst().orElse(null);
+            var rec = state.packages.get(id);
+            if (sub == null && rec == null) {
+                return new RemoveResult(id, null, false, false, false, false, false, "Unknown subscription");
+            }
+            PathSafety.rejectSymlinkOrReparsePoint(initialCfg.resolveIpfsRoot(gameBaseDir));
+            safeId = rec != null ? PinOwnership.safeOwnerId(rec) : ChickPkgConfig.isSafeSubscriptionId(id);
+            hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
+                    || state.kuboPeers.values().stream().anyMatch(p -> {
+                        var pr = p.packages.get(id);
+                        return pr != null && !pr.isEmpty();
+                    }));
+            if (rec != null) {
+                owner = new ChickPkgConfig.State.OwnerKey(
+                        "ON_DEMAND".equals(rec.origin)
+                                ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
+                                : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
+                        id);
+            }
+        }
+
+        List<String> kuboWarnings = new ArrayList<>();
+        boolean pinsRemoved = false, mfsRemoved = false, mfsBlocked = false, offlineSkipped = false;
+        String resolvedPeerId = null;
+        PinReleaseOutcome pinOutcome = null;
+
+        // Unlocked Kubo phase: release pins and MFS outside L0 while preserving KuboOfflineOnRemoveException.
+        if (safeId && releasePins && hasKuboState && owner != null) {
+            try (var kubo = openKubo(initialCfg)) {
+                String peerId = kubo.tryPeerId().orElseThrow(
+                        () -> new IOException("Kubo peer unreachable: ID unverified, ownership retained"));
+                resolvedPeerId = peerId;
+                PinSnapshot pinSnapshot = null;
+                try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                    var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+                    if (state.packages.containsKey(id)) {
+                        var peer = state.kuboPeers.get(peerId);
+                        var pins = peer != null && peer.packages.containsKey(id)
+                                ? peer.packages.get(id) : new PeerPinRecord();
+                        pinSnapshot = PinSnapshot.of(owner, pins, false);
+                    }
+                }
+                if (pinSnapshot != null) {
+                    var outcomes = releasePinsUnlocked(kubo, peerId, List.of(pinSnapshot), kuboWarnings, false);
+                    pinOutcome = outcomes.get(0);
+                    pinsRemoved = pinOutcome.hadPins() && pinOutcome.retainedPins().isEmpty();
+                    mfsRemoved = pinOutcome.mfsRemoved();
+                    mfsBlocked = pinOutcome.mfsDriftBlocked();
+                    if (mfsBlocked) {
+                        kuboWarnings.add("DRIFT_MFS: overlapping or foreign entry retained");
+                    }
+                }
+            } catch (IOException e) {
+                if (!isConnectivityFailure(e)) {
+                    throw e;
+                }
+                if (!allowOffline) {
+                    throw new KuboOfflineOnRemoveException(
+                            "Kubo unreachable; pins/MFS could not be released: " + e.getMessage(), e);
+                }
+                offlineSkipped = true;
+                kuboWarnings.add("Kubo offline: pins/MFS on node were not released");
+            }
+        }
+
+        // Final short L0: re-check tx.journal & published overlap, atomically move dirs to .removing-<uuid>, save state/config.
+        List<String> warnings = new ArrayList<>();
+        Path pkgDir = null;
+        boolean filesDeleted = false;
+        List<Path> dirsToDelete = new ArrayList<>();
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+            if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Pending transaction journal exists; run sync or recovery before removing subscriptions");
+            }
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
             var cfg = ChickPkgConfig.load(dataDir);
             var sub = cfg.subscriptions.stream().filter(s -> id.equals(s.id())).findFirst().orElse(null);
             var rec = state.packages.get(id);
             if (sub == null && rec == null) {
-                return new RemoveResult(id, null, false, false, false, false, false, "Unknown subscription");
+                warnings.addAll(kuboWarnings);
+                return new RemoveResult(id, null, false, pinsRemoved, mfsRemoved, mfsBlocked, offlineSkipped,
+                        String.join("; ", warnings));
             }
 
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
             PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
             boolean installed = rec != null && (!rec.lastCid.isBlank() || !rec.files.isEmpty());
-            Path pkgDir = null;
             String safeName = null;
-            List<String> warnings = new ArrayList<>();
-            boolean safeId = rec != null ? PinOwnership.safeOwnerId(rec) : ChickPkgConfig.isSafeSubscriptionId(id);
-            if (!safeId) warnings.add("Unsafe legacy ID: skipped artifact paths and remote changes");
-            if (installed && safeId && rec.name != null && !rec.name.isBlank()) {
+            boolean currentSafeId = rec != null ? PinOwnership.safeOwnerId(rec) : ChickPkgConfig.isSafeSubscriptionId(id);
+            if (!currentSafeId) warnings.add("Unsafe legacy ID: skipped artifact paths and remote changes");
+            if (installed && currentSafeId && rec.name != null && !rec.name.isBlank()) {
                 Path normCurrentRoot = ipfsRoot.toAbsolutePath().normalize();
                 if (rec.installRoot != null && !rec.installRoot.isBlank()
                         && !Path.of(rec.installRoot).toAbsolutePath().normalize().equals(normCurrentRoot)) {
@@ -931,52 +1307,26 @@ public final class PackageService {
                     }
                 }
             }
+            warnings.addAll(kuboWarnings);
 
-            boolean pinsRemoved = false, mfsRemoved = false, mfsBlocked = false, offlineSkipped = false;
-
-            // Check whether this subscription actually has any pin/MFS state to release on Kubo.
-            boolean hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
-                    || state.kuboPeers.values().stream().anyMatch(p -> {
-                        var pr = p.packages.get(id);
-                        return pr != null && !pr.isEmpty();
-                    }));
-
-            if (safeId && releasePins && hasKuboState) {
-                try (var kubo = openKubo(cfg)) {
-                    String peerId = kubo.tryPeerId().orElseThrow(
-                            () -> new IOException("Kubo peer unreachable: ID unverified, ownership retained"));
-                    var owner = new ChickPkgConfig.State.OwnerKey(
-                            "ON_DEMAND".equals(rec.origin)
-                                    ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
-                                    : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
-                            id);
-                    var pins = PinOwnership.packagePins(state, peerId, rec);
-                    pinsRemoved = !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
-                    PinOwnership.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null, warnings);
-                    if (!pins.directPins.isEmpty()) pinsRemoved = false;
-                    if (!pins.mfsPath.isBlank()) {
-                        if (PinOwnership.removeLink(kubo, state, peerId, owner, pins)) mfsRemoved = true;
-                        else {
-                            mfsBlocked = true;
-                            warnings.add("DRIFT_MFS: overlapping or foreign entry retained");
-                        }
+            if (resolvedPeerId != null && pinOutcome != null && !offlineSkipped) {
+                var peer = state.peerState(resolvedPeerId);
+                var live = peer.packages.get(id);
+                if (live != null) {
+                    if (pinOutcome.snapshot().samePins(live)) {
+                        live.pinnedCid = "";
+                        live.directPins = new ArrayList<>(pinOutcome.retainedPins());
+                        live.resolvedPins = new LinkedHashMap<>(pinOutcome.retainedResolved());
                     }
-                    if (pins.isEmpty()) state.peerState(peerId).packages.remove(id);
-                } catch (IOException e) {
-                    if (!isConnectivityFailure(e)) {
-                        throw e;
+                    if (pinOutcome.mfsShouldClear() && pinOutcome.snapshot().sameMfs(live)) {
+                        live.mfsPath = "";
+                        live.mfsCid = "";
                     }
-                    if (!allowOffline) {
-                        throw new KuboOfflineOnRemoveException(
-                                "Kubo unreachable; pins/MFS could not be released: " + e.getMessage(), e);
-                    }
-                    offlineSkipped = true;
-                    warnings.add("Kubo offline: pins/MFS on node were not released");
+                    if (live.isEmpty()) peer.packages.remove(id);
                 }
             }
 
-            if (safeId) PackageIndexStore.invalidateStatCache(dataDir, id);
-            boolean filesDeleted = false;
+            if (currentSafeId) PackageIndexStore.invalidateStatCache(dataDir, id);
             if (pkgDir != null) {
                 Path normPkgDir = resolveComparablePath(pkgDir);
                 boolean overlapsPublishedSource = state.published.values().stream()
@@ -991,25 +1341,35 @@ public final class PackageService {
                     warnings.add("Skipped deleting folder overlapping published source directory");
                 } else if (Files.exists(pkgDir, LinkOption.NOFOLLOW_LINKS)) {
                     PathSafety.rejectSymlinkOrReparsePoint(pkgDir);
-                    WalUpdater.deleteTree(pkgDir);
+                    Path removingPkg = ipfsRoot.resolve(".removing-" + UUID.randomUUID());
+                    moveToRemoving(pkgDir, removingPkg);
+                    dirsToDelete.add(removingPkg);
                     filesDeleted = true;
                 }
                 if (safeName != null && !overlapsPublishedSource) {
                     Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safeName);
                     if (Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
-                        WalUpdater.deleteTree(stagingDir);
+                        PathSafety.rejectSymlinkOrReparsePoint(stagingDir);
+                        Path removingStaging = ipfsRoot.resolve(".removing-" + UUID.randomUUID());
+                        moveToRemoving(stagingDir, removingStaging);
+                        dirsToDelete.add(removingStaging);
                     }
                 }
             }
 
-            if (safeId) PackageIndexStore.deletePackageArtifacts(dataDir, id);
+            if (currentSafeId) PackageIndexStore.deletePackageArtifacts(dataDir, id);
             state.packages.remove(id);
             cfg.subscriptions.removeIf(s -> id.equals(s.id()));
             state.save(dataDir);
             cfg.saveLocked(dataDir);
-            return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
-                    offlineSkipped, String.join("; ", warnings));
         }
+
+        // Unlocked cleanup: delete renamed .removing-* trees outside L0.
+        for (Path removingDir : dirsToDelete) {
+            WalUpdater.deleteTree(removingDir);
+        }
+        return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
+                offlineSkipped, String.join("; ", warnings));
     }
 
     private static Path resolveComparablePath(Path p) {
@@ -1037,33 +1397,38 @@ public final class PackageService {
 
     public void unpinRawCid(String cid) throws IOException {
         if (!KuboClient.isValidCid(cid)) throw new IOException("Invalid CID: " + cid);
+        ChickPkgConfig cfg;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-            var cfg = config();
-            try (var kubo = openKubo(cfg)) {
-                String peerId = kubo.tryPeerId().orElse("");
-                if (peerId.isBlank()) {
-                    if (kubo.pinType(cid) == KuboClient.PinKind.ABSENT) return;
-                    throw new PolicyRefusedException("Peer unverified; pin retained");
-                }
+            ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+            cfg = config();
+        }
+        try (var kubo = openKubo(cfg)) {
+            String peerId = kubo.tryPeerId().orElse("");
+            if (peerId.isBlank()) {
+                if (kubo.pinType(cid) == KuboClient.PinKind.ABSENT) return;
+                throw new PolicyRefusedException("Peer unverified; pin retained");
+            }
+            try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
                 if (state.isCidPinnedByAny(peerId, cid)) {
                     throw new PolicyRefusedException("CID is owned by a managed package or publication; unpin by ID instead");
                 }
-                KuboClient.PinKind kind = kubo.pinType(cid);
-                if (kind == KuboClient.PinKind.ABSENT || kind == KuboClient.PinKind.INDIRECT) return;
-                if (kind == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
-                else if (kind == KuboClient.PinKind.DIRECT || kind == KuboClient.PinKind.UNKNOWN) kubo.pinRemove(cid, false);
             }
+            KuboClient.PinKind kind = kubo.pinType(cid);
+            if (kind == KuboClient.PinKind.ABSENT || kind == KuboClient.PinKind.INDIRECT) return;
+            if (kind == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
+            else if (kind == KuboClient.PinKind.DIRECT || kind == KuboClient.PinKind.UNKNOWN) kubo.pinRemove(cid, false);
         }
     }
 
     /** Forget this peer's tracking only. The remote entry is not inspected or changed. */
     public void detachMfsDrift(String id, boolean published) throws IOException {
-        try (var lock = AtomicFiles.acquireDataLock(dataDir); var kubo = openKubo()) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-            String peerId = kubo.tryPeerId().orElseThrow(() -> new IOException("Peer unavailable"));
+        String peerId;
+        try (var kubo = openKubo(config())) {
+            peerId = kubo.tryPeerId().orElseThrow(() -> new IOException("Peer unavailable"));
+        }
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
             var peer = state.kuboPeers.get(peerId);
             var pins = peer == null ? null : (published ? peer.published : peer.packages).get(id);
             if (pins == null) throw new IOException("Unknown target on current peer: " + id);
@@ -1096,22 +1461,22 @@ public final class PackageService {
     }
 
     public String acknowledgePeer(String expectedPeerId) throws IOException {
+        String peerId;
+        try (var kubo = openKubo(config())) {
+            peerId = kubo.tryPeerId().orElse("");
+        }
+        if (peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
+        if (expectedPeerId != null && !expectedPeerId.isBlank() && !expectedPeerId.equals(peerId)) {
+            throw new IOException("Kubo PeerID mismatch: expected " + expectedPeerId + ", got " + peerId);
+        }
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-            try (var kubo = openKubo(config())) {
-                String peerId = kubo.tryPeerId().orElse("");
-                if (peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
-                if (expectedPeerId != null && !expectedPeerId.isBlank() && !expectedPeerId.equals(peerId)) {
-                    throw new IOException("Kubo PeerID mismatch: expected " + expectedPeerId + ", got " + peerId);
-                }
-                if (!state.lastActivePeerId.isBlank() && !state.lastActivePeerId.equals(peerId)) {
-                    state.keyExportPendingPeerId = peerId;
-                }
-                state.lastActivePeerId = peerId;
-                state.save(dataDir);
-                return peerId;
+            var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+            if (!state.lastActivePeerId.isBlank() && !state.lastActivePeerId.equals(peerId)) {
+                state.keyExportPendingPeerId = peerId;
             }
+            state.lastActivePeerId = peerId;
+            state.save(dataDir);
+            return peerId;
         }
     }
 
@@ -1156,31 +1521,35 @@ public final class PackageService {
         if (key.keyScope() != ChickPkgToml.KeyScope.package_scope) {
             throw new IOException(ChickPkgKeyStore.ERR_PUBLISHER_OFFLINE_ONLY);
         }
-        boolean alreadyPresent;
+        ChickPkgConfig.State snapshot;
+        ChickPkgConfig cfg;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
-            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
-            var cfg = config();
-            try (var kubo = openKubo(cfg)) {
-                String kuboKeyName = key.kuboKeyName();
-                String existing = kubo.keyList().get(kuboKeyName);
-                if (key.ipnsId().equals(existing)) {
-                    alreadyPresent = true;
-                } else {
-                    if (existing != null) {
-                        throw new IOException("Kubo already has a different key named '" + kuboKeyName + "'");
-                    }
-                    String confirmedPeer = verifyKeyExportTarget(kubo, cfg, state, approval);
-                    ChickPkgKeyStore.verifyKeyPair(key);
-                    String id = kubo.keyImportPkcs8Pem(kuboKeyName, ChickPkgKeyStore.toPkcs8Pem(key));
-                    if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
-                    if (!confirmedPeer.isBlank()) {
+            snapshot = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
+            cfg = config();
+        }
+        boolean alreadyPresent;
+        try (var kubo = openKubo(cfg)) {
+            String kuboKeyName = key.kuboKeyName();
+            String existing = kubo.keyList().get(kuboKeyName);
+            if (key.ipnsId().equals(existing)) {
+                alreadyPresent = true;
+            } else {
+                if (existing != null) {
+                    throw new IOException("Kubo already has a different key named '" + kuboKeyName + "'");
+                }
+                String confirmedPeer = verifyKeyExportTarget(kubo, cfg, snapshot, approval);
+                ChickPkgKeyStore.verifyKeyPair(key);
+                String id = kubo.keyImportPkcs8Pem(kuboKeyName, ChickPkgKeyStore.toPkcs8Pem(key));
+                if (!key.ipnsId().equals(id)) throw new IOException("Imported Kubo key ID mismatch");
+                if (!confirmedPeer.isBlank()) {
+                    try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                        var state = ChickPkgConfig.State.loadSnapshotValidated(dataDir);
                         state.lastActivePeerId = confirmedPeer;
                         if (confirmedPeer.equals(state.keyExportPendingPeerId)) state.keyExportPendingPeerId = "";
                         state.save(dataDir);
                     }
-                    alreadyPresent = false;
                 }
+                alreadyPresent = false;
             }
         }
         try {

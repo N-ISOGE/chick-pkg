@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("Lock-free verifyOffline, single-parse state and non-blocking L0 control ops (Group 38)",
+                ChickPkgTestSuite::testLockFreeVerifyAndControlOps);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5720,6 +5722,359 @@ public final class ChickPkgTestSuite {
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
             } finally {
                 server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void assertL0FreeDuringRpc(OpKubo kubo, Path data, String rpcMethod,
+            OpKubo.Hook customResponse, TestBody operation) throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean hooked = new AtomicBoolean(false);
+        kubo.hooks.put(rpcMethod, (ex, q) -> {
+            if (hooked.compareAndSet(false, true)) {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return customResponse != null && customResponse.handle(ex, q);
+        });
+        AtomicReference<Throwable> workerErr = new AtomicReference<>();
+        Thread worker = new Thread(() -> {
+            try {
+                operation.run();
+            } catch (Throwable t) {
+                workerErr.set(t);
+            }
+        }, "l0-rpc-check-" + rpcMethod);
+        worker.start();
+        try {
+            check(entered.await(5, TimeUnit.SECONDS), "RPC entered for " + rpcMethod);
+            long t0 = System.nanoTime();
+            try (var lock = AtomicFiles.acquireDataLock(data)) {
+                long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                check(elapsedMs < AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                        "L0 acquired within 2000ms while blocked in " + rpcMethod + " (" + elapsedMs + "ms)");
+            }
+        } finally {
+            release.countDown();
+            kubo.hooks.remove(rpcMethod);
+        }
+        worker.join(10_000L);
+        check(!worker.isAlive(), "worker finished for " + rpcMethod);
+        if (workerErr.get() != null) {
+            throw new AssertionError("Worker failed for " + rpcMethod, workerErr.get());
+        }
+    }
+
+    private static void testLockFreeVerifyAndControlOps() throws Exception {
+        Path root = Files.createTempDirectory("g38-lockfree-control");
+        try (var kubo = new OpKubo()) {
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path game = Files.createDirectories(root.resolve("game"));
+            Path ipfsRoot = Files.createDirectories(game.resolve("ipfs"));
+
+            ChickPkgConfig cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = kubo.endpoint();
+            cfg.ipfsRoot = "ipfs";
+            cfg.save(data);
+
+            // 1. Lock-free verifyOffline + CLI verify-offline + tx.journal INCOMPLETE + mid-hash change + O(1) size pre-check
+            var pubKey = ChickPkgKeyStore.generateKey(data, "g38-pub", ChickPkgToml.KeyScope.publisher);
+            Path packDir = Files.createDirectories(ipfsRoot.resolve("pack-v"));
+            Path chartFile = Files.createDirectories(packDir.resolve("song")).resolve("a.bms");
+            String chartBody = "#TITLE VerifyLockFree\n#00111:01\n";
+            Files.writeString(chartFile, chartBody, StandardCharsets.UTF_8);
+            String tomlBody = "schema = 1\nid = 'pack-v'\nname = 'pack-v'\nversion = '2026-12-29-r1'\n";
+            Files.writeString(packDir.resolve(ChickPkgToml.FILE_NAME), tomlBody, StandardCharsets.UTF_8);
+            Path signSrc = Files.createDirectories(root.resolve("sign-src"));
+            Files.writeString(signSrc.resolve(ChickPkgToml.FILE_NAME), tomlBody, StandardCharsets.UTF_8);
+            Files.writeString(Files.createDirectories(signSrc.resolve("song")).resolve("a.bms"),
+                    chartBody, StandardCharsets.UTF_8);
+            var envelope = PackageSigner.signLocalPackage(signSrc, pubKey);
+            var index = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(signSrc, data), signSrc);
+            String sigJson = Files.readString(signSrc.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
+            String chartSha = sha256(chartBody);
+            long chartSize = chartBody.getBytes(StandardCharsets.UTF_8).length;
+            String tomlSha = sha256(tomlBody);
+            long tomlSize = tomlBody.getBytes(StandardCharsets.UTF_8).length;
+            String digest = envelope.filesDigest();
+            long signedAt = envelope.signedAtEpochMs();
+            String packCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            var storedIndex = new PackageIndexStore.StoredIndex(
+                    "pack-v", packCid, signedAt, true, false, pubKey.ipnsId(), signedAt, digest, index);
+            PackageIndexStore.saveVerifiedGeneration(data, storedIndex, sigJson);
+
+            var initState = new ChickPkgConfig.State();
+            var packRec = new ChickPkgConfig.State.PackageRecord();
+            packRec.id = "pack-v";
+            packRec.name = "pack-v";
+            packRec.address = packCid;
+            packRec.sourceKind = "CID";
+            packRec.installRoot = ipfsRoot.toAbsolutePath().normalize().toString();
+            packRec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+            packRec.lastCid = packCid;
+            packRec.resolvedCid = packCid;
+            packRec.trustedIpnsId = pubKey.ipnsId();
+            packRec.authenticatedPackageId = "pack-v";
+            packRec.signedAtEpochMs = signedAt;
+            packRec.signedFilesDigest = digest;
+            packRec.files.put(ChickPkgToml.FILE_NAME, new ChickPkgConfig.State.ManagedFile(
+                    tomlSha, tomlSize, ChickPkgManifest.Category.OTHER, false, ChickPkgConfig.FileState.MANAGED));
+            packRec.files.put("song/a.bms", new ChickPkgConfig.State.ManagedFile(
+                    chartSha, chartSize, ChickPkgManifest.Category.CHART, false, ChickPkgConfig.FileState.MANAGED));
+            initState.packages.put("pack-v", packRec);
+            initState.save(data);
+
+            var svc = new PackageService(data, game);
+
+            // Hold L0 exclusively and verify both API and CLI verify-offline succeed lock-free.
+            try (var heldL0 = AtomicFiles.acquireDataLock(data)) {
+                var res = svc.verifyOffline("pack-v", PackageService.OfflineVerifyMode.FULL);
+                check(res.status() == PackageService.OfflineVerifyStatus.PASS,
+                        "G38: verifyOffline PASS while L0 is held: " + res);
+                var cliOut = JsonCodec.parseObject(cli(data, 0, "verify-offline", "--id", "pack-v",
+                        "--game-dir", game.toString(), "--mode", "full"));
+                check("PASS".equals(cliOut.get("status")) && Boolean.TRUE.equals(cliOut.get("ok")),
+                        "G38: --cli verify-offline PASS while L0 is held");
+            }
+
+            // Valid tx.journal -> verifyOffline returns INCOMPLETE ("Pending transaction"),
+            // and loadSnapshotValidated succeeds without overlaying RECOVERY_PENDING.
+            Path journal = data.resolve("tx.journal");
+            Files.writeString(journal, JsonCodec.stringify(Map.of(
+                    "schemaVersion", 3,
+                    "stage", "STAGING",
+                    "packageId", "pack-v",
+                    "packageName", "pack-v",
+                    "installRoot", ipfsRoot.toString(),
+                    "targetCid", packCid)), StandardCharsets.UTF_8);
+            var pendingRes = svc.verifyOffline("pack-v", PackageService.OfflineVerifyMode.FULL);
+            check(pendingRes.status() == PackageService.OfflineVerifyStatus.INCOMPLETE
+                    && pendingRes.detail().contains("Pending transaction"),
+                    "G38: verifyOffline returns INCOMPLETE when tx.journal exists: " + pendingRes);
+            var validated = ChickPkgConfig.State.loadSnapshotValidated(data);
+            check(validated.packages.get("pack-v").lifecycle == ChickPkgConfig.PackageLifecycle.INSTALLED,
+                    "G38: loadSnapshotValidated does not overlay RECOVERY_PENDING");
+
+            // Corrupt tx.journal -> loadSnapshotValidated fails closed with IOException.
+            Files.writeString(journal, "{corrupt-journal", StandardCharsets.UTF_8);
+            expectIOException("Corrupt tx.journal",
+                    () -> ChickPkgConfig.State.loadSnapshotValidated(data));
+            Files.deleteIfExists(journal);
+
+            // O(1) size pre-check: 512 MiB sparse file fails fast as tampered without hashing 512 MiB.
+            Files.deleteIfExists(chartFile);
+            try (var ch = java.nio.channels.FileChannel.open(chartFile,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                ch.write(java.nio.ByteBuffer.wrap(new byte[]{1}), 512L * 1024L * 1024L);
+            }
+            long tSize0 = System.nanoTime();
+            var sizeMismatch = svc.verifyOffline("pack-v", PackageService.OfflineVerifyMode.FULL);
+            long sizeElapsedMs = (System.nanoTime() - tSize0) / 1_000_000L;
+            check(sizeMismatch.status() == PackageService.OfflineVerifyStatus.FAIL
+                    && sizeMismatch.tamperedFiles().equals(List.of("song/a.bms"))
+                    && sizeElapsedMs < 500L,
+                    "G38: size mismatch fails fast in O(1) (" + sizeElapsedMs + "ms): " + sizeMismatch);
+            Files.writeString(chartFile, chartBody, StandardCharsets.UTF_8);
+
+            // Mid-hash generation change returns INCOMPLETE instead of PASS/FAIL.
+            Path bigFile = packDir.resolve("song").resolve("big.bin");
+            byte[] bigBuf = new byte[1024 * 1024];
+            Arrays.fill(bigBuf, (byte) 0x5A);
+            try (var out = Files.newOutputStream(bigFile)) {
+                for (int i = 0; i < 48; i++) out.write(bigBuf);
+            }
+            Files.copy(bigFile, signSrc.resolve("song").resolve("big.bin"), StandardCopyOption.REPLACE_EXISTING);
+            String bigSha = ThreeWayDiff.sha256OfFile(bigFile);
+            long bigSize = Files.size(bigFile);
+            var bigEnv = PackageSigner.signLocalPackage(signSrc, pubKey);
+            var bigIndex = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(signSrc, data), signSrc);
+            String bigSigJson = Files.readString(signSrc.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
+            String bigDigest = bigEnv.filesDigest();
+            PackageIndexStore.saveVerifiedGeneration(data, new PackageIndexStore.StoredIndex(
+                    "pack-v", packCid, bigEnv.signedAtEpochMs(), true, false, pubKey.ipnsId(),
+                    bigEnv.signedAtEpochMs(), bigDigest, bigIndex), bigSigJson);
+            var bigState = ChickPkgConfig.State.loadSnapshotValidated(data);
+            var bigRec = bigState.packages.get("pack-v");
+            bigRec.signedAtEpochMs = bigEnv.signedAtEpochMs();
+            bigRec.signedFilesDigest = bigDigest;
+            bigRec.files.put("song/big.bin", new ChickPkgConfig.State.ManagedFile(
+                    bigSha, bigSize, ChickPkgManifest.Category.OTHER, false, ChickPkgConfig.FileState.MANAGED));
+            bigState.save(data);
+
+            CountDownLatch writerDone = new CountDownLatch(1);
+            Thread genWriter = new Thread(() -> {
+                try {
+                    Thread.sleep(10L);
+                    try (var lock = AtomicFiles.acquireDataLock(data)) {
+                        var st = ChickPkgConfig.State.loadSnapshotValidated(data);
+                        st.packages.get("pack-v").resolvedCid = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+                        st.save(data);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    writerDone.countDown();
+                }
+            }, "g38-gen-writer");
+            genWriter.start();
+            var midChangeRes = svc.verifyOffline("pack-v", PackageService.OfflineVerifyMode.FULL);
+            writerDone.await(5, TimeUnit.SECONDS);
+            check(midChangeRes.status() == PackageService.OfflineVerifyStatus.INCOMPLETE,
+                    "G38: mid-hash generation change returns INCOMPLETE: " + midChangeRes);
+            Files.deleteIfExists(bigFile);
+
+            // 2. Concurrent L0 acquisition within 2000ms while fake Kubo blocks in all 6 control methods
+            String cidUnpin = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+            String cidRemove = "bafybeibml5uieyxa5tufngvg7fgwbkwvlsuntwbxgtskoqynbt7wlchmfm";
+            String cidRaw = "bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m";
+            String cidShared = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cidLegacy = "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354";
+
+            kubo.pins.put(cidUnpin, "recursive");
+            kubo.pins.put(cidRemove, "recursive");
+            kubo.pins.put(cidRaw, "recursive");
+            kubo.pins.put(cidShared, "recursive");
+            kubo.pins.put(cidLegacy, "recursive");
+            kubo.mfs.put("/chick-pkg/sub/sub-unpin", cidUnpin);
+            kubo.mfs.put("/chick-pkg/sub/sub-rm", cidRemove);
+
+            Path rmDir = Files.createDirectories(ipfsRoot.resolve("sub-rm"));
+            Files.writeString(rmDir.resolve("a.bms"), "rm-chart", StandardCharsets.UTF_8);
+            Path rmStaging = Files.createDirectories(ipfsRoot.resolve(".staging-sub-rm"));
+            Files.writeString(rmStaging.resolve("tmp.bms"), "staging", StandardCharsets.UTF_8);
+
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-unpin", "sub-unpin", cidUnpin, true));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-rm", "sub-rm", cidRemove, true));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-shared-a", "sub-shared-a", cidShared, true));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-shared-b", "sub-shared-b", cidShared, true));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-legacy", "sub-legacy", cidLegacy, true));
+            cfg.save(data);
+
+            var ctrlState = ChickPkgConfig.State.loadSnapshotValidated(data);
+            var peerState = ctrlState.peerState(kubo.peerId);
+            for (String[] pair : new String[][]{
+                    {"sub-unpin", cidUnpin}, {"sub-rm", cidRemove},
+                    {"sub-shared-a", cidShared}, {"sub-shared-b", cidShared}, {"sub-legacy", cidLegacy}}) {
+                var r = new ChickPkgConfig.State.PackageRecord();
+                r.id = pair[0];
+                r.name = pair[0];
+                r.lastCid = pair[1];
+                r.pinnedCid = pair[1];
+                r.installRoot = ipfsRoot.toAbsolutePath().normalize().toString();
+                r.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+                ctrlState.packages.put(pair[0], r);
+                var p = new ChickPkgConfig.State.PeerPinRecord();
+                p.pinnedCid = pair[1];
+                if ("sub-unpin".equals(pair[0]) || "sub-rm".equals(pair[0])) {
+                    p.mfsPath = "/chick-pkg/sub/" + pair[0];
+                    p.mfsCid = pair[1];
+                }
+                peerState.packages.put(pair[0], p);
+            }
+            var mfsDriftPins = new ChickPkgConfig.State.PeerPinRecord();
+            mfsDriftPins.mfsPath = "/chick-pkg/sub/sub-mfs";
+            mfsDriftPins.mfsCid = cidShared;
+            peerState.packages.put("sub-mfs", mfsDriftPins);
+            ctrlState.legacyUnattributed.put("legacy-owner", new ChickPkgConfig.State.LegacyPinRecord(cidLegacy, List.of()));
+            ctrlState.save(data);
+
+            // 2a. acknowledgePeer
+            AtomicReference<String> acked = new AtomicReference<>();
+            assertL0FreeDuringRpc(kubo, data, "id", null, () -> acked.set(svc.acknowledgePeer(kubo.peerId)));
+            check(kubo.peerId.equals(acked.get()), "G38: acknowledgePeer succeeded");
+
+            // 2b. detachMfsDrift
+            assertL0FreeDuringRpc(kubo, data, "id", null, () -> svc.detachMfsDrift("sub-mfs", false));
+            check(ChickPkgConfig.State.loadSnapshotValidated(data).peerState(kubo.peerId).packages.get("sub-mfs").mfsPath.isEmpty(),
+                    "G38: detachMfsDrift cleared local MFS tracking");
+
+            // 2c. unpinRawCid
+            assertL0FreeDuringRpc(kubo, data, "pin/rm", null, () -> svc.unpinRawCid(cidRaw));
+            check(!kubo.pins.containsKey(cidRaw), "G38: unpinRawCid removed unowned CID");
+
+            // 2d. unpinTarget
+            AtomicReference<PackageService.UnpinResult> unpinRes = new AtomicReference<>();
+            assertL0FreeDuringRpc(kubo, data, "pin/rm", null,
+                    () -> unpinRes.set(svc.unpinTarget("sub-unpin", PackageService.UnpinScope.BOTH)));
+            check(unpinRes.get().pinsRemoved() && unpinRes.get().mfsRemoved()
+                    && !kubo.pins.containsKey(cidUnpin) && !kubo.mfs.containsKey("/chick-pkg/sub/sub-unpin"),
+                    "G38: unpinTarget removed pins and MFS outside L0");
+
+            // 2e. removeSubscription (also checks .removing-* cleanup outside L0)
+            AtomicReference<PackageService.RemoveResult> rmRes = new AtomicReference<>();
+            assertL0FreeDuringRpc(kubo, data, "pin/rm", null,
+                    () -> rmRes.set(svc.removeSubscription("sub-rm", false)));
+            check(rmRes.get().filesDeleted() && rmRes.get().pinsRemoved() && rmRes.get().mfsRemoved()
+                    && Files.notExists(rmDir) && Files.notExists(rmStaging)
+                    && !kubo.pins.containsKey(cidRemove),
+                    "G38: removeSubscription deleted files and released pins outside L0");
+            try (var stream = Files.list(ipfsRoot)) {
+                boolean anyRemoving = stream.anyMatch(p -> p.getFileName().toString().startsWith(".removing-"));
+                check(!anyRemoving, "G38: zero .removing-* directories remain after removeSubscription");
+            }
+
+            // 2f. importKeyToKubo
+            var pkgKey = ChickPkgKeyStore.generateKey(data, "g38-pkg-key", ChickPkgToml.KeyScope.package_scope);
+            AtomicBoolean alreadyPresent = new AtomicBoolean(true);
+            assertL0FreeDuringRpc(kubo, data, "key/import", (ex, q) -> {
+                kubo.keys.put(pkgKey.kuboKeyName(), pkgKey.ipnsId());
+                sendText(ex, 200, JsonCodec.stringify(Map.of("Name", pkgKey.kuboKeyName(), "Id", pkgKey.ipnsId())));
+                return true;
+            }, () -> alreadyPresent.set(svc.importKeyToKubo(pkgKey, null)));
+            check(!alreadyPresent.get() && pkgKey.ipnsId().equals(kubo.keys.get(pkgKey.kuboKeyName())),
+                    "G38: importKeyToKubo imported package key outside L0");
+
+            // 3. Shared CID & legacyUnattributed pin safety
+            var sharedUnpin = svc.unpinTarget("sub-shared-a", PackageService.UnpinScope.BOTH);
+            check("SHARED".equals(sharedUnpin.seedingState()) && kubo.pins.containsKey(cidShared),
+                    "G38: shared CID preserved when unpinning one owner");
+            var legacyUnpin = svc.unpinTarget("sub-legacy", PackageService.UnpinScope.BOTH);
+            check("SHARED".equals(legacyUnpin.seedingState()) && kubo.pins.containsKey(cidLegacy),
+                    "G38: legacyUnattributed CID preserved when unpinning package");
+            expectThrows(PackageService.PolicyRefusedException.class, "G38: unpinRawCid refuses shared CID",
+                    () -> svc.unpinRawCid(cidShared));
+            expectThrows(PackageService.PolicyRefusedException.class, "G38: unpinRawCid refuses legacyUnattributed CID",
+                    () -> svc.unpinRawCid(cidLegacy));
+
+            // 4. removeSubscription preserves KuboOfflineOnRemoveException and cleans up when allowOffline=true
+            Path offDir = Files.createDirectories(ipfsRoot.resolve("sub-offline"));
+            Files.writeString(offDir.resolve("off.bms"), "offline", StandardCharsets.UTF_8);
+            var offCfg = ChickPkgConfig.load(data);
+            offCfg.kuboEndpoint = "http://127.0.0.1:1";
+            offCfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-offline", "sub-offline", cidShared, true));
+            offCfg.save(data);
+            var offState = ChickPkgConfig.State.loadSnapshotValidated(data);
+            var offRec = new ChickPkgConfig.State.PackageRecord();
+            offRec.id = "sub-offline";
+            offRec.name = "sub-offline";
+            offRec.lastCid = cidShared;
+            offRec.pinnedCid = cidShared;
+            offRec.installRoot = ipfsRoot.toAbsolutePath().normalize().toString();
+            offRec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
+            offState.packages.put("sub-offline", offRec);
+            var offPins = new ChickPkgConfig.State.PeerPinRecord();
+            offPins.pinnedCid = cidShared;
+            offState.peerState(kubo.peerId).packages.put("sub-offline", offPins);
+            offState.save(data);
+
+            var offSvc = new PackageService(data, game);
+            expectThrows(PackageService.KuboOfflineOnRemoveException.class,
+                    "G38: removeSubscription(allowOffline=false) throws KuboOfflineOnRemoveException",
+                    () -> offSvc.removeSubscription("sub-offline", false));
+            check(Files.exists(offDir), "G38: offline refusal preserves installed folder");
+
+            var offAllowed = offSvc.removeSubscription("sub-offline", true);
+            check(offAllowed.kuboOfflineSkipped() && offAllowed.filesDeleted() && Files.notExists(offDir),
+                    "G38: removeSubscription(allowOffline=true) deletes folder with offline warning");
+            try (var stream = Files.list(ipfsRoot)) {
+                boolean anyRemoving = stream.anyMatch(p -> p.getFileName().toString().startsWith(".removing-"));
+                check(!anyRemoving, "G38: zero .removing-* directories remain after offline removeSubscription");
             }
         } finally {
             WalUpdater.deleteTree(root);

@@ -573,7 +573,7 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `lookup [--sha256] [--md5] [--include-parent]` | — | `status`, `candidates[]`, optional `truncated` (§2.10.3) |
 | `verify-offline --id [--mode]` | — | `id`, `mode` (lowercase), `status` (`PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`), `detail`, `driftFiles[]`, `missingFiles[]`, `tamperedFiles[]` (Spec 02 §5.2.2) |
 
-`lookup` runs the same lock-free, Kubo-free and write-free lookup as `chart.resolve` (§2.10) and returns its result keys. `--sha256` and `--md5` are validated exactly like the RPC params, and at least one is required. A malformed or missing hash is an ordinary failure. The 32-candidate cap applies, but the 1 MiB frame reduction does not. `verify-offline` takes the data lock with the bounded backoff of Spec 04 §2.6 and never contacts Kubo.
+`lookup` runs the same lock-free, Kubo-free and write-free lookup as `chart.resolve` (§2.10) and returns its result keys. `--sha256` and `--md5` are validated exactly like the RPC params, and at least one is required. A malformed or missing hash is an ordinary failure. The 32-candidate cap applies, but the 1 MiB frame reduction does not. `verify-offline` is likewise strictly read-only: it never takes the `L0` data lock, never contacts Kubo, and never writes; it reads lock-free snapshots with pre/post `tx.journal` and generation re-checks, reporting `INCOMPLETE` during a pending transaction or concurrent generation change.
 
 **Operator maintenance commands.** These three commands change local state and take the data lock with the bounded backoff of Spec 04 §2.6.
 
