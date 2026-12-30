@@ -505,7 +505,7 @@ public final class PackageService {
         return new RootMetadata(links, names);
     }
 
-    private record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
+    record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
             String toml, ChickPkgToml meta) {
         PackageSigner.SignedEnvelope envelope() throws IOException {
             try {
@@ -579,14 +579,14 @@ public final class PackageService {
         return new RemoteGeneration(index, manifest, signature, toml, meta);
     }
 
-    private void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
+    void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
         var stored = new PackageIndexStore.StoredIndex(rec.id, rec.resolvedCid, rec.resolvedAtEpochMs,
                 generation.signature() != null, false, rec.trustedIpnsId, rec.signedAtEpochMs,
                 rec.signedFilesDigest, generation.index());
         PackageIndexStore.saveVerifiedGeneration(dataDir, stored, generation.signature());
     }
 
-    private void saveStats(ChickPkgConfig.State.PackageRecord rec, Path packageDir) {
+    void saveStats(ChickPkgConfig.State.PackageRecord rec, Path packageDir) {
         var entries = new LinkedHashMap<String, PackageIndexStore.CachedStat>();
         for (var entry : rec.files.entrySet()) {
             var f = entry.getValue();
@@ -1606,7 +1606,7 @@ public final class PackageService {
                 .downloadByRequest(sha256, md5, ipfsHint, appendIpfsHint, parentMd5, cancel, progress);
     }
 
-    ChickPkgManifest verifiedManifest(KuboClient kubo, String cid, String fallbackId,
+    RemoteGeneration verifiedGeneration(KuboClient kubo, String cid, String fallbackId,
             KuboClient.CancellationToken cancel, Set<String> metadata,
             ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust)
             throws IOException {
@@ -1622,7 +1622,14 @@ public final class PackageService {
             }
         }
         remote.verify(candidate, trust);
-        return remote.manifest();
+        return remote;
+    }
+
+    ChickPkgManifest verifiedManifest(KuboClient kubo, String cid, String fallbackId,
+            KuboClient.CancellationToken cancel, Set<String> metadata,
+            ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust)
+            throws IOException {
+        return verifiedGeneration(kubo, cid, fallbackId, cancel, metadata, state, candidate, trust).manifest();
     }
 
     private RemoteGeneration readGeneration(KuboClient kubo, String rootCid, String fallbackId,

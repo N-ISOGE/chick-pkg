@@ -373,23 +373,23 @@ mode = "full_install"                    # full_install | index_only
 
 ### 3.6 Per-subscription artifacts
 
-For each subscription that resolved an indexed root, the Client keeps three artifacts under `<dataDir>`. `<id>` MUST be a valid package name equal to the subscription ID, and each directory MUST be a contained child of `<dataDir>` that is not a link. A symlink or non-regular artifact path is refused. None of the three is ever placed inside `<ipfsRoot>/<name>/`, so the installed folder holds payload files only.
+For each subscription or `ON_DEMAND` package that resolved an indexed root, the Client keeps three artifacts under `<dataDir>`. `<id>` MUST be a valid package name equal to the package ID (subscription ID or on-demand `cid-<prefix>` ID), and each directory MUST be a contained child of `<dataDir>` that is not a link. A symlink or non-regular artifact path is refused. None of the three is ever placed inside `<ipfsRoot>/<name>/`, so the installed folder holds payload files only.
 
-For an `ipns://<package-k51>` subscription, `verifyOffline` (Spec 02 §5.2.2) verifies the stored `signatures/<id>.json` against **both** the recorded offline publisher signer (`rec.trustedIpnsId` / `stored.signerIpnsId`) and the configured delegated package pointer (`envelope.delegated_ipns == <package-k51>`).
+For an `ipns://<package-k51>` subscription or `ON_DEMAND` package, `verifyOffline` (Spec 02 §5.2.2) verifies the stored `signatures/<id>.json` against **both** the recorded offline publisher signer (`rec.trustedIpnsId` / `stored.signerIpnsId`) and the recorded delegated package pointer (`envelope.delegated_ipns == <package-k51>`).
 
 **Keystore layout (`<dataDir>/keys/`).** Local cryptographic profiles are stored as a two-file pair per key: `<keyId>.meta.json` (public profile metadata only — read by listings and reconcile without touching secrets) and `<keyId>.json` (secret record containing `private_key_pkcs8`, created with owner-only permissions per Spec 02 §2.1).
 
 | Artifact | Contents | Written by |
 | --- | --- | --- |
-| `indexes/<id>.json` | The verified generation record: `id`, `rootCid`, `resolvedAtEpochMs`, `signed`, `stale`, `signerIpnsId`, `signedAtEpochMs`, `signedFilesDigest` and `index` (the parsed `chick-pkg-index.json`, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson), including `toml`). Readers MUST reject a record that lacks any of these members or whose `id` differs from the file name. | Sync, after verification. `markStale` rewrites only `stale`. |
-| `signatures/<id>.json` | The raw `chick-pkg-sig.json` text of the same generation, byte for byte. Absent for an unsigned generation (`signed: false`). | Sync, with the index. |
-| `cache/<id>.json` | The volatile stat cache: `rootCid`, `signedFilesDigest`, `ipfsRoot` and `entries` (`<relPath>` → `{size, mtimeMs, sha256}`). | Sync, after a successful indexed apply. |
+| `indexes/<id>.json` | The verified generation record: `id`, `rootCid`, `resolvedAtEpochMs`, `signed`, `stale`, `signerIpnsId`, `signedAtEpochMs`, `signedFilesDigest` and `index` (the parsed `chick-pkg-index.json`, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson), including `toml`). Readers MUST reject a record that lacks any of these members or whose `id` differs from the file name. | Sync or on-demand WAL apply, after verification. `markStale` rewrites only `stale`. |
+| `signatures/<id>.json` | The raw `chick-pkg-sig.json` text of the same generation, byte for byte. Absent for an unsigned generation (`signed: false`). | Sync or on-demand WAL apply, with the index. |
+| `cache/<id>.json` | The volatile stat cache: `rootCid`, `signedFilesDigest`, `ipfsRoot` and `entries` (`<relPath>` → `{size, mtimeMs, sha256}`). | Sync or on-demand WAL apply, after a successful indexed apply. |
 
 **Generation swap.** A writer MUST invalidate the stat cache first, then write `signatures/<id>.json` (or delete it for an unsigned generation), and then write `indexes/<id>.json` last, each with the atomic durable write of §2.5. If the index write fails the previous signature MUST be restored. A crash between the two replacements leaves a pair whose `signedFilesDigest` and signature `files_digest` differ. That pair is detectable and is reported as `INCOMPLETE` by `verify-offline` (Spec 02 §5.2.2). A signed generation MUST be written with a signature and an unsigned generation without one (`Incomplete generation`). Writers and readers of a generation share the data lock, except that `chart.resolve` reads without it and tolerates a torn pair by re-checking `tx.journal` (Spec 03 §2.10).
 
 **Stat cache.** The cache is an acceleration hint for `ThreeWayDiff` (§1.9) and nothing else. It is loaded only when its `rootCid`, `signedFilesDigest` and `ipfsRoot` equal the values of the current sync and all of its entries are well formed. Any malformed or mismatched cache is treated as empty without an error, and saving it never fails an operation. The cache MUST NOT be consulted by self-verification, staging verification or a destructive deletion. A Client MUST invalidate (delete) it when any of the following happens: the generation is swapped or deleted, a WAL apply starts or journal recovery processes the package, the package is removed or reset by a source conversion, or `ipfs_root` changes (a cache whose `ipfsRoot` differs is ignored and replaced). The saved entries cover only `MANAGED` files that exist with their recorded size.
 
-Removing a subscription and a reset conversion (Spec 02 §5.2.1) delete all three artifacts. Offline fallback (§1.8 step 2) rewrites only the `stale` flag of the index.
+Removing a subscription or `ON_DEMAND` package, a reset conversion (Spec 02 §5.2.1), or updating an existing package to an unindexed CID deletes all three artifacts. Offline fallback (§1.8 step 2) rewrites only the `stale` flag of the index.
 
 ---
 

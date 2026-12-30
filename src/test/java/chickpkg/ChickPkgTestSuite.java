@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("On-demand signed indexed package offline verification & artifact lifecycle",
+                ChickPkgTestSuite::testOnDemandSignedOfflineVerification);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5721,6 +5723,99 @@ public final class ChickPkgTestSuite {
             } finally {
                 server.stop(0);
             }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testOnDemandSignedOfflineVerification() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-ondemand-offline-verify-");
+        try (var kubo = new OpKubo()) {
+            Path keyHome = Files.createDirectories(root.resolve("keys"));
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            var signer = ChickPkgKeyStore.generateKey(keyHome, "ondemand-publisher", ChickPkgToml.KeyScope.publisher);
+
+            String cidSigned = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbon2";
+            String pkgId = "cid-" + cidSigned.substring(0, 16);
+            String chartBody = "#TITLE OnDemandSigned\n#WAV01 a.ogg\n";
+            String audioBody = "ogg-payload-signed";
+            String bgaBody = "video-bga-payload";
+            var packFiles = new LinkedHashMap<String, String>();
+            packFiles.put("song1/chart.bms", chartBody);
+            packFiles.put("song1/a.ogg", audioBody);
+            packFiles.put("song1/movie.mp4", bgaBody);
+            consumerPack(root.resolve("src-signed"), "ondemand-signed", cidSigned, "", packFiles,
+                    signer, keyHome, kubo.bodies, kubo.ls);
+
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = kubo.endpoint();
+            cfg.includeBga = true;
+            cfg.save(dataDir);
+
+            var svc = new PackageService(dataDir, gameDir);
+            var out = svc.downloadByRequest(sha256(chartBody), null, cidSigned, null, List.of(), null, null);
+            Path pkgDir = gameDir.resolve("ipfs").resolve(pkgId);
+            check(out.matchedCharts().equals(List.of(pkgDir.resolve("song1/chart.bms").toAbsolutePath().normalize())),
+                    "on-demand signed indexed download returns matched chart");
+
+            // 1. Persisted artifacts exist under dataDir and never inside ipfs/<pkgId>/
+            Path indexFile = dataDir.resolve("indexes").resolve(pkgId + ".json");
+            Path sigFile = dataDir.resolve("signatures").resolve(pkgId + ".json");
+            Path cacheFile = dataDir.resolve("cache").resolve(pkgId + ".json");
+            check(Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS),
+                    "on-demand signed indexed package writes indexes/<pkgId>.json");
+            check(Files.isRegularFile(sigFile, LinkOption.NOFOLLOW_LINKS),
+                    "on-demand signed indexed package writes signatures/<pkgId>.json");
+            check(Files.isRegularFile(cacheFile, LinkOption.NOFOLLOW_LINKS),
+                    "on-demand signed indexed package writes cache/<pkgId>.json");
+            check(Files.notExists(pkgDir.resolve(ChickPkgIndex.FILE_NAME), LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(pkgDir.resolve(PackageSigner.SIG_FILE_NAME), LinkOption.NOFOLLOW_LINKS),
+                    "index and signature are never placed inside installed package dir");
+            long tomlCats = kubo.callsOf("cat").stream()
+                    .filter(c -> c.equals("cat " + cidSigned + "/" + ChickPkgToml.FILE_NAME))
+                    .count();
+            check(tomlCats == 1, "prefetchedToml reused during WAL apply (toml fetched once, actual=" + tomlCats + ")");
+
+            // 2. verifyOffline returns PASS in FULL, NON_BGA, and INSTALLED_ONLY modes with zero Kubo calls
+            int kuboCallsBeforeVerify = kubo.calls.size();
+            for (var mode : List.of(
+                    PackageService.OfflineVerifyMode.FULL,
+                    PackageService.OfflineVerifyMode.NON_BGA,
+                    PackageService.OfflineVerifyMode.INSTALLED_ONLY)) {
+                var res = svc.verifyOffline(pkgId, mode);
+                check(res.status() == PackageService.OfflineVerifyStatus.PASS,
+                        "on-demand verifyOffline " + mode + " PASS (got " + res.status() + ": " + res.detail() + ")");
+            }
+            check(kubo.calls.size() == kuboCallsBeforeVerify, "verifyOffline makes zero Kubo RPC calls");
+
+            // 3. Modifying an installed managed file causes verifyOffline to return FAIL with tamperedFiles
+            Path managedAudio = pkgDir.resolve("song1/a.ogg");
+            Files.writeString(managedAudio, "tampered-bytes");
+            var tampered = svc.verifyOffline(pkgId, PackageService.OfflineVerifyMode.FULL);
+            check(tampered.status() == PackageService.OfflineVerifyStatus.FAIL
+                    && tampered.tamperedFiles().equals(List.of("song1/a.ogg")),
+                    "modified managed file fails verifyOffline with tamperedFiles: " + tampered);
+
+            // 4. appendIpfs overlay continues to verify via verifiedManifest without creating standalone artifacts
+            String cidDiff = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbdi2";
+            String diffChart = "#TITLE OnDemandSignedDiff\n#WAV01 a.ogg\n";
+            consumerPack(root.resolve("src-diff"), "diff-overlay", cidDiff, "",
+                    Map.of("diff.bms", diffChart), signer, keyHome, kubo.bodies, kubo.ls);
+            var diffOut = svc.downloadByRequest(sha256(diffChart), null, null, cidDiff,
+                    List.of(md5(chartBody)), null, null);
+            check(diffOut.matchedCharts().equals(List.of(pkgDir.resolve("song1/diff.bms").toAbsolutePath().normalize())),
+                    "signed appendIpfs diff overlay succeeds");
+            check(Files.notExists(dataDir.resolve("indexes/append.json"), LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(dataDir.resolve("signatures/append.json"), LinkOption.NOFOLLOW_LINKS),
+                    "appendIpfs does not create standalone generation artifacts");
+
+            // 5. Removing the on-demand package deletes indexes/<pkgId>.json, signatures/<pkgId>.json, cache/<pkgId>.json
+            svc.removeSubscription(pkgId, true);
+            check(Files.notExists(indexFile, LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(sigFile, LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(cacheFile, LinkOption.NOFOLLOW_LINKS),
+                    "removing on-demand package deletes index, signature, and stat cache artifacts");
         } finally {
             WalUpdater.deleteTree(root);
         }

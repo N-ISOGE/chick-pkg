@@ -376,11 +376,18 @@ public final class ChartDownloadService {
                         parsed = KuboClient.parseAddress(resolvedIpfs);
                     }
                     var trust = PackageService.sourceTrust(parsed, state, rec);
+                    String previousCid = rec.resolvedCid;
+                    boolean sameIndex = cid.equals(previousCid);
                     rec.address = resolvedIpfs;
                     rec.resolvedCid = cid;
                     rec.resolvedAtEpochMs = System.currentTimeMillis();
+                    rec.stale = false;
                     var rootMeta = PackageService.probeRootMetadata(kubo, cid);
-                    var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
+                    if (rootMeta.names().contains(ChickPkgIndex.FILE_NAME)) {
+                        PackageIndexStore.validateGenerationPaths(dataDir, pkgId);
+                    }
+                    var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
+                    var manifest = generation.manifest();
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
@@ -407,7 +414,7 @@ public final class ChartDownloadService {
                     WalUpdater.ApplyResult applied;
                     try {
                         applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                                cfg.includeBga, cancel, progress, verifier);
+                                cfg.includeBga, cancel, progress, verifier, generation.toml());
                     } catch (IOException | RuntimeException failure) {
                         try {
                             updater.recoverIfNeeded();
@@ -415,6 +422,12 @@ public final class ChartDownloadService {
                             failure.addSuppressed(recovery);
                         }
                         throw failure;
+                    }
+                    if (generation.index() != null) {
+                        service.saveGeneration(rec, generation);
+                        service.saveStats(rec, baseDir);
+                    } else if (!previousCid.isEmpty() && !sameIndex) {
+                        PackageIndexStore.deletePackageArtifacts(dataDir, pkgId);
                     }
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
