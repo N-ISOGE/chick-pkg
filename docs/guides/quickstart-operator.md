@@ -32,9 +32,9 @@ java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli recover --data-dir "tools/c
 # 3평면 대조 (로컬 파일 · Kubo 핀/MFS · 드리프트)
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli reconcile --data-dir "tools/chick-pkg/data"
 
-# 구독 삭제하되 Kubo 핀·MFS는 유지 (나중에 ID로 별도 해제 가능)
+# 구독 삭제하되 Kubo 핀·MFS는 유지 (reconcile에 REMOVED 항목으로 표시되며 나중에 ID로 해제 가능)
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli remove --data-dir "tools/chick-pkg/data" --id "<id>" --keep-pins
-# 나중에 보관한 핀까지 해제할 때만 실행
+# 나중에 보관한 핀까지 해제할 때만 실행 (오프라인 삭제로 남은 고아 핀도 동일)
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli unpin --data-dir "tools/chick-pkg/data" --id "<id>" --scope subscription_only
 
 # 오프라인 상태에서 구독 강제 삭제

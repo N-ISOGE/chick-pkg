@@ -319,10 +319,11 @@ public final class PackageService {
         var parsed = KuboClient.parseAddress(sub.source());
         boolean snapshot = sub.sourceKind() == SourceKind.snapshot;
         if (snapshot != "cid".equals(parsed.kind())) throw new IOException("Source kind does not match address");
-        boolean kindChanged = rec.address != null && !rec.address.isBlank() && !rec.resolvedCid.isBlank()
+        String priorCid = rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid;
+        boolean kindChanged = rec.address != null && !rec.address.isBlank() && !priorCid.isBlank()
                 && ChickPkgConfig.Subscription.inferKind(rec.address) != sub.sourceKind();
         if (snapshot && kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
-        if (snapshot && !parsed.target().equals(rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid))
+        if (snapshot && !parsed.target().equals(priorCid))
             clearTrust(rec);
         var trust = sourceTrust(parsed, state, rec);
         if (cancel != null) cancel.throwIfCancelled();
@@ -936,12 +937,16 @@ public final class PackageService {
 
             boolean pinsRemoved = false, mfsRemoved = false, mfsBlocked = false, offlineSkipped = false;
 
-            // Check whether this subscription actually has any pin/MFS state to release on Kubo.
-            boolean hasKuboState = rec != null && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty()
-                    || state.kuboPeers.values().stream().anyMatch(p -> {
-                        var pr = p.packages.get(id);
-                        return pr != null && !pr.isEmpty();
-                    }));
+            // Check whether this subscription actually has any pin/MFS state to release on Kubo,
+            // matching PinOwnership.packagePins (quarantined v1 legacyUnattributed pins are never auto-released).
+            boolean hasLegacyUnattributedMirror = rec != null && state.kuboPeers.isEmpty()
+                    && !state.legacyUnattributed.containsKey(id)
+                    && (!rec.pinnedCid.isBlank() || !rec.directPins.isEmpty());
+            boolean hasPeerState = state.kuboPeers.values().stream().anyMatch(p -> {
+                var pr = p.packages.get(id);
+                return pr != null && !pr.isEmpty();
+            });
+            boolean hasKuboState = rec != null && (hasLegacyUnattributedMirror || hasPeerState);
 
             if (safeId && releasePins && hasKuboState) {
                 try (var kubo = openKubo(cfg)) {
@@ -1539,6 +1544,24 @@ public final class PackageService {
                         pins.mfsCid, audit.actual, audit.drifts, audit.details, rec.installedScope,
                         audit.detailMessages));
             }
+            for (var orphanEntry : peer.packages.entrySet()) {
+                token.throwIfCancelled();
+                String orphanId = orphanEntry.getKey();
+                if (state.packages.containsKey(orphanId)) continue;
+                if (targetIdOrNull != null && !targetIdOrNull.equals(orphanId)) continue;
+                var pins = orphanEntry.getValue();
+                if (pins == null || pins.isEmpty()) continue;
+                var audit = new Audit();
+                if (verifiedPeer) audit.checkNode(kubo, pins, changed, token);
+                totalPinsChecked += audit.pinsChecked;
+                if (audit.incomplete) node = NodeReconcileState.DEGRADED;
+                String seeding = reachable && !verifiedPeer ? "UNKNOWN" : pins.seedingState().name();
+                String origin = orphanId.startsWith("cid-") ? "ON_DEMAND" : "SUBSCRIPTION";
+                packages.add(new PackageReconcileEntry(orphanId, orphanId, origin, "REMOVED",
+                        "REMOVED", false, seeding, "", pins.pinnedCid, pins.mfsPath,
+                        pins.mfsCid, audit.actual, audit.drifts, audit.details, "",
+                        audit.detailMessages));
+            }
             for (var pub : state.published.values()) {
                 token.throwIfCancelled();
                 if (targetIdOrNull != null && !targetIdOrNull.equals(pub.id)) continue;
@@ -1575,10 +1598,25 @@ public final class PackageService {
                 boolean journalChanged = journalPresent != Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
                 for (int i = 0; i < packages.size(); i++) {
                     var entry = packages.get(i);
+                    var prior = state.packages.get(entry.id());
                     var latest = snapshot.packages.get(entry.id());
+                    if (prior == null) {
+                        var latestPeer = snapshot.kuboPeers.getOrDefault(reachable ? peerId : previous,
+                                new ChickPkgConfig.State.PeerKuboState());
+                        var latestPins = latestPeer.packages.get(entry.id());
+                        boolean orphanChanged = latest != null || latestPins == null || latestPins.isEmpty()
+                                || !Objects.equals(entry.pinnedCid(), latestPins.pinnedCid)
+                                || !Objects.equals(entry.mfsPath(), latestPins.mfsPath)
+                                || !Objects.equals(entry.mfsCid(), latestPins.mfsCid);
+                        if (journalChanged || orphanChanged) {
+                            packages.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
+                                    "msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit")));
+                        }
+                        continue;
+                    }
                     if (journalChanged || latest == null || !Objects.equals(entry.lastCid(), latest.lastCid)
                             || !Objects.equals(entry.installedScope(), latest.installedScope)
-                            || !Objects.equals(state.packages.get(entry.id()).resolvedCid, latest.resolvedCid)) {
+                            || !Objects.equals(prior.resolvedCid, latest.resolvedCid)) {
                         packages.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
                                 "msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit")));
                     }

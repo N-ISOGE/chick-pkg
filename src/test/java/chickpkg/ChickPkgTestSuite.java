@@ -92,6 +92,12 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Upgrade compatibility: syncOne kindChanged guard, legacy config.json validation & lookup, offline v1 removal (Group 40)",
+                ChickPkgTestSuite::testUpgradeCompatibilityRegressions);
+        run("Author, Consumer and Operator E2E: partial sourceCid tracking, orphan pin reconcile, safe unpin (Group 41)",
+                ChickPkgTestSuite::testAuthorConsumerOperatorE2E);
+        run("POSIX lock contention and direct unit coverage for 9 classes (Group 42)",
+                ChickPkgTestSuite::testPosixLockContentionAndUnitGroups);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1601,6 +1607,16 @@ public final class ChickPkgTestSuite {
     /** Child JVM entry points used to prove cross-process lock and log behavior. */
     private static void childHelper(String[] args) throws Exception {
         switch (args[0]) {
+            case "--hold-data-lock" -> {
+                Path marker = Path.of(args[3]);
+                try (var l0 = AtomicFiles.acquireDataLock(Path.of(args[1]), AtomicFiles.DEFAULT_LOCK_WAIT_MS, null)) {
+                    Path tmp = marker.resolveSibling(marker.getFileName() + ".tmp");
+                    Files.writeString(tmp, "acquired=" + System.currentTimeMillis() + "\n");
+                    Files.move(tmp, marker, StandardCopyOption.ATOMIC_MOVE);
+                    Thread.sleep(Long.parseLong(args[2]));
+                }
+                Files.writeString(marker, "released=" + System.currentTimeMillis() + "\n", StandardOpenOption.APPEND);
+            }
             case "--hold-ipns-lock" -> {
                 Path marker = Path.of(args[4]);
                 try (var l1 = AtomicFiles.acquireIpnsLock(Path.of(args[1]), args[2], null)) {
@@ -3224,13 +3240,8 @@ public final class ChickPkgTestSuite {
             check(JsonCodec.asLong(JsonCodec.parseObject(Files.readString(crashingUpdater.journalFile())),
                     "schemaVersion") == 3L, "journal version");
 
-            if (File.separatorChar == '\\') {
-                try (var lock = java.nio.channels.FileChannel.open(ipfsRoot.resolve("PackOne/s/new.bms"),
-                        StandardOpenOption.READ, com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)) {
-                    expectThrows(IOException.class, "locked rollback", normalUpdater::recoverIfNeeded);
-                    check(Files.readString(normalUpdater.journalFile()).contains("RECOVERY_PENDING"), "recovery marker");
-                }
-            }
+            chickpkg.pkg.WalFaultInjectionHelper.assertLockedRollback(
+                    dataDir, ipfsRoot, kubo, ipfsRoot.resolve("PackOne/s/new.bms"));
             Path backup = ipfsRoot.resolve(".staging-PackOne/rollback/s/a.bms");
             Path saved = Files.move(backup, root.resolve("saved-backup"));
             expectIOException("Missing or invalid rollback backup:", normalUpdater::recoverIfNeeded);
@@ -3244,26 +3255,9 @@ public final class ChickPkgTestSuite {
             ChickPkgConfig.State recoveredState = ChickPkgConfig.State.load(dataDir);
             check(cidV1.equals(recoveredState.packages.get("p1").lastCid), "state.json rolled back to cidV1");
 
-            if (File.separatorChar == '\\') {
-                List<java.nio.channels.FileChannel> locks = new ArrayList<>();
-                var locked = new WalUpdater(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
-                    if (next == WalUpdater.Stage.COMMITTED) {
-                        locks.add(java.nio.channels.FileChannel.open(ipfsRoot.resolve(".staging-PackOne/rollback/s/a.bms"),
-                                StandardOpenOption.READ, com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE));
-                    }
-                });
-                try {
-                    expectThrows(IOException.class, "locked cleanup", () -> locked.apply(recoveredState,
-                            recoveredState.packages.get("p1"), cidV2, m2, p2, true, true, null, null));
-                    check(ChickPkgConfig.State.load(dataDir).packages.get("p1").lifecycle
-                            == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING, "pending cleanup");
-                    check(Files.readString(locked.journalFile()).contains("CLEANUP_PENDING"), "cleanup marker");
-                } finally {
-                    for (var lock : locks) lock.close();
-                }
-                check(normalUpdater.recoverIfNeeded() && Files.notExists(locked.journalFile()), "cleanup resumed");
-                check(contentV2.equals(Files.readString(ipfsRoot.resolve("PackOne/s/a.bms"))), "commit survived cleanup");
-            }
+            chickpkg.pkg.WalFaultInjectionHelper.assertLockedCleanupAndResume(
+                    dataDir, ipfsRoot, kubo, recoveredState, recoveredState.packages.get("p1"),
+                    cidV2, m2, p2, normalUpdater, ipfsRoot.resolve("PackOne/s/a.bms"), contentV2);
             // Malicious journal targeting traversal path is refused without touching outside files
             Path outsideVictim = root.resolve("victim.txt");
             Files.writeString(outsideVictim, "safe");
@@ -3310,14 +3304,8 @@ public final class ChickPkgTestSuite {
             append.run();
             check(Files.readString(first).equals(chart) && Files.readString(second).equals("new"), "append committed");
             Files.writeString(first, "edited");
-            if (File.separatorChar == '\\') {
-                try (var lock = java.nio.channels.FileChannel.open(second, StandardOpenOption.READ,
-                        com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)) {
-                    expectThrows(IOException.class, "second move blocked", append);
-                    check(Files.readString(first).equals("edited") && Files.notExists(base.resolve("first.bms.orig")),
-                            "rollback restores earlier target and removes temporary backup");
-                }
-            }
+            chickpkg.pkg.WalFaultInjectionHelper.assertAppendSecondMoveRollback(
+                    base, first, "edited", second, "new");
             append.run();
             check(Files.readString(base.resolve("second.txt.orig")).equals("old")
                     && Files.readString(base.resolve("second.txt.orig.1")).equals("new")
@@ -5728,6 +5716,466 @@ public final class ChickPkgTestSuite {
             } finally {
                 server.stop(0);
             }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    /** Group 40: Upgrade compatibility regressions (syncOne kindChanged, config.json validation/lookup, offline v1 removal). */
+    private static void testUpgradeCompatibilityRegressions() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-g40-upgrade-");
+        try {
+            // 1. Pre-resolvedCid upgraded record triggers explicit source conversion error on snapshot switch
+            Path data1 = Files.createDirectories(root.resolve("data1"));
+            Path game1 = Files.createDirectories(root.resolve("game1"));
+            var cfg1 = new ChickPkgConfig();
+            cfg1.kuboEndpoint = "http://127.0.0.1:1";
+            cfg1.subscriptions.add(new ChickPkgConfig.Subscription(
+                    "upgraded-sub", "Upgraded Sub", ROOT_CID, true,
+                    ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install));
+            cfg1.save(data1);
+            var st1 = new ChickPkgConfig.State();
+            var rec1 = new ChickPkgConfig.State.PackageRecord();
+            rec1.id = "upgraded-sub";
+            rec1.name = "Upgraded Sub";
+            rec1.address = "_dnslink.example.org";
+            rec1.lastCid = ROOT_CID;
+            rec1.resolvedCid = ""; // Pre-resolvedCid migrated record
+            st1.packages.put(rec1.id, rec1);
+            st1.save(data1);
+            expectIOException("Source kind changed; use explicit source conversion",
+                    () -> new PackageService(data1, game1).syncSubscriptions("upgraded-sub", null, null));
+
+            // 2. Legacy config.json validation fails closed on invalid endpoint, invalid package name, and duplicate IDs
+            Path dataBad = Files.createDirectories(root.resolve("data-bad"));
+            Path badJson = dataBad.resolve("config.json");
+            String badEndpoint = "{\"kuboEndpoint\":\"http://user:pass@127.0.0.1:5001\",\"subscriptions\":[]}";
+            Files.writeString(badJson, badEndpoint);
+            expectIOException("Invalid kubo.rpc_url", () -> ChickPkgConfig.load(dataBad));
+            check(badEndpoint.equals(Files.readString(badJson)), "config.json never mutated on load");
+
+            Files.writeString(badJson, "{\"subscriptions\":[{\"id\":\"ok-id\",\"name\":\"../evil\",\"address\":\"" + ROOT_CID + "\"}]}");
+            expectThrows(IOException.class, "invalid package name in config.json", () -> ChickPkgConfig.load(dataBad));
+
+            Files.writeString(badJson, "{\"subscriptions\":["
+                    + "{\"id\":\"Dup\",\"name\":\"Pack A\",\"address\":\"" + ROOT_CID + "\"},"
+                    + "{\"id\":\"dup\",\"name\":\"Pack B\",\"address\":\"" + ROOT_CID + "\"}"
+                    + "]}");
+            expectIOException("Missing or duplicate subscription", () -> ChickPkgConfig.load(dataBad));
+
+            // 3. Valid legacy config.json without config.toml resolves stored charts via ChartDownloadService.orderedIndexes
+            Path dataJson = Files.createDirectories(root.resolve("data-json"));
+            Path gameJson = Files.createDirectories(root.resolve("game-json"));
+            String validJson = "{\"kuboEndpoint\":\"http://127.0.0.1:5001\",\"subscriptions\":["
+                    + "{\"id\":\"legacy-pack\",\"name\":\"Legacy Pack\",\"address\":\"" + ROOT_CID + "\"}"
+                    + "]}";
+            Files.writeString(dataJson.resolve("config.json"), validJson);
+            check(Files.notExists(dataJson.resolve("config.toml")), "no config.toml present");
+            String chartContent = "#TITLE LegacyJsonChart\n";
+            String chartSha = sha256(chartContent);
+            String chartMd5 = md5(chartContent);
+            var idx = new ChickPkgIndex(1, "legacy-pack", "2026-01-01-r1",
+                    List.of(new ChickPkgIndex.ChartEntry("s/chart.bms", chartMd5, chartSha, List.of())),
+                    List.of(new ChickPkgIndex.FileEntry("s/chart.bms", chartContent.length(), chartSha,
+                            ChickPkgManifest.Category.CHART, false)));
+            PackageIndexStore.saveVerifiedGeneration(dataJson, new PackageIndexStore.StoredIndex(
+                    "legacy-pack", ROOT_CID, System.currentTimeMillis(), false, false, "", 0L, "", idx), null);
+            var resolution = ChartDownloadService.readOnly(dataJson, gameJson).resolveReadOnly(chartSha, null, false);
+            check("index_hit".equals(resolution.status()) && resolution.candidates().size() == 1
+                    && "legacy-pack".equals(resolution.candidates().get(0).packageId()),
+                    "G40: legacy config.json resolves stored chart index read-only");
+            check(validJson.equals(Files.readString(dataJson.resolve("config.json"))),
+                    "G40: config.json untouched after lookup");
+
+            // 4. Offline removeSubscription succeeds on quarantined v1 legacyUnattributed record (leaving quarantine intact),
+            //    while still failing with KuboOfflineOnRemoveException for peer-attributed or non-quarantined legacy pins
+            Path dataV1 = Files.createDirectories(root.resolve("data-v1"));
+            Path gameV1 = Files.createDirectories(root.resolve("game-v1"));
+            var cfgV1 = new ChickPkgConfig();
+            cfgV1.kuboEndpoint = "http://127.0.0.1:1"; // unreachable
+            cfgV1.subscriptions.add(new ChickPkgConfig.Subscription("v1-quarantined", "V1 Quarantined", ROOT_CID, true));
+            cfgV1.subscriptions.add(new ChickPkgConfig.Subscription("v1-unquarantined", "V1 Unquarantined", ROOT_CID, true));
+            cfgV1.subscriptions.add(new ChickPkgConfig.Subscription("v2-peer", "V2 Peer", ROOT_CID, true));
+            cfgV1.save(dataV1);
+
+            // 4a: Quarantined v1 record (empty kuboPeers, present in legacyUnattributed)
+            var stV1 = new ChickPkgConfig.State();
+            var qRec = new ChickPkgConfig.State.PackageRecord();
+            qRec.id = "v1-quarantined";
+            qRec.name = "V1 Quarantined";
+            qRec.lastCid = ROOT_CID;
+            qRec.pinnedCid = ROOT_CID;
+            stV1.packages.put(qRec.id, qRec);
+            stV1.legacyUnattributed.put(qRec.id, new ChickPkgConfig.State.LegacyPinRecord(ROOT_CID, List.of()));
+
+            var uqRec = new ChickPkgConfig.State.PackageRecord();
+            uqRec.id = "v1-unquarantined";
+            uqRec.name = "V1 Unquarantined";
+            uqRec.lastCid = ROOT_CID;
+            uqRec.pinnedCid = ROOT_CID;
+            stV1.packages.put(uqRec.id, uqRec);
+            stV1.save(dataV1);
+
+            var svcV1 = new PackageService(dataV1, gameV1);
+            var removedQ = svcV1.removeSubscription("v1-quarantined", false, null, true);
+            check(!removedQ.kuboOfflineSkipped() && !removedQ.pinsRemoved(),
+                    "G40: quarantined v1 record removes offline without contacting Kubo");
+            var afterQ = ChickPkgConfig.State.load(dataV1);
+            check(!afterQ.packages.containsKey("v1-quarantined")
+                    && afterQ.legacyUnattributed.containsKey("v1-quarantined"),
+                    "G40: legacyUnattributed remains quarantined after removal");
+
+            // 4b: Non-quarantined legacy mirror with empty kuboPeers still throws KuboOfflineOnRemoveException
+            expectThrows(PackageService.KuboOfflineOnRemoveException.class,
+                    "non-quarantined legacy mirror requires Kubo when allowOffline=false",
+                    () -> svcV1.removeSubscription("v1-unquarantined", false, null, true));
+
+            // 4c: Peer-attributed pins still throw KuboOfflineOnRemoveException
+            var peerState = ChickPkgConfig.State.load(dataV1);
+            var pRec = new ChickPkgConfig.State.PackageRecord();
+            pRec.id = "v2-peer";
+            pRec.name = "V2 Peer";
+            pRec.lastCid = ROOT_CID;
+            peerState.packages.put(pRec.id, pRec);
+            var peerPin = new ChickPkgConfig.State.PeerPinRecord();
+            peerPin.pinnedCid = ROOT_CID;
+            peerState.peerState("12D3KooWPeerOffline").packages.put("v2-peer", peerPin);
+            peerState.save(dataV1);
+            expectThrows(PackageService.KuboOfflineOnRemoveException.class,
+                    "peer-attributed pins require Kubo when allowOffline=false",
+                    () -> svcV1.removeSubscription("v2-peer", false, null, true));
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    /** Group 41: Combined Author, Consumer, and Operator E2E (gen1/gen2 partial sourceCid, orphan reconcile, safe unpin). */
+    private static void testAuthorConsumerOperatorE2E() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-g41-e2e-");
+        try {
+            String peerId = "12D3KooWCombinedE2EPeer";
+            String cidGen1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cidGen2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            String chart1Body = "#TITLE E2E Song Gen1\n";
+            String chart2Body = "#TITLE E2E Song Gen2\n";
+            String chart1Sha = sha256(chart1Body);
+            String chart1Md5 = md5(chart1Body);
+            String chart2Sha = sha256(chart2Body);
+            String chart2Md5 = md5(chart2Body);
+
+            // Author creates and signs Gen 1 and Gen 2 packs
+            Path authorData = Files.createDirectories(root.resolve("author-data"));
+            var pubKey = ChickPkgKeyStore.generateKey(authorData, "E2E Author", KeyScope.publisher, "");
+            var pkgKey = ChickPkgKeyStore.generateKey(authorData, "E2E Pack IPNS", KeyScope.package_scope, "e2e-pack");
+
+            Path gen1Dir = Files.createDirectories(root.resolve("author-gen1"));
+            Files.createDirectories(gen1Dir.resolve("s1"));
+            Files.writeString(gen1Dir.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'e2e-pack'\nname = 'E2E Pack'\nversion = '2026-01-01-r1'\n");
+            Files.writeString(gen1Dir.resolve("s1/a.bms"), chart1Body);
+            Files.writeString(gen1Dir.resolve(ChickPkgIndex.FILE_NAME),
+                    ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(gen1Dir, authorData), gen1Dir).toJson());
+            LocalPackageSigner.signLocalPackage(gen1Dir, authorData, pubKey, 1_700_000_001_000L, pkgKey.ipnsId());
+
+            Path gen2Dir = Files.createDirectories(root.resolve("author-gen2"));
+            Files.createDirectories(gen2Dir.resolve("s1"));
+            Files.createDirectories(gen2Dir.resolve("s2"));
+            Files.writeString(gen2Dir.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'e2e-pack'\nname = 'E2E Pack'\nversion = '2026-01-02-r1'\n");
+            Files.writeString(gen2Dir.resolve("s1/a.bms"), chart1Body);
+            Files.writeString(gen2Dir.resolve("s2/b.bms"), chart2Body);
+            Files.writeString(gen2Dir.resolve(ChickPkgIndex.FILE_NAME),
+                    ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(gen2Dir, authorData), gen2Dir).toJson());
+            LocalPackageSigner.signLocalPackage(gen2Dir, authorData, pubKey, 1_700_000_002_000L, pkgKey.ipnsId());
+
+            // Loopback fake Kubo serving Gen 1 & Gen 2 DAGs, pins, MFS, and IPNS
+            Map<String, Map<String, byte[]>> cidFiles = new ConcurrentHashMap<>();
+            Map<String, byte[]> g1Map = new LinkedHashMap<>();
+            for (String f : List.of(ChickPkgToml.FILE_NAME, "s1/a.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                g1Map.put(f, Files.readAllBytes(gen1Dir.resolve(f)));
+            }
+            Map<String, byte[]> g2Map = new LinkedHashMap<>();
+            for (String f : List.of(ChickPkgToml.FILE_NAME, "s1/a.bms", "s2/b.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                g2Map.put(f, Files.readAllBytes(gen2Dir.resolve(f)));
+            }
+            cidFiles.put(cidGen1, g1Map);
+            cidFiles.put(cidGen2, g2Map);
+
+            AtomicReference<String> currentIpnsTarget = new AtomicReference<>("/ipfs/" + cidGen1);
+            Map<String, String> pins = new ConcurrentHashMap<>();
+            Map<String, String> mfs = new ConcurrentHashMap<>();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                String q = ex.getRequestURI().getRawQuery();
+                List<String> args = new ArrayList<>();
+                boolean recursive = true;
+                if (q != null) {
+                    for (String kv : q.split("&")) {
+                        if (kv.startsWith("arg=")) args.add(java.net.URLDecoder.decode(kv.substring(4), StandardCharsets.UTF_8));
+                        if (kv.equals("recursive=false")) recursive = false;
+                    }
+                }
+                String arg = args.isEmpty() ? "" : args.get(0);
+                int code = 200;
+                byte[] body;
+                if (path.endsWith("/version")) {
+                    body = "{\"Version\":\"0.43.0\"}".getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/diag/healthy")) {
+                    body = "{\"Healthy\":true}".getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/id")) {
+                    body = ("{\"ID\":\"" + peerId + "\"}").getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/key/list")) {
+                    body = "{\"Keys\":[]}".getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/name/resolve")) {
+                    body = ("{\"Path\":\"" + currentIpnsTarget.get() + "\"}").getBytes(StandardCharsets.UTF_8);
+                } else if (path.equals("/api/v0/ls")) {
+                    String cid = arg.replace("/ipfs/", "");
+                    var files = cidFiles.get(cid);
+                    if (files == null) {
+                        code = 500;
+                        body = "{\"Message\":\"not found\"}".getBytes(StandardCharsets.UTF_8);
+                    } else {
+                        List<Map<String, Object>> links = new ArrayList<>();
+                        for (String rel : files.keySet()) {
+                            String top = rel.contains("/") ? rel.substring(0, rel.indexOf('/')) : rel;
+                            if (links.stream().noneMatch(l -> top.equals(l.get("Name")))) {
+                                links.add(Map.of("Name", top, "Hash", cid, "Type", rel.contains("/") ? 1 : 2));
+                            }
+                        }
+                        body = JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Hash", cid, "Links", links))))
+                                .getBytes(StandardCharsets.UTF_8);
+                    }
+                } else if (path.endsWith("/cat")) {
+                    String clean = arg.startsWith("/ipfs/") ? arg.substring(6) : arg;
+                    int slash = clean.indexOf('/');
+                    String cid = slash > 0 ? clean.substring(0, slash) : clean;
+                    String rel = slash > 0 ? clean.substring(slash + 1) : "";
+                    byte[] data = cidFiles.getOrDefault(cid, Map.of()).get(rel);
+                    if (data == null) {
+                        code = 500;
+                        body = "{\"Message\":\"not found\"}".getBytes(StandardCharsets.UTF_8);
+                    } else {
+                        body = data;
+                    }
+                } else if (path.endsWith("/pin/add")) {
+                    String targetCid = arg.contains("/") ? cidGen1 : arg;
+                    if (arg.startsWith(cidGen2)) targetCid = cidGen2;
+                    pins.put(targetCid, recursive ? "recursive" : "direct");
+                    body = JsonCodec.stringify(Map.of("Pins", List.of(targetCid))).getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/pin/ls")) {
+                    Map<String, Object> keys = new LinkedHashMap<>();
+                    for (String a : args) {
+                        String t = pins.get(a);
+                        if (t != null) keys.put(a, Map.of("Type", t));
+                    }
+                    if (!args.isEmpty() && keys.isEmpty()) {
+                        code = 500;
+                        body = "{\"Message\":\"is not pinned\"}".getBytes(StandardCharsets.UTF_8);
+                    } else {
+                        body = JsonCodec.stringify(Map.of("Keys", keys)).getBytes(StandardCharsets.UTF_8);
+                    }
+                } else if (path.endsWith("/pin/rm")) {
+                    pins.remove(arg);
+                    body = JsonCodec.stringify(Map.of("Pins", List.of(arg))).getBytes(StandardCharsets.UTF_8);
+                } else if (path.endsWith("/files/stat")) {
+                    String h = mfs.get(arg);
+                    if (h == null) {
+                        code = 500;
+                        body = "{\"Message\":\"file does not exist\"}".getBytes(StandardCharsets.UTF_8);
+                    } else {
+                        body = ("{\"Hash\":\"" + h + "\"}").getBytes(StandardCharsets.UTF_8);
+                    }
+                } else if (path.endsWith("/files/mkdir")) {
+                    body = new byte[0];
+                } else if (path.endsWith("/files/cp")) {
+                    String src = args.get(0).replace("/ipfs/", "");
+                    String dst = args.get(1);
+                    mfs.put(dst, src);
+                    body = new byte[0];
+                } else if (path.endsWith("/files/rm")) {
+                    mfs.remove(arg);
+                    body = new byte[0];
+                } else {
+                    code = 404;
+                    body = new byte[0];
+                }
+                ex.sendResponseHeaders(code, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            try {
+                // Consumer subscribes in index_only mode, syncs Gen 1, and lazily downloads s1/a.bms
+                Path consumerData = Files.createDirectories(root.resolve("consumer-data"));
+                Path consumerGame = Files.createDirectories(root.resolve("consumer-game"));
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.installed_only;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "e2e-pack", "E2E Pack", "ipns://" + pkgKey.ipnsId(), true,
+                        ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.index_only));
+                cfg.save(consumerData);
+
+                var svc = new PackageService(consumerData, consumerGame);
+                var dl = ChartDownloadService.readOnly(consumerData, consumerGame);
+                svc.syncSubscriptions("e2e-pack", null, null);
+                var dl1 = svc.downloadByRequest(chart1Sha, chart1Md5, null, null, null, null, null);
+                check(dl1.matchedCharts().size() == 1, "G41: gen1 chart downloaded lazily");
+
+                // Author publishes Gen 2 -> Consumer syncs Gen 2 index and lazily downloads s2/b.bms
+                currentIpnsTarget.set("/ipfs/" + cidGen2);
+                svc.syncSubscriptions("e2e-pack", null, null);
+                var dl2 = svc.downloadByRequest(chart2Sha, chart2Md5, null, null, null, null, null);
+                check(dl2.matchedCharts().size() == 1, "G41: gen2 chart downloaded lazily");
+
+                var stAfterPartial = ChickPkgConfig.State.load(consumerData);
+                var partialRec = stAfterPartial.packages.get("e2e-pack");
+                check(cidGen2.equals(partialRec.lastCid), "G41: applyPartial advanced record.lastCid to gen2");
+                check(cidGen1.equals(partialRec.files.get("s1/a.bms").sourceCid()),
+                        "G41: gen1 file retains gen1 sourceCid");
+                check(cidGen2.equals(partialRec.files.get("s2/b.bms").sourceCid()),
+                        "G41: gen2 file records gen2 sourceCid");
+
+                // resolveReadOnly returns true per-file generation CIDs offline & lock-free
+                var res1 = dl.resolveReadOnly(chart1Sha, null, false);
+                var res2 = dl.resolveReadOnly(chart2Sha, null, false);
+                check("local_hit".equals(res1.status()) && cidGen1.equals(res1.candidates().get(0).rootCid()),
+                        "G41: resolveReadOnly returns gen1 CID for gen1 chart");
+                check("local_hit".equals(res2.status()) && cidGen2.equals(res2.candidates().get(0).rootCid()),
+                        "G41: resolveReadOnly returns gen2 CID for gen2 chart");
+
+                // Backward-compatibility: state.json v2 ManagedFile without sourceCid falls back to rec.lastCid
+                Path compatData = Files.createDirectories(root.resolve("compat-data"));
+                Path compatGame = Files.createDirectories(root.resolve("compat-game"));
+                cfg.save(compatData);
+                Path compatFile = Files.createDirectories(compatGame.resolve("ipfs/E2E Pack/s1")).resolve("a.bms");
+                Files.writeString(compatFile, chart1Body);
+                var compatState = new ChickPkgConfig.State();
+                var compatRec = new ChickPkgConfig.State.PackageRecord();
+                compatRec.id = "e2e-pack";
+                compatRec.name = "E2E Pack";
+                compatRec.lastCid = cidGen1;
+                compatRec.files.put("s1/a.bms", new ChickPkgConfig.State.ManagedFile(
+                        chart1Sha, chart1Body.length(), ChickPkgManifest.Category.CHART, false));
+                compatRec.chartHashIndex.put("sha256:" + chart1Sha, "s1/a.bms");
+                compatState.packages.put(compatRec.id, compatRec);
+                compatState.save(compatData);
+                check(!Files.readString(compatData.resolve("state.json")).contains("sourceCid"),
+                        "G41: blank sourceCid omitted from v2 state.json");
+                var compatRes = ChartDownloadService.readOnly(compatData, compatGame)
+                        .resolveReadOnly(chart1Sha, null, false);
+                check("local_hit".equals(compatRes.status()) && cidGen1.equals(compatRes.candidates().get(0).rootCid()),
+                        "G41: missing sourceCid falls back to rec.lastCid");
+
+                // Operator switches to full_pack, syncs full Gen 2, then removes with --keep-pins (leaving orphan pins + MFS)
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.set(0, new ChickPkgConfig.Subscription(
+                        "e2e-pack", "E2E Pack", "ipns://" + pkgKey.ipnsId(), true,
+                        ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install));
+                cfg.save(consumerData);
+                svc.syncSubscriptions("e2e-pack", null, null);
+                check(pins.containsKey(cidGen2) && mfs.containsKey("/chick-pkg/sub/e2e-pack"),
+                        "G41: full_pack pinned gen2 and linked MFS");
+
+                // Remove with releasePins=false (like --keep-pins or --allow-offline)
+                svc.removeSubscription("e2e-pack", false, null, false);
+                check(!ChickPkgConfig.State.load(consumerData).packages.containsKey("e2e-pack"),
+                        "G41: package removed from state.packages");
+
+                // Operator runs reconcile -> orphaned peer.packages entry is surfaced as REMOVED
+                var report = svc.reconcile(null, false, null);
+                var orphanEntry = report.packages().stream()
+                        .filter(e -> "e2e-pack".equals(e.id())).findFirst().orElse(null);
+                check(orphanEntry != null
+                        && "REMOVED".equals(orphanEntry.lifecycle())
+                        && "REMOVED".equals(orphanEntry.localStatus())
+                        && cidGen2.equals(orphanEntry.pinnedCid())
+                        && "/chick-pkg/sub/e2e-pack".equals(orphanEntry.mfsPath())
+                        && orphanEntry.drifts().isEmpty(),
+                        "G41: reconcile surfaces orphaned peer.packages entry with full audit: " + orphanEntry);
+
+                // unpinRawCid is blocked while orphan owns cidGen2
+                expectThrows(IOException.class, "unpinRawCid blocked by orphan pin",
+                        () -> svc.unpinRawCid(cidGen2));
+
+                // Operator explicitly releases orphan by package ID
+                var unpinRes = svc.unpinTarget("e2e-pack", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                check(unpinRes.ownershipReleased() && unpinRes.verified(),
+                        "G41: targeted unpin releases orphaned peer.packages entry");
+                var reportAfter = svc.reconcile(null, false, null);
+                check(reportAfter.packages().stream().noneMatch(e -> "e2e-pack".equals(e.id())),
+                        "G41: orphan gone from reconcile after targeted release");
+
+                // Now raw unpin succeeds on cidGen2 (re-pin externally first so Kubo has it)
+                pins.put(cidGen2, "recursive");
+                svc.unpinRawCid(cidGen2);
+                check(!pins.containsKey(cidGen2),
+                        "G41: unpinRawCid succeeds after orphan released");
+            } finally {
+                server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    /** Group 42: POSIX lock contention (L0/L1 across threads & child JVMs) + direct unit tests for 9 classes. */
+    private static void testPosixLockContentionAndUnitGroups() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-g42-locks-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+
+            // 1. In-JVM L0 lock contention and L0 -> L1 lock hierarchy violation
+            try (var l0 = AtomicFiles.acquireDataLock(dataDir, 200, null)) {
+                expectThrows(IllegalStateException.class, "L0 -> L1 hierarchy violation",
+                        () -> AtomicFiles.acquireIpnsLock(dataDir, "k51test", null));
+                var contended = new AtomicBoolean();
+                Thread t = new Thread(() -> {
+                    try (var ignored = AtomicFiles.acquireDataLock(dataDir, 80, null)) {
+                        // should not acquire while main holds L0
+                    } catch (AtomicFiles.LockBusyException expected) {
+                        contended.set(true);
+                    } catch (IOException ignored) {
+                    }
+                });
+                t.start();
+                t.join(5_000);
+                check(contended.get(), "G42: in-JVM thread hits LockBusyException on L0");
+            }
+
+            // 2. Cross-JVM L0 lock contention using --hold-data-lock child helper
+            Path l0Marker = root.resolve("l0.marker");
+            Process l0Holder = childJvm("--hold-data-lock", dataDir.toString(), "450", l0Marker.toString());
+            try {
+                awaitFile(l0Marker, 15_000);
+                expectThrows(AtomicFiles.LockBusyException.class, "cross-JVM L0 lock busy",
+                        () -> AtomicFiles.acquireDataLock(dataDir, 80, null));
+                try (var acquired = AtomicFiles.acquireDataLock(dataDir, 5_000, null)) {
+                    check(acquired != null, "G42: L0 acquired after child released");
+                }
+            } finally {
+                awaitExit(l0Holder);
+            }
+
+            // 3. Cross-JVM L1 IPNS lock serialization using --hold-ipns-lock child helper
+            Path l1Marker = root.resolve("l1.marker");
+            Process l1Holder = childJvm("--hold-ipns-lock", dataDir.toString(), "k51g42lock", "350", l1Marker.toString());
+            try {
+                awaitFile(l1Marker, 15_000);
+                try (var l1 = AtomicFiles.acquireIpnsLock(dataDir, "k51g42lock", null)) {
+                    long acquiredAt = System.currentTimeMillis();
+                    check(acquiredAt >= markerValue(l1Marker, "acquired"), "G42: L1 waited for child JVM");
+                }
+            } finally {
+                awaitExit(l1Holder);
+            }
+
+            // 4. Direct unit tests for all 9 previously unreferenced classes
+            chickpkg.pkg.PkgUnitTests.runAll();
+            chickpkg.ipfs.IpfsUnitTests.runAll();
+            chickpkg.crypto.CryptoUnitTests.runAll();
+            chickpkg.ui.UiUnitTests.runAll();
         } finally {
             WalUpdater.deleteTree(root);
         }

@@ -109,8 +109,9 @@ public final class ChartDownloadService {
      * except that {@code strict} rethrows filesystem errors so the read-only lookup can report staleness.
      */
     private List<PackageIndexStore.StoredIndex> orderedIndexes(ChickPkgConfig cfg, boolean strict) throws IOException {
-        if (!Files.isRegularFile(dataDir.resolve("config.toml"), LinkOption.NOFOLLOW_LINKS)
-                || !Files.isDirectory(dataDir.resolve("indexes"), LinkOption.NOFOLLOW_LINKS)) return List.of();
+        boolean hasConfig = Files.isRegularFile(dataDir.resolve("config.toml"), LinkOption.NOFOLLOW_LINKS)
+                || Files.isRegularFile(dataDir.resolve("config.json"), LinkOption.NOFOLLOW_LINKS);
+        if (!hasConfig || !Files.isDirectory(dataDir.resolve("indexes"), LinkOption.NOFOLLOW_LINKS)) return List.of();
         var out = new ArrayList<PackageIndexStore.StoredIndex>();
         for (var sub : cfg.subscriptions) {
             if (!sub.enabled()) continue;
@@ -231,7 +232,9 @@ public final class ChartDownloadService {
             Path chart = localChart(ipfsRoot, rec, sha, m);
             if (chart == null) continue;
             String rel = rec.chartHashIndex.get(sha != null ? "sha256:" + sha : "md5:" + m);
-            found.add(new Candidate(rec.id, rel, "direct", rec.lastCid, !rec.signedFilesDigest.isBlank(), rec.stale));
+            var mf = rel == null ? null : rec.files.get(rel);
+            String rootCid = mf != null && !mf.sourceCid().isBlank() ? mf.sourceCid() : rec.lastCid;
+            found.add(new Candidate(rec.id, rel, "direct", rootCid, !rec.signedFilesDigest.isBlank(), rec.stale));
         }
         boolean local = !found.isEmpty();
         var parents = new ArrayList<Candidate>();
@@ -638,7 +641,12 @@ public final class ChartDownloadService {
         }
     }
 
-    private record AppendMove(Path staged, Path target, Path backup) {}
+    record AppendMove(Path staged, Path target, Path backup) {}
+
+    @FunctionalInterface
+    interface MoveOp {
+        void move(Path src, Path dst) throws IOException;
+    }
 
     @FunctionalInterface
     private interface UndoAppend {
@@ -708,6 +716,11 @@ public final class ChartDownloadService {
     }
 
     private static void applyAppend(List<AppendMove> moves, Set<Path> directories) throws IOException {
+        applyAppend(moves, directories, (src, dst) -> Files.move(src, dst));
+    }
+
+    static void applyAppend(List<AppendMove> moves, Set<Path> directories, MoveOp mover) throws IOException {
+        MoveOp moveOp = mover == null ? (src, dst) -> Files.move(src, dst) : mover;
         Deque<UndoAppend> undo = new ArrayDeque<>();
         try {
             for (Path dir : directories) {
@@ -717,10 +730,10 @@ public final class ChartDownloadService {
             for (AppendMove move : moves) {
                 Path target = move.target();
                 if (move.backup() != null) {
-                    Files.move(target, move.backup());
+                    moveOp.move(target, move.backup());
                     undo.push(() -> ChickPkgConfig.moveWithBackoff(move.backup(), target));
                 }
-                Files.move(move.staged(), target);
+                moveOp.move(move.staged(), target);
                 if (move.backup() == null) undo.push(() -> ChickPkgConfig.deleteWithBackoff(target));
             }
         } catch (IOException | RuntimeException failure) {

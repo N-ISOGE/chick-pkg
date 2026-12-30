@@ -35,6 +35,28 @@ public final class WalUpdater {
         StagingVerifier NONE = dir -> {};
     }
 
+    @FunctionalInterface
+    interface DeleteOp {
+        boolean delete(Path target) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface CopyOp {
+        void copy(Path src, Path dst) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface DeleteTreeOp {
+        void deleteTree(Path dir) throws IOException;
+    }
+
+    record IoOps(DeleteOp delete, CopyOp copy, DeleteTreeOp deleteTree) {
+        static final IoOps DEFAULT = new IoOps(
+                ChickPkgConfig::deleteWithBackoff,
+                ChickPkgConfig::copyWithBackoff,
+                WalUpdater::deleteTree);
+    }
+
     /**
      * {@code warningMessages} carry UI keys from the source; {@code warnings} keeps their English fallback text
      * for CLI/JSON and legacy callers.
@@ -65,9 +87,10 @@ public final class WalUpdater {
     private final KuboClient kubo;
     private final ChickPkgManifest.Limits limits;
     private final FaultInjector faultInjector;
+    private final IoOps ioOps;
 
     public WalUpdater(Path dataDir, Path ipfsRoot, KuboClient kubo) {
-        this(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, FaultInjector.NONE);
+        this(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, FaultInjector.NONE, IoOps.DEFAULT);
     }
 
     public WalUpdater(
@@ -77,11 +100,23 @@ public final class WalUpdater {
             ChickPkgManifest.Limits limits,
             FaultInjector faultInjector
     ) {
+        this(dataDir, ipfsRoot, kubo, limits, faultInjector, IoOps.DEFAULT);
+    }
+
+    WalUpdater(
+            Path dataDir,
+            Path ipfsRoot,
+            KuboClient kubo,
+            ChickPkgManifest.Limits limits,
+            FaultInjector faultInjector,
+            IoOps ioOps
+    ) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.ipfsRoot = ipfsRoot.toAbsolutePath().normalize();
         this.kubo = kubo;
         this.limits = limits;
         this.faultInjector = faultInjector == null ? FaultInjector.NONE : faultInjector;
+        this.ioOps = ioOps == null ? IoOps.DEFAULT : ioOps;
     }
 
     public Path journalFile() {
@@ -144,7 +179,7 @@ public final class WalUpdater {
         Path rollbackDir = stagingDir.resolve("rollback");
 
         if (stage == Stage.COMMITTED) {
-            deleteTree(stagingDir);
+            ioOps.deleteTree().deleteTree(stagingDir);
             // Snapshot only: the journal overlay must not be persisted into state.json.
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
@@ -152,13 +187,13 @@ public final class WalUpdater {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
                 state.save(dataDir);
             }
-            ChickPkgConfig.deleteWithBackoff(jf);
+            ioOps.delete().delete(jf);
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=COMMITTED action=cleanup_completed");
             return true;
         }
         if (stage == Stage.ROLLED_BACK) {
-            deleteTree(stagingDir);
-            ChickPkgConfig.deleteWithBackoff(jf);
+            ioOps.deleteTree().deleteTree(stagingDir);
+            ioOps.delete().delete(jf);
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=ROLLED_BACK action=rollback_cleanup_completed");
             return true;
         }
@@ -186,7 +221,7 @@ public final class WalUpdater {
             }
         }
         for (Path target : createdTargets) {
-            ChickPkgConfig.deleteWithBackoff(target);
+            ioOps.delete().delete(target);
         }
         int skippedIdentical = 0;
         for (var restore : restores.entrySet()) {
@@ -199,7 +234,7 @@ public final class WalUpdater {
             }
             Files.createDirectories(target.getParent());
             // Retain the source in case a later restore fails and recovery is retried.
-            ChickPkgConfig.copyWithBackoff(backup, target);
+            ioOps.copy().copy(backup, target);
         }
 
         // Restore previous state.json entry if it had been mutated
@@ -223,8 +258,8 @@ public final class WalUpdater {
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
         writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
                 Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null);
-        deleteTree(stagingDir);
-        ChickPkgConfig.deleteWithBackoff(jf);
+        ioOps.deleteTree().deleteTree(stagingDir);
+        ioOps.delete().delete(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
                 + " backups=" + restores.size()
                 + " skippedIdentical=" + skippedIdentical
@@ -477,9 +512,9 @@ public final class WalUpdater {
         boolean sameCid = targetCid.equals(record.lastCid);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
         if (partial) {
-            if (record.lastCid == null || record.lastCid.isBlank()) record.lastCid = targetCid;
             boolean diverged = existingInState != null && existingInState.lastCid != null && !existingInState.lastCid.isBlank()
                     && !existingInState.lastCid.equals(targetCid);
+            record.lastCid = targetCid;
             if (diverged || (!"FULL".equals(record.installedScope) && !"NON_BGA".equals(record.installedScope)))
                 record.installedScope = "PARTIAL";
         } else {
@@ -508,7 +543,7 @@ public final class WalUpdater {
                 }
             }
             record.files.put(f.path(), new ChickPkgConfig.State.ManagedFile(
-                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status));
+                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status, targetCid));
         }
 
         if (!partial) record.chartHashIndex.clear();
@@ -577,10 +612,10 @@ public final class WalUpdater {
         writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
         state.save(dataDir);
-        deleteTree(stagingDir);
+        ioOps.deleteTree().deleteTree(stagingDir);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
-        ChickPkgConfig.deleteWithBackoff(journalFile());
+        ioOps.delete().delete(journalFile());
         int pinCount = !partial && seeding == ChickPkgConfig.Seeding.full_pack ? 1 : desired.size();
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);

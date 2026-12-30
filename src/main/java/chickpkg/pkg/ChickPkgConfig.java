@@ -118,25 +118,40 @@ public final class ChickPkgConfig {
         Map<String, Object> obj = JsonCodec.parseObject(text);
         ChickPkgConfig cfg = new ChickPkgConfig();
         cfg.setEndpoint(JsonCodec.asString(obj, "kuboEndpoint"));
+        if (!cfg.automatic) {
+            try {
+                KuboClient.validateEndpoint(URI.create(cfg.kuboEndpoint));
+            } catch (IllegalArgumentException e) {
+                // URI parse errors may include credentials from the input.
+                throw new IOException("Invalid kubo.rpc_url: expected HTTP or HTTPS with a host and no credentials");
+            }
+        }
         cfg.kuboBearerToken = nonNull(JsonCodec.asString(obj, "kuboBearerToken"));
         cfg.ipfsRoot = nonBlank(JsonCodec.asString(obj, "ipfsRoot"), DEFAULT_IPFS_ROOT);
         cfg.includeBga = boolOr(JsonCodec.asBoolean(obj, "includeBga"), true);
         cfg.preserveOrig = boolOr(JsonCodec.asBoolean(obj, "preserveOrig"), true);
         cfg.localNodeOnly = boolOr(JsonCodec.asBoolean(obj, "localNodeOnly"), true);
         cfg.trustlessGateway = nonNull(JsonCodec.asString(obj, "trustlessGateway"));
+        if (obj.containsKey("subscriptions") && obj.get("subscriptions") != null && !(obj.get("subscriptions") instanceof List<?>)) {
+            throw new IOException("Invalid configuration tables");
+        }
         List<Object> rawSubs = JsonCodec.asList(obj, "subscriptions");
         if (rawSubs != null) {
+            Set<String> ids = new HashSet<>();
+            Set<String> names = new HashSet<>();
             for (Object item : rawSubs) {
-                if (!(item instanceof Map<?, ?> m)) continue;
+                if (!(item instanceof Map<?, ?> m)) throw new IOException("Invalid subscription");
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) m;
-                String id = JsonCodec.asString(sm, "id");
-                String name = JsonCodec.asString(sm, "name");
-                String address = JsonCodec.asString(sm, "address");
-
-                if (id != null && !id.isBlank() && address != null && !address.isBlank()) {
-                    cfg.subscriptions.add(new Subscription(id.trim(), nonBlank(name, id.trim()), address.trim(), true));
+                String id = nonNull(JsonCodec.asString(sm, "id"));
+                String name = nonBlank(JsonCodec.asString(sm, "name"), id);
+                if (!name.equals(id) || isSafeSubscriptionId(id)) name = PathSafety.validatePackageName(name);
+                String address = nonNull(JsonCodec.asString(sm, "address"));
+                if (id.isBlank() || address.isBlank() || !ids.add(id.toLowerCase(Locale.ROOT))
+                        || !names.add(name.toLowerCase(Locale.ROOT))) {
+                    throw new IOException("Missing or duplicate subscription: " + id);
                 }
+                cfg.subscriptions.add(new Subscription(id, name, address, true));
             }
         }
         return cfg;
@@ -453,9 +468,15 @@ public final class ChickPkgConfig {
     private static boolean boolOr(Boolean b, boolean fallback) { return b == null ? fallback : b; }
 
     public static final class State {
-        public record ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve, FileState state) {
+        public record ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve, FileState state, String sourceCid) {
+            public ManagedFile {
+                sourceCid = sourceCid == null ? "" : sourceCid;
+            }
             public ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve) {
-                this(sha256, fileSize, category, preserve, FileState.MANAGED);
+                this(sha256, fileSize, category, preserve, FileState.MANAGED, "");
+            }
+            public ManagedFile(String sha256, long fileSize, ChickPkgManifest.Category category, boolean preserve, FileState state) {
+                this(sha256, fileSize, category, preserve, state, "");
             }
             public Map<String, Object> toMap() {
                 Map<String, Object> m = new LinkedHashMap<>();
@@ -464,6 +485,7 @@ public final class ChickPkgConfig {
                 m.put("category", category.wireValue());
                 m.put("preserve", preserve);
                 m.put("state", state.name());
+                if (!sourceCid.isBlank()) m.put("sourceCid", sourceCid);
                 return m;
             }
         }
@@ -583,8 +605,9 @@ public final class ChickPkgConfig {
                         Long sz = JsonCodec.asLong(fMap, "fileSize");
                         ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(JsonCodec.asString(fMap, "category"));
                         boolean pres = Boolean.TRUE.equals(JsonCodec.asBoolean(fMap, "preserve"));
+                        String sourceCid = nonNull(JsonCodec.asString(fMap, "sourceCid"));
                         r.files.put(rel, new ManagedFile(sha, sz == null ? -1L : sz, cat, pres,
-                                FileState.parse(JsonCodec.asString(fMap, "state"))));
+                                FileState.parse(JsonCodec.asString(fMap, "state")), sourceCid));
                     }
                 }
                 Map<String, Object> idx = JsonCodec.asObject(pm, "chartHashIndex");
