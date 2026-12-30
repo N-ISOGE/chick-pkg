@@ -2203,7 +2203,7 @@ public final class ChickPkgTestSuite {
             var messages = new ArrayList<String>();
             var result = PackagePublisher.publish(data, data, pack, pubKey.keyId(), key.keyId(), true, true, null,
                     null, new KuboClient.CancellationToken(), messages::add, null, false);
-            check(calls.equals(List.of("id", "add", "id", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
+            check(calls.equals(List.of("id", "add", "id", "pin/ls", "pin/ls", "pin/add", "files/stat", "files/mkdir", "files/cp", "key/list", "id", "key/import", "name/publish")),
                     "publish sequence: " + calls);
             var publication = ChickPkgConfig.State.load(data);
             var pins = publication.kuboPeers.get("publisher").published.get(meta.id);
@@ -3047,10 +3047,11 @@ public final class ChickPkgTestSuite {
         replies.add(new Reply(stat, 500, "does not exist"));
         replies.add(new Reply("files/mkdir?arg=/chick-pkg/pub&parents=true", 200, "{}"));
         replies.add(new Reply("files/cp?arg=" + source + "&arg=" + path, 200, "{}"));
-        replies.add(new Reply("pin/ls?arg=" + source + "&type=all", 200,
+        replies.add(new Reply("pin/ls?arg=" + source + "&type=recursive", 200,
                 JsonCodec.stringify(Map.of("Keys", Map.of(ROOT_CID, Map.of())))));
         replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=recursive", 500, "not pinned"));
-        replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=all", 200, "{\"Keys\":{}}"));
+        replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=recursive", 500, "not pinned"));
+        replies.add(new Reply("pin/ls?arg=" + ROOT_CID + "&type=direct", 200, "{\"Keys\":{}}"));
         replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=true", 500, "already pinned"));
         replies.add(new Reply("pin/add?arg=" + ROOT_CID + "&recursive=false", 500, "already pinned"));
         replies.add(new Reply("pin/rm?arg=" + source + "&recursive=false", 500, "not pinned"));
