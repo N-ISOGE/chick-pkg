@@ -624,7 +624,14 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public Map<String, Object> pinList() throws IOException {
-        return postJson("/api/v0/pin/ls?type=all", controlTimeout);
+        Map<String, Object> merged = new LinkedHashMap<>();
+        Map<String, Object> direct = JsonCodec.asObject(postJson("/api/v0/pin/ls?type=direct", controlTimeout), "Keys");
+        if (direct != null) merged.putAll(direct);
+        Map<String, Object> recursive = JsonCodec.asObject(postJson("/api/v0/pin/ls?type=recursive", controlTimeout), "Keys");
+        if (recursive != null) merged.putAll(recursive);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("Keys", merged);
+        return out;
     }
 
     public void pinAddFile(String cid) throws IOException {
@@ -808,28 +815,36 @@ public final class KuboClient implements AutoCloseable {
     public enum PinKind { ABSENT, DIRECT, RECURSIVE, INDIRECT, UNKNOWN }
 
     public boolean isRecursivelyPinned(String cid) throws IOException {
-        return isValidCid(cid) && pinKeys(cid, true).containsKey(cid);
+        return isValidCid(cid) && pinKeys(cid, "recursive").containsKey(cid);
     }
 
     public boolean isPinned(String cidOrPath, boolean recursiveOnly) throws IOException {
-        return !pinKeys(cidOrPath, recursiveOnly).isEmpty();
+        if (!pinKeys(cidOrPath, "recursive").isEmpty()) return true;
+        return !recursiveOnly && !pinKeys(cidOrPath, "direct").isEmpty();
     }
 
     /**
-     * Checks a list of pin targets in multi-arg batches (avoiding unfiltered pin/ls)
+     * Checks a list of pin targets in multi-arg batches using O(1) explicit pin types
+     * ({@code recursive} / {@code direct}, never {@code all} which traverses indirect DAGs)
      * and falls back to per-target checks only for chunks reporting a missing pin.
      */
     public Set<String> findMissingPins(List<String> targets, boolean recursiveOnly, CancellationToken cancel)
             throws IOException {
+        if (targets == null || targets.isEmpty()) return new LinkedHashSet<>();
+        Set<String> missingRecursive = findMissingPinsByType(targets, "recursive", cancel);
+        if (recursiveOnly || missingRecursive.isEmpty()) return missingRecursive;
+        return findMissingPinsByType(new ArrayList<>(missingRecursive), "direct", cancel);
+    }
+
+    private Set<String> findMissingPinsByType(List<String> targets, String type, CancellationToken cancel)
+            throws IOException {
         Set<String> missing = new LinkedHashSet<>();
-        if (targets == null || targets.isEmpty()) return missing;
         if (targets.size() == 1) {
             if (cancel != null) cancel.throwIfCancelled();
             String single = targets.get(0);
-            if (!isPinned(single, recursiveOnly)) missing.add(single);
+            if (pinKeys(single, type).isEmpty()) missing.add(single);
             return missing;
         }
-        String type = recursiveOnly ? "recursive" : "all";
         int idx = 0;
         while (idx < targets.size()) {
             if (cancel != null) cancel.throwIfCancelled();
@@ -852,7 +867,7 @@ public final class KuboClient implements AutoCloseable {
                 }
                 for (String t : chunk) {
                     if (cancel != null) cancel.throwIfCancelled();
-                    if (!isPinned(t, recursiveOnly)) missing.add(t);
+                    if (pinKeys(t, type).isEmpty()) missing.add(t);
                 }
                 continue;
             }
@@ -860,7 +875,7 @@ public final class KuboClient implements AutoCloseable {
             if ((res.statusCode() == 500 && body.contains("not pinned")) || res.statusCode() == 400) {
                 for (String t : chunk) {
                     if (cancel != null) cancel.throwIfCancelled();
-                    if (!isPinned(t, recursiveOnly)) missing.add(t);
+                    if (pinKeys(t, type).isEmpty()) missing.add(t);
                 }
             } else {
                 responseJson(res, "pin/ls");
@@ -871,14 +886,23 @@ public final class KuboClient implements AutoCloseable {
 
     /** Single-target pin/ls reports the resolved CID as the key, even for a path argument. */
     public Optional<String> resolvedPinCid(String path) throws IOException {
-        var keys = pinKeys(path, false);
+        var keys = pinKeys(path, "recursive");
+        if (keys.isEmpty()) keys = pinKeys(path, "direct");
         if (keys.size() != 1) return Optional.empty();
         String cid = keys.keySet().iterator().next();
         return isValidCid(cid) ? Optional.of(cid) : Optional.empty();
     }
 
+    /** Probes explicit pin kinds ({@code recursive}, then {@code direct}) without triggering Kubo's {@code type=all} indirect DAG scan. */
     public PinKind pinType(String cidOrPath) throws IOException {
-        Map<String, Object> keys = pinKeys(cidOrPath, false);
+        PinKind rec = classifyPinKeys(pinKeys(cidOrPath, "recursive"));
+        if (rec == PinKind.RECURSIVE || rec == PinKind.DIRECT) return rec;
+        PinKind dir = classifyPinKeys(pinKeys(cidOrPath, "direct"));
+        if (dir == PinKind.RECURSIVE || dir == PinKind.DIRECT) return dir;
+        return rec != PinKind.ABSENT ? rec : dir;
+    }
+
+    private static PinKind classifyPinKeys(Map<String, Object> keys) {
         if (keys.isEmpty()) return PinKind.ABSENT;
         PinKind found = PinKind.UNKNOWN;
         for (Object value : keys.values()) {
@@ -893,9 +917,8 @@ public final class KuboClient implements AutoCloseable {
         return found;
     }
 
-    private Map<String, Object> pinKeys(String cid, boolean recursiveOnly) throws IOException {
+    private Map<String, Object> pinKeys(String cid, String type) throws IOException {
         if (cid == null || cid.isBlank()) throw new IOException("Missing pin target");
-        String type = recursiveOnly ? "recursive" : "all";
         HttpRequest req = buildPost("/api/v0/pin/ls?arg=" + enc(cid) + "&type=" + type, controlTimeout);
         HttpResponse<String> res = sendRaw(req);
         if (res.statusCode() == 500 && res.body() != null && res.body().toLowerCase(Locale.ROOT).contains("not pinned")) {

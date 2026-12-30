@@ -49,6 +49,7 @@ public final class ChickPkgCorePackTest {
             installed(root.resolve("full"), false);
             traversal(root);
             author(root);
+            pinLsAvoidsIndirectScan();
         } finally {
             WalUpdater.deleteTree(root);
         }
@@ -227,16 +228,34 @@ public final class ChickPkgCorePackTest {
                     }
                     case "pin/ls" -> {
                         var keys = new LinkedHashMap<String, Object>();
-                        for (String target : args) {
-                            if (collected && target.startsWith(ROOT + "/")) {
-                                status = 500;
-                                body = "root collected";
-                                break;
+                        boolean recOnly = query.contains("type=recursive");
+                        boolean dirOnly = query.contains("type=direct");
+                        if (args.isEmpty()) {
+                            for (var entry : pins.entrySet()) {
+                                String kind = entry.getValue();
+                                if ((!recOnly || "recursive".equals(kind)) && (!dirOnly || "direct".equals(kind))) {
+                                    keys.put(entry.getKey(), Map.of("Type", kind));
+                                }
                             }
-                            String actual = aliases.getOrDefault(target, target);
-                            String kind = pins.get(actual);
-                            if (kind != null && (!query.contains("type=recursive") || kind.equals("recursive")))
+                        } else {
+                            for (String target : args) {
+                                if (collected && target.startsWith(ROOT + "/")) {
+                                    status = 500;
+                                    body = "root collected";
+                                    break;
+                                }
+                                String actual = aliases.getOrDefault(target, target);
+                                String kind = pins.get(actual);
+                                boolean match = kind != null
+                                        && (!recOnly || "recursive".equals(kind))
+                                        && (!dirOnly || "direct".equals(kind));
+                                if (!match) {
+                                    status = 500;
+                                    body = "path '" + target + "' is not pinned";
+                                    break;
+                                }
                                 keys.put(actual, Map.of("Type", kind));
+                            }
                         }
                         if (status == 200) body = Map.of("Keys", keys);
                     }
@@ -484,6 +503,26 @@ public final class ChickPkgCorePackTest {
         } catch (IOException conflict) {
             check(conflict.getMessage().contains("already bound") && !Files.exists(source.resolve("chick-pkg-sig.json")),
                     "binding precedes signing: " + conflict);
+        }
+    }
+
+    private static void pinLsAvoidsIndirectScan() throws Exception {
+        try (var node = new Node()) {
+            node.pins.put(ROOT, "recursive");
+            node.pins.put(DIR, "direct");
+            try (var kubo = new KuboClient(URI.create(node.endpoint()), "")) {
+                check(kubo.pinType(ROOT) == KuboClient.PinKind.RECURSIVE, "recursive pinType");
+                check(kubo.pinType(DIR) == KuboClient.PinKind.DIRECT, "direct pinType");
+                check(kubo.pinType(SONG) == KuboClient.PinKind.ABSENT, "absent pinType");
+                check(kubo.isPinned(DIR, false) && !kubo.isPinned(SONG, false), "explicit isPinned");
+                check(kubo.resolvedPinCid(DIR).equals(Optional.of(DIR)), "resolvedPinCid");
+                check(kubo.findMissingPins(List.of(ROOT, DIR, SONG), false, null).equals(Set.of(SONG)),
+                        "findMissingPins checks recursive and direct without type=all");
+                var all = JsonCodec.asObject(kubo.pinList(), "Keys");
+                check(all != null && all.containsKey(ROOT) && all.containsKey(DIR), "pinList merges explicit pins");
+            }
+            check(node.calls.stream().noneMatch(c -> c.startsWith("pin/ls?") && c.contains("type=all")),
+                    "never issues type=all indirect DAG scan: " + node.calls);
         }
     }
 }
