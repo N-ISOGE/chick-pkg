@@ -13,10 +13,10 @@
 | 상태 / 드리프트 | 의미 | 안전한 대처 방법 |
 |---|---|---|
 | **`DRIFT_PIN`** | Kubo에 기대한 핀이 없음 | `full_pack` / `installed_only` 상태에서 재동기화(`sync`) 또는 수동 재핀 |
-| **`DRIFT_MFS`** | `/chick-pkg/...` MFS 경로가 외부에서 변경됨 | 원격 MFS를 건드리지 않고 로컬 추적만 끊으려면 GUI **MFS 추적 분리 (`Detach MFS`)** 또는 `--cli mfs-detach --id <id> [--published]` |
+| **`DRIFT_MFS`** | `/chick-pkg/...` MFS 경로가 외부에서 변경됨 | 원격 MFS를 건드리지 않고 로컬 추적만 끊으려면 GUI **MFS 분리 (`Detach MFS`)** 또는 `--cli mfs-detach --id <id> [--published]` |
 | **`IPNS_PENDING`** | CID는 커밋됐으나 IPNS 발행이 미완료 | GUI 배너 **IPNS만 재시도** 또는 `--cli publish-ipns-only --id <id> --cid <cid> --ipns-key <팩키>` |
 | **`DRIFT_KEY` / `KEY_MISMATCH`** | Kubo에 팩 IPNS 키가 없거나 ID 불일치 | 해당 팩 IPNS 키(`package` 전용)를 확인 후 Kubo로 다시 가져오기 *(오프라인 `publisher` 키는 검사 제외)* |
-| **`PEER_CHANGED`** | 연결된 Kubo PeerID가 바뀜 | GUI **Kubo 확인** 또는 `--cli peer-ack`로 노드 전환 승인 (원격 키 반출 게이트는 재확인 유지) |
+| **`PEER_CHANGED`** | 연결된 Kubo PeerID가 바뀜 | RPC 엔드포인트 URL을 변경한 경우에만 GUI **Kubo 확인**이 자동 승인함. **동일 엔드포인트**에서 PeerID가 바뀐 경우 GUI 배너의 **새 피어 승인 (`Accept new peer`)** 또는 `--cli peer-ack`로 명시 승인 (`keyExportPendingPeerId` 원격 키 반출 게이트는 재확인 유지) |
 | **`RECHECK`** | `reconcile` 도중 다른 작업이 상태를 변경함 | `reconcile` 한 번 더 실행 |
 | **`RECOVERY_PENDING` + 정상 저널** | 로컬 설치가 중단됨 | 저장 폴더를 그대로 두고 GUI 복구 배너에서 복구한 뒤 `reconcile`로 원격 핀·MFS 확인 |
 | **`RECOVERY_PENDING` + 손상 저널** | `tx.journal`이 깨져 동기화/로드 차단 | `--cli journal-quarantine`으로 `tx.journal.corrupt-*` 격리 후 재동기화 *(정상 저널은 격리 거부)* |

@@ -57,7 +57,7 @@ A component conforms to a class if it satisfies every `MUST`/`MUST NOT` requirem
 
 ### 4.1 Version Identifiers
 
-The following table lists selected versioned artifacts. Not every format carries a version: `config.toml` and the pending-chart outbox (`pending-added.jsonl`) are unversioned. Version validation is format-specific. The reference keystore writes `schema: 1` without validating that field on load.
+The following table lists selected versioned artifacts. Not every format carries a version: `config.toml` and the pending-chart outbox (`pending-added.jsonl`) are unversioned. Version validation is format-specific. The reference keystore writes `schema: 2`, validates `schema == 2` and key descriptors (`key_id`, `key_algo`, `key_format`, `key_scope`) on load, and accepts legacy `schema: 1` or absent-schema records only as fallback (see [Spec 02 §2.1](./02-signing-and-trust-spec.md#21-generation-storage-and-2-tier-key-separation)).
 
 | Artifact | Field | Current | Accepted on read |
 | --- | --- | --- | --- |
@@ -66,6 +66,7 @@ The following table lists selected versioned artifacts. Not every format carries
 | `tool.json` | `capabilities["song.download"]`, `capabilities["library.notify"]`, `capabilities["chart.resolve"]` | `[1]`, `[1]`, `[1]` | — (a Host reads them from the manifest, not from `initialize`) |
 | `chick-pkg-index.json` | `schemaVersion` | `1` | `1` only (exact integer, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)) |
 | `chick-pkg-sig.json` | `schema` | `1` | `1` only ([Spec 02 §3](./02-signing-and-trust-spec.md#3-signature-envelope--chick-pkg-sigjson)) |
+| `keys/<keyId>.json` / `.meta.json` | `schema` | `2` | `2` (validated with key descriptors); legacy `1` or absent-schema single-file records accepted only as fallback ([Spec 02 §2.1](./02-signing-and-trust-spec.md#21-generation-storage-and-2-tier-key-separation)) |
 | `state.json` | `schemaVersion` | `2` | `1`, `2` (absent is treated as `1`) |
 | `tx.journal` | `schemaVersion` | `3` | `2`, `3` (MUST be present for recovery) |
 
@@ -89,6 +90,6 @@ The reference implementation guarantees the following; alternative implementatio
 2. **Pinned runtime libraries.** The runtime classpath consists of exactly three JARs: `chick-pkg.jar`, `gson-2.15.0.jar`, and `tomlj-2.2.0.jar`. The two third-party JARs are verified against pinned SHA-256 digests at build time:
    - `gson-2.15.0.jar` — `96d3dd843dc2911de01cdabcd50064cb9e860353102a0a78c96fd833d396fc7d`
    - `tomlj-2.2.0.jar` — `e1fc98734f3b4285b4f87d1f1f473300c83791f2fb406feb86bca67e371896e7`
-3. **Codec encapsulation.** All JSON parsing and serialization passes through a single strict codec (`chickpkg.json.JsonCodec`) and all TOML through a single codec (`chickpkg.toml.TomlCodec`). No other module references codec-library types; this is enforced by a build-time boundary check. Replacing a codec library therefore cannot change any wire or on-disk format defined in this suite.
+3. **Codec encapsulation and 8-layer acyclic DAG.** All JSON parsing and serialization passes through a single strict codec (`chickpkg.json.JsonCodec`) and all TOML through a single codec (`chickpkg.toml.TomlCodec`). No other module references codec-library types. Beyond codec isolation, `verifyArchitectureBoundaries` enforces an **8-layer acyclic package DAG** (`leaf (util, json, toml) <- ipfs <- crypto <- pkg <- {rpc, ui} <- Main`): leaf packages cannot import other `chickpkg.*` packages or `javafx.*`/`java.net.http.*`; `ipfs` may import only `json` and `util`; `crypto` cannot import `pkg`, `ui`, `rpc`, `Main`, `KuboClient`, `javafx.*`, or `java.net.http.*`; `pkg` cannot import `ui`, `rpc`, `Main`, `javafx.*`, or `java.net.http.*`; `rpc` cannot import `ui`, `crypto`, `Main`, `javafx.*`, or `java.net.http.*`; `ui` cannot import `rpc`, `Main`, or `java.net.http.*`; `Main` cannot import `javafx.*` directly; and the six `pureUi` helper and presentation-model classes (`PanelText.java`, `PackageTreeRow.java`, `GuiHelpers.java`, `PublishFlowModel.java`, `SyncFlowModel.java`, `LocaleResolver.java`) cannot import `javafx.*` so they remain unit-testable without starting the JavaFX toolkit. Replacing a codec library therefore cannot change any wire or on-disk format defined in this suite.
 4. **Strict JSON profile.** Every JSON document defined in this suite is RFC 8259 JSON parsed in strict mode with: duplicate object keys rejected, maximum nesting depth 64, non-finite numbers rejected, trailing content rejected, and integer tokens fitting a signed 64-bit integer preserved exactly (other numeric tokens are decoded as finite doubles). Serialization disables HTML escaping (`<`, `>`, `&`, `=`, `'` are emitted literally) and serializes `null` values explicitly.
 5. **Strict TOML profile.** TOML documents are parsed as TOML v1.0; any parse error MUST cause a fail-closed refusal without rewriting the file.

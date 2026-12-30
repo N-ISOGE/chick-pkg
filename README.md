@@ -26,7 +26,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 - `chickpkg.Main --gui` — Standalone JavaFX 17 settings, reconciliation, and publishing window (zero Kubo RPC on open).
 - `chickpkg.Main --stdio` — Persistent beatoraja External Song Downloader Protocol v1 JSON-RPC 2.0 daemon (`tool.json` capabilities `song.download`, `library.notify`, `chart.resolve`; RPC methods `download`, `chart.resolve`, `initialize`, `shutdown`, and async control extensions).
-- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `sync`, `reconcile`, `peer-ack`, `unpin`, `remove`, `mfs-detach`, `journal-quarantine`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-recovery`, `key-import-kubo`, `sign`, `verify-sig`, `publish`, `publish-ipns-only`, `lookup`, `verify-offline`).
+- `chickpkg.Main --cli <cmd>` — One-shot JSON commands (`version-check`, `status`, `inspect`, `recover`, `sync`, `reconcile`, `peer-ack`, `unpin`, `remove`, `mfs-detach`, `journal-quarantine`, `config-get`, `config-set`, `scan-local`, `meta-get`, `meta-save`, `key-gen`, `key-list`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-recovery`, `key-import-kubo`, `sign`, `verify-sig`, `publish`, `publish-ipns-only`, `lookup`, `verify-offline`).
 
 ## Data Layout
 
@@ -80,5 +80,5 @@ Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `j
 ./gradlew --no-daemon check distZip
 ```
 
-- Runs all **34 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
+- Runs all **39 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
 - Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.

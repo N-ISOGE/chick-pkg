@@ -239,7 +239,7 @@ flowchart TD
    6. Compute the 3-way plan and apply it through the WAL (Spec 04 §1–§2). When `hints.appendIpfs` is absent, the apply MUST run with the staging verifier of §3.3.
 6. **Diff hint (`hints.appendIpfs`).** Processed after step 5 per §4.3.
 7. **Final match.** Collect charts as follows: a local index hit returns only the matched path; a base-package download collects charts from the package tree; an append-only request collects only the charts committed from the diff; a combined request unions the base and diff chart lists. Deduplicate, and prioritize matching paths before the 10,000-entry cap of §2.5.3. If none match, respond `-32001` `Downloaded IPFS content did not contain requested chart hash`.
-8. **Recovery on failure.** On-demand downloads run journal recovery offline before the local lookup and again after opening Kubo when a remote hint is needed. An on-demand apply failure may leave the journal for the next recovery; staging-verifier failures explicitly attempt cleanup (Spec 04 §2.3).
+8. **Recovery on failure.** On-demand downloads run journal recovery offline before the local lookup and again after opening Kubo when a remote hint is needed. When an on-demand WAL apply throws an error, the Client immediately attempts `updater.recoverIfNeeded()` and attaches any recovery failure as a suppressed exception on the original error before rethrowing (`tx.journal` remains for the next recovery only if that immediate recovery fails or the process terminates before it runs); staging-verifier failures also explicitly attempt cleanup (Spec 04 §2.3).
 
 #### 2.5.3 Result
 
@@ -308,7 +308,7 @@ Each wait is entered only if a worker is still busy; the three conditional waits
 | `ipfs.healthCheck` | — | sync | `{"healthy": bool, "version": str, "endpoint": str, "nodeState": "ONLINE"\|"DEGRADED"\|"OFFLINE"}` |
 | `pack.syncNow` | `id` or `subscriptionId` (optional) | async | job result `{"packages": n, "warnings": [≤20 strings]}` |
 | `pack.reconcile` | `id`/`subscriptionId` (optional), `verifyHashes` (boolean, optional) | async | job result = `ReconcileReport` (Spec 04 §5) |
-| `ipfs.pinControl` | `action: "list"`, optional `cid` | sync | Kubo `pin/ls?type=all` object plus `seedingStates` (`recursive` → `PINNED_FULL`, `direct` → `PINNED_INSTALLED`) and, if `cid` given, `seedingState` (default `UNPINNED`) |
+| `ipfs.pinControl` | `action: "list"`, optional `cid` | sync | Merged `Keys` object from explicit `pin/ls?type=direct` and `pin/ls?type=recursive` calls (`recursive` wins on key overlap; indirect pins are omitted and `type=all` is never used) plus `seedingStates` (`recursive` → `PINNED_FULL`, `direct` → `PINNED_INSTALLED`) and, if `cid` given, `seedingState` (default `UNPINNED`) |
 | `ipfs.pinControl` | `action: "unpin"`, `id`/`subscriptionId`, optional `scope` | async | job result (rule 5) `{"ok", "id", "seedingState": "UNPINNED"\|"SHARED"\|"DRIFT_MFS"\|"UNKNOWN", "pinsRemoved", "mfsRemoved", "mfsDriftBlocked", "verified", "ownershipReleased", "peerKnown", "warning"}` |
 | `ipfs.pinControl` | `action: "pin"`, `cid` | async | job result `{"ok": true, "cid", "seedingState": "PINNED_FULL"}` |
 | `ipfs.pinControl` | `action: "unpin"`, `cid` (no `id`) | async | job result (rule 5) `{"ok", "cid", "seedingState": "UNPINNED"\|"PINNED_FULL"\|"PINNED_INSTALLED"\|"UNKNOWN", "verified", "pinKind"}` |
@@ -321,7 +321,7 @@ Rules:
 4. Raw `cid` unpin MUST be refused when ownership protection applies (Spec 04 §4.5); because it runs as a job (rule 5), the refusal ends the job `FAILED` with an explanatory message. With a known PeerID the check covers that peer's ownership records, all `legacyUnattributed` records, and all publication CIDs; with an unknown PeerID it additionally checks package mirrors and every peer. Ownership recorded solely against another known peer does not block raw unpin on the current peer. It waits at most 2 s for the data lock. A raw `pin` is not recorded as owned by any package.
 5. **Unpin is an asynchronous job.** `ipfs.pinControl` `unpin` (by ID or by raw `cid`) is accepted at once (§2.9.2) and runs on the maintenance worker (§2.2), because it takes the data lock and talks to Kubo and must not be abandoned by the 9-second control deadline of §2.9.4. It ends with `chickpkg/jobStatus` `SUCCEEDED` or `FAILED` (§2.9.3). The result reports what actually happened and MUST NOT claim `UNPINNED` unless the pins were released:
    - *By ID.* `ok` is `false` and `seedingState` is `UNKNOWN` for an unknown target or an unavailable PeerID. `seedingState` is one of `UNPINNED`, `SHARED` (a released CID is still claimed by another record), `DRIFT_MFS` (a foreign MFS entry was kept) or `UNKNOWN` (Spec 04 §4.6). `peerKnown`, `ownershipReleased` and `verified` carry the three facts defined there, and `warning` is a string that is empty when there is nothing to report. A job that finished its inspection with `ok: false` still ends `SUCCEEDED`, so a Host MUST read `ok` and `seedingState`, not only the job state.
-   - *By raw `cid`.* After removing the pin the Tool inspects it again. `seedingState` is `UNPINNED` when it is absent, `PINNED_FULL` or `PINNED_INSTALLED` when a recursive or direct pin remains, and `UNKNOWN` otherwise. `ok` is `true` only when the pin is absent, `pinKind` is the inspected kind (`ABSENT`, `RECURSIVE`, `DIRECT`, `INDIRECT` or `UNKNOWN`), and `verified` is `false` only when the kind could not be determined.
+   - *By raw `cid`.* After removing the pin the Tool inspects it again via explicit `type=recursive` then `type=direct` probes (never `type=all`, so indirect-only CIDs report `ABSENT`). `seedingState` is `UNPINNED` when it is absent, `PINNED_FULL` or `PINNED_INSTALLED` when a recursive or direct pin remains, and `UNKNOWN` otherwise. `ok` is `true` only when the pin is absent, `pinKind` is the inspected kind (`ABSENT`, `RECURSIVE`, `DIRECT`, defensive `INDIRECT` if a node unexpectedly returns one, or `UNKNOWN`), and `verified` is `false` only when the kind could not be determined.
 
 #### 2.9.2 Async Acceptance
 
@@ -500,6 +500,7 @@ On-demand packages follow `policy.seeding` (Spec 04 §4.4): `none` pins nothing;
 
 ```text
 java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--game-dir <dir>]
+java -cp "lib/*" chickpkg.Main --gui [--locale <tag>] [--data-dir <dir>] [--game-dir <dir>]
 ```
 
 | Option | Type | Used by |
@@ -523,6 +524,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 | `--ipns`, `--no-seeding`, `--no-mfs`, `--allow-republish-change`, `--verify-hashes`, `--include-parent` | flag | `publish` (`--no-seeding` and `--no-mfs` are equivalent), `reconcile`, `lookup` |
 | `--keep-pins`, `--allow-offline` | flag | `remove` |
 | `--published` | flag | `mfs-detach` |
+| `--locale <tag>` | value | `--gui` only (GUI language override; rejected with exit `1` on `--stdio` and `--cli`) |
 
 At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, an inapplicable option or a missing command-specific required option reports the same error object and exits `1`. For `publish`, `--ipns-key`, `--lifetime` and `--confirm-peer` require `--ipns`.
 
@@ -608,6 +610,7 @@ For the same publisher and directory, first promotion from CID-only to IPNS requ
 2. Validate with exact types (strings and booleans; no coercion) and Spec 04 §3.5 rules. Status-only subscription keys (`lifecycle`, `seeding_state`, `last_cid`, `pinned_cid`) and unknown keys are ignored, so `config-get` output round-trips.
 3. Under the data lock, **merge** only the managed sections into the existing `config.toml`:
    - `[kubo]` and `[policy]`: each managed key is written only if its value changed; unknown keys and comments in these tables are kept. A non-table value at `kubo`/`policy` is replaced by a table.
+   - `[ui]`: the `config-get` JSON shape omits `[ui]`, so when stdin omits `ui.locale`, `config-set` (`ChickPkgConfig.replace`) MUST preserve the stored `[ui] locale` from `config.toml` instead of resetting it to `"auto"`. When `ui.locale` is explicitly supplied, it is validated as a string and written only if its value changed.
    - `[[subscriptions]]`: rows are matched by `id`; rows with unrequested ids are removed, surviving rows are updated key-by-key in place, new rows are appended, and row order follows the request. An empty list removes the array.
    - All other tables, keys, comments, blank lines, and ordering are preserved; the line separator is CRLF iff the existing file contains CRLF, else LF.
 4. Re-parse the generated document and refuse to write unless it parses and decodes to exactly the requested configuration.
@@ -623,3 +626,9 @@ The `"gui"` command launches a standalone window process sharing the same `dataD
 2. Kubo is contacted only on explicit user actions (check node, sync, unpin, publish, key export, and subscription removal, which contacts Kubo to release ownership unless the user chose to keep the pins in the confirmation dialog). Changing `rpc_url`, `seeding`, or `include_bga` resets the badge to `UNCHECKED`.
 3. Policy edits are saved immediately. The Kubo RPC URL and token environment-variable name are persisted only after an explicit check reaches the configured node, so an unreachable or invalid endpoint never overwrites a working configuration.
 4. The GUI process holds no protocol channel to the Host; closing it MUST NOT affect a running `--stdio` process other than through shared, lock-serialized files.
+5. **Locale resolution (`LocaleResolver`).** The GUI selects its display language from the first source naming a supported primary language subtag (`ko`, `ja`, or `en`, with `_` or `-` separators; `"auto"` and unsupported tags fall through):
+   1. `--gui --locale <tag>` command-line option;
+   2. `CHICK_PKG_LOCALE` environment variable, then `-Dchickpkg.locale` JVM system property;
+   3. `config.toml` `[ui] locale` (Spec 04 §3.5; `"auto"` falls through);
+   4. Read-only `locale` or `language` string field in `<gameRoot>/config_sys.json`, then `<gameRoot>/config_player.json` (regular non-symlink files ≤ 4 MiB; missing, unreadable, or malformed files are ignored);
+   5. JVM default locale (`Locale.getDefault()`), else English (`en`).

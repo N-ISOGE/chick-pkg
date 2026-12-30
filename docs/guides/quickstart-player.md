@@ -12,7 +12,7 @@
 
 ## 2. 구독 추가: `full_install` vs `index_only`
 
-GUI **추가**의 기본값은 `full_install`입니다. 인덱스만 보려면 추가 후 **동기화하기 전에** 설정 창을 닫고 `tools/chick-pkg/data/config.toml`에서 해당 주소의 `[[subscriptions]]` 항목을 찾으세요. 그 항목의 `mode`를 `mode = "index_only"`로 바꾸고 설정 창을 다시 열어 동기화하세요. 전체 설치로 전환하려면 같은 항목을 `mode = "full_install"`로 되돌린 뒤 동기화하세요.
+GUI 하단 추가(Add) 바의 모드 드롭다운에서 **전체 설치**(`full_install`, 기본값) 또는 **인덱스만**(`index_only`)을 바로 선택해 구독을 추가할 수 있습니다. 이미 등록된 구독의 모드를 나중에 전환할 때만 설정 창을 닫고 `tools/chick-pkg/data/config.toml`에서 해당 `[[subscriptions]]` 항목의 `mode`를 `"index_only"` 또는 `"full_install"`로 수정한 뒤 다시 열어 동기화하세요.
 
 | 모드 | 동작 | 추천 상황 |
 |---|---|---|

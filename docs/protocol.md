@@ -167,7 +167,7 @@ For the normative rules see the [Sync, WAL & State specification](https://github
 ## 5. State Model & 3-Plane Reconciliation
 
 ### 3-Plane Orthogonal Reconcile (`--cli reconcile` / `pack.reconcile`)
-Reconcile uses batched multi-arg `pin/ls?type=recursive|all&arg=...` (64 targets / 6,000-char query chunks with per-target fallback on failed chunks; never unfiltered `pin/ls?type=all`) and targeted `files/stat`:
+Reconcile uses batched multi-arg `pin/ls?type=recursive&arg=...` followed by second-pass `pin/ls?type=direct&arg=...` for remaining non-recursive targets (64 targets / 6,000-char query chunks with per-target fallback on failed chunks; never unfiltered `pin/ls`, and `type=all` is never used) and targeted `files/stat`:
 - **Local plane:** `PackageLifecycle` (`UNINSTALLED`, `SYNCING`, `APPLYING`, `INSTALLED`, `UPDATE_AVAILABLE`, `CLEANUP_PENDING`, `RECOVERY_PENDING`, `DISABLED`) + `localStatus` (`OK`, `DRIFT`, `MISSING`, `CLEANUP_PENDING`, `RECOVERY_PENDING`) and boolean `localDrift`.
 - **Node plane (`NodeReconcileState`):** `UNCHECKED`, `CHECKING`, `ONLINE`, `DEGRADED`, `KUBO_OFFLINE`. Changing `rpc_url`, `seeding`, or `include_bga` resets the GUI badge to `UNCHECKED`.
 - **Drift plane (`EnumSet<DriftKind>`, non-masking):** `DRIFT_PIN`, `DRIFT_MFS`, `DRIFT_KEY` (checked only for Tier 2 `package` keys via `kuboKeyName` — never for offline `publisher` keys), `KEY_MISMATCH`, `PEER_CHANGED`, plus `IPNS_PENDING` (a publication with a delegated `ipnsId` whose current CID is not yet published to IPNS: `!ipnsPublished && !ipnsId.isBlank()`) and `RECHECK` (the entry changed while the audit ran; reconcile again).
@@ -189,7 +189,8 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | --- | --- |
 | `--cli version-check` | Checks Kubo `POST /api/v0/version`. |
 | `--cli status` | Reads subscriptions and the last saved peer’s pins offline. `activePeerId` identifies that saved peer. |
-| `--cli inspect --address <address>` | Reads remote metadata. IPNS resolution uses `nocache=true`. |
+| `--cli inspect --address <address> \| --id <id>` | Reads remote metadata (or a configured subscription's address via `--id`). IPNS resolution uses `nocache=true`. |
+| `--cli recover` | Acquires the `L0` data lock and runs `WalUpdater.recoverIfNeeded()` offline without contacting Kubo (reports `recovered: true\|false`). |
 | `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |
 | `--cli sync [--id <id>]` | Resolves CID/DNSLink/IPNS, verifies signature, and applies 3-way WAL v3 update. |
@@ -206,7 +207,7 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | `--cli key-delete --id <keyIdOrName>` | Deletes both `<keyId>.meta.json` and `<keyId>.json` from `<dataDir>/keys/`. |
 | `--cli key-export-recovery --id <keyIdOrName> --passphrase-env <ENV>` | Encrypts a key into a 1-line `chickpkg-key-v1:` recovery code (`PBKDF2WithHmacSHA256` + `AES-256-GCM`; passphrase from `<ENV>` ≥ 8 chars). |
 | `--cli key-import-recovery --code <code> --passphrase-env <ENV>` | Decrypts, verifies, and imports a `chickpkg-key-v1:` recovery code without overwriting existing keys. |
-| `--cli key-import-kubo --name <packageKeyOrId> [--confirm-peer <peerId>]` | Imports a Tier 2 `package` key into Kubo under `kubo_key_name` (idempotent; loopback or HTTPS+Bearer only; `--confirm-peer` required for remote/changed peers; refuses offline `publisher` keys). |
+| `--cli key-import-kubo --name <packageKeyOrId> \| --id <packageKeyOrId> [--confirm-peer <peerId>]` | Imports a Tier 2 `package` key into Kubo under `kubo_key_name` (`--id` accepted as fallback when `--name` is omitted; idempotent; loopback or HTTPS+Bearer only; `--confirm-peer` required for remote/changed peers; refuses offline `publisher` keys). |
 | `--cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>]` | Signs a local package offline with a `publisher` key (`--ipns-key` binds the `package` key and supplies its non-empty canonical lowercase k51 as `delegated_ipns`) and writes `chick-pkg-sig.json` (`chick-pkg-sig-v3`); reports `authoring_state: "SIGNED"`. |
 | `--cli verify-sig --dir <path> [--trusted <key\|k51...>]` | Verifies `chick-pkg-sig.json` locally (`id`, `version`, `key_scope`, `delegated_ipns`, `files_digest`, `subpackages`). `authoring_state` is `SIGNED`, `DIRTY`, `INVALID` or `INDEXED`; any non-`SIGNED` result exits `1`. |
 | `--cli publish --dir <path> --key <publisherKey> [--ipns --ipns-key <packageKey>] [--no-seeding\|--no-mfs] [--allow-republish-change] [--lifetime 8760h] [--confirm-peer <peerId>]` | Signs with the offline `publisher` key (or reuses a still-valid signature), uploads to Kubo with `pin=false` (`cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`), verifies streamed per-file SHA-256 against the signed index, then pins & links `/chick-pkg/pub/<id>` unless `--no-seeding`/`--no-mfs`, and optionally publishes IPNS via the delegated Tier 2 `package` key (`--ipns --ipns-key`). `--allow-republish-change` permits changing the recorded key(s) or folder of an already published `id`. First CID-only to IPNS promotion with the same publisher and folder needs no override. |
