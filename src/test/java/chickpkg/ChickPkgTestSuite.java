@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("CLI option validation, --option=value parsing, meta-save source_sha256, inspect fallback (Group 38)",
+                ChickPkgTestSuite::testCliOptionValidationAndMetaSaveHash);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5718,6 +5720,197 @@ public final class ChickPkgTestSuite {
                         && cliPkgIpns.equals(cliPublished.get("ipnsId"))
                         && cliPubGen.get("ipns_id").equals(cliPublished.get("signerIpnsId")),
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
+            } finally {
+                server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static String runMainRaw(int expectedExit, String... rawArgs) throws Exception {
+        List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), Main.class.getName()));
+        command.addAll(List.of(rawArgs));
+        var process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        process.getOutputStream().close();
+        var output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        int actual = process.waitFor();
+        check(actual == expectedExit, "Main exit code expected " + expectedExit + " but got " + actual + " output=" + output);
+        return output;
+    }
+
+    private static void testCliOptionValidationAndMetaSaveHash() throws Exception {
+        Path root = Files.createTempDirectory("cli-options-meta-save");
+        try {
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path pack = Files.createDirectories(root.resolve("pack"));
+            Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = 'opt-pack'\nname = 'Opt Pack'\nversion = '2026-12-29-r1'\nabsorb_nested = true\n");
+            Files.writeString(pack.resolve("chart.bms"), "#TITLE OptTest\n");
+
+            // 1. Inapplicable flags rejected with exit code 2 and JSON error
+            var statusBadFlag = JsonCodec.parseObject(cli(data, 2, "status", "--keep-pins"));
+            check(Boolean.FALSE.equals(statusBadFlag.get("ok"))
+                    && String.valueOf(statusBadFlag.get("error")).contains("--keep-pins")
+                    && String.valueOf(statusBadFlag.get("error")).contains("status"),
+                    "G38: status --keep-pins rejected with exit 2");
+
+            var signBadFlag = JsonCodec.parseObject(cli(data, 2, "sign", "--dir", pack.toString(), "--key", "pub", "--ipns"));
+            check(Boolean.FALSE.equals(signBadFlag.get("ok"))
+                    && String.valueOf(signBadFlag.get("error")).contains("--ipns")
+                    && String.valueOf(signBadFlag.get("error")).contains("sign"),
+                    "G38: sign --ipns rejected with exit 2");
+
+            var publishNoIpnsKey = JsonCodec.parseObject(cli(data, 2, "publish", "--dir", pack.toString(),
+                    "--key", "pub", "--ipns-key", "pkg"));
+            check(Boolean.FALSE.equals(publishNoIpnsKey.get("ok"))
+                    && String.valueOf(publishNoIpnsKey.get("error")).contains("--ipns-key")
+                    && String.valueOf(publishNoIpnsKey.get("error")).contains("--ipns"),
+                    "G38: publish --ipns-key without --ipns rejected with exit 2");
+
+            var publishNoIpnsLifetime = JsonCodec.parseObject(cli(data, 2, "publish", "--dir", pack.toString(),
+                    "--key", "pub", "--lifetime", "24h"));
+            check(Boolean.FALSE.equals(publishNoIpnsLifetime.get("ok"))
+                    && String.valueOf(publishNoIpnsLifetime.get("error")).contains("--lifetime")
+                    && String.valueOf(publishNoIpnsLifetime.get("error")).contains("--ipns"),
+                    "G38: publish --lifetime without --ipns rejected with exit 2");
+
+            var stdioBadFlag = JsonCodec.parseObject(runMainRaw(2, "--data-dir", data.toString(), "--stdio", "--keep-pins"));
+            check(Boolean.FALSE.equals(stdioBadFlag.get("ok"))
+                    && String.valueOf(stdioBadFlag.get("error")).contains("--keep-pins")
+                    && String.valueOf(stdioBadFlag.get("error")).contains("--stdio"),
+                    "G38: --stdio --keep-pins rejected with exit 2");
+
+            var guiBadFlag = JsonCodec.parseObject(runMainRaw(2, "--data-dir", data.toString(), "--gui", "--dir", pack.toString()));
+            check(Boolean.FALSE.equals(guiBadFlag.get("ok"))
+                    && String.valueOf(guiBadFlag.get("error")).contains("--dir")
+                    && String.valueOf(guiBadFlag.get("error")).contains("--gui"),
+                    "G38: --gui --dir rejected with exit 2");
+
+            var boolWithValue = JsonCodec.parseObject(cli(data, 2, "remove", "--id", "x", "--keep-pins=true"));
+            check(Boolean.FALSE.equals(boolWithValue.get("ok"))
+                    && String.valueOf(boolWithValue.get("error")).contains("--keep-pins"),
+                    "G38: boolean flag with =value rejected with exit 2");
+
+            var unknownCmd = JsonCodec.parseObject(cli(data, 1, "no-such-command"));
+            check(Boolean.FALSE.equals(unknownCmd.get("ok"))
+                    && String.valueOf(unknownCmd.get("error")).contains("Unknown --cli command"),
+                    "G38: unknown --cli command still exits 1");
+
+            // 2. --option=value parsing with -- prefixed values
+            var eqStatus = JsonCodec.parseObject(runMainRaw(0, "--data-dir=" + data, "--cli=status"));
+            check(Boolean.TRUE.equals(eqStatus.get("ok")), "G38: --cli=status and --data-dir=<path> work");
+
+            var eqKeyGen = JsonCodec.parseObject(cli(data, 0, "key-gen", "--name=--test"));
+            check(Boolean.TRUE.equals(eqKeyGen.get("ok")) && "--test".equals(eqKeyGen.get("display_name")),
+                    "G38: --name=--test parses cleanly via --option=value");
+
+            // 3. meta-save forwards source_sha256 unconditionally even when absorb_nested is omitted
+            Path tomlPath = pack.resolve(ChickPkgToml.FILE_NAME);
+            var metaBefore = JsonCodec.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString()));
+            String staleSha = JsonCodec.asString(metaBefore, "source_sha256");
+            check(staleSha != null && !staleSha.isBlank(), "G38: meta-get returns non-blank source_sha256");
+
+            String modifiedContent = Files.readString(tomlPath, StandardCharsets.UTF_8) + "# external edit\n";
+            Files.writeString(tomlPath, modifiedContent, StandardCharsets.UTF_8);
+
+            Map<String, Object> stalePayload = new LinkedHashMap<>();
+            stalePayload.put("id", "opt-pack");
+            stalePayload.put("name", "Overwritten Name");
+            stalePayload.put("version", "2026-12-29-r2");
+            stalePayload.put("authors", List.of("Author A"));
+            stalePayload.put("preserve_stagefile", true);
+            stalePayload.put("source_sha256", staleSha);
+            var staleResp = JsonCodec.parseObject(cliWithInput(data, 1, JsonCodec.stringify(stalePayload),
+                    "meta-save", "--dir", pack.toString()));
+            check(Boolean.FALSE.equals(staleResp.get("ok"))
+                    && String.valueOf(staleResp.get("error")).contains("Metadata changed since it was loaded")
+                    && modifiedContent.equals(Files.readString(tomlPath, StandardCharsets.UTF_8)),
+                    "G38: meta-save rejects stale source_sha256 without absorb_nested and leaves file unchanged");
+
+            // Direct unit check on nullable Boolean writeMetadataToml overload
+            expectIOException("Metadata changed since it was loaded", () -> PackagePublisher.writeMetadataToml(
+                    pack, "opt-pack", "Overwritten Name", "2026-12-29-r2", List.of("Author A"), "", true,
+                    (Boolean) null, staleSha));
+
+            // Fresh source_sha256 without absorb_nested succeeds and preserves existing absorb_nested=true
+            String freshSha = JsonCodec.asString(JsonCodec.parseObject(cli(data, 0, "meta-get", "--dir", pack.toString())),
+                    "source_sha256");
+            Map<String, Object> freshPayload = new LinkedHashMap<>(stalePayload);
+            freshPayload.put("source_sha256", freshSha);
+            var freshResp = JsonCodec.parseObject(cliWithInput(data, 0, JsonCodec.stringify(freshPayload),
+                    "meta-save", "--dir", pack.toString()));
+            check(Boolean.TRUE.equals(freshResp.get("ok"))
+                    && ChickPkgToml.parse(Files.readString(tomlPath, StandardCharsets.UTF_8)).absorbNested
+                    && "Overwritten Name".equals(ChickPkgToml.parse(Files.readString(tomlPath, StandardCharsets.UTF_8)).name),
+                    "G38: meta-save with fresh source_sha256 and omitted absorb_nested succeeds and preserves absorb_nested");
+
+            // 4. inspect --address "" --id <subId> falls back to subscription source
+            String fakeCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            var pubKey = ChickPkgKeyStore.generateKey(data, "inspect-pub", ChickPkgToml.KeyScope.publisher);
+            PackageSigner.signLocalPackage(pack, data, pubKey, 0L, "");
+            byte[] tomlBytes = Files.readAllBytes(tomlPath);
+            byte[] sigBytes = Files.readAllBytes(pack.resolve(PackageSigner.SIG_FILE_NAME));
+            byte[] chartBytes = Files.readAllBytes(pack.resolve("chart.bms"));
+
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            try {
+                server.createContext("/api/v0/", ex -> {
+                    var query = parseQuery(ex.getRequestURI().getRawQuery());
+                    String arg = first(query, "arg");
+                    switch (ex.getRequestURI().getPath()) {
+                        case "/api/v0/ls" -> {
+                            if (fakeCid.equals(arg) || ("/ipfs/" + fakeCid).equals(arg)) {
+                                String lsJson = JsonCodec.stringify(Map.of("Objects", List.of(Map.of(
+                                        "Hash", fakeCid,
+                                        "Links", List.of(
+                                                Map.of("Name", ChickPkgToml.FILE_NAME, "Hash", "cid-toml", "Size", tomlBytes.length, "Type", 2),
+                                                Map.of("Name", PackageSigner.SIG_FILE_NAME, "Hash", "cid-sig", "Size", sigBytes.length, "Type", 2),
+                                                Map.of("Name", "chart.bms", "Hash", "cid-chart", "Size", chartBytes.length, "Type", 2))))));
+                                sendText(ex, 200, lsJson);
+                            } else {
+                                sendText(ex, 500, "not found");
+                            }
+                        }
+                        case "/api/v0/cat" -> {
+                            byte[] body = null;
+                            if (arg != null && arg.endsWith("/" + ChickPkgToml.FILE_NAME)) body = tomlBytes;
+                            else if (arg != null && arg.endsWith("/" + PackageSigner.SIG_FILE_NAME)) body = sigBytes;
+                            else if (arg != null && arg.endsWith("/chart.bms")) body = chartBytes;
+                            if (body != null) {
+                                ex.sendResponseHeaders(200, body.length);
+                                try (var os = ex.getResponseBody()) { os.write(body); }
+                            } else {
+                                sendText(ex, 500, "missing");
+                            }
+                        }
+                        default -> sendText(ex, 404, "unsupported");
+                    }
+                });
+                server.start();
+
+                ChickPkgConfig cfg = ChickPkgConfig.load(data);
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-inspect", "Inspect Pack", fakeCid, true,
+                        ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.index_only));
+                cfg.save(data);
+
+                var inspectedBlank = JsonCodec.parseObject(cli(data, 0, "inspect", "--address", "", "--id", "sub-inspect"));
+                check(Boolean.TRUE.equals(inspectedBlank.get("ok"))
+                        && fakeCid.equals(inspectedBlank.get("resolvedCid"))
+                        && "opt-pack".equals(inspectedBlank.get("packageId")),
+                        "G38: inspect --address \"\" --id <subId> falls back to subscription");
+
+                var inspectedEqBlank = JsonCodec.parseObject(cli(data, 0, "inspect", "--address=", "--id=sub-inspect"));
+                check(Boolean.TRUE.equals(inspectedEqBlank.get("ok"))
+                        && fakeCid.equals(inspectedEqBlank.get("resolvedCid")),
+                        "G38: inspect --address= --id=<subId> falls back to subscription");
+
+                var inspectedUnknown = JsonCodec.parseObject(cli(data, 1, "inspect", "--address", "  ", "--id", "missing-sub"));
+                check(Boolean.FALSE.equals(inspectedUnknown.get("ok"))
+                        && String.valueOf(inspectedUnknown.get("error")).contains("Unknown subscription: missing-sub"),
+                        "G38: inspect blank --address with unknown --id reports Unknown subscription");
             } finally {
                 server.stop(0);
             }

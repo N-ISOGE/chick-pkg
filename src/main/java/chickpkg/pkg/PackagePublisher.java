@@ -146,6 +146,12 @@ public final class PackagePublisher {
         return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, absorbNested, expectedSourceSha256);
     }
 
+    public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
+            List<String> authors, String event, boolean preserveStagefile, Boolean absorbNested,
+            String expectedSourceSha256) throws IOException {
+        return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, absorbNested, expectedSourceSha256);
+    }
+
     private static synchronized Path updateMetadata(Path packageDir, String id, String name, String version,
             List<String> authors, String event, boolean preserveStagefile, Boolean absorbNested,
             String expectedSourceSha256) throws IOException {

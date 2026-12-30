@@ -29,6 +29,38 @@ import java.util.*;
  */
 public final class Main {
 
+    private static final Map<String, Set<String>> CLI_COMMAND_OPTIONS = Map.ofEntries(
+            Map.entry("config-get", Set.of()),
+            Map.entry("config-set", Set.of()),
+            Map.entry("key-gen", Set.of("--name", "--scope", "--bind-package")),
+            Map.entry("key-list", Set.of()),
+            Map.entry("key-rename", Set.of("--id", "--name")),
+            Map.entry("key-delete", Set.of("--id")),
+            Map.entry("key-export-recovery", Set.of("--id", "--passphrase-env")),
+            Map.entry("key-import-recovery", Set.of("--code", "--passphrase-env")),
+            Map.entry("key-import-kubo", Set.of("--name", "--id", "--confirm-peer")),
+            Map.entry("meta-get", Set.of("--dir")),
+            Map.entry("meta-save", Set.of("--dir")),
+            Map.entry("publish", Set.of("--dir", "--key", "--ipns", "--ipns-key", "--no-mfs", "--no-seeding",
+                    "--lifetime", "--allow-republish-change", "--confirm-peer")),
+            Map.entry("publish-ipns-only", Set.of("--id", "--cid", "--ipns-key", "--key", "--lifetime", "--confirm-peer")),
+            Map.entry("sign", Set.of("--dir", "--key", "--ipns-key")),
+            Map.entry("verify-sig", Set.of("--dir", "--trusted")),
+            Map.entry("scan-local", Set.of("--dir")),
+            Map.entry("version-check", Set.of()),
+            Map.entry("status", Set.of()),
+            Map.entry("sync", Set.of("--id")),
+            Map.entry("reconcile", Set.of("--id", "--verify-hashes")),
+            Map.entry("peer-ack", Set.of("--confirm-peer")),
+            Map.entry("unpin", Set.of("--id", "--scope")),
+            Map.entry("remove", Set.of("--id", "--keep-pins", "--allow-offline")),
+            Map.entry("mfs-detach", Set.of("--id", "--published")),
+            Map.entry("journal-quarantine", Set.of()),
+            Map.entry("recover", Set.of()),
+            Map.entry("inspect", Set.of("--address", "--id")),
+            Map.entry("lookup", Set.of("--sha256", "--md5", "--include-parent")),
+            Map.entry("verify-offline", Set.of("--id", "--mode")));
+
     public static void main(String[] args) {
         PrintStream rawOut = System.out;
         // Redirect System.out to stderr immediately so nothing can pollute NDJSON stdout.
@@ -42,35 +74,89 @@ public final class Main {
         String targetId = null;
         Path scanDir = null;
         Map<String, String> options = new HashMap<>();
+        Set<String> suppliedCliOptions = new LinkedHashSet<>();
 
         for (int i = 0; i < args.length; i++) {
-            String option = args[i];
+            String arg = args[i];
+            String option = arg;
+            String inlineValue = null;
+            int eq = arg.startsWith("--") ? arg.indexOf('=') : -1;
+            if (eq > 0) {
+                option = arg.substring(0, eq);
+                inlineValue = arg.substring(eq + 1);
+            }
             switch (option) {
-                case "--stdio" -> stdio = true;
-                case "--gui" -> gui = true;
+                case "--stdio" -> {
+                    if (inlineValue != null) failUsage(rawOut, "Option does not accept a value: " + option);
+                    stdio = true;
+                }
+                case "--gui" -> {
+                    if (inlineValue != null) failUsage(rawOut, "Option does not accept a value: " + option);
+                    gui = true;
+                }
                 case "--allow-republish-change", "--ipns", "--no-mfs", "--no-seeding", "--verify-hashes",
-                        "--include-parent", "--keep-pins", "--allow-offline", "--published" ->
-                        options.put(option, "true");
+                        "--include-parent", "--keep-pins", "--allow-offline", "--published" -> {
+                    if (inlineValue != null) failUsage(rawOut, "Option does not accept a value: " + option);
+                    options.put(option, "true");
+                    suppliedCliOptions.add(option);
+                }
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
                         "--confirm-peer", "--sha256", "--md5", "--mode", "--address" -> {
-                    if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
-                        rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
-                        System.exit(2);
+                    String value;
+                    if (inlineValue != null) {
+                        value = inlineValue;
+                    } else {
+                        if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+                            failUsage(rawOut, "Missing option value: " + option);
+                        }
+                        value = args[++i];
                     }
-                    String value = args[++i];
                     switch (option) {
                         case "--data-dir" -> dataDir = Path.of(value).toAbsolutePath().normalize();
                         case "--game-dir" -> gameBaseDir = Path.of(value).toAbsolutePath().normalize();
                         case "--cli" -> cliCommand = value;
-                        case "--dir" -> scanDir = Path.of(value);
-                        case "--id" -> targetId = value;
-                        default -> options.put(option, value);
+                        case "--dir" -> {
+                            scanDir = Path.of(value);
+                            suppliedCliOptions.add(option);
+                        }
+                        case "--id" -> {
+                            targetId = value;
+                            suppliedCliOptions.add(option);
+                        }
+                        default -> {
+                            options.put(option, value);
+                            suppliedCliOptions.add(option);
+                        }
                     }
                 }
-                default -> {
-                    rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Unknown option: " + option)));
-                    System.exit(2);
+                default -> failUsage(rawOut, "Unknown option: " + arg);
+            }
+        }
+
+        if ((stdio && gui) || ((stdio || gui) && cliCommand != null)) {
+            failUsage(rawOut, "Cannot combine --stdio, --gui, and --cli");
+        }
+        if (stdio || gui) {
+            if (!suppliedCliOptions.isEmpty()) {
+                failUsage(rawOut, "Option " + suppliedCliOptions.iterator().next()
+                        + " is not allowed with " + (stdio ? "--stdio" : "--gui"));
+            }
+        } else if (cliCommand != null) {
+            Set<String> allowed = CLI_COMMAND_OPTIONS.get(cliCommand);
+            if (allowed != null) {
+                for (String opt : suppliedCliOptions) {
+                    if (!allowed.contains(opt)) {
+                        failUsage(rawOut, "Option " + opt + " is not allowed for command " + cliCommand);
+                    }
+                }
+                if ("publish".equals(cliCommand) && !options.containsKey("--ipns")) {
+                    if (options.containsKey("--ipns-key")) {
+                        failUsage(rawOut, "Option --ipns-key requires --ipns for command publish");
+                    }
+                    if (options.containsKey("--lifetime")) {
+                        failUsage(rawOut, "Option --lifetime requires --ipns for command publish");
+                    }
                 }
             }
         }
@@ -230,10 +316,8 @@ public final class Main {
                 String name = JsonCodec.asString(json, "name");
                 String version = JsonCodec.asString(json, "version");
                 var names = authors.stream().map(String.class::cast).toList();
-                Path path = absorb == null
-                        ? PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve)
-                        : PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve, absorb,
-                                JsonCodec.asString(json, "source_sha256"));
+                Path path = PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event,
+                        preserve.booleanValue(), absorb, JsonCodec.asString(json, "source_sha256"));
                 resp.put("ok", true);
                 resp.put("path", path.toString());
             }
@@ -441,7 +525,7 @@ public final class Main {
             }
             case "inspect" -> {
                 String address = options.get("--address");
-                if (address == null && targetId != null) {
+                if ((address == null || address.isBlank()) && targetId != null && !targetId.isBlank()) {
                     address = ChickPkgConfig.load(dataDir).subscriptions.stream()
                             .filter(s -> s.id().equals(targetId)).map(ChickPkgConfig.Subscription::source)
                             .findFirst().orElseThrow(() -> new IOException("Unknown subscription: " + targetId));
@@ -482,6 +566,12 @@ public final class Main {
         if (Boolean.FALSE.equals(resp.get("valid"))
                 || Set.of("verify-offline", "inspect", "unpin", "remove").contains(cmd) && Boolean.FALSE.equals(resp.get("ok")))
             System.exit(1);
+    }
+
+    private static void failUsage(PrintStream rawOut, String message) {
+        rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", message)));
+        rawOut.flush();
+        System.exit(2);
     }
 
     private static char[] readPassphraseEnv(String envName) throws IOException {
