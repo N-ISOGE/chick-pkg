@@ -505,8 +505,14 @@ public final class WalUpdater {
         if (seeding == ChickPkgConfig.Seeding.installed_only) {
             if (!partial) desired.add(targetCid);
             for (String path : manifest.files.keySet()) {
-                if (record.files.get(path).state() == ChickPkgConfig.FileState.MANAGED)
+                if (record.files.get(path).state() == ChickPkgConfig.FileState.MANAGED) {
+                    int slash = path.indexOf('/');
+                    while (slash > 0) {
+                        desired.add(targetCid + "/" + path.substring(0, slash));
+                        slash = path.indexOf('/', slash + 1);
+                    }
                     desired.add(targetCid + "/" + path);
+                }
             }
         }
         // Pins are reconciled while the journal is still MOVED_NEW and before state.json is written, so a

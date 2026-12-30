@@ -84,6 +84,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
                 ChickPkgTest::runAll);
+        run("Core safety, cross-platform ordering and package regressions (Group 36)",
+                ChickPkgCorePackTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1345,8 +1347,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgConfig.update(data, c -> c.seeding = ChickPkgConfig.Seeding.full_pack);
             }
 
-            // P1: CLI unpin of unknown target reports ok=false (never fabricated ok=true).
-            var cliUnknownUnpin = JsonCodec.parseObject(cli(data, 0, "unpin", "--id", "does-not-exist", "--game-dir", root.toString()));
+            // P1: CLI unpin of unknown target reports ok=false with exit 1 (never fabricated ok=true).
+            var cliUnknownUnpin = JsonCodec.parseObject(cli(data, 1, "unpin", "--id", "does-not-exist", "--game-dir", root.toString()));
             check(Boolean.FALSE.equals(cliUnknownUnpin.get("ok")) && "UNKNOWN".equals(cliUnknownUnpin.get("seedingState")),
                     "#5 CLI unpin of unknown target reports ok=false and UNKNOWN: " + cliUnknownUnpin);
 
@@ -1657,6 +1659,7 @@ public final class ChickPkgTestSuite {
         final Map<String, String> bodies = new ConcurrentHashMap<>();
         final Map<String, List<Map<String, Object>>> ls = new ConcurrentHashMap<>();
         final Map<String, String> pins = new ConcurrentHashMap<>();
+        final Map<String, String> pinAliases = new ConcurrentHashMap<>();
         final Map<String, String> mfs = new ConcurrentHashMap<>();
         final Map<String, String> keys = new ConcurrentHashMap<>();
         final Map<String, Hook> hooks = new ConcurrentHashMap<>();
@@ -1712,10 +1715,14 @@ public final class ChickPkgTestSuite {
                         return;
                     }
                     pins.merge(arg, recursive ? "recursive" : "direct", (old, now) -> "recursive".equals(old) ? old : now);
-                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", KuboClient.isValidCid(arg) ? List.of(arg) : List.of())));
+                    String resolved = KuboClient.isValidCid(arg) ? arg
+                            : "b" + String.format("%058x", Math.abs(arg.hashCode())).replace('0', 'a').replace('1', 'b').replace('8', 'c').replace('9', 'd');
+                    if (!KuboClient.isValidCid(arg)) pinAliases.put(resolved, arg);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
                 }
                 case "pin/rm" -> {
-                    if (pins.remove(arg) == null) sendText(ex, 500, "not pinned or pinned indirectly");
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    if (pins.remove(key) == null) sendText(ex, 500, "not pinned or pinned indirectly");
                     else sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
                 }
                 case "pin/ls" -> {
@@ -1726,7 +1733,8 @@ public final class ChickPkgTestSuite {
                         if (!recursiveOnly || "recursive".equals(v)) found.put(k, Map.of("Type", v));
                     });
                     for (String target : args) {
-                        String type = pins.get(target);
+                        String key = pinAliases.getOrDefault(target, target);
+                        String type = pins.get(key);
                         if (type == null || recursiveOnly && !"recursive".equals(type)) {
                             sendText(ex, 500, "path '" + target + "' is not pinned");
                             return;
@@ -1867,28 +1875,30 @@ public final class ChickPkgTestSuite {
             Files.writeString(data.resolve("config.toml"), "[policy]\nseeding='bad'");
             expectThrows(IOException.class, "invalid policy", () -> ChickPkgConfig.load(data));
 
-            // Regression: reject slash, traversal, and control-character subscription IDs across config loaders and addCidSubscription.
+            // Regression: reject slash, traversal, and control-character subscription IDs for new inputs
+            // while keeping legacy config.toml / config.json entries loadable for inspection, recovery, and removal.
+            Files.deleteIfExists(data.resolve("config.toml"));
             String validCid = "b" + "a".repeat(58);
             for (String badId : List.of("event/pack1", "event\\pack1", "..", "pa\u0007ck")) {
-                Map<String, Object> badMap = new LinkedHashMap<>();
-                badMap.put("kubo", Map.of());
-                badMap.put("policy", Map.of());
-                badMap.put("subscriptions", List.of(Map.of("id", badId, "name", "ValidName", "source", validCid)));
-                expectThrows(IOException.class, "fromMap rejects invalid subscription id: " + badId,
-                        () -> ChickPkgConfig.fromMap(badMap));
                 expectThrows(IOException.class, "addCidSubscription rejects invalid id: " + badId,
                         () -> PackagePublisher.addCidSubscription(data, badId, "ValidName", validCid));
+                ChickPkgConfig badCfg = new ChickPkgConfig();
+                badCfg.subscriptions.add(new ChickPkgConfig.Subscription(badId, "ValidName", validCid, true));
+                expectThrows(IOException.class, "save rejects new invalid subscription id: " + badId,
+                        () -> badCfg.save(data));
             }
             Files.writeString(data.resolve("config.toml"),
                     "[[subscriptions]]\nid = 'event/pack1'\nname = 'ValidName'\nsource = '" + validCid + "'\n");
-            expectThrows(IOException.class, "load(config.toml) rejects slash subscription id",
-                    () -> ChickPkgConfig.load(data));
+            var legacyToml = ChickPkgConfig.load(data);
+            check(legacyToml.subscriptions.size() == 1 && "event/pack1".equals(legacyToml.subscriptions.get(0).id()),
+                    "legacy config.toml slash subscription id remains loadable");
             Files.delete(data.resolve("config.toml"));
             Files.writeString(data.resolve("config.json"),
                     JsonCodec.stringify(Map.of("subscriptions", List.of(
                             Map.of("id", "event/pack1", "name", "ValidName", "address", validCid)))));
-            expectThrows(IOException.class, "load(config.json) rejects slash subscription id",
-                    () -> ChickPkgConfig.load(data));
+            var legacyJsonSlash = ChickPkgConfig.load(data);
+            check(legacyJsonSlash.subscriptions.size() == 1 && "event/pack1".equals(legacyJsonSlash.subscriptions.get(0).id()),
+                    "legacy config.json slash subscription id remains loadable");
             Files.writeString(data.resolve("config.json"),
                     JsonCodec.stringify(Map.of("subscriptions", List.of(
                             Map.of("id", "cid-legacy", "name", "LegacyPack", "address", validCid)))));
@@ -2418,6 +2428,7 @@ public final class ChickPkgTestSuite {
         var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Song");
         var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", ROOT_CID)).toList();
         var pins = new ConcurrentHashMap<String, String>();
+        var pinAliases = new ConcurrentHashMap<String, String>();
         var mfs = new ConcurrentHashMap<String, String>();
         var info = new ConcurrentHashMap<String, String>();
         var calls = new CopyOnWriteArrayList<String>();
@@ -2444,17 +2455,22 @@ public final class ChickPkgTestSuite {
                 }
                 case "pin/add" -> {
                     pins.put(arg, first(q, "recursive"));
-                    sendText(ex, 200, "{}");
+                    String resolved = arg.equals(ROOT_CID) ? ROOT_CID
+                            : "b" + String.format("%058x", Math.abs(arg.hashCode())).replace('0', 'a').replace('1', 'b').replace('8', 'c').replace('9', 'd');
+                    if (!arg.equals(ROOT_CID)) pinAliases.put(resolved, arg);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
                 }
                 case "pin/rm" -> {
-                    pins.remove(arg, first(q, "recursive"));
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    pins.remove(key, first(q, "recursive"));
                     sendText(ex, 200, "{}");
                 }
                 case "pin/ls" -> {
                     if (arg == null || arg.isBlank()) calls.add("unfiltered");
-                    boolean found = arg != null && pins.containsKey(arg)
-                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
-                    String pinType = "true".equals(pins.get(arg)) ? "recursive" : "direct";
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    boolean found = key != null && pins.containsKey(key)
+                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(key)));
+                    String pinType = "true".equals(pins.get(key)) ? "recursive" : "direct";
                     sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
                 }
                 case "files/stat" -> {
@@ -4902,6 +4918,142 @@ public final class ChickPkgTestSuite {
                         "P0rev: keyExportPendingPeerId persisted in state.json");
                 var restartedSvc = new PackageService(dataDir, gameDir);
                 expectIOException("explicit peer confirmation", () -> restartedSvc.importKeyToKubo(key, null));
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+        testOnDemandWalRollbackOnApplyFailure();
+    }
+
+    private static void testOnDemandWalRollbackOnApplyFailure() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-ondemand-wal-rollback-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            String cidSub1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsub";
+            String cidSub2 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsu2";
+            String cidOnDemand = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbond";
+            String onDemandPkgId = "cid-" + cidOnDemand.substring(0, 16);
+            String subChart = "#TITLE SubChart\n#WAV01 a.ogg\n";
+            String onDemandChart = "#TITLE OnDemandChart\n#WAV01 first.ogg\n";
+            String firstOgg = "OGG-FIRST-PAYLOAD";
+
+            AtomicBoolean failOnDemandChartCat = new AtomicBoolean(true);
+            AtomicBoolean sawJournalDuringCatFault = new AtomicBoolean(false);
+            AtomicBoolean sawStagingDuringCatFault = new AtomicBoolean(false);
+            AtomicBoolean sawJournalDuringCancel = new AtomicBoolean(false);
+
+            HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "/api/v0/diag/healthy" -> sendText(ex, 200, "ok");
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"PeerRollback\"}");
+                    case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "/api/v0/pin/add", "/api/v0/pin/rm", "/api/v0/files/mkdir", "/api/v0/files/cp", "/api/v0/files/rm" ->
+                            sendText(ex, 200, "{}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    case "/api/v0/files/stat" -> sendText(ex, 500, "file does not exist");
+                    case "/api/v0/ls" -> {
+                        if (cidSub1.equals(arg) || cidSub2.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "sub.bms", "Hash", arg, "Type", 2)))))));
+                        } else if (cidOnDemand.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "first.ogg", "Hash", cidOnDemand, "Type", 2),
+                                    Map.of("Name", "song.bms", "Hash", cidOnDemand, "Type", 2)))))));
+                        } else {
+                            sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
+                        }
+                    }
+                    case "/api/v0/cat" -> {
+                        if ((cidSub1 + "/sub.bms").equals(arg) || (cidSub2 + "/sub.bms").equals(arg)) {
+                            sendText(ex, 200, subChart);
+                        } else if ((cidOnDemand + "/first.ogg").equals(arg)) {
+                            sendText(ex, 200, firstOgg);
+                        } else if ((cidOnDemand + "/song.bms").equals(arg)) {
+                            Path jf = dataDir.resolve("tx.journal");
+                            Path stg = gameDir.resolve("ipfs/.staging-" + onDemandPkgId);
+                            if (failOnDemandChartCat.get()) {
+                                sawJournalDuringCatFault.set(Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS));
+                                sawStagingDuringCatFault.set(Files.isDirectory(stg, LinkOption.NOFOLLOW_LINKS));
+                                sendText(ex, 500, "simulated kubo cat error during staging");
+                            } else {
+                                sendText(ex, 200, onDemandChart);
+                            }
+                        } else {
+                            sendText(ex, 404, "not found");
+                        }
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + http.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.none;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-cat", "SubCat", cidSub1, true));
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-cancel", "SubCancel", cidSub2, true));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+                svc.syncSubscriptions(null, null, null);
+                String stateBeforeCatFault = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
+
+                // Case 1: Kubo cat failure during on-demand staging after tx.journal is written
+                expectIOException("simulated kubo cat error", () -> svc.downloadByRequest(
+                        sha256(onDemandChart), null, cidOnDemand, null, List.of(), null, null));
+                check(sawJournalDuringCatFault.get(), "on-demand rollback: tx.journal existed when cat faulted");
+                check(sawStagingDuringCatFault.get(), "on-demand rollback: .staging-cid-* existed when cat faulted");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cat fault");
+                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
+                        "on-demand rollback: .staging-cid-* removed after cat fault");
+                check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
+                        "on-demand rollback: target folder not left behind after cat fault");
+                check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCatFault),
+                        "on-demand rollback: state.json restored after cat fault");
+                var remCat = svc.removeSubscription("sub-cat", false);
+                check("sub-cat".equals(remCat.id()) && remCat.filesDeleted()
+                                && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cat"),
+                        "on-demand rollback: removeSubscription succeeds immediately after cat fault");
+
+                // Case 2: Cancellation during on-demand staging after tx.journal is written
+                failOnDemandChartCat.set(false);
+                var cancelTok = new KuboClient.CancellationToken();
+                KuboClient.ProgressCallback cancelAfterFirstFile = new KuboClient.ProgressCallback() {
+                    @Override
+                    public void onBytes(long bytesRead) {}
+
+                    @Override
+                    public void onFile(int done, int total, long bytesRead) {
+                        if (done >= 1) {
+                            sawJournalDuringCancel.set(Files.isRegularFile(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS));
+                            cancelTok.cancel();
+                        }
+                    }
+                };
+                String stateBeforeCancel = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
+                expectThrows(KuboClient.CancelledException.class, "on-demand cancelled during staging",
+                        () -> svc.downloadByRequest(
+                                sha256(onDemandChart), null, cidOnDemand, null, List.of(), cancelTok, cancelAfterFirstFile));
+                check(sawJournalDuringCancel.get(), "on-demand rollback: tx.journal existed when cancelled");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cancel");
+                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
+                        "on-demand rollback: .staging-cid-* removed after cancel");
+                check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
+                        "on-demand rollback: target folder not left behind after cancel");
+                check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCancel),
+                        "on-demand rollback: state.json restored after cancel");
+                var remCancel = svc.removeSubscription("sub-cancel", false);
+                check("sub-cancel".equals(remCancel.id()) && remCancel.filesDeleted()
+                                && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cancel"),
+                        "on-demand rollback: removeSubscription succeeds immediately after cancel");
             } finally {
                 http.stop(0);
             }

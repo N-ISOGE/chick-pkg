@@ -81,13 +81,54 @@ final class PinOwnership {
         if (cancel != null) cancel.throwIfCancelled();
         try {
             var added = kubo.pinAddResolved(path, recursive, cancel);
-            if (!added.isEmpty()) resolved.put(path, added.get(0));
+            if (added.size() == 1) resolved.put(path, added.get(0));
         } catch (IOException e) {
             if (!Objects.toString(e.getMessage(), "").toLowerCase(Locale.ROOT).contains("is pinned recursively"))
                 throw e;
             DebugLog.log("pin.add", "path=" + path + " warning=already_pinned_recursively");
         }
-        if (KuboClient.isValidCid(path)) resolved.putIfAbsent(path, path);
+        if (KuboClient.isValidCid(path)) resolved.put(path, path);
+        else if (!KuboClient.isValidCid(resolved.get(path))) {
+            resolved.remove(path);
+            String cid = resolvePin(kubo, path, resolved);
+            if (cid != null) resolved.put(path, cid);
+        }
+    }
+
+    private static String resolvePin(KuboClient kubo, String path, Map<String, String> resolved) {
+        if (KuboClient.isValidCid(path)) return path;
+        String cid = resolved.get(path);
+        if (KuboClient.isValidCid(cid)) return cid;
+        try {
+            return kubo.resolvedPinCid(path).orElse(null);
+        } catch (IOException e) {
+            DebugLog.log("pin.resolve", "path=" + path + " error=" + e.getMessage());
+            return null;
+        }
+    }
+
+    // Every directory in the desired set is the immediate parent of at least one entry.
+    static Set<String> directoryPins(Collection<String> paths) {
+        Set<String> parents = new HashSet<>();
+        for (String path : paths) {
+            int slash = path.lastIndexOf('/');
+            if (slash > 0) parents.add(path.substring(0, slash));
+            else parents.add(path);
+        }
+        return parents;
+    }
+
+    private static int depth(String path) {
+        return (int) path.chars().filter(c -> c == '/').count();
+    }
+
+    static boolean safeOwnerId(ChickPkgConfig.State.PackageRecord record) {
+        try {
+            if ("ON_DEMAND".equals(record.origin)) return PathSafety.validatePackageName(record.id).equals(record.id);
+            return ChickPkgConfig.isSafeSubscriptionId(record.id);
+        } catch (IOException invalid) {
+            return false;
+        }
     }
 
     /**
@@ -97,6 +138,10 @@ final class PinOwnership {
     static void addPartialPins(KuboClient kubo, ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
             Set<String> paths, KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
         if (cancel != null) cancel.throwIfCancelled();
+        if (!safeOwnerId(record)) {
+            warnings.add("Seeding skipped: invalid legacy owner ID");
+            return;
+        }
         String peerId;
         try {
             peerId = kubo.tryPeerId().orElse("");
@@ -113,9 +158,11 @@ final class PinOwnership {
         }
         var pins = packagePins(state, peerId, record);
         var direct = new LinkedHashSet<>(pins.directPins);
+        direct.addAll(paths);
+        var directories = directoryPins(direct);
         for (String path : paths) {
-            addInstalledPin(kubo, path, true, pins.resolvedPins, cancel);
-            direct.add(path);
+            addInstalledPin(kubo, path, !directories.contains(path), pins.resolvedPins, cancel);
+            if (!pins.resolvedPins.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
         }
         pins.directPins = new ArrayList<>(direct);
         record.directPins = new ArrayList<>(direct);
@@ -125,14 +172,11 @@ final class PinOwnership {
 
     static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
-            String root, Set<String> direct, KuboClient.CancellationToken cancel) throws IOException {
-        replacePins(kubo, state, peerId, owner, pins, root, direct, false, cancel);
-    }
-
-    static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
-            ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
-            String root, Set<String> direct, boolean rootAlreadyPinned,
-            KuboClient.CancellationToken cancel) throws IOException {
+            String root, Set<String> direct, KuboClient.CancellationToken cancel, List<String> warnings)
+            throws IOException {
+        if (peerId == null || peerId.isBlank()) throw new IOException("Unverified peer; ownership retained");
+        if (!root.isBlank() && !KuboClient.isValidCid(root)) throw new IOException("Invalid root CID");
+        Set<String> directories = directoryPins(direct);
         String old = pins.pinnedCid;
         Set<String> obsolete = new LinkedHashSet<>(pins.directPins);
         if (!old.isBlank()) obsolete.add(old);
@@ -143,7 +187,8 @@ final class PinOwnership {
         for (String path : direct) {
             if (path.equals(root)) continue;
             if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
-            addInstalledPin(kubo, path, true, nextResolved, cancel);
+            addInstalledPin(kubo, path, !directories.contains(path), nextResolved, cancel);
+            if (!nextResolved.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
         }
         boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
         boolean sharedRoot = downgrade && state.isCidPinnedByOther(peerId, owner, root);
@@ -153,43 +198,53 @@ final class PinOwnership {
             if (actualOld == KuboClient.PinKind.RECURSIVE || actualOld == KuboClient.PinKind.UNKNOWN)
                 kubo.pinRemove(old, true);
         }
-        if (!root.isBlank() && !rootAlreadyPinned && !sharedRoot) {
+        if (!root.isBlank() && !sharedRoot) {
             if (direct.isEmpty()) {
-                List<String> added = kubo.pinAddResolved(root, true, cancel);
-                if (!added.isEmpty()) nextResolved.put(root, added.get(0));
+                kubo.pinAdd(root, true, cancel);
             } else {
                 addInstalledPin(kubo, root, false, nextResolved, cancel);
             }
         }
-        if (!root.isBlank() && KuboClient.isValidCid(root)) {
-            nextResolved.putIfAbsent(root, root);
-        }
+        if (!root.isBlank()) nextResolved.put(root, root);
         Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());
         obsolete.remove(root);
         obsolete.removeAll(direct);
-        for (String path : obsolete) {
+        List<String> ordered = new ArrayList<>(obsolete);
+        ordered.sort(Comparator.comparingInt(PinOwnership::depth).reversed());
+        Set<String> retained = new LinkedHashSet<>(direct);
+        for (String path : ordered) {
             if (cancel != null) cancel.throwIfCancelled();
-            String resolved = prevResolved.get(path);
-            boolean protectedByNewOrOther = state.isCidPinnedByOther(peerId, owner, path)
-                    || (resolved != null && (activeResolvedCids.contains(resolved)
-                            || state.isCidPinnedByOther(peerId, owner, resolved)));
-            if (!protectedByNewOrOther) {
-                KuboClient.PinKind actual = kubo.pinType(path);
-                if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(path, true);
-                else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(path, false);
-                else if (actual == KuboClient.PinKind.UNKNOWN) {
-                    kubo.pinRemove(path, !path.equals(old) || !pins.directPins.contains(old));
-                }
+            String cid = resolvePin(kubo, path, prevResolved);
+            if (cid == null) {
+                retained.add(path);
+                warnings.add("Unpin withheld: unresolved CID for " + path);
+                continue;
+            }
+            // isCidPinnedByOther also covers legacyUnattributed and other owners' resolved aliases.
+            if (activeResolvedCids.contains(cid) || state.isCidPinnedByOther(peerId, owner, path)
+                    || state.isCidPinnedByOther(peerId, owner, cid)) continue;
+            KuboClient.PinKind actual = kubo.pinType(cid);
+            if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
+            else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);
+            else if (actual == KuboClient.PinKind.UNKNOWN) {
+                retained.add(path);
+                nextResolved.put(path, cid);
+                warnings.add("Unpin withheld: unknown pin type for " + path);
             }
         }
         pins.pinnedCid = root;
-        pins.directPins = new ArrayList<>(direct);
+        pins.directPins = new ArrayList<>(retained);
         pins.resolvedPins = nextResolved;
     }
 
     static boolean removeLink(KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins) throws IOException {
         if (pins.mfsPath.isBlank()) return true;
+        if (peerId == null || peerId.isBlank()) return false;
+        if (state.hasMfsAncestorOrDescendant(peerId, owner, pins.mfsPath)) {
+            DebugLog.log("mfs.rm", "path=" + pins.mfsPath + " outcome=overlap_blocked");
+            return false;
+        }
         if (!state.isMfsPathUsedByOther(peerId, owner, pins.mfsPath)
                 && !safeMfsRemove(kubo, pins.mfsPath, pins.mfsCid)) return false;
         pins.mfsPath = "";
@@ -200,33 +255,53 @@ final class PinOwnership {
     static void reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
             ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
             KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
+        if (!safeOwnerId(record)) {
+            warnings.add("MFS skipped: invalid legacy owner ID; pins unchanged");
+            return;
+        }
         String peerId = kubo.tryPeerId().orElse("");
+        if (peerId.isBlank()) {
+            warnings.add("Peer unverified; MFS and pin removal skipped");
+            // Older endpoints without /id support additive seeding only on an unscoped installation.
+            if (!state.kuboPeers.isEmpty() || !state.lastActivePeerId.isBlank() || root.isBlank()) return;
+            var added = new HashMap<String, String>();
+            var directories = directoryPins(direct);
+            for (String path : direct) addInstalledPin(kubo, path, !directories.contains(path), added, cancel);
+            if (direct.isEmpty()) addInstalledPin(kubo, root, true, added, cancel);
+            var legacy = state.legacyUnattributed.computeIfAbsent(record.id,
+                    id -> new ChickPkgConfig.State.LegacyPinRecord());
+            var protectedPins = new LinkedHashSet<>(legacy.directPins);
+            protectedPins.addAll(direct);
+            protectedPins.addAll(added.values());
+            legacy.directPins = new ArrayList<>(protectedPins);
+            record.pinnedCid = root;
+            record.directPins = new ArrayList<>(direct);
+            return;
+        }
         var owner = new ChickPkgConfig.State.OwnerKey(
                 "ON_DEMAND".equals(record.origin)
                         ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
                         : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
                 record.id);
         var pins = packagePins(state, peerId, record);
-        replacePins(kubo, state, peerId, owner, pins, root, direct, cancel);
+        replacePins(kubo, state, peerId, owner, pins, root, direct, cancel, warnings);
         record.pinnedCid = root;
-        record.directPins = new ArrayList<>(direct);
-        if (!peerId.isBlank() && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+        record.directPins = new ArrayList<>(pins.directPins);
+        if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         try {
             if (!root.isBlank() && direct.isEmpty()) {
-                String safeId = PathSafety.validatePackageName(record.id);
-                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + safeId;
+                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
                 String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
                 if (!state.isMfsPathUsedByOther(peerId, owner, path)
                         && safeMfsLink(kubo, path, previous, root)) {
                     pins.mfsPath = path;
                     pins.mfsCid = root;
                 } else {
-                    pins.mfsPath = path;
-                    pins.mfsCid = "";
+                    if (pins.mfsPath.isBlank()) pins.mfsPath = path;
                     warnings.add("DRIFT_MFS: refused to replace " + path);
                 }
             } else if (!removeLink(kubo, state, peerId, owner, pins)) {
-                warnings.add("DRIFT_MFS: refused to remove " + pins.mfsPath);
+                warnings.add("DRIFT_MFS: overlap or foreign entry, refused to remove " + pins.mfsPath);
             }
         } catch (IOException e) {
             warnings.add("MFS skipped: " + e.getMessage());
