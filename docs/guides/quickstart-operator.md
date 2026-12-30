@@ -5,7 +5,7 @@
 ## 1. 운영 전제 (반드시 기억할 3가지)
 
 1. **Kubo 1대당 `data/` 1개**: Kubo 핀 테이블은 참조 카운트(refcount)가 없으므로 동일 Kubo에 여러 `chick-pkg` 데이터 디렉터리를 공유하지 마세요.
-2. **외부/레거시 핀 자동 보호**: `chick-pkg`가 기록하지 않은 외부 핀과 구버전 마이그레이션 핀(`legacyUnattributed`)은 자동 해제하지 않습니다.
+2. **공유 핀 보호** — `legacyUnattributed`에 격리된 핀은 자동 해제하지 않습니다. Kubo는 외부 프로그램이나 사용자가 같은 CID를 핀했는지 구분하지 못합니다. 외부에서도 쓰는 핀을 유지하려면 구독 삭제 시 `--keep-pins`를 사용하거나 GUI에서 핀 유지 체크박스를 선택하세요.
 3. **워커와 잠금**. `pack.reconcile`과 `ipfs.pinControl unpin`은 별도 워커에서 실행됩니다. `download`는 `pack.syncNow`와 같은 큐를 사용하며 다른 워커의 쓰기 잠금을 기다리다 실패할 수도 있습니다.
 
 ## 2. 드리프트 상태별 즉시 대처 표
@@ -26,6 +26,9 @@
 게임 루트에서 `<id>`와 `--data-dir`를 실제 대상에 맞춰 필요한 명령만 실행하세요. `reconcile`은 차이를 보고하며 원격 핀과 MFS를 자동으로 복구하지 않습니다.
 
 ```bash
+# 정상 저널이 남았다면 오프라인 복구 후 reconcile로 원격 상태 확인
+java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli recover --data-dir "tools/chick-pkg/data"
+
 # 3평면 대조 (로컬 파일 · Kubo 핀/MFS · 드리프트)
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli reconcile --data-dir "tools/chick-pkg/data"
 

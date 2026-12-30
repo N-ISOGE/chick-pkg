@@ -639,12 +639,18 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public String resolveName(String nameOrPath) throws IOException {
-        return resolveName(nameOrPath, null);
+        return resolveName(nameOrPath, false, null);
     }
 
     public String resolveName(String nameOrPath, CancellationToken cancel) throws IOException {
+        return resolveName(nameOrPath, false, cancel);
+    }
+
+    public String resolveName(String nameOrPath, boolean nocache, CancellationToken cancel) throws IOException {
         String arg = nameOrPath.startsWith("/ipns/") ? nameOrPath : "/ipns/" + nameOrPath;
-        Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg), DEFAULT_RESOLVE_TIMEOUT, cancel);
+        Map<String, Object> obj = postJson(
+                "/api/v0/name/resolve?arg=" + enc(arg) + (nocache ? "&nocache=true" : ""),
+                DEFAULT_RESOLVE_TIMEOUT, cancel);
         String path = JsonCodec.asString(obj, "Path");
         if (path == null) throw new IOException("Missing Path in /api/v0/name/resolve response");
         ParsedAddress parsed = parseAddress(path);
@@ -652,6 +658,19 @@ public final class KuboClient implements AutoCloseable {
             throw new IOException("name/resolve did not return an /ipfs/ CID: " + path);
         }
         return parsed.target();
+    }
+
+    /** UnixFS files can have child blocks. Only a typed link or stat identifies a directory. */
+    public boolean isDirectory(LsLink link) throws IOException {
+        if (link.isFile()) return false;
+        if (link.isDirectory()) return true;
+        if (link.isUnknownType() && isValidCid(link.hash())) {
+            var stat = postJson("/api/v0/files/stat?arg=" + enc("/ipfs/" + link.hash()), controlTimeout);
+            String type = JsonCodec.asString(stat, "Type");
+            if ("file".equals(type)) return false;
+            if ("directory".equals(type)) return true;
+        }
+        throw new IOException("Unverified UnixFS type: " + link.name());
     }
 
     /** Default fast listing with size=false&resolve-type=false. */
@@ -850,6 +869,14 @@ public final class KuboClient implements AutoCloseable {
             }
         }
         return missing;
+    }
+
+    /** Single-target pin/ls reports the resolved CID as the key, even for a path argument. */
+    public Optional<String> resolvedPinCid(String path) throws IOException {
+        var keys = pinKeys(path, false);
+        if (keys.size() != 1) return Optional.empty();
+        String cid = keys.keySet().iterator().next();
+        return isValidCid(cid) ? Optional.of(cid) : Optional.empty();
     }
 
     public PinKind pinType(String cidOrPath) throws IOException {
