@@ -318,7 +318,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         Map<String, PublisherProfileMeta> byId = new TreeMap<>();
         List<Path> entries;
         try (var stream = Files.list(dir)) {
-            entries = stream.sorted().toList();
+            entries = stream.sorted(Comparator.comparing(p -> p.getFileName().toString())).toList();
         }
         // Pass 1: read public-only .meta.json files first (zero private key access).
         for (Path p : entries) {
@@ -624,6 +624,41 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             Map<String, Object> stored = updated.toPublicMap();
             stored.put("schema", KEY_SCHEMA);
             AtomicFiles.writeAtomicDurable(metaFile, JsonCodec.stringifyPretty(stored));
+        }
+    }
+
+    /**
+     * Batch-updates only {@code sync_state} in public {@code <keyId>.meta.json} sidecars under a single L0 lock
+     * without touching private keys or overwriting {@code lastUsedAtEpochMs}. Skips offline publisher keys,
+     * unchanged states, {@code PENDING_SYNC} -> {@code DRIFT} transitions, and concurrently deleted profiles.
+     */
+    public static void updateProfileSyncStates(Path dataDir,
+            Map<String, PublisherProfileMeta.SyncState> updates) throws IOException {
+        if (updates == null || updates.isEmpty()) return;
+        try (var ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, null)) {
+            Path dir = keysDir(dataDir);
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return;
+            PathSafety.rejectSymlinkOrReparsePoint(dir);
+            for (var entry : updates.entrySet()) {
+                String keyId = entry.getKey();
+                PublisherProfileMeta.SyncState newSyncState = entry.getValue();
+                if (keyId == null || keyId.isBlank() || newSyncState == null) continue;
+                Path metaFile = PathSafety.resolveContained(dir, keyId + META_SUFFIX);
+                if (!Files.isRegularFile(metaFile, LinkOption.NOFOLLOW_LINKS)) continue;
+                var fields = readFields(metaFile, keyId);
+                if (fields.containsKey("private_key_pkcs8")) continue;
+                var meta = parseSidecar(fields, keyId);
+                if (meta.isPublisher()) continue;
+                if (meta.syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC
+                        && newSyncState == PublisherProfileMeta.SyncState.DRIFT) continue;
+                if (meta.syncState() == newSyncState) continue;
+                var updated = new PublisherProfileMeta(meta.keyId(), meta.displayName(), meta.kuboKeyName(),
+                        meta.keyAlgo(), meta.keyFormat(), meta.keyScope(), meta.publicKeyB64(), meta.ipnsId(),
+                        meta.boundPackageId(), meta.createdAtEpochMs(), meta.lastUsedAtEpochMs(), newSyncState);
+                Map<String, Object> stored = updated.toPublicMap();
+                stored.put("schema", KEY_SCHEMA);
+                AtomicFiles.writeAtomicDurable(metaFile, JsonCodec.stringifyPretty(stored));
+            }
         }
     }
 

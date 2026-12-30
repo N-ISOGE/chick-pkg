@@ -1076,6 +1076,67 @@ public final class PackageService {
         }
     }
 
+    public record RepinResult(String id, boolean published, boolean delegatedToSync, int pinsAdded, String warning) {}
+
+    /**
+     * Re-pins missing CIDs for a subscription or published package under L0 without re-downloading intact files.
+     * For a subscription whose local files are missing, releases L0 and delegates to {@link #syncSubscriptions}.
+     */
+    public RepinResult repinTarget(String id, boolean published, KuboClient.CancellationToken cancel) throws IOException {
+        if (id == null || id.isBlank()) throw new IOException("Target ID is required");
+        var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
+        token.throwIfCancelled();
+        if (published) {
+            try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
+                WalUpdater.validatePendingJournal(dataDir);
+                var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+                var pub = state.published.get(id);
+                if (pub == null || pub.cid.isBlank()) throw new IOException("Unknown published package: " + id);
+                try (var kubo = openKubo(config())) {
+                    String peerId = kubo.tryPeerId().orElse("");
+                    if (peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
+                    kubo.pinAdd(pub.cid, true, token);
+                    var pins = state.peerState(peerId).published.computeIfAbsent(id, k -> new PeerPinRecord());
+                    pins.pinnedCid = pub.cid;
+                    pins.resolvedPins.put(pub.cid, pub.cid);
+                    if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+                    state.save(dataDir);
+                    return new RepinResult(id, true, false, 1, "");
+                }
+            }
+        }
+        boolean delegateToSync = false;
+        try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
+            WalUpdater.validatePendingJournal(dataDir);
+            var cfg = config();
+            var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            var rec = state.packages.get(id);
+            boolean hasSub = cfg.subscriptions.stream().anyMatch(s -> s.id().equals(id));
+            if (rec == null) {
+                if (!hasSub) throw new IOException("Unknown subscription: " + id);
+                delegateToSync = true;
+            } else {
+                String status = localStatus(rec, cfg.resolveIpfsRoot(gameBaseDir), false, token, new Audit());
+                if (rec.lastCid.isBlank() || !"OK".equals(status)) {
+                    if (hasSub) delegateToSync = true;
+                }
+            }
+            if (!delegateToSync) {
+                try (var kubo = openKubo(cfg)) {
+                    String peerId = kubo.tryPeerId().orElse("");
+                    if (peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
+                    List<LocalizedMessage> warnings = new ArrayList<>();
+                    int added = PinOwnership.repinRecord(kubo, state, peerId, rec, cfg.seeding, token, warnings);
+                    state.save(dataDir);
+                    String warningText = String.join("; ", warnings.stream().map(LocalizedMessage::fallback).toList());
+                    return new RepinResult(id, false, false, added, warningText);
+                }
+            }
+        }
+        syncSubscriptions(id, token, null);
+        return new RepinResult(id, false, true, 0, "");
+    }
+
     public static Path quarantineCorruptJournal(Path dataDir) throws IOException {
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             Path journal = dataDir.resolve("tx.journal");
@@ -1498,6 +1559,7 @@ public final class PackageService {
                 token.throwIfCancelled();
             }
             boolean verifiedPeer = !peerId.isBlank();
+            Map<String, PublisherProfileMeta.SyncState> syncStateUpdates = new LinkedHashMap<>();
             if (verifiedPeer) {
                 try {
                     remote = kubo.keyList();
@@ -1515,6 +1577,19 @@ public final class PackageService {
                                         profile.ipnsId().equals(p.lastPublishedIpnsId)
                                         || p.ipnsPublished && profile.ipnsId().equals(p.ipnsId)))) {
                             keys.checkKey(remote, profile.kuboKeyName(), profile.ipnsId());
+                            if (overrideCfg == null) {
+                                boolean matches = profile.ipnsId().equals(remote.get(profile.kuboKeyName()));
+                                PublisherProfileMeta.SyncState desired = matches
+                                        ? PublisherProfileMeta.SyncState.SYNCED_KUBO
+                                        : PublisherProfileMeta.SyncState.DRIFT;
+                                if (profile.syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC
+                                        && desired == PublisherProfileMeta.SyncState.DRIFT) {
+                                    continue;
+                                }
+                                if (profile.syncState() != desired) {
+                                    syncStateUpdates.put(profile.keyId(), desired);
+                                }
+                            }
                         }
                     }
                 }
@@ -1596,6 +1671,13 @@ public final class PackageService {
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = Math.max(snapshot.lastReconciledEpochMs, checkedAt);
                     snapshot.save(dataDir);
+                }
+            }
+            if (overrideCfg == null && !syncStateUpdates.isEmpty()) {
+                try {
+                    ChickPkgKeyStore.updateProfileSyncStates(dataDir, syncStateUpdates);
+                } catch (IOException ignored) {
+                    // Key sync state metadata update is non-critical.
                 }
             }
             if (DebugLog.isEnabled()) {

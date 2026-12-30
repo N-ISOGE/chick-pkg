@@ -341,6 +341,76 @@ final class PinOwnership {
         }
     }
 
+    static int repinRecord(KuboClient kubo, ChickPkgConfig.State state, String peerId,
+            ChickPkgConfig.State.PackageRecord record, ChickPkgConfig.Seeding seeding,
+            KuboClient.CancellationToken cancel, List<LocalizedMessage> warnings) throws IOException {
+        if (peerId == null || peerId.isBlank()) throw new IOException("Kubo PeerID unavailable");
+        if (!safeOwnerId(record)) {
+            warnings.add(LocalizedMessage.of("msg.pin.seedingSkippedLegacyOwner",
+                    "Seeding skipped: invalid legacy owner ID"));
+            return 0;
+        }
+        var pins = packagePins(state, peerId, record);
+        int added = 0;
+        if (!pins.directPins.isEmpty()) {
+            Set<String> directories = directoryPins(pins.directPins);
+            for (String path : pins.directPins) {
+                if (path.equals(pins.pinnedCid)) continue;
+                addInstalledPin(kubo, path, !directories.contains(path), pins.resolvedPins, cancel);
+                if (!pins.resolvedPins.containsKey(path)) warnings.add(unresolved(path));
+                added++;
+            }
+            if (!pins.pinnedCid.isBlank()) {
+                addInstalledPin(kubo, pins.pinnedCid, false, pins.resolvedPins, cancel);
+                pins.resolvedPins.put(pins.pinnedCid, pins.pinnedCid);
+                added++;
+            }
+        } else if (!pins.pinnedCid.isBlank()) {
+            kubo.pinAdd(pins.pinnedCid, true, cancel);
+            pins.resolvedPins.put(pins.pinnedCid, pins.pinnedCid);
+            added++;
+        } else if (seeding == ChickPkgConfig.Seeding.full_pack
+                && !"PARTIAL".equals(record.installedScope) && !record.lastCid.isBlank()) {
+            kubo.pinAdd(record.lastCid, true, cancel);
+            pins.pinnedCid = record.lastCid;
+            pins.resolvedPins.put(record.lastCid, record.lastCid);
+            record.pinnedCid = record.lastCid;
+            added++;
+        } else if (seeding == ChickPkgConfig.Seeding.installed_only && !record.lastCid.isBlank()) {
+            Set<String> desired = new LinkedHashSet<>();
+            boolean partial = "PARTIAL".equals(record.installedScope);
+            if (!partial) desired.add(record.lastCid);
+            for (var entry : record.files.entrySet()) {
+                if (entry.getValue().state() != ChickPkgConfig.FileState.MANAGED) continue;
+                String path = entry.getKey();
+                int slash = path.indexOf('/');
+                while (slash > 0) {
+                    desired.add(record.lastCid + "/" + path.substring(0, slash));
+                    slash = path.indexOf('/', slash + 1);
+                }
+                desired.add(record.lastCid + "/" + path);
+            }
+            Set<String> directories = directoryPins(desired);
+            for (String path : desired) {
+                if (path.equals(record.lastCid)) continue;
+                addInstalledPin(kubo, path, !directories.contains(path), pins.resolvedPins, cancel);
+                if (!pins.resolvedPins.containsKey(path)) warnings.add(unresolved(path));
+                added++;
+            }
+            if (!partial) {
+                addInstalledPin(kubo, record.lastCid, false, pins.resolvedPins, cancel);
+                pins.pinnedCid = record.lastCid;
+                pins.resolvedPins.put(record.lastCid, record.lastCid);
+                record.pinnedCid = record.lastCid;
+                added++;
+            }
+            pins.directPins = new ArrayList<>(desired);
+            record.directPins = new ArrayList<>(desired);
+        }
+        if (added > 0 && state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
+        return added;
+    }
+
     private static LocalizedMessage unresolved(String path) {
         return LocalizedMessage.of("msg.pin.unresolvedCid", "Unresolved pin CID: " + path, path);
     }
