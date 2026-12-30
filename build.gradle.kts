@@ -109,6 +109,7 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
         val importRegex = Regex("""(?m)^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)\s*;""")
         val gsonFqn = Regex("""\bcom\.google\.gson\.""")
         val tomljFqn = Regex("""\borg\.tomlj\.""")
+        val uiFqn = Regex("""\b(?:javafx|chickpkg\.ui)\.""")
         // Blank out comments, string/char literals and text blocks (newlines kept) so only real code is scanned.
         fun stripJavaNoise(src: String): String {
             val out = StringBuilder(src.length)
@@ -163,6 +164,9 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
             if (pkg != "toml" && tomljFqn.containsMatchIn(body)) {
                 violations += "$rel must not reference org.tomlj.* directly; use chickpkg.toml.TomlCodec"
             }
+            if (pkg == "pkg" && uiFqn.containsMatchIn(body)) {
+                violations += "$rel must stay UI-free (no javafx.* / chickpkg.ui.* references)"
+            }
             for (imp in imports) {
                 if (imp.startsWith("com.google.gson.") && pkg != "json") {
                     violations += "$rel must not import Gson directly; use chickpkg.json.JsonCodec ($imp)"
@@ -178,7 +182,7 @@ val verifyArchitectureBoundaries = tasks.register("verifyArchitectureBoundaries"
                     "ipfs" -> if (internalPkg != null && internalPkg !in setOf("ipfs", "json", "util")) {
                         violations += "$rel cannot import higher layer $imp"
                     }
-                    "rpc" -> if (imp.startsWith("javafx.") || internalPkg == "ui") {
+                    "rpc", "pkg" -> if (imp.startsWith("javafx.") || internalPkg == "ui") {
                         violations += "$rel must stay headless (forbidden import $imp)"
                     }
                     "ui" -> if (internalPkg == "rpc") {

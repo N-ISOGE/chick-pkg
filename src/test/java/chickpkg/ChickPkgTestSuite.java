@@ -86,6 +86,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTest::runAll);
         run("Core safety, cross-platform ordering and package regressions (Group 36)",
                 ChickPkgCorePackTest::runAll);
+        run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
+                ChickPkgGuiPackTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 

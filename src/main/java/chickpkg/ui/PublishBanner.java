@@ -19,12 +19,14 @@ import java.util.Locale;
 import java.util.function.Consumer;
 
 /**
- * Pure JavaFX view component shown at the top of the publish card. It lists one row per publish
- * attempt (accumulated in-session) with live progress, cancellation, and outcome-specific recovery actions.
- * The container is hidden and unmanaged while it has no rows.
+ * Pure JavaFX operation banner shown above the subscriptions tree. It lists sync and publish operations
+ * (publish attempts accumulate in-session; only the latest sync is kept) with live progress, cancellation,
+ * and outcome-specific recovery actions. The container is hidden and unmanaged while it has no rows.
  */
 final class PublishBanner {
-    /** Localized stage/outcome shown next to the package name. */
+    enum Kind { PUBLISH, SYNC }
+
+    /** Localized stage/outcome shown next to the row title. */
     enum Stage { WAITING, SIGNING, UPLOADING, MFS, IPNS, DONE, PARTIAL, FAILED, CANCELLED }
 
     private static final double MAX_LIST_HEIGHT = 180;
@@ -34,7 +36,9 @@ final class PublishBanner {
     private final VBox container;
     private final VBox rowsBox;
     private final List<Row> rows = new ArrayList<>();
+    private final Tooltip gatedTooltip;
     private boolean busy;
+    private boolean kuboGated;
 
     PublishBanner(
             Locale locale,
@@ -50,6 +54,7 @@ final class PublishBanner {
         this.onCopyCid = onCopyCid;
         this.onAddSub = onAddSub;
         this.onRetry = onRetry;
+        this.gatedTooltip = new Tooltip(t("tip.unsavedConn"));
 
         rowsBox = new VBox(6);
         rowsBox.setPadding(new Insets(1));
@@ -67,9 +72,20 @@ final class PublishBanner {
         return container;
     }
 
-    /** Adds a new row at the top (newest first) in the waiting state. */
+    /** Adds a new publish row at the top (newest first) in the waiting state. */
     Row addRow(String title, Object tag) {
-        Row row = new Row(title, tag);
+        return add(new Row(Kind.PUBLISH, title, tag));
+    }
+
+    /** Adds a running sync row at the top, replacing any earlier (finished) sync row. */
+    Row addSyncRow(String title, Object tag) {
+        for (Row r : List.copyOf(rows)) {
+            if (r.kind == Kind.SYNC) remove(r);
+        }
+        return add(new Row(Kind.SYNC, title, tag));
+    }
+
+    private Row add(Row row) {
         rows.add(row);
         rowsBox.getChildren().add(0, row.box);
         row.applyBusy();
@@ -80,6 +96,12 @@ final class PublishBanner {
     /** Disables worker-bound recovery actions on every row while the serialized worker is busy. */
     void setBusy(boolean busy) {
         this.busy = busy;
+        rows.forEach(Row::applyBusy);
+    }
+
+    /** Disables Kubo-contacting retries (with an explanatory tooltip) while connection edits are unsaved. */
+    void setKuboGated(boolean gated) {
+        this.kuboGated = gated;
         rows.forEach(Row::applyBusy);
     }
 
@@ -116,8 +138,9 @@ final class PublishBanner {
         return PanelText.t(locale, key);
     }
 
-    /** One publish attempt. */
+    /** One publish attempt or one sync run. */
     final class Row {
+        private final Kind kind;
         private final VBox box;
         private final Label title;
         private final Label stageLabel;
@@ -128,7 +151,8 @@ final class PublishBanner {
         private final Object tag;
         private boolean cancelling;
 
-        private Row(String titleText, Object tag) {
+        private Row(Kind kind, String titleText, Object tag) {
+            this.kind = kind;
             this.tag = tag;
             title = new Label(titleText);
             title.setStyle("-fx-font-weight: bold;");
@@ -158,18 +182,33 @@ final class PublishBanner {
 
             box = new VBox(4, topRow, detail, progress, actionsRow);
             box.setStyle("-fx-border-color: -fx-box-border; -fx-border-radius: 5; -fx-padding: 6 8 6 8;");
-            showProgress(Stage.WAITING, "", -1.0);
+            if (kind == Kind.SYNC) showSyncProgress("", -1.0);
+            else showProgress(Stage.WAITING, "", -1.0);
+        }
+
+        Kind kind() {
+            return kind;
         }
 
         Object tag() {
             return tag;
         }
 
-        /** Running or queued: progress bar and Cancel, no recovery actions. */
+        /** Running or queued publish: progress bar and Cancel, no recovery actions. */
         void showProgress(Stage stage, String detailText, double value) {
             if (stage == Stage.WAITING) cancelling = false;
-            stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
-            setDetail(cancelling ? t("pub.cancelling") : detailText);
+            showRunning(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)),
+                    cancelling ? t("pub.cancelling") : detailText, value);
+        }
+
+        /** Running sync: progress bar and Cancel. */
+        void showSyncProgress(String detailText, double value) {
+            showRunning(t("sync.stage.running"), cancelling ? t("sync.cancelling") : detailText, value);
+        }
+
+        private void showRunning(String stageText, String detailText, double value) {
+            stageLabel.setText(stageText);
+            setDetail(detailText);
             progress.setProgress(value);
             show(progress, true);
             show(cancelBtn, true);
@@ -184,25 +223,44 @@ final class PublishBanner {
             setDetail(text);
         }
 
-        /** Finished (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
-        void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid, boolean canRetry) {
+        /** Finished publish (done, partial, failed, or cancelled): recovery actions replace the progress bar. */
+        void showOutcome(Stage stage, String detailText, boolean canRetryIpns, boolean hasCid, boolean hasIpns,
+                boolean canRetry) {
+            copyCidBtn.setText(t(hasIpns ? "btn.copyIpns" : "btn.copyCid"));
+            finish(stage, detailText);
+            if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
+            if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
+            if (canRetry) actionsRow.getChildren().add(retryBtn);
+            actionsRow.getChildren().addAll(spacer(), dismissBtn);
+            applyBusy();
+        }
+
+        /** Finished sync (done, failed, or cancelled): Retry when it did not complete, then Dismiss. */
+        void showSyncOutcome(Stage stage, String detailText, boolean canRetry) {
+            finish(stage, detailText);
+            if (canRetry) actionsRow.getChildren().add(retryBtn);
+            actionsRow.getChildren().addAll(spacer(), dismissBtn);
+            applyBusy();
+        }
+
+        private void finish(Stage stage, String detailText) {
+            cancelling = false;
             stageLabel.setText(t("pub.stage." + stage.name().toLowerCase(Locale.ROOT)));
             setDetail(detailText);
             show(progress, false);
             show(cancelBtn, false);
             actionsRow.getChildren().clear();
-            if (canRetryIpns) actionsRow.getChildren().add(retryIpnsBtn);
-            if (hasCid) actionsRow.getChildren().addAll(copyCidBtn, addSubBtn);
-            if (canRetry) actionsRow.getChildren().add(retryBtn);
-            actionsRow.getChildren().addAll(spacer(), dismissBtn);
             show(actionsRow, true);
-            applyBusy();
         }
 
         private void applyBusy() {
-            retryIpnsBtn.setDisable(busy);
+            boolean kuboDisabled = GuiHelpers.kuboActionDisabled(busy, kuboGated, true);
+            Tooltip tip = kuboGated ? gatedTooltip : null;
+            retryIpnsBtn.setDisable(kuboDisabled);
+            retryIpnsBtn.setTooltip(tip);
+            retryBtn.setDisable(kuboDisabled);
+            retryBtn.setTooltip(tip);
             addSubBtn.setDisable(busy);
-            retryBtn.setDisable(busy);
         }
 
         private void setDetail(String text) {
