@@ -380,7 +380,9 @@ public final class ChartDownloadService {
                     rec.resolvedCid = cid;
                     rec.resolvedAtEpochMs = System.currentTimeMillis();
                     var rootMeta = PackageService.probeRootMetadata(kubo, cid);
-                    var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
+                    var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
+                    var manifest = generation.manifest();
+                    if (generation.index() != null) PackageIndexStore.validateGenerationPaths(dataDir, pkgId);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
@@ -407,7 +409,7 @@ public final class ChartDownloadService {
                     WalUpdater.ApplyResult applied;
                     try {
                         applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                                cfg.includeBga, cancel, progress, verifier);
+                                cfg.includeBga, cancel, progress, verifier, generation.toml());
                     } catch (IOException | RuntimeException failure) {
                         try {
                             updater.recoverIfNeeded();
@@ -416,6 +418,7 @@ public final class ChartDownloadService {
                         }
                         throw failure;
                     }
+                    if (generation.index() != null) service.saveGeneration(rec, generation);
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }
@@ -590,8 +593,8 @@ public final class ChartDownloadService {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
                 if (signed) {
                     // Only authenticated descriptors may supply payload. Never append the source's own metadata.
-                    var manifest = service.verifiedManifest(kubo, diffCid, "append", cancel, rootMeta.names(),
-                            state, candidate, trust);
+                    var manifest = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta.names(),
+                            state, candidate, trust).manifest();
                     tree.putAll(manifest.files);
                     tree.remove(ChickPkgToml.FILE_NAME);
                 } else {

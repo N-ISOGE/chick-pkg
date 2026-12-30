@@ -71,6 +71,15 @@ public final class WalUpdater {
         return dataDir.resolve("tx.journal");
     }
 
+    static void validatePendingJournal(Path dataDir) throws IOException {
+        if (!ChickPkgConfig.hasPendingJournal(dataDir)) return;
+        try {
+            parseJournal(Files.readString(dataDir.resolve("tx.journal"), StandardCharsets.UTF_8));
+        } catch (NoSuchFileException ignored) {
+            // The journal was removed between the presence check and the read.
+        }
+    }
+
     static Map<String, Object> parseJournal(String raw) throws IOException {
         JsonCodec.VersionedObject parsed;
         try {
@@ -84,6 +93,10 @@ public final class WalUpdater {
         String stage = JsonCodec.asString(parsed.object(), "stage");
         try {
             Stage.valueOf(Objects.toString(stage, ""));
+            String name = PathSafety.validatePackageName(JsonCodec.asString(parsed.object(), "packageName"));
+            parsed.object().put("packageName", name);
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
         } catch (IllegalArgumentException e) {
             throw new IOException("Corrupt tx.journal stage: " + stage, e);
         }
@@ -103,14 +116,12 @@ public final class WalUpdater {
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
         String stageStr = JsonCodec.asString(j, "stage");
-        String rawPkgName = JsonCodec.asString(j, "packageName");
+        String safePkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
         if (pkgId != null) PackageIndexStore.invalidateStatCache(dataDir, pkgId);
-        if (rawPkgName == null) throw new IOException("Invalid tx.journal missing packageName");
         Stage stage = Stage.valueOf(stageStr);
 
         // Reconstruct and validate roots strictly from trusted ipfsRoot + validated packageName
-        String safePkgName = PathSafety.validatePackageName(rawPkgName);
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
         Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
         Path rollbackDir = stagingDir.resolve("rollback");

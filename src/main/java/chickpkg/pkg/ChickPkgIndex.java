@@ -33,10 +33,12 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
     }
 
     public static ChickPkgIndex parse(String jsonText) throws IOException {
-        var parsed = JsonCodec.parseObjectWithExactIntField(jsonText, "schemaVersion");
-        if (!Long.valueOf(SCHEMA_VERSION).equals(parsed.exactIntValue()))
+        return fromMap(JsonCodec.parseObjectWithExactIntField(jsonText, "schemaVersion").object());
+    }
+
+    static ChickPkgIndex fromMap(Map<String, Object> root) throws IOException {
+        if (!Long.valueOf(SCHEMA_VERSION).equals(JsonCodec.asLong(root, "schemaVersion")))
             throw new IOException("Unsupported package index schema");
-        var root = parsed.object();
         String id = JsonCodec.asString(root, "id");
         String version = JsonCodec.asString(root, "version");
         if (id == null || id.isBlank() || version == null || !version.isEmpty() && !VERSION.matcher(version).matches())
