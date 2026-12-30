@@ -55,8 +55,16 @@ public final class LocalPackageSigner {
 
     public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord key,
             long minPreviousSignedAt, String delegatedIpns) throws IOException {
-        String cleanDelegated = PackageSigner.checkSigningKey(key, delegatedIpns);
+        PackageSigner.checkSigningKey(key, delegatedIpns);
         var scanned = BgaClassifier.scanLocalPackage(packageDir, dataDir);
+        return signLocalPackage(packageDir, dataDir, scanned, key, minPreviousSignedAt, delegatedIpns);
+    }
+
+    public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir,
+            BgaClassifier.ClassifiedPackage scanned, ChickPkgKeyStore.KeyRecord key,
+            long minPreviousSignedAt, String delegatedIpns) throws IOException {
+        Objects.requireNonNull(scanned, "scanned");
+        String cleanDelegated = PackageSigner.checkSigningKey(key, delegatedIpns);
         ChickPkgToml meta = scanned.metadata();
         if (meta.keyScope != null && meta.keyScope != KeyScope.publisher) {
             throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
@@ -78,8 +86,9 @@ public final class LocalPackageSigner {
         SignedEnvelope env = PackageSigner.sign(key, meta.id, meta.version, filesDigest, meta.subpackages,
                 cleanDelegated, now);
         AtomicFiles.writeAtomicDurable(sigPath, JsonCodec.stringifyPretty(env.toMap()));
-        var verification = verifyLocalPackage(packageDir, key.ipnsId(), cleanDelegated.isBlank() ? null : cleanDelegated);
-        if (!verification.valid() || !env.equals(PackageSigner.parseEnvelope(Files.readString(sigPath))))
+        SignedEnvelope written = PackageSigner.parseEnvelope(Files.readString(sigPath));
+        var verification = verifyScan(written, scanned, key.ipnsId(), cleanDelegated.isBlank() ? null : cleanDelegated);
+        if (!verification.valid() || !env.equals(written))
             throw new IOException("Signature self-verification failed: " + verification.reason());
         if (dataDir != null) {
             try {

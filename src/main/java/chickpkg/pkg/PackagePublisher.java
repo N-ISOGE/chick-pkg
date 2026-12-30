@@ -279,7 +279,7 @@ public final class PackagePublisher {
         var signature = LocalPackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
-            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
+            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, scan, publisherKey, lastSigned, requestedDelegatedIpns);
         }
         token.throwIfCancelled();
         String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));

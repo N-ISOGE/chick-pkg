@@ -110,7 +110,10 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             else files.add(entry);
             if (f.category() == ChickPkgManifest.Category.CHART) {
                 if (!PathSafety.isChartPath(f.path())) throw new IOException("Invalid chart path: " + f.path());
-                String md5 = PackageService.md5OfFile(PathSafety.resolveContained(packageDir, f.path()));
+                String md5 = scan.chartMd5s().get(f.path());
+                if (md5 == null) {
+                    md5 = PackageService.md5OfFile(PathSafety.resolveContained(packageDir, f.path()));
+                }
                 if (md5 == null) throw new IOException("Cannot read chart: " + f.path());
                 charts.add(new ChartEntry(f.path(), md5, f.sha256(), originalHashes));
             }

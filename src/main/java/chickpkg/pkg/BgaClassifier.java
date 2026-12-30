@@ -4,13 +4,17 @@ import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 /**
@@ -40,10 +44,14 @@ public final class BgaClassifier {
     );
 
     private static final Charset CP932 = Charset.forName("MS932");
+    /** Upper bound for in-memory chart header buffering during local scans (oversized charts fall back to Level 0 video BGA). */
+    public static final int MAX_CHART_HEADER_BYTES = 4 * 1024 * 1024;
+    private static final int STREAM_BUFFER_BYTES = 64 * 1024;
 
     public interface ScanResult {
         ChickPkgToml metadata();
         Map<String, ChickPkgManifest.FileEntry> files();
+        default Map<String, String> chartMd5s() { return Map.of(); }
     }
 
     public record ClassifiedPackage(
@@ -52,17 +60,36 @@ public final class BgaClassifier {
             List<String> excludedNestedPackages,
             List<String> ignoredPaths,
             List<String> songDirs,
-            List<String> cp932Warnings
+            List<String> cp932Warnings,
+            Map<String, String> chartMd5s
     ) implements ScanResult {
+        public ClassifiedPackage {
+            chartMd5s = chartMd5s == null ? Map.of() : Map.copyOf(chartMd5s);
+        }
+
+        public ClassifiedPackage(
+                ChickPkgToml metadata,
+                Map<String, ChickPkgManifest.FileEntry> files,
+                List<String> excludedNestedPackages,
+                List<String> ignoredPaths,
+                List<String> songDirs,
+                List<String> cp932Warnings
+        ) {
+            this(metadata, files, excludedNestedPackages, ignoredPaths, songDirs, cp932Warnings, Map.of());
+        }
+
         public ClassifiedPackage(
                 ChickPkgToml metadata,
                 Map<String, ChickPkgManifest.FileEntry> files,
                 List<String> excludedNestedPackages,
                 List<String> cp932Warnings
         ) {
-            this(metadata, files, excludedNestedPackages, List.of(), List.of(), cp932Warnings);
+            this(metadata, files, excludedNestedPackages, List.of(), List.of(), cp932Warnings, Map.of());
         }
     }
+
+    private record StreamedChart(long size, String sha256, String md5, byte[] headerBytes, boolean truncated) {}
+    private record HashedFile(long size, String sha256) {}
 
     private BgaClassifier() {}
 
@@ -119,8 +146,7 @@ public final class BgaClassifier {
         walkRespectingNestedPackages(root, root, meta.absorbNested, declaredSubPaths,
                 rawRelPaths, excludedSubPackages, ignoredPaths);
 
-        var scan = classify(meta, rawRelPaths, excludedSubPackages, ignoredPaths, root,
-                rel -> Files.readAllBytes(PathSafety.resolveContained(root, rel)));
+        var scan = classify(meta, rawRelPaths, excludedSubPackages, ignoredPaths, root, null);
         if (!scan.files().get(ChickPkgToml.FILE_NAME).sha256().equals(ThreeWayDiff.sha256OfText(source)))
             throw new IOException("Metadata changed while scanning");
         return scan;
@@ -172,12 +198,19 @@ public final class BgaClassifier {
             }
         }
 
-        // 4. Level 0: Song-folder-scoped video-only BGA detection
+        // 4. Level 0: Song-folder-scoped video-only BGA detection (single-pass bounded streaming for local charts)
+        Map<String, StreamedChart> streamedCharts = new HashMap<>();
+        ChartReader effectiveCharts = charts != null ? charts : rel -> {
+            Path full = PathSafety.resolveContained(root, rel);
+            StreamedChart streamed = streamChartFile(full, MAX_CHART_HEADER_BYTES);
+            streamedCharts.put(rel, streamed);
+            return streamed.truncated() ? null : streamed.headerBytes();
+        };
         Set<String> bgaPaths = new HashSet<>();
         for (String songDir : songDirs) {
             List<String> directFiles = dirToFiles.getOrDefault(songDir, List.of());
             List<String> scopedFiles = songDirToScopedFiles.getOrDefault(songDir, List.of());
-            classifySongDirBga(charts, songDir, directFiles, scopedFiles, meta.preserveStagefile, bgaPaths);
+            classifySongDirBga(effectiveCharts, songDir, directFiles, scopedFiles, meta.preserveStagefile, bgaPaths);
         }
 
         // 5. Level 1: Author [bga].include / [bga].exclude glob overrides + [preserve].paths
@@ -186,6 +219,7 @@ public final class BgaClassifier {
         List<GlobMatcher> presMatchers = GlobMatcher.compile("[preserve].paths", meta.preserveGlobs);
 
         Map<String, ChickPkgManifest.FileEntry> entries = new LinkedHashMap<>();
+        Map<String, String> chartMd5s = new LinkedHashMap<>();
         List<String> cp932Warnings = new ArrayList<>();
         for (String rel : filteredPaths) {
             boolean isBga = bgaPaths.contains(rel);
@@ -199,15 +233,36 @@ public final class BgaClassifier {
             else if (isAudioExt(rel)) cat = ChickPkgManifest.Category.AUDIO;
             else cat = ChickPkgManifest.Category.OTHER;
 
-            Path full = root == null ? null : PathSafety.resolveContained(root, rel);
-            long size = full == null ? -1 : Files.size(full);
-            String sha = full == null ? "" : ThreeWayDiff.sha256OfFile(full);
+            long size;
+            String sha;
+            if (root == null) {
+                size = -1;
+                sha = "";
+            } else {
+                StreamedChart cachedChart = streamedCharts.get(rel);
+                if (cachedChart != null) {
+                    size = cachedChart.size();
+                    sha = cachedChart.sha256();
+                    chartMd5s.put(rel, cachedChart.md5());
+                } else if (cat == ChickPkgManifest.Category.CHART) {
+                    Path full = PathSafety.resolveContained(root, rel);
+                    StreamedChart streamed = streamChartFile(full, MAX_CHART_HEADER_BYTES);
+                    size = streamed.size();
+                    sha = streamed.sha256();
+                    chartMd5s.put(rel, streamed.md5());
+                } else {
+                    Path full = PathSafety.resolveContained(root, rel);
+                    HashedFile hashed = streamHashFile(full);
+                    size = hashed.size();
+                    sha = hashed.sha256();
+                }
+            }
             entries.put(rel, new ChickPkgManifest.FileEntry(rel, size, sha, cat, preserve));
             if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
         }
 
         return new ClassifiedPackage(meta, entries, excludedSubPackages, ignoredPaths,
-                new ArrayList<>(songDirs), cp932Warnings);
+                new ArrayList<>(songDirs), cp932Warnings, chartMd5s);
     }
 
     static String findClosestSongDir(String fileDir, Set<String> allSongDirs) {
@@ -282,11 +337,76 @@ public final class BgaClassifier {
         return absorbNested && !isRoot && fileName.equalsIgnoreCase(ChickPkgToml.FILE_NAME);
     }
 
-    private static boolean hasNestedMetadataFile(Path dir) throws IOException {
-        try (var s = Files.list(dir)) {
-            return s.anyMatch(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
-                    && p.getFileName().toString().equalsIgnoreCase(ChickPkgToml.FILE_NAME));
+    /**
+     * Streams a chart file once to compute exact SHA-256, legacy BMS table lookup MD5, byte size,
+     * and bounded header bytes (up to {@code maxHeaderBytes}). Oversized charts drop the header buffer
+     * immediately and fall back to Level 0 video classification without OOM.
+     */
+    @SuppressWarnings("java:S4790")
+    private static StreamedChart streamChartFile(Path file, int maxHeaderBytes) throws IOException {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            MessageDigest md5 = MessageDigest.getInstance("MD5");
+            byte[] buf = new byte[STREAM_BUFFER_BYTES];
+            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+            boolean truncated = false;
+            long totalSize = 0L;
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    sha.update(buf, 0, n);
+                    md5.update(buf, 0, n);
+                    totalSize += n;
+                    if (!truncated) {
+                        if (totalSize <= maxHeaderBytes) {
+                            headerBuf.write(buf, 0, n);
+                        } else {
+                            truncated = true;
+                            headerBuf = null;
+                        }
+                    }
+                }
+            }
+            HexFormat hex = HexFormat.of();
+            return new StreamedChart(totalSize, hex.formatHex(sha.digest()), hex.formatHex(md5.digest()),
+                    truncated ? null : headerBuf.toByteArray(), truncated);
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
         }
+    }
+
+    private static HashedFile streamHashFile(Path file) throws IOException {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[STREAM_BUFFER_BYTES];
+            long totalSize = 0L;
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    sha.update(buf, 0, n);
+                    totalSize += n;
+                }
+            }
+            return new HashedFile(totalSize, HexFormat.of().formatHex(sha.digest()));
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static List<Path> listSortedChildren(Path dir) throws IOException {
+        try (var stream = Files.list(dir)) {
+            return stream.sorted(Comparator.comparing(p -> p.getFileName().toString(), String::compareTo)).toList();
+        }
+    }
+
+    private static boolean containsMetadataFile(List<Path> children) {
+        for (Path p : children) {
+            if (p.getFileName().toString().equalsIgnoreCase(ChickPkgToml.FILE_NAME)
+                    && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void walkRespectingNestedPackages(
@@ -299,10 +419,21 @@ public final class BgaClassifier {
             List<String> outIgnored
     ) throws IOException {
         PathSafety.rejectSymlinkOrReparsePoint(dir);
-        List<Path> children;
-        try (var stream = Files.list(dir)) {
-            children = stream.sorted(Comparator.comparing(p -> p.getFileName().toString(), String::compareTo)).toList();
-        }
+        List<Path> children = listSortedChildren(dir);
+        walkDirectoryChildren(root, dir, children, absorbNested, declaredSubPathsLower,
+                outFiles, excludedNested, outIgnored);
+    }
+
+    private static void walkDirectoryChildren(
+            Path root,
+            Path dir,
+            List<Path> children,
+            boolean absorbNested,
+            Set<String> declaredSubPathsLower,
+            List<String> outFiles,
+            List<String> excludedNested,
+            List<String> outIgnored
+    ) throws IOException {
         boolean isRoot = dir.equals(root);
         for (Path child : children) {
             PathSafety.rejectSymlinkOrReparsePoint(child);
@@ -320,7 +451,7 @@ public final class BgaClassifier {
                 String dirName = child.getFileName().toString();
                 String relDir = root.relativize(child).toString().replace('\\', '/');
                 DirExclusion dirExcl = classifyDirectoryExclusion(dirName, relDir, absorbNested,
-                        declaredSubPathsLower, () -> hasNestedMetadataFile(child));
+                        declaredSubPathsLower, null);
                 if (dirExcl == DirExclusion.IGNORED) {
                     outIgnored.add(relDir + "/");
                     continue;
@@ -329,7 +460,12 @@ public final class BgaClassifier {
                     excludedNested.add(relDir);
                     continue;
                 }
-                walkRespectingNestedPackages(root, child, absorbNested, declaredSubPathsLower,
+                List<Path> grandChildren = listSortedChildren(child);
+                if (!absorbNested && containsMetadataFile(grandChildren)) {
+                    excludedNested.add(relDir);
+                    continue;
+                }
+                walkDirectoryChildren(root, child, grandChildren, absorbNested, declaredSubPathsLower,
                         outFiles, excludedNested, outIgnored);
             } else if (Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
                 String fileName = child.getFileName().toString();
@@ -366,6 +502,7 @@ public final class BgaClassifier {
         for (String rel : directFiles) {
             if (!PathSafety.isChartPath(rel)) continue;
             byte[] chartFile = charts.read(rel);
+            if (chartFile == null) continue;
             if (rel.toLowerCase(Locale.ROOT).endsWith(".bmson")) {
                 parseBmsonBgaHeaders(chartFile, referencedBgaExactLower, referencedBgaStemsLower, stageKeepLower);
             } else {

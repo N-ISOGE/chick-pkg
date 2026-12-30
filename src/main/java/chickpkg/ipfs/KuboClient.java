@@ -371,24 +371,30 @@ public final class KuboClient implements AutoCloseable {
 
     public String addDirectory(Path rootDir, List<String> relativePaths, boolean pin,
             CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
-        return addDirectoryMeasured(rootDir, relativePaths, pin, cancel, progress, uploadProgress).cid();
+        return addDirectoryInternal(rootDir, relativePaths, pin, false, cancel, progress, uploadProgress).cid();
     }
 
     public record DirectoryUpload(String cid, Map<String, String> streamedDigests, Map<String, Long> streamedSizes) {}
 
     public DirectoryUpload addDirectoryMeasured(Path rootDir, List<String> relativePaths, boolean pin,
             CancellationToken cancel, BiConsumer<Integer, String> progress, UploadProgress uploadProgress) throws IOException {
+        return addDirectoryInternal(rootDir, relativePaths, pin, true, cancel, progress, uploadProgress);
+    }
+
+    private DirectoryUpload addDirectoryInternal(Path rootDir, List<String> relativePaths, boolean pin,
+            boolean computeDigests, CancellationToken cancel, BiConsumer<Integer, String> progress,
+            UploadProgress uploadProgress) throws IOException {
         CancellationToken token = cancel == null ? new CancellationToken() : cancel;
         token.throwIfCancelled();
         String boundary = "chickpkg-" + UUID.randomUUID();
-        List<String> normalizedPaths = new ArrayList<>(relativePaths.size());
+        List<MultipartDirectoryStream.FileEntry> entries = new ArrayList<>(relativePaths.size());
         for (String relative : relativePaths) {
             token.throwIfCancelled();
             String path = PathSafety.normalizeRelativePath(relative);
             Path file = PathSafety.resolveContained(rootDir, path);
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("Expected a regular file: " + path);
-            normalizedPaths.add(path);
+            entries.add(new MultipartDirectoryStream.FileEntry(path, file));
         }
         // Kubo can wait for the entire upload before returning response headers.
         Duration timeout = Duration.ofHours(24);
@@ -403,7 +409,7 @@ public final class KuboClient implements AutoCloseable {
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofInputStream(() -> {
                     MultipartDirectoryStream s = new MultipartDirectoryStream(
-                            rootDir, normalizedPaths, boundary, token, uploadProgress);
+                            entries, boundary, token, uploadProgress, computeDigests);
                     MultipartDirectoryStream prev = activeStream.getAndSet(s);
                     if (prev != null) prev.close();
                     if (token.isCancelled()) s.close();
