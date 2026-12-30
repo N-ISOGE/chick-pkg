@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("Pin ownership O(1) index, RPC deduplication, batched reconcile, binary-split pin/ls (Group 38)",
+                ChickPkgTestSuite::testPinOwnershipIndexAndBatchedRpcs);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -4430,14 +4432,14 @@ public final class ChickPkgTestSuite {
                             "R4: expected 2 batch pin/ls calls (got total=" + pinLsCalls.get()
                                     + " unfiltered=" + unfilteredCalls.get() + " single=" + singleCalls.get() + ")");
 
-                    // Remove 1 target from chunk 2 -> chunk 1 stays batched (1 call), chunk 2 falls back
+                    // Remove 1 target from chunk 2 -> chunk 1 stays batched (1 call), chunk 2 bisects in O(log N)
                     String dropTarget = targets.get(80);
                     pinned.remove(dropTarget);
                     pinLsCalls.set(0);
                     var missing1 = kubo.findMissingPins(targets, true, null);
                     check(missing1.equals(Set.of(dropTarget)), "R4: exact missing target reported: " + missing1);
-                    check(unfilteredCalls.get() == 0 && pinLsCalls.get() == 2 + 36,
-                            "R4: fallback only on failed chunk (calls=" + pinLsCalls.get() + ")");
+                    check(unfilteredCalls.get() == 0 && pinLsCalls.get() == 14,
+                            "R4: binary-split only on failed chunk (calls=" + pinLsCalls.get() + ")");
                 }
 
                 // Verify noise reduction + host:port on control call & 500 error
@@ -5720,6 +5722,551 @@ public final class ChickPkgTestSuite {
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
             } finally {
                 server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testPinOwnershipIndexAndBatchedRpcs() throws Exception {
+        // 1. Precomputed O(1) ownership HashSet parity with isCidPinnedByOther
+        {
+            var state = new ChickPkgConfig.State();
+            String cidLegacyRoot = "b" + "a".repeat(58);
+            String cidLegacyDirect = "b" + "b".repeat(58);
+            String cidPkg1Root = "b" + "c".repeat(58);
+            String cidPkg1Leaf = "b" + "d".repeat(58);
+            String cidPkg2Root = "b" + "e".repeat(58);
+            String cidPkg2Leaf = "b" + "f".repeat(58);
+            String cidPub1Root = "b" + "g".repeat(58);
+            String cidPub1Leaf = "b" + "h".repeat(58);
+            String cidPeerBRoot = "b" + "i".repeat(58);
+            String cidTopPkg = "b" + "j".repeat(58);
+            String cidTopPub = "b" + "k".repeat(58);
+            String cidUnowned = "b" + "z".repeat(58);
+
+            state.legacyUnattributed.put("legacy-pack",
+                    new ChickPkgConfig.State.LegacyPinRecord(cidLegacyRoot, List.of(cidLegacyDirect, "legacy/path")));
+
+            var topPkg = new ChickPkgConfig.State.PackageRecord();
+            topPkg.id = "pkg-1";
+            topPkg.pinnedCid = cidTopPkg;
+            topPkg.directPins.add("top/path");
+            state.packages.put("pkg-1", topPkg);
+
+            var topPub = new ChickPkgConfig.State.PublishedRecord();
+            topPub.id = "pub-1";
+            topPub.cid = cidTopPub;
+            state.published.put("pub-1", topPub);
+
+            var peerA = state.peerState("peer-A");
+            var p1 = new ChickPkgConfig.State.PeerPinRecord();
+            p1.pinnedCid = cidPkg1Root;
+            p1.directPins.add(cidPkg1Root + "/song1/a.bms");
+            p1.resolvedPins.put(cidPkg1Root + "/song1/a.bms", cidPkg1Leaf);
+            peerA.packages.put("pkg-1", p1);
+
+            var p2 = new ChickPkgConfig.State.PeerPinRecord();
+            p2.pinnedCid = cidPkg2Root;
+            p2.directPins.add(cidPkg2Root + "/song2/b.bms");
+            p2.resolvedPins.put(cidPkg2Root + "/song2/b.bms", cidPkg2Leaf);
+            peerA.packages.put("pkg-2", p2);
+
+            var pub1 = new ChickPkgConfig.State.PeerPinRecord();
+            pub1.pinnedCid = cidPub1Root;
+            pub1.directPins.add(cidPub1Root + "/pub/c.bms");
+            pub1.resolvedPins.put(cidPub1Root + "/pub/c.bms", cidPub1Leaf);
+            peerA.published.put("pub-1", pub1);
+
+            var peerB = state.peerState("peer-B");
+            var pb = new ChickPkgConfig.State.PeerPinRecord();
+            pb.pinnedCid = cidPeerBRoot;
+            peerB.packages.put("pkg-b", pb);
+
+            List<String> peers = Arrays.asList("peer-A", "peer-B", "peer-unknown", "", null);
+            List<ChickPkgConfig.State.OwnerKey> excludes = Arrays.asList(
+                    null,
+                    new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBSCRIPTION, "pkg-1"),
+                    new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.ON_DEMAND, "pkg-2"),
+                    new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.PUBLISHED, "pub-1"));
+            List<String> candidates = Arrays.asList(
+                    cidLegacyRoot, cidLegacyDirect, "legacy/path",
+                    cidPkg1Root, cidPkg1Root + "/song1/a.bms", cidPkg1Leaf,
+                    cidPkg2Root, cidPkg2Root + "/song2/b.bms", cidPkg2Leaf,
+                    cidPub1Root, cidPub1Root + "/pub/c.bms", cidPub1Leaf,
+                    cidPeerBRoot, cidTopPkg, "top/path", cidTopPub,
+                    cidUnowned, "", "   ", null);
+
+            for (String peer : peers) {
+                for (var exclude : excludes) {
+                    Set<String> precomputed = state.pinsOwnedByOther(peer, exclude);
+                    for (String candidate : candidates) {
+                        boolean expected = state.isCidPinnedByOther(peer, exclude, candidate);
+                        boolean actual = candidate != null && precomputed.contains(candidate);
+                        check(actual == expected, "G38 parity mismatch peer=" + peer
+                                + " exclude=" + exclude + " candidate=" + candidate
+                                + " expected=" + expected + " actual=" + actual);
+                    }
+                }
+            }
+        }
+
+        // 2 & 3. replacePins skip redundant pin/add, full_pack -> installed_only ordering,
+        //        shared/legacy protection, and single files/stat in safeMfsLink/safeMfsRemove
+        Path root = Files.createTempDirectory("g38-pin-perf");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+
+            String cidV1 = "b" + "a".repeat(58);
+            String cidV2 = "b" + "b".repeat(58);
+            String cidDir1 = "b" + "c".repeat(58);
+            String cidSong1 = "b" + "d".repeat(58);
+            String cidDir2 = "b" + "e".repeat(58);
+            String cidSong2 = "b" + "f".repeat(58);
+            String cidOther = "b" + "g".repeat(58);
+            String cidForeign = "b" + "h".repeat(58);
+
+            String chart1 = "#TITLE Song1\n";
+            String chart2 = "#TITLE Song2\n";
+            String sha1 = sha256(chart1);
+            String sha2 = sha256(chart2);
+            String manifestV1 = JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1, "id", "pack-a", "name", "Pack A", "version", "2026-1-1",
+                    "files", List.of(
+                            Map.of("path", "song1/a.bms", "category", "CHART", "sha256", sha1, "fileSize", chart1.length()),
+                            Map.of("path", "song2/b.bms", "category", "CHART", "sha256", sha2, "fileSize", chart2.length()))));
+            String manifestV2 = JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1, "id", "pack-a", "name", "Pack A", "version", "2026-1-2",
+                    "files", List.of(
+                            Map.of("path", "song1/a.bms", "category", "CHART", "sha256", sha1, "fileSize", chart1.length()))));
+
+            Map<String, String> aliases = new HashMap<>();
+            aliases.put(cidV1 + "/song1", cidDir1);
+            aliases.put(cidV1 + "/song1/a.bms", cidSong1);
+            aliases.put(cidV1 + "/song2", cidDir2);
+            aliases.put(cidV1 + "/song2/b.bms", cidSong2);
+            aliases.put(cidV2 + "/song1", cidDir1);
+            aliases.put(cidV2 + "/song1/a.bms", cidSong1);
+
+            Map<String, String> pinned = new ConcurrentHashMap<>();
+            Map<String, String> mfs = new ConcurrentHashMap<>();
+            List<String> rpcLog = Collections.synchronizedList(new ArrayList<>());
+            AtomicInteger statCount = new AtomicInteger();
+            AtomicInteger mfsRmCount = new AtomicInteger();
+            AtomicInteger mfsCpCount = new AtomicInteger();
+            AtomicInteger pinAddCount = new AtomicInteger();
+
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                List<String> args = q.getOrDefault("arg", List.of());
+                String arg = args.isEmpty() ? "" : args.get(0);
+                rpcLog.add(path + "?" + Objects.toString(ex.getRequestURI().getRawQuery(), ""));
+                switch (path) {
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.0\"}");
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"peer-g38\"}");
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "ls" -> {
+                        if (cidV1.equals(arg) || cidV2.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "chick-pkg.json", "Hash", cidOther, "Type", 2, "Size", 100)))))));
+                        } else {
+                            sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
+                        }
+                    }
+                    case "cat" -> {
+                        if ((cidV1 + "/chick-pkg.json").equals(arg)) sendText(ex, 200, manifestV1);
+                        else if ((cidV2 + "/chick-pkg.json").equals(arg)) sendText(ex, 200, manifestV2);
+                        else if (arg.endsWith("/song1/a.bms")) sendText(ex, 200, chart1);
+                        else if (arg.endsWith("/song2/b.bms")) sendText(ex, 200, chart2);
+                        else sendText(ex, 404, "not found");
+                    }
+                    case "pin/add" -> {
+                        pinAddCount.incrementAndGet();
+                        String resolved = aliases.getOrDefault(arg, arg);
+                        boolean rec = !"false".equals(first(q, "recursive"));
+                        pinned.put(resolved, rec ? "recursive" : "direct");
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
+                    }
+                    case "pin/rm" -> {
+                        String resolved = aliases.getOrDefault(arg, arg);
+                        if (pinned.remove(resolved) == null) sendText(ex, 500, "not pinned");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
+                    }
+                    case "pin/ls" -> {
+                        String type = first(q, "type");
+                        Map<String, Object> keys = new LinkedHashMap<>();
+                        for (String a : args) {
+                            String resolved = aliases.getOrDefault(a, a);
+                            String kind = pinned.get(resolved);
+                            if (kind == null || ("recursive".equals(type) && !"recursive".equals(kind))) {
+                                sendText(ex, 500, "{\"Message\":\"path '" + a + "' is not pinned\"}");
+                                return;
+                            }
+                            keys.put(resolved, Map.of("Type", kind));
+                        }
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", keys)));
+                    }
+                    case "files/stat" -> {
+                        statCount.incrementAndGet();
+                        String h = mfs.get(arg);
+                        if (h == null) sendText(ex, 500, "file does not exist");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Hash", h)));
+                    }
+                    case "files/mkdir" -> sendText(ex, 200, "{}");
+                    case "files/rm" -> {
+                        mfsRmCount.incrementAndGet();
+                        mfs.remove(arg);
+                        sendText(ex, 200, "{}");
+                    }
+                    case "files/cp" -> {
+                        mfsCpCount.incrementAndGet();
+                        mfs.put(args.get(1), args.get(0).substring("/ipfs/".length()));
+                        sendText(ex, 200, "{}");
+                    }
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            server.start();
+            try {
+                String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = endpoint;
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "pack-a", "Pack A", "ipfs://" + cidV1, true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+
+                // 3a. Initial full_pack sync -> safeMfsLink issues exactly 1 files/stat
+                statCount.set(0);
+                mfsRmCount.set(0);
+                mfsCpCount.set(0);
+                svc.syncSubscriptions("pack-a", null, null);
+                check(statCount.get() == 1 && mfsRmCount.get() == 0 && mfsCpCount.get() == 1
+                        && cidV1.equals(mfs.get("/chick-pkg/sub/pack-a")),
+                        "G38 safeMfsLink initial: stat=" + statCount.get() + " rm=" + mfsRmCount.get() + " cp=" + mfsCpCount.get());
+
+                // 3b. Update full_pack cidV1 -> cidV2 -> safeMfsLink replaces existing MFS with exactly 1 files/stat
+                ChickPkgConfig.update(dataDir, c -> c.subscriptions.set(0, new ChickPkgConfig.Subscription(
+                        "pack-a", "Pack A", "ipfs://" + cidV2, true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install)));
+                statCount.set(0);
+                mfsRmCount.set(0);
+                mfsCpCount.set(0);
+                svc.syncSubscriptions("pack-a", null, null);
+                check(statCount.get() == 1 && mfsRmCount.get() == 1 && mfsCpCount.get() == 1
+                        && cidV2.equals(mfs.get("/chick-pkg/sub/pack-a")),
+                        "G38 safeMfsLink replace: stat=" + statCount.get() + " rm=" + mfsRmCount.get() + " cp=" + mfsCpCount.get());
+
+                // 3c. safeMfsRemove on unpin -> exactly 1 files/stat + 1 files/rm
+                statCount.set(0);
+                mfsRmCount.set(0);
+                svc.unpinSubscription("pack-a");
+                check(statCount.get() == 1 && mfsRmCount.get() == 1 && !mfs.containsKey("/chick-pkg/sub/pack-a"),
+                        "G38 safeMfsRemove: stat=" + statCount.get() + " rm=" + mfsRmCount.get());
+
+                // 3d. Drift blocking on safeMfsLink and safeMfsRemove still uses 1 files/stat and 0 rm/cp
+                mfs.put("/chick-pkg/sub/pack-a", cidForeign);
+                statCount.set(0);
+                mfsRmCount.set(0);
+                mfsCpCount.set(0);
+                var linkDrift = svc.syncSubscriptions("pack-a", null, null).get(0);
+                check(statCount.get() == 1 && mfsRmCount.get() == 0 && mfsCpCount.get() == 0
+                        && cidForeign.equals(mfs.get("/chick-pkg/sub/pack-a"))
+                        && linkDrift.warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
+                        "G38 safeMfsLink drift blocked: stat=" + statCount.get() + " warnings=" + linkDrift.warnings());
+
+                statCount.set(0);
+                mfsRmCount.set(0);
+                var rmDrift = svc.unpinSubscription("pack-a");
+                check(statCount.get() == 1 && mfsRmCount.get() == 0
+                        && cidForeign.equals(mfs.get("/chick-pkg/sub/pack-a"))
+                        && !rmDrift.mfsRemoved(),
+                        "G38 safeMfsRemove drift blocked: stat=" + statCount.get() + " mfsRemoved=" + rmDrift.mfsRemoved());
+
+                // 2a. full_pack -> installed_only downgrade: all child pin/add BEFORE recursive root pin/rm
+                mfs.remove("/chick-pkg/sub/pack-a");
+                ChickPkgConfig.update(dataDir, c -> {
+                    c.subscriptions.set(0, new ChickPkgConfig.Subscription(
+                            "pack-a", "Pack A", "ipfs://" + cidV1, true,
+                            ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install));
+                    c.seeding = ChickPkgConfig.Seeding.full_pack;
+                });
+                svc.syncSubscriptions("pack-a", null, null);
+                check("recursive".equals(pinned.get(cidV1)), "G38 full_pack root recursively pinned");
+
+                ChickPkgConfig.update(dataDir, c -> c.seeding = ChickPkgConfig.Seeding.installed_only);
+                rpcLog.clear();
+                svc.syncSubscriptions("pack-a", null, null);
+                int rootRmIdx = -1;
+                int lastChildAddIdx = -1;
+                for (int i = 0; i < rpcLog.size(); i++) {
+                    String call = rpcLog.get(i);
+                    if (call.startsWith("pin/add?") && call.contains(cidV1 + "%2F")) lastChildAddIdx = i;
+                    if (call.startsWith("pin/rm?arg=" + cidV1 + "&recursive=true")) rootRmIdx = i;
+                }
+                check(lastChildAddIdx >= 0 && rootRmIdx > lastChildAddIdx,
+                        "G38 downgrade must pin all children before removing recursive root: " + rpcLog);
+                check("direct".equals(pinned.get(cidV1)) && "direct".equals(pinned.get(cidDir1))
+                        && "recursive".equals(pinned.get(cidSong1)) && "recursive".equals(pinned.get(cidSong2)),
+                        "G38 downgrade pin kinds: " + pinned);
+
+                // 2b. Re-running syncSubscriptions in installed_only skips redundant pin/add
+                pinAddCount.set(0);
+                svc.syncSubscriptions("pack-a", null, null);
+                check(pinAddCount.get() == 0,
+                        "G38 replacePins must skip already-pinned paths (pin/add calls=" + pinAddCount.get() + ")");
+
+                // 2c. Shared peer pin and legacyUnattributed pin protected on unpin
+                var st = ChickPkgConfig.State.load(dataDir);
+                var otherPins = new ChickPkgConfig.State.PeerPinRecord();
+                otherPins.pinnedCid = cidSong1;
+                st.peerState("peer-g38").packages.put("pack-other", otherPins);
+                st.legacyUnattributed.put("legacy-x", new ChickPkgConfig.State.LegacyPinRecord(cidSong2, List.of()));
+                st.save(dataDir);
+                svc.unpinSubscription("pack-a");
+                check(pinned.containsKey(cidSong1) && pinned.containsKey(cidSong2)
+                        && !pinned.containsKey(cidDir1) && !pinned.containsKey(cidDir2) && !pinned.containsKey(cidV1),
+                        "G38 shared & legacy pins protected on unpin: " + pinned);
+            } finally {
+                server.stop(0);
+            }
+
+            // 4. Multi-package + publication reconcile batching, deduplication, and DRIFT_PIN reporting
+            Path recData = Files.createDirectories(root.resolve("rec-data"));
+            Path recGame = Files.createDirectories(root.resolve("rec-game"));
+            Path pubDir = Files.createDirectories(root.resolve("pub-dir"));
+            String rSharedRec = "b" + "1".repeat(58);
+            String rPub2 = "b" + "2".repeat(58);
+            String rDirShared = "b" + "3".repeat(58);
+            String rSongShared = "b" + "4".repeat(58);
+            String rRoot2 = "b" + "5".repeat(58);
+            String rRoot3 = "b" + "6".repeat(58);
+
+            Map<String, String> recPins = new ConcurrentHashMap<>();
+            recPins.put(rSharedRec, "recursive");
+            recPins.put(rPub2, "recursive");
+            recPins.put(rDirShared, "direct");
+            recPins.put(rSongShared, "recursive");
+            recPins.put(rRoot2, "direct");
+            recPins.put(rRoot3, "direct");
+
+            AtomicInteger recPinLsRecursive = new AtomicInteger();
+            AtomicInteger recPinLsAll = new AtomicInteger();
+            AtomicInteger recUnfiltered = new AtomicInteger();
+            AtomicReference<List<String>> lastRecArgs = new AtomicReference<>(List.of());
+            AtomicReference<List<String>> lastAllArgs = new AtomicReference<>(List.of());
+
+            HttpServer recServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            recServer.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath().substring("/api/v0/".length());
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                List<String> args = q.getOrDefault("arg", List.of());
+                switch (path) {
+                    case "version" -> sendText(ex, 200, "{\"Version\":\"0.43.0\"}");
+                    case "id" -> sendText(ex, 200, "{\"ID\":\"peer-rec\"}");
+                    case "key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "pin/ls" -> {
+                        if (args.isEmpty()) {
+                            recUnfiltered.incrementAndGet();
+                            sendText(ex, 500, "unfiltered forbidden");
+                            return;
+                        }
+                        String type = first(q, "type");
+                        if ("recursive".equals(type)) {
+                            recPinLsRecursive.incrementAndGet();
+                            lastRecArgs.set(args);
+                        } else {
+                            recPinLsAll.incrementAndGet();
+                            lastAllArgs.set(args);
+                        }
+                        Map<String, Object> keys = new LinkedHashMap<>();
+                        for (String a : args) {
+                            String kind = recPins.get(a);
+                            if (kind == null || ("recursive".equals(type) && !"recursive".equals(kind))) {
+                                sendText(ex, 500, "{\"Message\":\"path '" + a + "' is not pinned\"}");
+                                return;
+                            }
+                            keys.put(a, Map.of("Type", kind));
+                        }
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", keys)));
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            recServer.start();
+            try {
+                var recCfg = new ChickPkgConfig();
+                recCfg.kuboEndpoint = "http://127.0.0.1:" + recServer.getAddress().getPort();
+                recCfg.save(recData);
+
+                var recState = new ChickPkgConfig.State();
+                recState.lastActivePeerId = "peer-rec";
+                var peer = recState.peerState("peer-rec");
+
+                var sub1 = new ChickPkgConfig.State.PackageRecord();
+                sub1.id = "sub-1"; sub1.name = "Sub 1"; sub1.lastCid = rSharedRec;
+                recState.packages.put("sub-1", sub1);
+                var pSub1 = new ChickPkgConfig.State.PeerPinRecord();
+                pSub1.pinnedCid = rSharedRec;
+                peer.packages.put("sub-1", pSub1);
+
+                var sub2 = new ChickPkgConfig.State.PackageRecord();
+                sub2.id = "sub-2"; sub2.name = "Sub 2"; sub2.lastCid = rRoot2;
+                recState.packages.put("sub-2", sub2);
+                var pSub2 = new ChickPkgConfig.State.PeerPinRecord();
+                pSub2.pinnedCid = rRoot2;
+                pSub2.directPins = new ArrayList<>(List.of(rRoot2, rRoot2 + "/d", rRoot2 + "/d/s.bms"));
+                pSub2.resolvedPins.put(rRoot2, rRoot2);
+                pSub2.resolvedPins.put(rRoot2 + "/d", rDirShared);
+                pSub2.resolvedPins.put(rRoot2 + "/d/s.bms", rSongShared);
+                peer.packages.put("sub-2", pSub2);
+
+                var sub3 = new ChickPkgConfig.State.PackageRecord();
+                sub3.id = "sub-3"; sub3.name = "Sub 3"; sub3.lastCid = rRoot3;
+                recState.packages.put("sub-3", sub3);
+                var pSub3 = new ChickPkgConfig.State.PeerPinRecord();
+                pSub3.pinnedCid = rRoot3;
+                pSub3.directPins = new ArrayList<>(List.of(rRoot3, rRoot3 + "/d", rRoot3 + "/d/s.bms"));
+                pSub3.resolvedPins.put(rRoot3, rRoot3);
+                pSub3.resolvedPins.put(rRoot3 + "/d", rDirShared);
+                pSub3.resolvedPins.put(rRoot3 + "/d/s.bms", rSongShared);
+                peer.packages.put("sub-3", pSub3);
+
+                var pub1 = new ChickPkgConfig.State.PublishedRecord();
+                pub1.id = "pub-1"; pub1.name = "Pub 1"; pub1.cid = rSharedRec; pub1.localDir = pubDir.toString();
+                recState.published.put("pub-1", pub1);
+                var pPub1 = new ChickPkgConfig.State.PeerPinRecord();
+                pPub1.pinnedCid = rSharedRec;
+                peer.published.put("pub-1", pPub1);
+
+                var pub2 = new ChickPkgConfig.State.PublishedRecord();
+                pub2.id = "pub-2"; pub2.name = "Pub 2"; pub2.cid = rPub2; pub2.localDir = pubDir.toString();
+                recState.published.put("pub-2", pub2);
+                var pPub2 = new ChickPkgConfig.State.PeerPinRecord();
+                pPub2.pinnedCid = rPub2;
+                peer.published.put("pub-2", pPub2);
+
+                recState.save(recData);
+                var recSvc = new PackageService(recData, recGame);
+
+                // Healthy: 1 batched recursive pin/ls (3 deduplicated targets) + 1 batched direct pin/ls (3 deduplicated targets)
+                var repOk = recSvc.reconcile(null, false, null);
+                check(recUnfiltered.get() == 0 && recPinLsRecursive.get() == 1 && recPinLsAll.get() == 1,
+                        "G38 reconcile cross-entry batching: rec=" + recPinLsRecursive.get()
+                                + " all=" + recPinLsAll.get() + " unfiltered=" + recUnfiltered.get());
+                check(lastRecArgs.get().size() == 3 && lastAllArgs.get().size() == 3,
+                        "G38 reconcile deduplication: recArgs=" + lastRecArgs.get() + " allArgs=" + lastAllArgs.get());
+                check(repOk.packages().stream().noneMatch(e -> e.drifts().contains(PackageService.DriftKind.DRIFT_PIN))
+                        && repOk.published().stream().noneMatch(e -> e.drifts().contains(PackageService.DriftKind.DRIFT_PIN)),
+                        "G38 reconcile healthy has 0 DRIFT_PIN");
+
+                // Missing shared recursive pin -> DRIFT_PIN on BOTH sub-1 and pub-1 only
+                recPins.remove(rSharedRec);
+                var repMissRec = recSvc.reconcile(null, false, null);
+                check(repMissRec.packages().stream().filter(e -> e.id().equals("sub-1")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 sub-1 DRIFT_PIN");
+                check(repMissRec.published().stream().filter(e -> e.id().equals("pub-1")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 pub-1 DRIFT_PIN");
+                check(!repMissRec.packages().stream().filter(e -> e.id().equals("sub-2")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 sub-2 unaffected");
+                check(!repMissRec.published().stream().filter(e -> e.id().equals("pub-2")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 pub-2 unaffected");
+                recPins.put(rSharedRec, "recursive");
+
+                // Indirect directory pin -> DRIFT_PIN on BOTH sub-2 and sub-3
+                recPins.put(rDirShared, "indirect through " + rSharedRec);
+                var repIndirect = recSvc.reconcile(null, false, null);
+                check(repIndirect.packages().stream().filter(e -> e.id().equals("sub-2")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 sub-2 indirect DRIFT_PIN");
+                check(repIndirect.packages().stream().filter(e -> e.id().equals("sub-3")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 sub-3 indirect DRIFT_PIN");
+                check(!repIndirect.packages().stream().filter(e -> e.id().equals("sub-1")).findFirst().get()
+                        .drifts().contains(PackageService.DriftKind.DRIFT_PIN), "G38 sub-1 unaffected by dir indirect");
+            } finally {
+                recServer.stop(0);
+            }
+
+            // 5. findMissingPins binary-split RPC count on 64-target chunk & CancellationToken abort
+            {
+                List<String> targets64 = new ArrayList<>();
+                Set<String> pinned64 = ConcurrentHashMap.newKeySet();
+                for (int i = 0; i < 64; i++) {
+                    String t = "b" + "a".repeat(58) + "/file_" + i + ".bms";
+                    targets64.add(t);
+                    if (i != 42) pinned64.add(t);
+                }
+                AtomicInteger calls64 = new AtomicInteger();
+                AtomicInteger unfiltered64 = new AtomicInteger();
+                AtomicBoolean slowMode = new AtomicBoolean(false);
+                CountDownLatch inFlight = new CountDownLatch(1);
+
+                HttpServer splitServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+                splitServer.setExecutor(Executors.newCachedThreadPool());
+                splitServer.createContext("/api/v0/pin/ls", ex -> {
+                    calls64.incrementAndGet();
+                    var q = parseQuery(ex.getRequestURI().getRawQuery());
+                    List<String> args = q.getOrDefault("arg", List.of());
+                    if (args.isEmpty()) {
+                        unfiltered64.incrementAndGet();
+                        sendText(ex, 500, "unfiltered");
+                        return;
+                    }
+                    if (slowMode.get()) {
+                        inFlight.countDown();
+                        try { Thread.sleep(5000); } catch (InterruptedException ignored) {}
+                    }
+                    Map<String, Object> keys = new LinkedHashMap<>();
+                    for (String a : args) {
+                        if (!pinned64.contains(a)) {
+                            sendText(ex, 500, "{\"Message\":\"not pinned\"}");
+                            return;
+                        }
+                        keys.put(a, Map.of("Type", "recursive"));
+                    }
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", keys)));
+                });
+                splitServer.start();
+                try (var kubo = new KuboClient(URI.create("http://127.0.0.1:" + splitServer.getAddress().getPort()),
+                        "", true, Duration.ofSeconds(10), Duration.ofSeconds(10))) {
+                    var missing = kubo.findMissingPins(targets64, true, null);
+                    check(missing.equals(Set.of(targets64.get(42))), "G38 binary-split exact missing: " + missing);
+                    check(unfiltered64.get() == 0 && calls64.get() == 13,
+                            "G38 binary-split expected 13 RPCs for 64 targets (got " + calls64.get() + ")");
+
+                    // Pre-cancelled token aborts with 0 RPCs
+                    calls64.set(0);
+                    var preCancel = new KuboClient.CancellationToken();
+                    preCancel.cancel();
+                    expectThrows(KuboClient.CancelledException.class, "G38 pre-cancelled findMissingPins",
+                            () -> kubo.findMissingPins(targets64, true, preCancel));
+                    check(calls64.get() == 0, "G38 pre-cancelled issued 0 RPCs");
+
+                    // In-flight cancellation aborts promptly via sendRawCancellable
+                    slowMode.set(true);
+                    var liveCancel = new KuboClient.CancellationToken();
+                    Thread canceller = new Thread(() -> {
+                        try {
+                            inFlight.await(2, TimeUnit.SECONDS);
+                            Thread.sleep(50);
+                            liveCancel.cancel();
+                        } catch (InterruptedException ignored) {}
+                    });
+                    canceller.start();
+                    long tStart = System.nanoTime();
+                    expectThrows(KuboClient.CancelledException.class, "G38 in-flight cancelled findMissingPins",
+                            () -> kubo.findMissingPins(targets64, true, liveCancel));
+                    long elapsedMs = (System.nanoTime() - tStart) / 1_000_000L;
+                    check(elapsedMs < 3000, "G38 in-flight cancel aborted promptly: " + elapsedMs + "ms");
+                    canceller.join(2000);
+                } finally {
+                    splitServer.stop(0);
+                }
             }
         } finally {
             WalUpdater.deleteTree(root);

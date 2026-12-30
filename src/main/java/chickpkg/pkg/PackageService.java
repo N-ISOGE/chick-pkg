@@ -1343,15 +1343,15 @@ public final class PackageService {
             }
         }
 
-        void checkNode(KuboClient kubo, PeerPinRecord pins, boolean changed,
-                KuboClient.CancellationToken token) throws IOException {
-            if (changed) drifts.add(DriftKind.PEER_CHANGED);
+        record PinTargets(Set<String> recursiveTargets, Set<String> directTargets) {}
+
+        PinTargets collectPinTargets(PeerPinRecord pins) {
             var targets = new LinkedHashSet<>(pins.directPins);
             if (!pins.pinnedCid.isBlank()) targets.add(pins.pinnedCid);
-            List<String> recursiveTargets = new ArrayList<>();
+            Set<String> recursiveTargets = new LinkedHashSet<>();
             var directories = PinOwnership.directoryPins(pins.directPins);
             if (!pins.directPins.contains(pins.pinnedCid)) directories.remove(pins.pinnedCid);
-            List<String> directTargets = new ArrayList<>();
+            Set<String> directTargets = new LinkedHashSet<>();
             for (String path : targets) {
                 String cid = KuboClient.isValidCid(path) ? path : pins.resolvedPins.get(path);
                 String target = KuboClient.isValidCid(cid) ? cid : path;
@@ -1359,26 +1359,49 @@ public final class PackageService {
                 else recursiveTargets.add(target);
             }
             pinsChecked += targets.size();
-            try {
-                for (String missing : kubo.findMissingPins(recursiveTargets, true, token)) {
-                    drifts.add(DriftKind.DRIFT_PIN);
-                    addDetail("msg.reconcile.missingPin", "Missing pin: " + missing, missing);
-                }
-                for (String target : directTargets) {
-                    token.throwIfCancelled();
-                    var kind = kubo.pinType(target);
-                    if (kind != KuboClient.PinKind.DIRECT && kind != KuboClient.PinKind.RECURSIVE) {
-                        drifts.add(DriftKind.DRIFT_PIN);
-                        addDetail("msg.reconcile.expectedDirectOrRecursivePin",
-                                "Expected direct or recursive pin: " + target + " (" + kind + ")",
-                                target, kind.name());
+            return new PinTargets(recursiveTargets, directTargets);
+        }
+
+        void applyNodeResults(KuboClient kubo, PeerPinRecord pins, boolean changed, PinTargets pinTargets,
+                Set<String> missingRecursive, String recursiveError,
+                Map<String, KuboClient.PinKind> badDirectKinds, String directError,
+                KuboClient.CancellationToken token) throws IOException {
+            if (changed) drifts.add(DriftKind.PEER_CHANGED);
+            boolean recordedPinError = false;
+            if (!pinTargets.recursiveTargets().isEmpty()) {
+                if (recursiveError != null) {
+                    incomplete = true;
+                    recordedPinError = true;
+                    addDetail("msg.reconcile.pinCheckFailed", "Pin check failed: " + recursiveError, recursiveError);
+                } else {
+                    for (String target : pinTargets.recursiveTargets()) {
+                        if (missingRecursive.contains(target)) {
+                            drifts.add(DriftKind.DRIFT_PIN);
+                            addDetail("msg.reconcile.missingPin", "Missing pin: " + target, target);
+                        }
                     }
                 }
-            } catch (IOException e) {
-                incomplete = true;
-                addDetail("msg.reconcile.pinCheckFailed", "Pin check failed: " + e.getMessage(), e.getMessage());
+            }
+            if (!pinTargets.directTargets().isEmpty()) {
+                if (directError != null) {
+                    incomplete = true;
+                    if (!recordedPinError) {
+                        addDetail("msg.reconcile.pinCheckFailed", "Pin check failed: " + directError, directError);
+                    }
+                } else {
+                    for (String target : pinTargets.directTargets()) {
+                        var kind = badDirectKinds.get(target);
+                        if (kind != null) {
+                            drifts.add(DriftKind.DRIFT_PIN);
+                            addDetail("msg.reconcile.expectedDirectOrRecursivePin",
+                                    "Expected direct or recursive pin: " + target + " (" + kind + ")",
+                                    target, kind.name());
+                        }
+                    }
+                }
             }
             if (!pins.mfsPath.isBlank()) {
+                token.throwIfCancelled();
                 try {
                     actual = kubo.filesStat(pins.mfsPath).orElse("");
                     if (actual.isEmpty() || !actual.equals(pins.mfsCid)) {
@@ -1496,6 +1519,14 @@ public final class PackageService {
             boolean changed = !peerId.isBlank() && !previous.isBlank() && !previous.equals(peerId);
             var peer = state.kuboPeers.getOrDefault(reachable ? peerId : previous,
                     new ChickPkgConfig.State.PeerKuboState());
+            record PendingPackage(ChickPkgConfig.State.PackageRecord rec, Audit audit, String status,
+                    PeerPinRecord pins, Audit.PinTargets pinTargets) {}
+            record PendingPublished(ChickPkgConfig.State.PublishedRecord pub, Audit audit, boolean present,
+                    PeerPinRecord pins, Audit.PinTargets pinTargets) {}
+            var pendingPackages = new ArrayList<PendingPackage>();
+            var pendingPublished = new ArrayList<PendingPublished>();
+            var allRecursiveTargets = new LinkedHashSet<String>();
+            var allDirectTargets = new LinkedHashSet<String>();
             for (var rec : state.packages.values()) {
                 token.throwIfCancelled();
                 if (targetIdOrNull != null && !targetIdOrNull.equals(rec.id)) continue;
@@ -1504,14 +1535,13 @@ public final class PackageService {
                 var pins = peer.packages.getOrDefault(rec.id, new PeerPinRecord());
                 if (!reachable && state.kuboPeers.isEmpty())
                     pins = PinOwnership.packagePins(state, "", rec);
-                if (verifiedPeer) audit.checkNode(kubo, pins, changed, token);
-                totalPinsChecked += audit.pinsChecked;
-                if (audit.incomplete) node = NodeReconcileState.DEGRADED;
-                String seeding = reachable && !verifiedPeer ? "UNKNOWN" : pins.seedingState().name();
-                packages.add(new PackageReconcileEntry(rec.id, rec.name, rec.origin, rec.lifecycle.name(),
-                        status, !"OK".equals(status), seeding, rec.lastCid, pins.pinnedCid, pins.mfsPath,
-                        pins.mfsCid, audit.actual, audit.drifts, audit.details, rec.installedScope,
-                        audit.detailMessages));
+                Audit.PinTargets pinTargets = null;
+                if (verifiedPeer) {
+                    pinTargets = audit.collectPinTargets(pins);
+                    allRecursiveTargets.addAll(pinTargets.recursiveTargets());
+                    allDirectTargets.addAll(pinTargets.directTargets());
+                }
+                pendingPackages.add(new PendingPackage(rec, audit, status, pins, pinTargets));
             }
             for (var pub : state.published.values()) {
                 token.throwIfCancelled();
@@ -1526,20 +1556,73 @@ public final class PackageService {
                             "IPNS_PENDING: current CID has not been published to IPNS");
                     if (reachable) audit.drifts.add(DriftKind.IPNS_PENDING);
                 }
+                Audit.PinTargets pinTargets = null;
                 if (verifiedPeer) {
-                    audit.checkNode(kubo, pins, changed, token);
+                    pinTargets = audit.collectPinTargets(pins);
+                    allRecursiveTargets.addAll(pinTargets.recursiveTargets());
+                    allDirectTargets.addAll(pinTargets.directTargets());
+                }
+                pendingPublished.add(new PendingPublished(pub, audit, present, pins, pinTargets));
+            }
+            Set<String> missingRecursive = Set.of();
+            String recursiveError = null;
+            Map<String, KuboClient.PinKind> badDirectKinds = Map.of();
+            String directError = null;
+            if (verifiedPeer) {
+                if (!allRecursiveTargets.isEmpty()) {
+                    try {
+                        missingRecursive = kubo.findMissingPins(new ArrayList<>(allRecursiveTargets), true, token);
+                    } catch (KuboClient.CancelledException e) {
+                        throw e;
+                    } catch (IOException e) {
+                        recursiveError = e.getMessage();
+                    }
+                }
+                if (!allDirectTargets.isEmpty()) {
+                    try {
+                        badDirectKinds = kubo.findMissingDirectOrRecursivePins(
+                                new ArrayList<>(allDirectTargets), token);
+                    } catch (KuboClient.CancelledException e) {
+                        throw e;
+                    } catch (IOException e) {
+                        directError = e.getMessage();
+                    }
+                }
+            }
+            for (var pending : pendingPackages) {
+                token.throwIfCancelled();
+                if (verifiedPeer) {
+                    pending.audit().applyNodeResults(kubo, pending.pins(), changed, pending.pinTargets(),
+                            missingRecursive, recursiveError, badDirectKinds, directError, token);
+                }
+                totalPinsChecked += pending.audit().pinsChecked;
+                if (pending.audit().incomplete) node = NodeReconcileState.DEGRADED;
+                String seeding = reachable && !verifiedPeer ? "UNKNOWN" : pending.pins().seedingState().name();
+                packages.add(new PackageReconcileEntry(pending.rec().id, pending.rec().name, pending.rec().origin,
+                        pending.rec().lifecycle.name(), pending.status(), !"OK".equals(pending.status()), seeding,
+                        pending.rec().lastCid, pending.pins().pinnedCid, pending.pins().mfsPath,
+                        pending.pins().mfsCid, pending.audit().actual, pending.audit().drifts,
+                        pending.audit().details, pending.rec().installedScope, pending.audit().detailMessages));
+            }
+            for (var pending : pendingPublished) {
+                token.throwIfCancelled();
+                var pub = pending.pub();
+                if (verifiedPeer) {
+                    pending.audit().applyNodeResults(kubo, pending.pins(), changed, pending.pinTargets(),
+                            missingRecursive, recursiveError, badDirectKinds, directError, token);
                     String keyName = pub.ipnsKeyName.isBlank() ? pub.keyName : pub.ipnsKeyName;
                     if (!pub.ipnsId.isBlank() && (pub.ipnsPublished || pub.ipnsId.equals(pub.lastPublishedIpnsId)
                             || remote != null && remote.containsKey(keyName))) {
-                        audit.checkKey(remote, keyName, pub.ipnsId);
+                        pending.audit().checkKey(remote, keyName, pub.ipnsId);
                     }
                 }
-                totalPinsChecked += audit.pinsChecked;
-                if (audit.incomplete) node = NodeReconcileState.DEGRADED;
+                totalPinsChecked += pending.audit().pinsChecked;
+                if (pending.audit().incomplete) node = NodeReconcileState.DEGRADED;
                 published.add(new PublishedReconcileEntry(pub.id, pub.name, pub.version, pub.localDir,
-                        present ? "OK" : "MISSING", !present, pub.cid, pins.pinnedCid, pins.mfsPath,
-                        audit.actual, pub.keyName, pub.ipnsId, audit.drifts, audit.details,
-                        audit.detailMessages));
+                        pending.present() ? "OK" : "MISSING", !pending.present(), pub.cid,
+                        pending.pins().pinnedCid, pending.pins().mfsPath, pending.audit().actual,
+                        pub.keyName, pub.ipnsId, pending.audit().drifts, pending.audit().details,
+                        pending.audit().detailMessages));
             }
             token.throwIfCancelled();
             long checkedAt = System.currentTimeMillis();

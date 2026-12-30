@@ -51,7 +51,7 @@ final class PinOwnership {
             return false;
         }
         try {
-            boolean removed = kubo.filesRmIfMatches(mfsPath, expectedCid);
+            boolean removed = kubo.filesRmIfMatches(mfsPath, expectedCid, current);
             DebugLog.log("mfs.rm", "path=" + mfsPath + " expectedCid=" + expectedCid
                     + " actualCid=" + actual + " outcome=" + (removed ? "removed" : "drift_blocked"));
             return removed;
@@ -157,10 +157,17 @@ final class PinOwnership {
             return;
         }
         var pins = packagePins(state, peerId, record);
+        var prevDirect = new HashSet<>(pins.directPins);
+        var prevDirectories = directoryPins(pins.directPins);
         var direct = new LinkedHashSet<>(pins.directPins);
         direct.addAll(paths);
         var directories = directoryPins(direct);
         for (String path : paths) {
+            if (cancel != null) cancel.throwIfCancelled();
+            if (prevDirect.contains(path) && KuboClient.isValidCid(pins.resolvedPins.get(path))
+                    && prevDirectories.contains(path) == directories.contains(path)) {
+                continue;
+            }
             addInstalledPin(kubo, path, !directories.contains(path), pins.resolvedPins, cancel);
             if (!pins.resolvedPins.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
         }
@@ -178,6 +185,8 @@ final class PinOwnership {
         if (!root.isBlank() && !KuboClient.isValidCid(root)) throw new IOException("Invalid root CID");
         Set<String> directories = directoryPins(direct);
         String old = pins.pinnedCid;
+        Set<String> prevDirect = new HashSet<>(pins.directPins);
+        Set<String> prevDirectories = directoryPins(pins.directPins);
         Set<String> obsolete = new LinkedHashSet<>(pins.directPins);
         if (!old.isBlank()) obsolete.add(old);
         Map<String, String> prevResolved = new LinkedHashMap<>(pins.resolvedPins);
@@ -185,13 +194,21 @@ final class PinOwnership {
         // Keep recursive coverage until every child has its own pin. A direct root pin
         // cannot replace a recursive pin on the same CID until the latter is removed.
         for (String path : direct) {
+            if (cancel != null) cancel.throwIfCancelled();
             if (path.equals(root)) continue;
+            String prevCid = prevResolved.get(path);
+            if (prevDirect.contains(path) && KuboClient.isValidCid(prevCid)
+                    && prevDirectories.contains(path) == directories.contains(path)) {
+                nextResolved.put(path, prevCid);
+                continue;
+            }
             if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
             addInstalledPin(kubo, path, !directories.contains(path), nextResolved, cancel);
             if (!nextResolved.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
         }
-        boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
-        boolean sharedRoot = downgrade && state.isCidPinnedByOther(peerId, owner, root);
+        Set<String> otherOwnedPins = state.pinsOwnedByOther(peerId, owner);
+        boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !prevDirect.contains(old);
+        boolean sharedRoot = downgrade && otherOwnedPins.contains(root);
         if (downgrade && !sharedRoot) {
             if (cancel != null) cancel.throwIfCancelled();
             KuboClient.PinKind actualOld = kubo.pinType(old);
@@ -201,7 +218,7 @@ final class PinOwnership {
         if (!root.isBlank() && !sharedRoot) {
             if (direct.isEmpty()) {
                 kubo.pinAdd(root, true, cancel);
-            } else {
+            } else if (!(prevDirect.contains(root) && KuboClient.isValidCid(prevResolved.get(root)))) {
                 addInstalledPin(kubo, root, false, nextResolved, cancel);
             }
         }
@@ -220,9 +237,9 @@ final class PinOwnership {
                 warnings.add("Unpin withheld: unresolved CID for " + path);
                 continue;
             }
-            // isCidPinnedByOther also covers legacyUnattributed and other owners' resolved aliases.
-            if (activeResolvedCids.contains(cid) || state.isCidPinnedByOther(peerId, owner, path)
-                    || state.isCidPinnedByOther(peerId, owner, cid)) continue;
+            // otherOwnedPins also covers legacyUnattributed and other owners' resolved aliases.
+            if (activeResolvedCids.contains(cid) || otherOwnedPins.contains(path)
+                    || otherOwnedPins.contains(cid)) continue;
             KuboClient.PinKind actual = kubo.pinType(cid);
             if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
             else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);

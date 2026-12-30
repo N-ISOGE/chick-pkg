@@ -853,6 +853,63 @@ public final class ChickPkgConfig {
             return false;
         }
 
+        private static void addNonBlank(Set<String> out, String value) {
+            if (value != null && !value.isBlank()) out.add(value);
+        }
+
+        private static void addPeerPinRecord(Set<String> out, PeerPinRecord record) {
+            if (record == null) return;
+            addNonBlank(out, record.pinnedCid);
+            for (String pin : record.directPins) addNonBlank(out, pin);
+            for (String resolved : record.resolvedPins.values()) addNonBlank(out, resolved);
+        }
+
+        private void addLegacyPins(Set<String> out) {
+            for (var legacy : legacyUnattributed.values()) {
+                addNonBlank(out, legacy.pinnedCid);
+                for (String pin : legacy.directPins) addNonBlank(out, pin);
+            }
+        }
+
+        private static void addPeerKuboPins(Set<String> out, PeerKuboState peer, OwnerKey exclude) {
+            if (peer == null) return;
+            for (var e : peer.packages.entrySet()) {
+                boolean same = exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same) addPeerPinRecord(out, e.getValue());
+            }
+            for (var e : peer.published.entrySet()) {
+                boolean same = exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id());
+                if (!same) addPeerPinRecord(out, e.getValue());
+            }
+        }
+
+        /**
+         * Precomputes all non-blank CIDs and pin paths owned by {@code legacyUnattributed} and every
+         * package/publication other than {@code exclude} for O(1) membership lookups.
+         * Matches {@link #isCidPinnedByOther(String, OwnerKey, String)} including blank-peer fallback.
+         */
+        public Set<String> pinsOwnedByOther(String peerId, OwnerKey exclude) {
+            Set<String> owned = new HashSet<>();
+            addLegacyPins(owned);
+            if (peerId == null || peerId.isBlank()) {
+                for (var e : packages.entrySet()) {
+                    if (exclude != null && !exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    addNonBlank(owned, e.getValue().pinnedCid);
+                    for (String pin : e.getValue().directPins) addNonBlank(owned, pin);
+                }
+                for (var e : published.entrySet()) {
+                    if (exclude != null && exclude.isPublished() && e.getKey().equals(exclude.id())) continue;
+                    addNonBlank(owned, e.getValue().cid);
+                }
+                for (var peer : kuboPeers.values()) {
+                    addPeerKuboPins(owned, peer, exclude);
+                }
+                return owned;
+            }
+            addPeerKuboPins(owned, kuboPeers.get(peerId), exclude);
+            return owned;
+        }
+
         public boolean isCidPinnedByOther(String peerId, OwnerKey exclude, String cid) {
             if (cid == null || cid.isBlank()) return false;
             if (peerId == null || peerId.isBlank()) return isCidPinnedByOther(exclude, cid);

@@ -527,7 +527,8 @@ public final class KuboClient implements AutoCloseable {
     }
 
     public void filesRm(String mfsPath) throws IOException {
-        filesRmInternal(normalizeMfsPath(mfsPath, false), null);
+        String path = normalizeMfsPath(mfsPath, false);
+        filesRmChecked(path, null, filesStat(path));
     }
 
     /**
@@ -535,11 +536,22 @@ public final class KuboClient implements AutoCloseable {
      * Returns true when absent or removed, false when blocked by an external CID mismatch.
      */
     public boolean filesRmIfMatches(String mfsPath, String expectedCid) throws IOException {
-        return filesRmInternal(normalizeMfsPath(mfsPath, false), Objects.requireNonNull(expectedCid, "expectedCid"));
+        String path = normalizeMfsPath(mfsPath, false);
+        return filesRmChecked(path, Objects.requireNonNull(expectedCid, "expectedCid"), filesStat(path));
     }
 
-    private boolean filesRmInternal(String path, String expectedCid) throws IOException {
-        Optional<String> current = filesStat(path);
+    /**
+     * Removes {@code mfsPath} using an already-fetched {@code current} files/stat result when it matches
+     * {@code expectedCid}, avoiding a duplicate files/stat RPC. Returns true when absent or removed,
+     * false when blocked by an external CID mismatch.
+     */
+    public boolean filesRmIfMatches(String mfsPath, String expectedCid, Optional<String> current) throws IOException {
+        String path = normalizeMfsPath(mfsPath, false);
+        Optional<String> verified = current == null ? filesStat(path) : current;
+        return filesRmChecked(path, Objects.requireNonNull(expectedCid, "expectedCid"), verified);
+    }
+
+    private boolean filesRmChecked(String path, String expectedCid, Optional<String> current) throws IOException {
         if (current.isEmpty()) return true;
         if (expectedCid != null && !expectedCid.equals(current.get())) return false;
         try {
@@ -572,7 +584,7 @@ public final class KuboClient implements AutoCloseable {
             throw new IOException("Kubo files/mkdir failed: HTTP " + mkdir.statusCode() + " " + truncate(mkdir.body()));
         }
         if (existing != null && existing.isPresent()) {
-            if (!filesRmIfMatches(target, existing.get())) {
+            if (!filesRmChecked(target, existing.get(), existing)) {
                 throw new IOException("DRIFT_MFS: MFS entry changed concurrently at " + target);
             }
         }
@@ -811,69 +823,154 @@ public final class KuboClient implements AutoCloseable {
 
     /**
      * Checks a list of pin targets in multi-arg batches (avoiding unfiltered pin/ls)
-     * and falls back to per-target checks only for chunks reporting a missing pin.
+     * and bisects failing chunks recursively instead of falling back to linear single-target probes.
      */
     public Set<String> findMissingPins(List<String> targets, boolean recursiveOnly, CancellationToken cancel)
             throws IOException {
         Set<String> missing = new LinkedHashSet<>();
         if (targets == null || targets.isEmpty()) return missing;
-        if (targets.size() == 1) {
-            if (cancel != null) cancel.throwIfCancelled();
-            String single = targets.get(0);
-            if (!isPinned(single, recursiveOnly)) missing.add(single);
-            return missing;
-        }
+        List<String> unique = new ArrayList<>(new LinkedHashSet<>(targets));
         String type = recursiveOnly ? "recursive" : "all";
-        int idx = 0;
-        while (idx < targets.size()) {
-            if (cancel != null) cancel.throwIfCancelled();
-            List<String> chunk = new ArrayList<>();
-            StringBuilder query = new StringBuilder("/api/v0/pin/ls?type=").append(type);
-            while (idx < targets.size() && chunk.size() < 64) {
-                String t = targets.get(idx);
-                String part = "&arg=" + enc(t);
-                if (!chunk.isEmpty() && query.length() + part.length() > 6000) break;
-                query.append(part);
-                chunk.add(t);
-                idx++;
-            }
-            HttpResponse<String> res = sendRaw(buildPost(query.toString(), controlTimeout));
-            if (res.statusCode() == 200) {
-                Map<String, Object> obj = responseJson(res, "pin/ls");
-                Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
-                if (keys != null && !keys.isEmpty()) {
-                    continue;
-                }
-                for (String t : chunk) {
-                    if (cancel != null) cancel.throwIfCancelled();
-                    if (!isPinned(t, recursiveOnly)) missing.add(t);
-                }
-                continue;
-            }
-            String body = res.body() == null ? "" : res.body().toLowerCase(Locale.ROOT);
-            if ((res.statusCode() == 500 && body.contains("not pinned")) || res.statusCode() == 400) {
-                for (String t : chunk) {
-                    if (cancel != null) cancel.throwIfCancelled();
-                    if (!isPinned(t, recursiveOnly)) missing.add(t);
-                }
-            } else {
-                responseJson(res, "pin/ls");
-            }
+        for (List<String> chunk : partitionPinTargets(unique, type)) {
+            probeMissingPinChunk(chunk, type, cancel, missing);
         }
         return missing;
     }
 
-    /** Single-target pin/ls reports the resolved CID as the key, even for a path argument. */
-    public Optional<String> resolvedPinCid(String path) throws IOException {
-        var keys = pinKeys(path, false);
-        if (keys.size() != 1) return Optional.empty();
-        String cid = keys.keySet().iterator().next();
-        return isValidCid(cid) ? Optional.of(cid) : Optional.empty();
+    /**
+     * Batched check for targets that must be explicitly pinned as {@link PinKind#DIRECT} or
+     * {@link PinKind#RECURSIVE} (rejecting {@link PinKind#ABSENT}, {@link PinKind#INDIRECT},
+     * and {@link PinKind#UNKNOWN}). Returns a map of offending targets to their observed {@link PinKind}.
+     */
+    public Map<String, PinKind> findMissingDirectOrRecursivePins(List<String> targets, CancellationToken cancel)
+            throws IOException {
+        Map<String, PinKind> bad = new LinkedHashMap<>();
+        if (targets == null || targets.isEmpty()) return bad;
+        List<String> unique = new ArrayList<>(new LinkedHashSet<>(targets));
+        for (List<String> chunk : partitionPinTargets(unique, "all")) {
+            probeExplicitPinChunk(chunk, cancel, bad);
+        }
+        return bad;
     }
 
-    public PinKind pinType(String cidOrPath) throws IOException {
-        Map<String, Object> keys = pinKeys(cidOrPath, false);
-        if (keys.isEmpty()) return PinKind.ABSENT;
+    private static List<List<String>> partitionPinTargets(List<String> targets, String type) throws IOException {
+        List<List<String>> chunks = new ArrayList<>();
+        int baseLen = "/api/v0/pin/ls?type=".length() + type.length();
+        int idx = 0;
+        while (idx < targets.size()) {
+            List<String> chunk = new ArrayList<>();
+            int queryLen = baseLen;
+            while (idx < targets.size() && chunk.size() < 64) {
+                String t = targets.get(idx);
+                if (t == null || t.isBlank()) throw new IOException("Missing pin target");
+                int partLen = "&arg=".length() + enc(t).length();
+                if (!chunk.isEmpty() && queryLen + partLen > 6000) break;
+                queryLen += partLen;
+                chunk.add(t);
+                idx++;
+            }
+            chunks.add(chunk);
+        }
+        return chunks;
+    }
+
+    private static String buildPinLsQuery(List<String> chunk, String type) {
+        if (chunk.size() == 1) {
+            return "/api/v0/pin/ls?arg=" + enc(chunk.get(0)) + "&type=" + type;
+        }
+        StringBuilder query = new StringBuilder("/api/v0/pin/ls?type=").append(type);
+        for (String t : chunk) query.append("&arg=").append(enc(t));
+        return query.toString();
+    }
+
+    private HttpResponse<String> sendPinLs(String query, CancellationToken cancel) throws IOException {
+        HttpRequest req = buildPost(query, controlTimeout);
+        if (cancel == null) return sendRaw(req);
+        try {
+            return sendRawCancellable(req, cancel, controlTimeout);
+        } catch (IOException e) {
+            if (!cancel.isCancelled() || e instanceof CancelledException) throw e;
+            var cancelled = new CancelledException();
+            cancelled.addSuppressed(e);
+            throw cancelled;
+        }
+    }
+
+    private void probeMissingPinChunk(List<String> chunk, String type, CancellationToken cancel, Set<String> missing)
+            throws IOException {
+        if (cancel != null) cancel.throwIfCancelled();
+        if (chunk.isEmpty()) return;
+        HttpResponse<String> res = sendPinLs(buildPinLsQuery(chunk, type), cancel);
+        if (res.statusCode() == 200) {
+            Map<String, Object> obj = responseJson(res, "pin/ls");
+            Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
+            if (chunk.size() == 1) {
+                if (keys == null || keys.isEmpty()) missing.add(chunk.get(0));
+                return;
+            }
+            if (keys != null && keys.size() >= chunk.size()) return;
+            int mid = chunk.size() / 2;
+            probeMissingPinChunk(chunk.subList(0, mid), type, cancel, missing);
+            probeMissingPinChunk(chunk.subList(mid, chunk.size()), type, cancel, missing);
+            return;
+        }
+        String body = res.body() == null ? "" : res.body().toLowerCase(Locale.ROOT);
+        if (chunk.size() == 1) {
+            if (res.statusCode() == 500 && body.contains("not pinned")) {
+                missing.add(chunk.get(0));
+                return;
+            }
+            responseJson(res, "pin/ls");
+            return;
+        }
+        if ((res.statusCode() == 500 && body.contains("not pinned")) || res.statusCode() == 400) {
+            int mid = chunk.size() / 2;
+            probeMissingPinChunk(chunk.subList(0, mid), type, cancel, missing);
+            probeMissingPinChunk(chunk.subList(mid, chunk.size()), type, cancel, missing);
+        } else {
+            responseJson(res, "pin/ls");
+        }
+    }
+
+    private void probeExplicitPinChunk(List<String> chunk, CancellationToken cancel, Map<String, PinKind> bad)
+            throws IOException {
+        if (cancel != null) cancel.throwIfCancelled();
+        if (chunk.isEmpty()) return;
+        HttpResponse<String> res = sendPinLs(buildPinLsQuery(chunk, "all"), cancel);
+        if (res.statusCode() == 200) {
+            Map<String, Object> obj = responseJson(res, "pin/ls");
+            Map<String, Object> keys = JsonCodec.asObject(obj, "Keys");
+            if (chunk.size() == 1) {
+                PinKind kind = parsePinKind(keys);
+                if (kind != PinKind.DIRECT && kind != PinKind.RECURSIVE) bad.put(chunk.get(0), kind);
+                return;
+            }
+            if (keys != null && keys.size() >= chunk.size() && allExplicitPins(keys)) return;
+            int mid = chunk.size() / 2;
+            probeExplicitPinChunk(chunk.subList(0, mid), cancel, bad);
+            probeExplicitPinChunk(chunk.subList(mid, chunk.size()), cancel, bad);
+            return;
+        }
+        String body = res.body() == null ? "" : res.body().toLowerCase(Locale.ROOT);
+        if (chunk.size() == 1) {
+            if (res.statusCode() == 500 && body.contains("not pinned")) {
+                bad.put(chunk.get(0), PinKind.ABSENT);
+                return;
+            }
+            responseJson(res, "pin/ls");
+            return;
+        }
+        if ((res.statusCode() == 500 && body.contains("not pinned")) || res.statusCode() == 400) {
+            int mid = chunk.size() / 2;
+            probeExplicitPinChunk(chunk.subList(0, mid), cancel, bad);
+            probeExplicitPinChunk(chunk.subList(mid, chunk.size()), cancel, bad);
+        } else {
+            responseJson(res, "pin/ls");
+        }
+    }
+
+    private static PinKind parsePinKind(Map<String, Object> keys) {
+        if (keys == null || keys.isEmpty()) return PinKind.ABSENT;
         PinKind found = PinKind.UNKNOWN;
         for (Object value : keys.values()) {
             if (!(value instanceof Map<?, ?> info)) continue;
@@ -885,6 +982,28 @@ public final class KuboClient implements AutoCloseable {
             }
         }
         return found;
+    }
+
+    private static boolean allExplicitPins(Map<String, Object> keys) {
+        if (keys == null || keys.isEmpty()) return false;
+        for (Object value : keys.values()) {
+            if (!(value instanceof Map<?, ?> info)) return false;
+            String type = info.get("Type") == null ? "" : info.get("Type").toString().toLowerCase(Locale.ROOT);
+            if (!"direct".equals(type) && !"recursive".equals(type)) return false;
+        }
+        return true;
+    }
+
+    /** Single-target pin/ls reports the resolved CID as the key, even for a path argument. */
+    public Optional<String> resolvedPinCid(String path) throws IOException {
+        var keys = pinKeys(path, false);
+        if (keys.size() != 1) return Optional.empty();
+        String cid = keys.keySet().iterator().next();
+        return isValidCid(cid) ? Optional.of(cid) : Optional.empty();
+    }
+
+    public PinKind pinType(String cidOrPath) throws IOException {
+        return parsePinKind(pinKeys(cidOrPath, false));
     }
 
     private Map<String, Object> pinKeys(String cid, boolean recursiveOnly) throws IOException {
