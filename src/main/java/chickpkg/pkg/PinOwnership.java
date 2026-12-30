@@ -170,6 +170,31 @@ final class PinOwnership {
         if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
     }
 
+    static Set<String> protectedPins(ChickPkgConfig.State state, String peerId, ChickPkgConfig.State.OwnerKey exclude) {
+        var protectedPins = new HashSet<String>();
+        var peer = state.kuboPeers.get(peerId);
+        if (peer != null) {
+            collectPins(protectedPins, peer.packages, exclude != null && !exclude.isPublished() ? exclude.id() : null);
+            collectPins(protectedPins, peer.published, exclude != null && exclude.isPublished() ? exclude.id() : null);
+        }
+        for (var legacy : state.legacyUnattributed.values()) {
+            protectedPins.add(legacy.pinnedCid);
+            protectedPins.addAll(legacy.directPins);
+        }
+        return protectedPins;
+    }
+
+    private static void collectPins(Set<String> result, Map<String, ChickPkgConfig.State.PeerPinRecord> owners,
+            String excludeId) {
+        for (var entry : owners.entrySet()) {
+            if (entry.getKey().equals(excludeId)) continue;
+            var pins = entry.getValue();
+            result.add(pins.pinnedCid);
+            result.addAll(pins.directPins);
+            result.addAll(pins.resolvedPins.values());
+        }
+    }
+
     static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
             String root, Set<String> direct, KuboClient.CancellationToken cancel, List<String> warnings)
@@ -191,7 +216,10 @@ final class PinOwnership {
             if (!nextResolved.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
         }
         boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
-        boolean sharedRoot = downgrade && state.isCidPinnedByOther(peerId, owner, root);
+        obsolete.remove(root);
+        obsolete.removeAll(direct);
+        Set<String> protectedPins = downgrade || !obsolete.isEmpty() ? protectedPins(state, peerId, owner) : Set.of();
+        boolean sharedRoot = downgrade && protectedPins.contains(root);
         if (downgrade && !sharedRoot) {
             if (cancel != null) cancel.throwIfCancelled();
             KuboClient.PinKind actualOld = kubo.pinType(old);
@@ -207,8 +235,7 @@ final class PinOwnership {
         }
         if (!root.isBlank()) nextResolved.put(root, root);
         Set<String> activeResolvedCids = new HashSet<>(nextResolved.values());
-        obsolete.remove(root);
-        obsolete.removeAll(direct);
+        Map<String, KuboClient.PinKind> probed = new HashMap<>();
         List<String> ordered = new ArrayList<>(obsolete);
         ordered.sort(Comparator.comparingInt(PinOwnership::depth).reversed());
         Set<String> retained = new LinkedHashSet<>(direct);
@@ -220,13 +247,15 @@ final class PinOwnership {
                 warnings.add("Unpin withheld: unresolved CID for " + path);
                 continue;
             }
-            // isCidPinnedByOther also covers legacyUnattributed and other owners' resolved aliases.
-            if (activeResolvedCids.contains(cid) || state.isCidPinnedByOther(peerId, owner, path)
-                    || state.isCidPinnedByOther(peerId, owner, cid)) continue;
-            KuboClient.PinKind actual = kubo.pinType(cid);
-            if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
-            else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);
-            else if (actual == KuboClient.PinKind.UNKNOWN) {
+            if (activeResolvedCids.contains(cid) || protectedPins.contains(path) || protectedPins.contains(cid)) continue;
+            KuboClient.PinKind actual = probed.get(cid);
+            if (actual == null) {
+                actual = kubo.pinType(cid);
+                probed.put(cid, actual);
+                if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
+                else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);
+            }
+            if (actual == KuboClient.PinKind.UNKNOWN) {
                 retained.add(path);
                 nextResolved.put(path, cid);
                 warnings.add("Unpin withheld: unknown pin type for " + path);

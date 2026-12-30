@@ -135,10 +135,7 @@ public final class ChickPkgIndex {
     }
 
     public static ChickPkgIndex parse(String jsonText) throws IOException {
-        var parsed = JsonCodec.parseObjectWithExactIntField(jsonText, "schemaVersion");
-        if (!Long.valueOf(SCHEMA_VERSION).equals(parsed.exactIntValue()))
-            throw new IOException("Unsupported package index schema");
-        return fromMap(parsed.object());
+        return fromMap(JsonCodec.parseObjectWithExactIntField(jsonText, "schemaVersion").object());
     }
 
     public static ChickPkgIndex fromMap(Map<String, Object> root) throws IOException {

@@ -34,19 +34,16 @@ public final class Main {
         // Redirect System.out to stderr immediately so nothing can pollute NDJSON stdout.
         System.setOut(System.err);
 
-        Path dataDir = ChickPkgConfig.defaultDataDir();
-        Path gameBaseDir = inferGameBaseDir();
-        boolean stdio = false;
+        boolean stdio = Arrays.asList(args).contains("--stdio");
+        PrintStream errors = stdio ? System.err : rawOut;
         boolean gui = false;
         String cliCommand = null;
-        String targetId = null;
-        Path scanDir = null;
         Map<String, String> options = new HashMap<>();
 
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             switch (option) {
-                case "--stdio" -> stdio = true;
+                case "--stdio" -> { }
                 case "--gui" -> gui = true;
                 case "--allow-republish-change", "--ipns", "--no-mfs", "--no-seeding", "--verify-hashes",
                         "--include-parent", "--keep-pins", "--allow-offline", "--published" ->
@@ -55,28 +52,29 @@ public final class Main {
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
                         "--confirm-peer", "--sha256", "--md5", "--mode", "--address" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
-                        rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Missing option value: " + option)));
+                        writeJson(errors, Map.of("ok", false, "error", "Missing option value: " + option));
                         System.exit(2);
                     }
                     String value = args[++i];
-                    switch (option) {
-                        case "--data-dir" -> dataDir = Path.of(value).toAbsolutePath().normalize();
-                        case "--game-dir" -> gameBaseDir = Path.of(value).toAbsolutePath().normalize();
-                        case "--cli" -> cliCommand = value;
-                        case "--dir" -> scanDir = Path.of(value);
-                        case "--id" -> targetId = value;
-                        default -> options.put(option, value);
-                    }
+                    if ("--cli".equals(option)) cliCommand = value;
+                    else options.put(option, value);
                 }
                 default -> {
-                    rawOut.println(JsonCodec.stringify(Map.of("ok", false, "error", "Unknown option: " + option)));
+                    writeJson(errors, Map.of("ok", false, "error", "Unknown option: " + option));
                     System.exit(2);
                 }
             }
         }
 
         try {
+            String dataPath = options.remove("--data-dir");
+            String gamePath = options.remove("--game-dir");
+            Path dataDir = dataPath == null ? ChickPkgConfig.defaultDataDir() : Path.of(dataPath).toAbsolutePath().normalize();
+            Path gameBaseDir = gamePath == null ? inferGameBaseDir() : Path.of(gamePath).toAbsolutePath().normalize();
             String runMode = stdio ? "stdio" : gui ? "gui" : "cli";
+            if (stdio && !options.isEmpty())
+                throw new IOException("Invalid option for --stdio: " + options.keySet().iterator().next());
+            if ("cli".equals(runMode) && cliCommand != null) validateOptions(cliCommand, options);
             boolean debugEnabled = false;
             try {
                 boolean readOnly = "cli".equals(runMode) && cliCommand != null && switch (cliCommand) {
@@ -97,7 +95,7 @@ public final class Main {
                 return;
             }
             if (cliCommand != null) {
-                runCli(cliCommand, targetId, scanDir, dataDir, gameBaseDir, rawOut, options);
+                runCli(cliCommand, dataDir, gameBaseDir, rawOut, options);
                 return;
             }
             printUsage();
@@ -111,8 +109,7 @@ public final class Main {
                 err.put("partialResult", partial.partialResult().toMap());
             }
             err.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
-            rawOut.println(JsonCodec.stringify(err));
-            rawOut.flush();
+            writeJson(errors, err);
             System.exit(1);
         }
     }
@@ -127,8 +124,47 @@ public final class Main {
         return svc.importKeyToKubo(key, null);
     }
 
-    private static void runCli(String cmd, String targetId, Path scanDir, Path dataDir, Path gameBaseDir, PrintStream out,
+    private static void writeJson(PrintStream out, Map<String, Object> result) {
+        out.writeBytes((JsonCodec.stringify(result) + "\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    private static void validateOptions(String cmd, Map<String, String> options) throws IOException {
+        Set<String> allowed = switch (cmd) {
+            case "key-gen" -> Set.of("--name", "--scope", "--bind-package");
+            case "key-rename" -> Set.of("--id", "--name");
+            case "key-delete", "sync" -> Set.of("--id");
+            case "key-export-recovery" -> Set.of("--id", "--passphrase-env");
+            case "key-import-recovery" -> Set.of("--code", "--passphrase-env");
+            case "key-import-kubo" -> Set.of("--name", "--id", "--confirm-peer");
+            case "meta-get", "meta-save", "scan-local" -> Set.of("--dir");
+            case "sign" -> Set.of("--dir", "--key", "--ipns-key");
+            case "verify-sig" -> Set.of("--dir", "--trusted");
+            case "publish" -> Set.of("--dir", "--key", "--ipns", "--ipns-key", "--lifetime", "--confirm-peer",
+                    "--allow-republish-change", "--no-seeding", "--no-mfs");
+            case "publish-ipns-only" -> Set.of("--id", "--cid", "--key", "--ipns-key", "--lifetime", "--confirm-peer");
+            case "reconcile" -> Set.of("--id", "--verify-hashes");
+            case "peer-ack" -> Set.of("--confirm-peer");
+            case "unpin" -> Set.of("--id", "--scope");
+            case "remove" -> Set.of("--id", "--keep-pins", "--allow-offline");
+            case "mfs-detach" -> Set.of("--id", "--published");
+            case "inspect" -> Set.of("--id", "--address");
+            case "lookup" -> Set.of("--sha256", "--md5", "--include-parent");
+            case "verify-offline" -> Set.of("--id", "--mode");
+            default -> Set.of();
+        };
+        for (String option : options.keySet()) {
+            if (!allowed.contains(option)) throw new IOException("Invalid option for " + cmd + ": " + option);
+            if ("publish".equals(cmd) && !options.containsKey("--ipns")
+                    && Set.of("--ipns-key", "--lifetime", "--confirm-peer").contains(option))
+                throw new IOException(option + " requires --ipns for publish");
+        }
+    }
+
+    private static void runCli(String cmd, Path dataDir, Path gameBaseDir, PrintStream out,
             Map<String, String> options) throws IOException {
+        String targetId = options.get("--id");
+        Path scanDir = options.containsKey("--dir") ? Path.of(options.get("--dir")) : null;
         PackageService svc = new PackageService(dataDir, gameBaseDir);
         Map<String, Object> resp = new LinkedHashMap<>();
         switch (cmd) {
@@ -230,10 +266,11 @@ public final class Main {
                 String name = JsonCodec.asString(json, "name");
                 String version = JsonCodec.asString(json, "version");
                 var names = authors.stream().map(String.class::cast).toList();
-                Path path = absorb == null
-                        ? PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve)
-                        : PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event, preserve, absorb,
-                                JsonCodec.asString(json, "source_sha256"));
+                String expectedHash = JsonCodec.asString(json, "source_sha256");
+                if (json.containsKey("source_sha256") && expectedHash == null)
+                    throw new IOException("Expected string source_sha256");
+                Path path = PackagePublisher.writeMetadataToml(scanDir, id, name, version, names, event,
+                        preserve.booleanValue(), absorb, expectedHash);
                 resp.put("ok", true);
                 resp.put("path", path.toString());
             }
@@ -441,7 +478,7 @@ public final class Main {
             }
             case "inspect" -> {
                 String address = options.get("--address");
-                if (address == null && targetId != null) {
+                if ((address == null || address.isBlank()) && targetId != null && !targetId.isBlank()) {
                     address = ChickPkgConfig.load(dataDir).subscriptions.stream()
                             .filter(s -> s.id().equals(targetId)).map(ChickPkgConfig.Subscription::source)
                             .findFirst().orElseThrow(() -> new IOException("Unknown subscription: " + targetId));
@@ -477,8 +514,7 @@ public final class Main {
             }
             default -> throw new IOException("Unknown --cli command: " + cmd);
         }
-        out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
-        out.flush();
+        writeJson(out, resp);
         if (Boolean.FALSE.equals(resp.get("valid"))
                 || Set.of("verify-offline", "inspect", "unpin", "remove").contains(cmd) && Boolean.FALSE.equals(resp.get("ok")))
             System.exit(1);

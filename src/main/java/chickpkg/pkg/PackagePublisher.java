@@ -132,7 +132,7 @@ public final class PackagePublisher {
 
     public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
             List<String> authors, String event, boolean preserveStagefile) throws IOException {
-        return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, null, null);
+        return writeMetadataToml(packageDir, id, name, version, authors, event, preserveStagefile, null, null);
     }
 
     public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
@@ -143,10 +143,11 @@ public final class PackagePublisher {
     public static Path writeMetadataToml(Path packageDir, String id, String name, String version,
             List<String> authors, String event, boolean preserveStagefile, boolean absorbNested,
             String expectedSourceSha256) throws IOException {
-        return updateMetadata(packageDir, id, name, version, authors, event, preserveStagefile, absorbNested, expectedSourceSha256);
+        return writeMetadataToml(packageDir, id, name, version, authors, event, preserveStagefile,
+                Boolean.valueOf(absorbNested), expectedSourceSha256);
     }
 
-    private static synchronized Path updateMetadata(Path packageDir, String id, String name, String version,
+    public static synchronized Path writeMetadataToml(Path packageDir, String id, String name, String version,
             List<String> authors, String event, boolean preserveStagefile, Boolean absorbNested,
             String expectedSourceSha256) throws IOException {
         if (!Files.isDirectory(packageDir)) throw new IOException("Select an existing package folder");
@@ -327,7 +328,7 @@ public final class PackagePublisher {
             // Persist CID, pins, and MFS BEFORE IPNS publish so an IPNS failure never loses the uploaded CID.
             stage.onStage(PublishStage.MFS_LINKING, paths.size(), paths.size(), finalTotalBytes, finalTotalBytes, cid);
             try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
-                ChickPkgConfig.State.load(dataDir);
+                WalUpdater.validatePendingJournal(dataDir);
                 var state = ChickPkgConfig.State.loadSnapshot(dataDir);
                 var latest = state.published.get(meta.id);
                 checkRepublish(latest, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
@@ -607,7 +608,7 @@ public final class PackagePublisher {
         if (!ipnsId.equals(kubo.namePublish(cid, kuboKeyName, lifetime, token)))
             throw new IOException("Published IPNS name does not match signing key");
         try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var pub = state.published.get(packageId);
             if (pub == null || !cid.equals(pub.cid) || !matchesPublishedIpnsKey(pub, ipnsKey)) {
