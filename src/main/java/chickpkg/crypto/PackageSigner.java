@@ -126,7 +126,7 @@ public final class PackageSigner {
         List<String> sortedPaths = new ArrayList<>(files.keySet());
         Collections.sort(sortedPaths);
         for (String path : sortedPaths) {
-            if (SIG_FILE_NAME.equals(path) || ChickPkgIndex.FILE_NAME.equals(path)) continue;
+            if (SIG_FILE_NAME.equalsIgnoreCase(path) || ChickPkgIndex.FILE_NAME.equalsIgnoreCase(path)) continue;
             ChickPkgManifest.FileEntry f = files.get(path);
             String line = f.path() + "\0" + f.fileSize() + "\0" + f.sha256().toLowerCase(Locale.ROOT)
                     + "\0" + f.category().wireValue() + "\0" + f.preserve() + "\n";

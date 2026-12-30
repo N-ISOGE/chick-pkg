@@ -404,8 +404,18 @@ public final class ChartDownloadService {
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
-                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                            cfg.includeBga, cancel, progress, verifier);
+                    WalUpdater.ApplyResult applied;
+                    try {
+                        applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
+                                cfg.includeBga, cancel, progress, verifier);
+                    } catch (IOException | RuntimeException failure) {
+                        try {
+                            updater.recoverIfNeeded();
+                        } catch (IOException | RuntimeException recovery) {
+                            failure.addSuppressed(recovery);
+                        }
+                        throw failure;
+                    }
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }

@@ -148,6 +148,8 @@ public final class BgaClassifier {
                 filteredPaths.add(rel);
             }
         }
+        filteredPaths.sort(String::compareTo);
+        ignoredPaths.sort(String::compareTo);
         PathSafety.checkCaseCollisions(filteredPaths);
 
         // 2. Reverse-trace all leaf song directories from chart files (.bms/.bme/.bml/.pms/.bmson)
@@ -299,12 +301,13 @@ public final class BgaClassifier {
         PathSafety.rejectSymlinkOrReparsePoint(dir);
         List<Path> children;
         try (var stream = Files.list(dir)) {
-            children = stream.sorted().toList();
+            children = stream.sorted(Comparator.comparing(p -> p.getFileName().toString(), String::compareTo)).toList();
         }
         boolean isRoot = dir.equals(root);
         for (Path child : children) {
             PathSafety.rejectSymlinkOrReparsePoint(child);
             String leaf = child.getFileName().toString();
+            if (leaf.indexOf('\\') >= 0) throw new IOException("Invalid path separator in filename: " + leaf);
             if (isRoot && PathSafety.isObsoleteSignaturePath(leaf))
                 throw new IOException("Obsolete root signature file 'chick-pkg.sig.json' found; delete it and re-sign to generate '"
                         + PackageSigner.SIG_FILE_NAME + "'");
@@ -459,7 +462,7 @@ public final class BgaClassifier {
                     }
                 }
             }
-        } catch (IOException ignored) {
+        } catch (IOException | IllegalArgumentException ignored) {
             // Best-effort header scan; malformed BMSON still gets video-extension Level 0 classification
         }
     }
