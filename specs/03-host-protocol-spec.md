@@ -74,6 +74,8 @@ tools/chick-pkg/
 1. The Host MUST launch the Tool with the working directory set to the directory containing `tool.json`, so that the relative classpath wildcard `lib/*` resolves.
 2. The `lib/` directory MUST contain exactly the three JARs above; the reference build rejects any other `.jar` in the distribution and verifies the two third-party JARs by pinned SHA-256 (see [suite index §5](./README.md#5-external-dependency--codec-isolation)).
 3. The `Class-Path` manifest attribute makes `java -jar lib/chick-pkg.jar …` equivalent to the `-cp lib/*` form.
+4. **Symlink prohibition:** Per upstream beatoraja external-tool rules, Hosts forbid symbolic links at `tools/<id>` (including `tools/chick-pkg`); the plugin directory MUST be a real directory.
+5. **Archive root note:** Unlike upstream beatoraja plugin ZIPs that ship a top-level `tools/` directory for extraction into `<beatoraja>/`, `chick-pkg-0.1.0.zip` packages a top-level `chick-pkg/` directory intended for extraction directly into `<beatoraja>/tools/` so that `tools/chick-pkg/tool.json` is created.
 
 ### 1.4 Directory Resolution
 
@@ -152,6 +154,8 @@ The Host MUST send `initialize` as the first request.
 | `protocolVersion` | integer | SHOULD | Hosts MUST send integer `1`. The reference daemon treats an absent or non-integral value as unspecified (§2.4 behavior 1). |
 | `bmsRoots` | string[] | SHOULD | Song-library root directories the Host scans. Non-string and blank entries are ignored. Relative entries are resolved against the Tool's working directory. |
 | `capabilities.libraryAdded` | boolean | MAY | `true` opts in to `library/added` (§2.8). Any other value or absence disables it for the session. |
+| `host` | object | MAY | Optional upstream Host metadata (e.g., name and version). Ignored safely by the reference daemon (`StdioDaemon`). |
+| `locale` | string | MAY | Optional upstream Host UI locale tag. Ignored safely by the reference daemon (`StdioDaemon`); progress and error messages remain English. |
 
 **Behavior**
 
@@ -183,6 +187,7 @@ Requests that the Tool make a chart identified by hash available on disk.
 | `hints.appendIpfs` | string | MAY | Diff payload source (same address forms). |
 | `hints.parentMd5` | string[] | MAY | MD5s of base charts identifying the folder an `appendIpfs` diff extends. Non-string and blank entries are ignored. Order is significant (first local match wins). |
 | `hints.url` | string | MAY | HTTP fallback location; echoed as `error.data.fallbackUrl` (§3.2). Never fetched by the Tool. |
+| `hints.title`, `hints.artist`, `hints.table`, `hints.appendUrl` | string | MAY | Optional upstream metadata and append-fallback hints that Hosts may send. Ignored safely by the reference daemon (`StdioDaemon`). |
 
 At least one of `sha256` / `md5` MUST be non-blank; otherwise the Tool MUST respond `-32602` `sha256 or md5 is required`. A `download` without `id` is ignored.
 
@@ -256,7 +261,7 @@ flowchart TD
 {"jsonrpc":"2.0","method":"download/progress","params":{"id":7,"receivedBytes":1048576,"message":"Downloading from IPFS"}}
 ```
 
-`params.id` echoes the request id. `receivedBytes` is the byte count of the current transfer (cumulative across files during a package apply; per file while staging an append diff). Notifications for one request MUST be spaced at least **100 ms** apart; none is guaranteed.
+`params.id` echoes the request id. `receivedBytes` is the byte count of the current transfer (cumulative across files during a package apply; per file while staging an append diff). Upstream protocol v1 also defines an optional `totalBytes` integer field and caps `message` at **200** characters; the reference daemon (`StdioDaemon`) omits `totalBytes` and emits the fixed, bounded English text `"Downloading from IPFS"`. Notifications for one request MUST be spaced at least **100 ms** apart; none is guaranteed.
 
 #### 2.5.5 Oversized Results
 

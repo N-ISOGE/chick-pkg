@@ -18,7 +18,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 ## Quick Start
 
-1. **Install:** Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present.
+1. **Install:** Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present. *(Unlike upstream plugin ZIPs with a top-level `tools/` folder, `chick-pkg-0.1.0.zip` has `chick-pkg/` as its top-level folder, so extract it directly into `<beatoraja>/tools/`. Do not place a symbolic link at `tools/chick-pkg` — beatoraja forbids symlinks at `tools/<id>`.)*
 2. **Start Kubo:** Run IPFS Desktop or Kubo v0.42+ / v0.43+ (local loopback RPC is auto-discovered via `$IPFS_PATH/api` → `~/.ipfs/api` → `http://127.0.0.1:5001`).
 3. **Connect in beatoraja:** Open **External Tools** → select `chick-pkg` as the **Song Downloader**, ensure `ipfs/` (or a parent directory covering it) is in your BMS roots, and click **Open settings** to launch the standalone `--gui` window.
 
