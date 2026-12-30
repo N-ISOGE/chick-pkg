@@ -279,6 +279,11 @@ public final class PackagePublisher {
         }
         var previous = initial.published.get(meta.id);
         checkRepublish(previous, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
+        if (ipnsKey != null && ipnsKey.boundPackageId().isBlank()) {
+            var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
+            if (!ipnsKey.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
+            ipnsKey = bound;
+        }
         String indexText = ChickPkgIndex.fromScan(scan, packageDir).toJson();
         int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
         if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
@@ -288,11 +293,6 @@ public final class PackagePublisher {
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
             signature = PackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
-        }
-        if (ipnsKey != null && ipnsKey.boundPackageId().isBlank()) {
-            var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
-            if (!ipnsKey.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
-            ipnsKey = bound;
         }
         token.throwIfCancelled();
         String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
@@ -475,7 +475,11 @@ public final class PackagePublisher {
         var prior = newPin ? kubo.pinType(pub.cid) : KuboClient.PinKind.RECURSIVE;
         token.throwIfCancelled();
         try {
-            PinOwnership.replacePins(kubo, state, peerId, owner, pins, keep ? pub.cid : "", Set.of(), token);
+            int beforeWarnings = warnings.size();
+            PinOwnership.replacePins(kubo, state, peerId, owner, pins, keep ? pub.cid : "", Set.of(), token, warnings);
+            for (int i = beforeWarnings; i < warnings.size(); i++) {
+                warningMessages.add(LocalizedMessage.fallbackOnly(warnings.get(i)));
+            }
             if (keep) {
                 String expected = path.equals(oldPath) ? oldLink : "";
                 if (!state.isMfsPathUsedByOther(peerId, owner, path)
@@ -483,14 +487,13 @@ public final class PackagePublisher {
                     pins.mfsPath = path;
                     pins.mfsCid = pub.cid;
                 } else {
-                    pins.mfsPath = path;
-                    pins.mfsCid = "";
+                    if (pins.mfsPath.isBlank()) pins.mfsPath = path;
                     String warning = "DRIFT_MFS: refused to replace " + path;
                     warnings.add(warning);
                     warningMessages.add(LocalizedMessage.of("msg.publish.mfsRefusedReplace", warning, path));
                 }
             } else if (!PinOwnership.removeLink(kubo, state, peerId, owner, pins)) {
-                String warning = "DRIFT_MFS: refused to remove " + oldPath;
+                String warning = "DRIFT_MFS: overlapping or foreign entry, refused to remove " + oldPath;
                 warnings.add(warning);
                 warningMessages.add(LocalizedMessage.of("msg.publish.mfsRefusedRemove", warning, oldPath));
             }
@@ -669,7 +672,7 @@ public final class PackagePublisher {
         ChickPkgConfig.validateNewSubscriptionId(id);
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             var cfg = ChickPkgConfig.load(dataDir);
-            var sub = new ChickPkgConfig.Subscription(id.trim(), PathSafety.validatePackageName(name),
+            var sub = new ChickPkgConfig.Subscription(id, PathSafety.validatePackageName(name),
                     address.trim(), true);
             cfg.subscriptions.removeIf(old -> old.id().equals(sub.id()));
             cfg.subscriptions.add(sub);

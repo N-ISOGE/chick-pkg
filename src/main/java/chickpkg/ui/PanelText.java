@@ -400,6 +400,9 @@ public final class PanelText {
         put("msg.unpin.mfsRemoveFailed", "MFS removal failed: %s", "MFS の削除に失敗しました: %s", "MFS 제거 실패: %s");
         put("msg.unpin.mfsDriftRetained", "DRIFT_MFS: foreign entry retained.",
                 "MFS ずれ: 外部の MFS 項目を保持しました。", "MFS 어긋남: 외부 MFS 항목을 유지했습니다.");
+        put("msg.unpin.unsafeLegacyId", "Unsafe legacy ID; ownership retained",
+                "安全でない旧形式の ID のため、所有権を保持しました",
+                "안전하지 않은 레거시 ID이므로 소유권을 유지했습니다");
 
         put("msg.remove.unknownSubscription", "Unknown subscription", "不明な購読です", "알 수 없는 구독입니다");
         put("msg.remove.skippedDifferentRoot", "Skipped deleting folder: installed under different root (%s)",
@@ -416,11 +419,16 @@ public final class PanelText {
         put("msg.remove.skippedPublishedOverlap", "Skipped deleting folder overlapping published source directory",
                 "公開元のフォルダーと重複するため、フォルダー削除をスキップしました",
                 "게시 원본 폴더와 겹쳐 폴더 삭제를 건너뛰었습니다");
+        put("msg.remove.unsafeLegacyId", "Unsafe legacy ID: skipped artifact paths and remote changes",
+                "安全でない旧形式の ID: ファイル削除とリモート変更をスキップしました",
+                "안전하지 않은 레거시 ID: 아티팩트 경로 및 원격 변경을 건너뛰었습니다");
 
         put("msg.reconcile.missingKuboKey", "Missing Kubo key: %s", "Kubo 鍵が見つかりません: %s", "Kubo 키가 없습니다: %s");
         put("msg.reconcile.differentKuboKeyId", "Different Kubo key ID: %s",
                 "Kubo 鍵の ID が異なります: %s", "Kubo 키 ID가 다릅니다: %s");
         put("msg.reconcile.missingPin", "Missing pin: %s", "ピンが見つかりません: %s", "핀이 없습니다: %s");
+        put("msg.reconcile.expectedDirectOrRecursivePin", "Expected direct or recursive pin: %s (%s)",
+                "直接または再帰ピンが必要です: %s (%s)", "직접 또는 재귀 핀이 필요합니다: %s (%s)");
         put("msg.reconcile.pinCheckFailed", "Pin check failed: %s", "ピン確認に失敗しました: %s", "핀 확인 실패: %s");
         put("msg.reconcile.missingOrDifferentMfs", "Missing or different MFS entry: %s",
                 "MFS 項目がないか内容が異なります: %s", "MFS 항목이 없거나 내용이 다릅니다: %s");

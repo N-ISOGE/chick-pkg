@@ -379,8 +379,8 @@ public final class ChartDownloadService {
                     rec.address = resolvedIpfs;
                     rec.resolvedCid = cid;
                     rec.resolvedAtEpochMs = System.currentTimeMillis();
-                    var topLinks = kubo.listDir(cid, false);
-                    var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, topLinks, state, rec, trust);
+                    var rootMeta = PackageService.probeRootMetadata(kubo, cid);
+                    var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
@@ -404,8 +404,18 @@ public final class ChartDownloadService {
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
-                    WalUpdater.ApplyResult applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                            cfg.includeBga, cancel, progress, verifier);
+                    WalUpdater.ApplyResult applied;
+                    try {
+                        applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
+                                cfg.includeBga, cancel, progress, verifier);
+                    } catch (IOException | RuntimeException failure) {
+                        try {
+                            updater.recoverIfNeeded();
+                        } catch (IOException | RuntimeException recovery) {
+                            failure.addSuppressed(recovery);
+                        }
+                        throw failure;
+                    }
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }
@@ -562,8 +572,9 @@ public final class ChartDownloadService {
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
-            List<KuboClient.LsLink> links = kubo.listDir(diffCid, true);
-            boolean signed = links.stream().anyMatch(l -> PackageSigner.SIG_FILE_NAME.equalsIgnoreCase(l.name()));
+            var rootMeta = PackageService.probeRootMetadata(kubo, diffCid);
+            List<KuboClient.LsLink> links = rootMeta.links();
+            boolean signed = rootMeta.hasSignature();
             if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
             long cumulative = 0;
             if (links.isEmpty()) {
@@ -579,7 +590,7 @@ public final class ChartDownloadService {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
                 if (signed) {
                     // Only authenticated descriptors may supply payload. Never append the source's own metadata.
-                    var manifest = service.verifiedManifest(kubo, diffCid, "append", cancel, links,
+                    var manifest = service.verifiedManifest(kubo, diffCid, "append", cancel, rootMeta.names(),
                             state, candidate, trust);
                     tree.putAll(manifest.files);
                     tree.remove(ChickPkgToml.FILE_NAME);
