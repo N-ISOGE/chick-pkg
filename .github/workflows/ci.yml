@@ -16,4 +16,4 @@ jobs:
           java-package: jdk+fx
           java-version: '17'
       - name: Build, test, and package ZIP
-        run: ./gradlew --no-daemon check distZip
+        run: ./gradlew --no-daemon check distZip --warning-mode all
