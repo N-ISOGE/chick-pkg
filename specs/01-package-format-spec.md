@@ -74,7 +74,7 @@ Each array member MUST be a table. A missing `subpackages` value yields no refer
 | `public_key` | Default `""`. A nonempty value MUST decode as Java basic Base64 to exactly 32 bytes. |
 
 ```regex
-Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}
+Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128}
 ```
 
 After trimming, `ipns` and `public_key` MUST contain neither characters below U+0020 nor Java `Character.isWhitespace` characters. The CID check is lexical. TOML parsing checks the IPNS prefix only, deferring key derivation and comparison to chain verification.

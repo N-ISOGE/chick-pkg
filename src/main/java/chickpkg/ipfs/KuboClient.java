@@ -42,7 +42,7 @@ public final class KuboClient implements AutoCloseable {
             .connectTimeout(Duration.ofSeconds(3))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
-    private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}");
+    private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128}");
     private static final Pattern IPFS_PATH = Pattern.compile("(?:^|/)ipfs/([^/?#]+)");
     private static final Pattern IPNS_PATH = Pattern.compile("(?:^|/)ipns/([^/?#]+)");
     private static final Pattern MULTIADDR =
@@ -393,7 +393,8 @@ public final class KuboClient implements AutoCloseable {
         // Kubo can wait for the entire upload before returning response headers.
         Duration timeout = Duration.ofHours(24);
         var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
-                + "&chunker=size-1048576&pin=" + pin, timeout);
+                + "&chunker=size-1048576&hash=sha2-256&trickle=false"
+                + "&max-file-links=174&max-directory-links=0&max-hamt-fanout=256&pin=" + pin, timeout);
         var activeStream = new java.util.concurrent.atomic.AtomicReference<MultipartDirectoryStream>();
         AutoCloseable cancelStream = token.onCancel(() -> {
             MultipartDirectoryStream s = activeStream.getAndSet(null);

@@ -46,4 +46,9 @@ java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish --data-dir "tools/c
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish-ipns-only --data-dir "tools/chick-pkg/data" --id my-pack --cid "<CID>" --ipns-key "my-pack-ipns"
 ```
 
+## 4. CID 프로필 및 IPFS Desktop v0.49.0+ 참고 사항
+
+- `chick-pkg`는 기존 팩 CID의 결정론적 호환성을 유지하기 위해 업로드(`/api/v0/add`) 시 `kubo-v0-rawleaves-cidv1-1m` 레거시 UnixFS 매개변수(`cid-version=1`, `raw-leaves=true`, `chunker=size-1048576`, `hash=sha2-256`, `trickle=false`, `max-file-links=174`, `max-directory-links=0`, `max-hamt-fanout=256`)를 요청마다 명시적으로 고정합니다. 따라서 IPFS Desktop v0.49.0 이상에서 IPIP-499(`unixfs-v1-2025`) CID 프로필을 켜 둔 상태라도 174 MiB를 넘는 파일이나 일반 디렉터리의 CID가 바뀌지 않습니다.
+- 다만 노드 전용 Kubo 설정인 `Import.UnixFSHAMTDirectorySizeEstimation`(IPIP-499)과 `Import.UnixFSPBNodeFieldOrder`(IPIP-550, Kubo v0.43.1+)는 `/api/v0/add` 요청별로 덮어쓸 수 없습니다. HAMT 디렉터리 등에서 기존 노드와 완전히 동일한 CID가 필요하다면 해당 노드 설정을 레거시 기본값으로 유지하세요.
+
 > 상세 서명 형식(`chick-pkg-sig-v3`)·서브패키지·원격 보안 게이트는 [게시·서명 상세 가이드](../publishing.md)와 [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md)를 참고하세요.

@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Kubo /api/v0/add legacy UnixFS params and base32 CIDv1 validation",
+                ChickPkgTestSuite::testUnixFsAddParamsAndCidValidation);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5729,6 +5731,86 @@ public final class ChickPkgTestSuite {
                 server.stop(0);
             }
         } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testUnixFsAddParamsAndCidValidation() throws Exception {
+        // 1. CID validation: CIDv0, 59-char sha2-256 CIDv1, 111-char sha2-512 CIDv1, and boundary/invalid cases
+        String cidV0 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+        String cidV1Sha256 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        String cidV1Sha512 = "bafkrg" + "a".repeat(105); // 111 chars total (b + 110 base32 chars)
+        String cidV1Min = "b" + "a".repeat(50);          // 51 chars total
+        String cidV1Max = "b" + "7".repeat(128);         // 129 chars total
+        check(cidV1Sha256.length() == 59 && cidV1Sha512.length() == 111
+                && cidV1Min.length() == 51 && cidV1Max.length() == 129, "CID test fixture lengths");
+
+        check(KuboClient.isValidCid(cidV0), "CIDv0 accepted");
+        check(KuboClient.isValidCid(cidV1Sha256), "59-char sha2-256 base32 CIDv1 accepted");
+        check(KuboClient.isValidCid(cidV1Sha512), "111-char sha2-512 base32 CIDv1 accepted");
+        check(KuboClient.isValidCid(cidV1Min), "51-char min base32 CIDv1 accepted");
+        check(KuboClient.isValidCid(cidV1Max), "129-char max base32 CIDv1 accepted");
+
+        for (String bad : List.of(
+                "",
+                "Qm" + "a".repeat(43),                     // too short CIDv0
+                "Qm" + "0".repeat(44),                     // invalid base58 char '0'
+                "b" + "a".repeat(49),                      // too short CIDv1 (50 chars)
+                "b" + "a".repeat(129),                     // over-129-char CIDv1 (130 chars)
+                "B" + "a".repeat(58),                      // uppercase leading 'B'
+                "bafy" + "A".repeat(55),                   // uppercase base32 chars
+                "bafy" + "8".repeat(55),                   // invalid base32 digit '8'
+                "bafy" + "0".repeat(55),                   // invalid base32 digit '0'
+                cidV1Sha512 + "/evil",                     // trailing path
+                "not-a-cid"
+        )) {
+            check(!KuboClient.isValidCid(bad), "Invalid CID rejected: " + bad);
+        }
+        check(!KuboClient.isValidCid(null), "null CID rejected");
+
+        var parsedRaw = KuboClient.parseAddress(cidV1Sha512);
+        var parsedUri = KuboClient.parseAddress("ipfs://" + cidV1Sha512 + "/sub/path");
+        check("cid".equals(parsedRaw.kind()) && cidV1Sha512.equals(parsedRaw.target()),
+                "parseAddress accepts raw 111-char sha2-512 CIDv1");
+        check("cid".equals(parsedUri.kind()) && cidV1Sha512.equals(parsedUri.target()),
+                "parseAddress accepts ipfs:// 111-char sha2-512 CIDv1");
+
+        // 2. /api/v0/add query parameters pinned across both pin=false and pin=true calls
+        Path root = Files.createTempDirectory("chickpkg-unixfs-add-");
+        var capturedQueries = new CopyOnWriteArrayList<Map<String, List<String>>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/v0/add", ex -> {
+            capturedQueries.add(parseQuery(ex.getRequestURI().getRawQuery()));
+            ex.getRequestBody().readAllBytes();
+            sendText(ex, 200, JsonCodec.stringify(Map.of("Name", "", "Hash", cidV1Sha512)));
+        });
+        server.start();
+        try {
+            Files.writeString(root.resolve("chart.bms"), "#TITLE UnixFsPinTest\n");
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            try (var kubo = new KuboClient(endpoint, "")) {
+                var upUnpinned = kubo.addDirectoryMeasured(root, List.of("chart.bms"), false, null, null, null);
+                var upPinned = kubo.addDirectoryMeasured(root, List.of("chart.bms"), true, null, null, null);
+                check(cidV1Sha512.equals(upUnpinned.cid()) && cidV1Sha512.equals(upPinned.cid()),
+                        "addDirectoryMeasured returns 111-char sha2-512 CIDv1");
+            }
+            check(capturedQueries.size() == 2, "captured both /api/v0/add requests");
+            for (int i = 0; i < capturedQueries.size(); i++) {
+                var q = capturedQueries.get(i);
+                String expectedPin = i == 0 ? "false" : "true";
+                check("true".equals(first(q, "wrap-with-directory")), "wrap-with-directory=true");
+                check("1".equals(first(q, "cid-version")), "cid-version=1");
+                check("true".equals(first(q, "raw-leaves")), "raw-leaves=true");
+                check("size-1048576".equals(first(q, "chunker")), "chunker=size-1048576");
+                check("sha2-256".equals(first(q, "hash")), "hash=sha2-256");
+                check("false".equals(first(q, "trickle")), "trickle=false");
+                check("174".equals(first(q, "max-file-links")), "max-file-links=174");
+                check("0".equals(first(q, "max-directory-links")), "max-directory-links=0");
+                check("256".equals(first(q, "max-hamt-fanout")), "max-hamt-fanout=256");
+                check(expectedPin.equals(first(q, "pin")), "pin=" + expectedPin);
+            }
+        } finally {
+            server.stop(0);
             WalUpdater.deleteTree(root);
         }
     }
