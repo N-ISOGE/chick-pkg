@@ -3,6 +3,8 @@ package chickpkg.ui;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.ChickPkgConfig;
+import chickpkg.pkg.LocalizedMessage;
+import chickpkg.pkg.PackageService;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -21,14 +23,38 @@ public final class PanelText {
             .cp-section-title { -fx-font-weight: bold; -fx-font-size: 1.08em; }
             .cp-badge { -fx-background-color: derive(-fx-base, -6%); -fx-background-radius: 10; \
             -fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-size: 0.92em; }
+            .cp-badge-warn { -fx-background-color: derive(-fx-accent, 70%); -fx-border-color: -fx-accent; \
+            -fx-font-weight: bold; }
             .cp-hint { -fx-text-fill: derive(-fx-text-base-color, 40%); -fx-font-size: 0.92em; }
             .cp-recovery { -fx-background-color: derive(-fx-accent, 85%); -fx-border-color: -fx-accent; \
             -fx-border-width: 0 0 1 0; }
+            .cp-notice { -fx-background-color: derive(-fx-accent, 85%); -fx-background-radius: 4; \
+            -fx-border-color: -fx-accent; -fx-border-radius: 4; -fx-padding: 6 10 6 10; }
+            .cp-mono { -fx-font-family: "Monospaced"; }
+            .cp-btn-primary { -fx-base: -fx-accent; -fx-font-weight: bold; }
             """;
 
     /** Stylesheet as a data URL, so no jar URL connection stays open after the class loader closes. */
     public static String stylesheetDataUrl() {
         return "data:text/css;base64," + Base64.getEncoder().encodeToString(CSS.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Inline equivalent of a {@link #CSS} class for when the stylesheet cannot be installed (Modena variables only). */
+    static String fallbackStyle(String styleClass) {
+        return switch (styleClass) {
+            case "cp-card" -> "-fx-border-color: -fx-box-border; -fx-border-radius: 6; -fx-padding: 10;";
+            case "cp-section-title" -> "-fx-font-weight: bold;";
+            case "cp-badge" -> "-fx-border-color: -fx-box-border; -fx-border-radius: 10; -fx-padding: 2 8 2 8;";
+            case "cp-badge-warn" -> "-fx-background-color: derive(-fx-accent, 70%); -fx-background-radius: 10; "
+                    + "-fx-border-color: -fx-accent; -fx-border-radius: 10; -fx-padding: 2 8 2 8; -fx-font-weight: bold;";
+            case "cp-recovery" -> "-fx-background-color: derive(-fx-accent, 85%); "
+                    + "-fx-border-color: -fx-accent; -fx-border-width: 0 0 1 0;";
+            case "cp-notice" -> "-fx-background-color: derive(-fx-accent, 85%); -fx-background-radius: 4; "
+                    + "-fx-border-color: -fx-accent; -fx-border-radius: 4; -fx-padding: 6 10 6 10;";
+            case "cp-mono" -> "-fx-font-family: \"Monospaced\";";
+            case "cp-btn-primary" -> "-fx-base: -fx-accent; -fx-font-weight: bold;";
+            default -> "-fx-opacity: 0.8;";
+        };
     }
 
     private static final Map<String, String[]> TEXT = new HashMap<>();
@@ -43,9 +69,19 @@ public final class PanelText {
         put("btn.close", "Close", "閉じる", "닫기");
         put("btn.dontSave", "Don't Save", "保存しない", "저장 안 함");
         put("dlg.unsaved", "Save changes before closing?", "閉じる前に変更を保存しますか?", "닫기 전에 변경 사항을 저장할까요?");
-        put("dlg.unsavedConn", "Kubo RPC / Token settings have not been verified & applied via 'Check Kubo'. Close without applying?",
-                "Kubo RPC・トークン設定はまだ「Kubo を確認」で検証・適用されていません。適用せずに閉じますか?",
-                "Kubo RPC / 토큰 설정이 아직 'Kubo 확인'으로 검증·적용되지 않았습니다. 적용하지 않고 닫을까요?");
+        put("btn.revert", "Revert", "元に戻す", "되돌리기");
+        put("dlg.unsavedConn", "Kubo RPC / Token settings have unsaved changes. Save them before closing?",
+                "Kubo RPC・トークン設定に未保存の変更があります。閉じる前に保存しますか?",
+                "Kubo RPC / 토큰 설정에 저장하지 않은 변경 사항이 있습니다. 닫기 전에 저장할까요?");
+        put("conn.dirtyBar", "Unsaved Kubo connection changes. Save, revert, or use 'Check Kubo' to verify and save before syncing or publishing.",
+                "Kubo 接続設定に未保存の変更があります。同期や公開の前に保存するか元に戻すか、「Kubo を確認」で検証して保存してください。",
+                "저장하지 않은 Kubo 연결 변경 사항이 있습니다. 동기화하거나 게시하기 전에 저장하거나 되돌리거나, 'Kubo 확인'으로 검증 후 저장하세요.");
+        put("tip.unsavedConn", "Save or revert the Kubo connection changes first.",
+                "先に Kubo 接続設定の変更を保存するか元に戻してください。",
+                "먼저 Kubo 연결 설정 변경 사항을 저장하거나 되돌리세요.");
+        put("st.connSaved", "Connection settings saved (not checked yet)", "接続設定を保存しました (未確認)",
+                "연결 설정을 저장했습니다 (미확인)");
+        put("st.connReverted", "Connection changes reverted", "接続設定の変更を元に戻しました", "연결 설정 변경 사항을 되돌렸습니다");
         put("tip.unpin", "Keep subscription and local song files; only stop seeding (unpin & remove MFS) on this node.",
                 "購読とローカル曲ファイルは残し、このノードのシード(ピン・MFS)のみ停止します。",
                 "구독과 로컬 곡 파일은 유지하고 이 노드의 시딩(핀·MFS)만 중지합니다.");
@@ -60,7 +96,26 @@ public final class PanelText {
                 "이 노드에서 어긋난 MFS 항목의 추적만 해제합니다. MFS 항목 자체는 변경하지 않습니다.");
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
+        put("badge.unsaved", "UNSAVED", "未保存", "저장 안 됨");
+        put("badge.offline", "KUBO_OFFLINE", "Kubo オフライン", "Kubo 오프라인");
+        put("badge.peerChanged", "PEER_CHANGED", "ピア変更", "피어 변경");
+        put("badge.degraded", "DEGRADED", "一部確認失敗", "일부 점검 실패");
+        put("badge.peer", "Kubo v%s · Peer %s", "Kubo v%s · ピア %s", "Kubo v%s · 피어 %s");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
+        put("peer.banner.title", "Kubo PeerID changed", "Kubo PeerID が変更されました", "Kubo PeerID가 변경되었습니다");
+        put("peer.banner.titleVer", "Kubo PeerID changed (Kubo v%s)",
+                "Kubo PeerID が変更されました (Kubo v%s)", "Kubo PeerID가 변경되었습니다 (Kubo v%s)");
+        put("peer.banner.body", "Re-checking the same endpoint will not accept this node automatically. Accept it explicitly to make it the active peer.",
+                "同じ接続先を再確認しても、このノードは自動では承認されません。アクティブなピアにするには明示的に承認してください。",
+                "같은 연결 대상을 다시 확인해도 이 노드는 자동으로 승인되지 않습니다. 활성 피어로 쓰려면 직접 승인하세요.");
+        put("peer.banner.previous", "Previous PeerID:", "前回の PeerID:", "이전 PeerID:");
+        put("peer.banner.detected", "Detected PeerID:", "検出された PeerID:", "감지된 PeerID:");
+        put("peer.banner.keyExportNote", "Importing a pack IPNS key to Kubo still asks for confirmation.",
+                "パック IPNS キーを Kubo に取り込むときは、引き続き確認が表示されます。",
+                "팩 IPNS 키를 Kubo로 가져올 때는 계속 확인 창이 표시됩니다.");
+        put("btn.acceptPeer", "Accept new peer", "新しいピアを承認", "새 피어 승인");
+        put("st.acceptingPeer", "Accepting new Kubo peer...", "新しい Kubo ピアを承認中...", "새 Kubo 피어 승인 중...");
+        put("st.peerAccepted", "New peer accepted", "新しいピアを承認しました", "새 피어를 승인했습니다");
         put("lbl.rpc", "Kubo RPC", "Kubo RPC", "Kubo RPC");
         put("lbl.token", "Token env", "トークン環境変数", "토큰 환경 변수");
         put("lbl.save", "Save folder", "保存フォルダー", "저장 폴더");
@@ -74,6 +129,12 @@ public final class PanelText {
         put("lbl.name", "Name", "名前", "이름");
         put("lbl.source", "DNSLink, IPNS, or CID", "DNSLink・IPNS・CID", "DNSLink, IPNS 또는 CID");
         put("btn.add", "+ Add", "+ 追加", "+ 추가");
+        put("mode.full_install", "Full install", "全体インストール", "전체 설치");
+        put("mode.index_only", "Index only", "インデックスのみ", "인덱스만");
+        put("tip.mode", "Full install downloads every file on sync. Index only syncs the signed index; charts install on demand.",
+                "全体インストールは同期時にすべてのファイルを取得します。インデックスのみは署名済みインデックスだけを同期し、譜面は必要時にインストールします。",
+                "전체 설치는 동기화할 때 모든 파일을 받습니다. 인덱스만은 서명된 인덱스만 동기화하고 차트는 필요할 때 설치합니다.");
+        put("row.mode", "Install mode", "インストール方式", "설치 방식");
         put("hint.legacy", "Pin records from an older state version have no known Kubo PeerID and stay quarantined: they are protected from automatic unpinning and never bound automatically. Re-pin or manage them manually.",
                 "古い状態バージョンのピン記録は Kubo PeerID が不明なため隔離されたままです。自動でピン解除されず、自動で関連付けられることもありません。手動で再ピン留めまたは管理してください。",
                 "이전 상태 버전의 핀 기록은 Kubo PeerID를 알 수 없어 격리된 상태로 유지됩니다. 자동으로 핀 해제되지 않으며 자동으로 연결되지도 않습니다. 수동으로 다시 핀 고정하거나 관리하세요.");
@@ -197,9 +258,11 @@ public final class PanelText {
         put("st.keyDeleted", "Key deleted: %s", "キーを削除しました: %s", "키 삭제됨: %s");
         put("st.keyRecovered", "Key imported from recovery code: %s",
                 "リカバリーコードからキーを取り込みました: %s", "복구 코드에서 키를 가져왔습니다: %s");
-        put("st.copied", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
-        put("dlg.importKey", "Send the private signing key to the Kubo node at %s?",
-                "署名用の秘密鍵を %s の Kubo ノードへ送信しますか?", "서명용 개인 키를 %s의 Kubo 노드로 보낼까요?");
+        put("st.copied", "Copied: %s", "コピーしました: %s", "복사됨: %s");
+        put("st.copiedClipboard", "Copied to clipboard", "クリップボードにコピーしました", "클립보드에 복사됨");
+        put("dlg.importKey", "Send the pack IPNS pointer key to the Kubo node at %s? Your publisher signing key stays on this computer.",
+                "パック IPNS ポインターキーを %s の Kubo ノードへ送信しますか? 発行者の署名キーはこのコンピューターから送信されません。",
+                "팩 IPNS 포인터 키를 %s의 Kubo 노드로 보낼까요? 발행자 서명 키는 이 컴퓨터 밖으로 보내지 않습니다.");
         put("dlg.remote", "This endpoint is not on this computer.", "この接続先はこのコンピューター上にありません。",
                 "이 연결 대상은 이 컴퓨터에 있지 않습니다.");
         put("dlg.peer", "The Kubo PeerID differs from the last known node.", "Kubo の PeerID が前回のノードと異なります。",
@@ -238,6 +301,19 @@ public final class PanelText {
         put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
         put("st.synced", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
+        put("sync.all", "Sync: all subscriptions", "同期: すべての購読", "동기화: 모든 구독");
+        put("sync.one", "Sync: %s", "同期: %s", "동기화: %s");
+        put("sync.stage.running", "Syncing", "同期中", "동기화 중");
+        put("sync.cancelling", "Cancelling sync...", "同期をキャンセル中...", "동기화 취소 중...");
+        put("sync.cancelled", "Sync cancelled", "同期がキャンセルされました", "동기화 취소됨");
+        put("sync.failed", "Sync failed: %s", "同期失敗: %s", "동기화 실패: %s");
+        put("sync.checkSkipped", "Kubo status re-check skipped; package status is unchecked",
+                "Kubo の状態再確認をスキップしました。パッケージの状態は未確認です",
+                "Kubo 상태 재확인을 건너뛰었습니다. 패키지 상태는 미확인입니다");
+        put("sync.refreshFailed", "Could not refresh local data: %s", "ローカル情報の更新に失敗しました: %s",
+                "로컬 정보를 새로 고치지 못했습니다: %s");
+        put("sync.checkFailed", "Kubo status re-check failed: %s", "Kubo の状態再確認に失敗しました: %s",
+                "Kubo 상태 재확인 실패: %s");
         put("st.unpinned", "Unpinned %s", "%s のピンを解除しました", "%s 핀 해제됨");
         put("st.unpinUnverified", "Unpin of %s not confirmed", "%s のピン解除を確認できませんでした", "%s 핀 해제를 확인하지 못함");
         put("st.removed", "Removed %s", "%s を削除しました", "%s 제거됨");
@@ -256,18 +332,18 @@ public final class PanelText {
         put("pub.uploading", "Publishing %s · Uploading %d/%d (%s / %s)", "%s を公開中 · アップロード中 %d/%d (%s / %s)",
                 "%s 게시 중 · 업로드 중 %d/%d (%s / %s)");
         put("pub.mfs", "Publishing %s · Linking MFS...", "%s を公開中 · MFS リンク中...", "%s 게시 중 · MFS 연결 중...");
-        put("pub.ipns", "Publishing %s · Publishing IPNS...", "%s を公開中 · IPNS 公開中...", "%s 게시 중 · IPNS 발행 중...");
+        put("pub.ipns", "Publishing %s · Publishing IPNS...", "%s を公開中 · IPNS 公開中...", "%s 게시 중 · IPNS 게시 중...");
         put("pub.cancelling", "Cancelling publish...", "公開をキャンセル中...", "게시 취소 중...");
         put("pub.ok", "Published %s · CID %s", "%s の公開完了 · CID %s", "%s 게시 완료 · CID %s");
         put("pub.okIpns", "Published %s · CID %s · IPNS active", "%s の公開完了 · CID %s · IPNS 公開済み",
-                "%s 게시 완료 · CID %s · IPNS 발행됨");
+                "%s 게시 완료 · CID %s · IPNS 게시됨");
         put("pub.warnMfs", "Published %s · CID %s (MFS note: %s)", "%s の公開完了 · CID %s (MFS 注意: %s)",
                 "%s 게시 완료 · CID %s (MFS 주의: %s)");
         put("pub.partialIpns", "CID uploaded (%s), IPNS failed: %s", "CID アップロード完了 (%s)、IPNS 失敗: %s",
                 "CID 업로드 완료 (%s), IPNS 실패: %s");
         put("pub.cancelled", "Publish cancelled", "公開がキャンセルされました", "게시 취소됨");
         put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
-        put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 발행 완료: %s");
+        put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 게시 완료: %s");
         put("pub.stage.waiting", "Waiting", "待機中", "대기 중");
         put("pub.stage.signing", "Signing", "署名中", "서명 중");
         put("pub.stage.uploading", "Uploading", "アップロード中", "업로드 중");
@@ -279,18 +355,19 @@ public final class PanelText {
         put("pub.stage.cancelled", "Cancelled", "キャンセル", "취소됨");
         put("pub.d.uploading", "%d/%d · %s / %s", "%d/%d · %s / %s", "%d/%d · %s / %s");
         put("pub.d.ok", "CID %s", "CID %s", "CID %s");
-        put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 발행됨");
+        put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 게시됨");
         put("pub.d.warnMfs", "CID %s (MFS note: %s)", "CID %s (MFS 注意: %s)", "CID %s (MFS 주의: %s)");
         put("pub.ipnsStale", "CID uploaded (%s), IPNS not updated: the publication changed while publishing (retry IPNS to update the pointer)",
                 "CID アップロード完了 (%s)、IPNS は未更新: 公開中に公開内容が変わりました (IPNS を再試行してポインターを更新してください)",
                 "CID 업로드 완료 (%s), IPNS 미갱신: 게시 중 게시 내용이 바뀌었습니다 (IPNS를 재시도해 포인터를 갱신하세요)");
         put("pub.partialCancelled", "CID uploaded (%s), IPNS publish cancelled",
                 "CID アップロード完了 (%s)、IPNS 公開はキャンセルされました",
-                "CID 업로드 완료 (%s), IPNS 발행이 취소되었습니다");
+                "CID 업로드 완료 (%s), IPNS 게시가 취소되었습니다");
         put("pub.partialUnknown", "CID uploaded (%s), IPNS outcome unknown: %s (retry to verify)",
                 "CID アップロード完了 (%s)、IPNS の結果が不明です: %s (再試行して確認してください)",
                 "CID 업로드 완료 (%s), IPNS 결과를 알 수 없습니다: %s (재시도하여 확인하세요)");
         put("btn.copyCid", "Copy CID", "CID をコピー", "CID 복사");
+        put("btn.copyIpns", "Copy IPNS", "IPNS をコピー", "IPNS 복사");
         put("btn.dismissRow", "×", "×", "×");
         put("chk.absorb", "Absorb nested roots", "ネストされたルートを吸収", "중첩 루트 흡수");
         put("tip.absorb", "Treat undeclared sub-folders that contain their own chick-pkg.toml as part of this package instead of separate roots.",
@@ -326,6 +403,73 @@ public final class PanelText {
         put("row.version", "Version", "バージョン", "버전");
         put("none", "(none)", "(なし)", "(없음)");
         put("never", "never", "未実施", "없음");
+
+        // State tokens: English keeps the wire token, JA/KO translate it.
+        put("status.synced", "SYNCED", "同期済み", "동기화됨");
+        put("lifecycle.UNINSTALLED", "UNINSTALLED", "未インストール", "미설치");
+        put("lifecycle.SYNCING", "SYNCING", "同期中", "동기화 중");
+        put("lifecycle.APPLYING", "APPLYING", "適用中", "적용 중");
+        put("lifecycle.INSTALLED", "INSTALLED", "インストール済み", "설치됨");
+        put("lifecycle.UPDATE_AVAILABLE", "UPDATE_AVAILABLE", "更新あり", "업데이트 있음");
+        put("lifecycle.CLEANUP_PENDING", "CLEANUP_PENDING", "クリーンアップ待ち", "정리 대기");
+        put("lifecycle.RECOVERY_PENDING", "RECOVERY_PENDING", "復旧待ち", "복구 대기");
+        put("lifecycle.DISABLED", "DISABLED", "無効", "비활성");
+        put("lifecycle.PUBLISHED", "PUBLISHED", "公開済み", "게시됨");
+        put("local.unsynced", "unsynced", "未同期", "미동기화");
+        put("local.local_missing", "local_missing", "ローカル欠損", "로컬 누락");
+        put("local.installed", "installed", "インストール済み", "설치됨");
+        put("local.index_only", "index only (not installed)", "インデックスのみ (未インストール)", "인덱스만 (미설치)");
+        put("local.partial", "partially installed (on demand)", "一部インストール済み (必要時)", "일부 설치됨 (필요 시)");
+        put("seedState.UNKNOWN", "Unknown", "不明", "알 수 없음");
+        put("seedState.UNPINNED", "UNPINNED", "ピンなし", "핀 없음");
+        put("seedState.PINNED_INSTALLED", "PINNED_INSTALLED", "インストール分をピン", "설치 파일 핀");
+        put("seedState.PINNED_FULL", "PINNED_FULL", "全体をピン", "전체 핀");
+        put("drift.DRIFT_PIN", "DRIFT_PIN", "ピンずれ", "핀 어긋남");
+        put("drift.DRIFT_MFS", "DRIFT_MFS", "MFS ずれ", "MFS 어긋남");
+        put("drift.DRIFT_KEY", "DRIFT_KEY", "鍵なし", "키 누락");
+        put("drift.KEY_MISMATCH", "KEY_MISMATCH", "鍵不一致", "키 불일치");
+        put("drift.PEER_CHANGED", "PEER_CHANGED", "ピア変更", "피어 변경");
+        put("drift.RECHECK", "RECHECK", "再確認", "재확인");
+        put("drift.IPNS_PENDING", "IPNS_PENDING", "IPNS 未公開", "IPNS 미게시");
+        put("st.scanFiles", "%d files", "%d ファイル", "%d개 파일");
+        put("warn.cp932", "CP932: %s", "CP932 警告: %s", "CP932 경고: %s");
+
+        // Structured backend messages (chickpkg.pkg.LocalizedMessage keys; every placeholder is %s).
+        put("msg.sync.nonCp932", "Non-CP932 path (LR2 compatibility warning): %s",
+                "CP932 外のパス (LR2 互換性の警告): %s", "CP932 밖 경로 (LR2 호환성 경고): %s");
+        put("msg.sync.indexOnlySkippedFullPack", "Index-only sync skipped full_pack seeding and MFS",
+                "インデックスのみの同期のため、パッケージ全体のシードと MFS をスキップしました",
+                "인덱스만 동기화하므로 전체 패키지 시딩과 MFS를 건너뛰었습니다");
+        put("msg.sync.offlineFallback", "Resolution failed; keeping cached CID %s: %s",
+                "名前解決に失敗したため、キャッシュ済み CID %s を維持します: %s",
+                "이름 확인에 실패해 캐시된 CID %s을(를) 유지합니다: %s");
+        put("msg.reconcile.missingKuboKey", "Missing Kubo key: %s", "Kubo 鍵が見つかりません: %s", "Kubo 키가 없습니다: %s");
+        put("msg.reconcile.differentKuboKeyId", "Different Kubo key ID: %s",
+                "Kubo 鍵の ID が異なります: %s", "Kubo 키 ID가 다릅니다: %s");
+        put("msg.reconcile.missingPin", "Missing pin: %s", "ピンが見つかりません: %s", "핀이 없습니다: %s");
+        put("msg.reconcile.expectedDirectOrRecursivePin", "Expected direct or recursive pin: %s (%s)",
+                "direct または recursive ピンが必要です: %s (%s)",
+                "direct 또는 recursive 핀이 필요합니다: %s (%s)");
+        put("msg.reconcile.pinCheckFailed", "Pin check failed: %s", "ピン確認に失敗しました: %s", "핀 확인 실패: %s");
+        put("msg.reconcile.missingOrDifferentMfs", "Missing or different MFS entry: %s",
+                "MFS 項目がないか内容が異なります: %s", "MFS 항목이 없거나 내용이 다릅니다: %s");
+        put("msg.reconcile.mfsCheckFailed", "MFS check failed: %s", "MFS 確認に失敗しました: %s", "MFS 확인 실패: %s");
+        put("msg.reconcile.missingOrChangedFile", "Missing or changed file: %s",
+                "ファイルが欠損または変更されています: %s", "파일이 없거나 변경되었습니다: %s");
+        put("msg.reconcile.cannotInspectFile", "Cannot inspect %s: %s", "%s を確認できません: %s",
+                "%s을(를) 검사할 수 없습니다: %s");
+        put("msg.reconcile.peerCheckFailed", "Peer check failed: %s", "ピア確認に失敗しました: %s", "피어 확인 실패: %s");
+        put("msg.reconcile.keyCheckFailed", "Key check failed: %s", "鍵確認に失敗しました: %s", "키 확인 실패: %s");
+        put("msg.reconcile.missingPubDir", "Missing publication directory",
+                "公開元フォルダーが見つかりません", "게시 원본 폴더가 없습니다");
+        put("msg.reconcile.ipnsPending", "IPNS_PENDING: current CID has not been published to IPNS",
+                "IPNS 未公開: 現在の CID はまだ IPNS に公開されていません",
+                "IPNS 미게시: 현재 CID가 아직 IPNS에 게시되지 않았습니다");
+        put("msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit",
+                "再確認: 検査中にパッケージまたは処理が変更されました",
+                "재확인: 검사 중 패키지 또는 트랜잭션이 변경되었습니다");
+        put("msg.reconcile.recheckPublication", "RECHECK: publication changed during audit",
+                "再確認: 検査中に公開内容が変更されました", "재확인: 검사 중 게시 내용이 변경되었습니다");
     }
 
     private static int lang(Locale locale) {
@@ -361,10 +505,54 @@ public final class PanelText {
     public static String subscriptionSummary(Locale locale, String name, String lifecycle, boolean checked,
             Collection<String> drifts, String seeding) {
         String status;
-        if (drifts != null && !drifts.isEmpty()) status = String.join(", ", drifts);
+        if (drifts != null && !drifts.isEmpty()) status = String.join(", ", drifts.stream().map(d -> label(locale, "drift.", d)).toList());
         else if (!checked) status = t(locale, "badge.unchecked");
-        else status = "INSTALLED".equals(lifecycle) ? "SYNCED" : lifecycle;
+        else status = "INSTALLED".equals(lifecycle) ? t(locale, "status.synced") : label(locale, "lifecycle.", lifecycle);
         return name + " [" + status + " · " + seeding + "]";
+    }
+
+    /** Localized label for a state token ({@code prefix + token} key); unknown tokens are shown unchanged. */
+    static String label(Locale locale, String prefix, String token) {
+        if (token == null || token.isBlank()) return "";
+        return TEXT.containsKey(prefix + token) ? t(locale, prefix + token) : token;
+    }
+
+    public static String driftLabels(Locale locale, Collection<PackageService.DriftKind> drifts) {
+        if (drifts == null || drifts.isEmpty()) return t(locale, "none");
+        return String.join(", ", drifts.stream().map(d -> label(locale, "drift.", d.name())).toList());
+    }
+
+    public static String seedingStateLabel(Locale locale, String seedingState) {
+        return label(locale, "seedState.", seedingState);
+    }
+
+    public static String localStatusLabel(Locale locale, String localStatus) {
+        return label(locale, "local.", localStatus);
+    }
+
+    public static String modeLabel(Locale locale, ChickPkgConfig.SubscriptionMode mode) {
+        return t(locale, "mode." + (mode == null ? ChickPkgConfig.SubscriptionMode.full_install : mode).name());
+    }
+
+    /**
+     * Resolves a backend message into the locale. Unknown keys, and templates whose placeholders do not match
+     * the arguments, use the English fallback, so a raw {@code %s} never reaches the UI.
+     */
+    public static String formatMessage(Locale locale, LocalizedMessage msg) {
+        if (msg == null) return "";
+        String[] values = TEXT.get(msg.key());
+        if (values == null) return msg.fallback();
+        try {
+            return String.format(locale == null ? Locale.ROOT : locale, values[lang(locale)], msg.args().toArray());
+        } catch (IllegalFormatException e) {
+            return msg.fallback();
+        }
+    }
+
+    public static String formatMessages(Locale locale, List<LocalizedMessage> messages, String delimiter) {
+        if (messages == null) return "";
+        return String.join(delimiter, messages.stream().map(m -> formatMessage(locale, m))
+                .filter(s -> !s.isBlank()).toList());
     }
 
     public static String summaryLine(Locale locale, int subscriptions, int seeding, int published) {
@@ -374,10 +562,23 @@ public final class PanelText {
 
     public static String badge(Locale locale, String nodeState, String version, String peerId, boolean peerChanged) {
         if (nodeState == null || "UNCHECKED".equals(nodeState)) return t(locale, "badge.unchecked");
-        if ("KUBO_OFFLINE".equals(nodeState)) return "KUBO_OFFLINE";
-        if (peerChanged) return "PEER_CHANGED";
-        String text = "Kubo v" + version + " · Peer " + shortPeer(peerId);
-        return "DEGRADED".equals(nodeState) ? text + " · DEGRADED" : text;
+        if ("KUBO_OFFLINE".equals(nodeState)) return t(locale, "badge.offline");
+        if (peerChanged) return t(locale, "badge.peerChanged");
+        String text = t(locale, "badge.peer", version, shortPeer(peerId));
+        return "DEGRADED".equals(nodeState) ? text + " · " + t(locale, "badge.degraded") : text;
+    }
+
+    /** Unsaved connection edits prefix the badge but never hide the last known node state (offline, peer change). */
+    public static String badge(Locale locale, boolean connectionDirty, String nodeState, String version, String peerId,
+            boolean peerChanged) {
+        String state = badge(locale, nodeState, version, peerId, peerChanged);
+        if (!connectionDirty) return state;
+        String unsaved = t(locale, "badge.unsaved");
+        return nodeState == null || "UNCHECKED".equals(nodeState) ? unsaved : unsaved + " · " + state;
+    }
+
+    public static String peerChangeTitle(Locale locale, String version) {
+        return version == null || version.isBlank() ? t(locale, "peer.banner.title") : t(locale, "peer.banner.titleVer", version);
     }
 
     public static String shortPeer(String peerId) {

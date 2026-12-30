@@ -642,12 +642,15 @@ public final class KuboClient implements AutoCloseable {
         return resolveName(nameOrPath, false, null);
     }
 
+    /** Same as {@link #resolveName(String)}, cancellable via token. */
+    public String resolveName(String nameOrPath, CancellationToken cancel) throws IOException {
+        return resolveName(nameOrPath, false, cancel);
+    }
+
     public String resolveName(String nameOrPath, boolean nocache, CancellationToken cancel) throws IOException {
         String arg = nameOrPath.startsWith("/ipns/") ? nameOrPath : "/ipns/" + nameOrPath;
-        var request = buildPost("/api/v0/name/resolve?arg=" + enc(arg) + (nocache ? "&nocache=true" : ""),
-                DEFAULT_RESOLVE_TIMEOUT);
-        var obj = responseJson(cancel == null ? sendRaw(request)
-                : sendRawCancellable(request, cancel, DEFAULT_RESOLVE_TIMEOUT), "name/resolve");
+        Map<String, Object> obj = postJson("/api/v0/name/resolve?arg=" + enc(arg) + (nocache ? "&nocache=true" : ""),
+                DEFAULT_RESOLVE_TIMEOUT, cancel);
         String path = JsonCodec.asString(obj, "Path");
         if (path == null) throw new IOException("Missing Path in /api/v0/name/resolve response");
         ParsedAddress parsed = parseAddress(path);
@@ -680,8 +683,13 @@ public final class KuboClient implements AutoCloseable {
      * Pass resolveType=true when traversing legacy directories lacking chick-pkg.json so link types (dir vs file) are resolved.
      */
     public List<LsLink> listDir(String cidOrSubpath, boolean resolveType) throws IOException {
+        return listDir(cidOrSubpath, resolveType, null);
+    }
+
+    /** Same as {@link #listDir(String, boolean)}, cancellable via token. */
+    public List<LsLink> listDir(String cidOrSubpath, boolean resolveType, CancellationToken cancel) throws IOException {
         String path = "/api/v0/ls?arg=" + enc(cidOrSubpath) + "&size=false&resolve-type=" + resolveType;
-        Map<String, Object> obj = postJson(path, DEFAULT_RESOLVE_TIMEOUT);
+        Map<String, Object> obj = postJson(path, DEFAULT_RESOLVE_TIMEOUT, cancel);
         List<Object> objects = JsonCodec.asList(obj, "Objects");
         if (objects == null || objects.isEmpty()) return List.of();
         List<LsLink> links = new ArrayList<>();
@@ -985,8 +993,26 @@ public final class KuboClient implements AutoCloseable {
     }
 
     private Map<String, Object> postJson(String pathAndQuery, Duration timeout) throws IOException {
+        return postJson(pathAndQuery, timeout, null);
+    }
+
+    private Map<String, Object> postJson(String pathAndQuery, Duration timeout, CancellationToken cancel)
+            throws IOException {
         HttpRequest req = buildPost(pathAndQuery, timeout);
-        HttpResponse<String> res = sendRaw(req);
+        HttpResponse<String> res;
+        if (cancel == null) {
+            res = sendRaw(req);
+        } else {
+            try {
+                res = sendRawCancellable(req, cancel, timeout);
+            } catch (IOException e) {
+                // The JDK client may report a cancelled exchange as a wrapped CancellationException.
+                if (!cancel.isCancelled() || e instanceof CancelledException) throw e;
+                var cancelled = new CancelledException();
+                cancelled.addSuppressed(e);
+                throw cancelled;
+            }
+        }
         return responseJson(res, pathAndQuery);
     }
 
