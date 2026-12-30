@@ -95,7 +95,7 @@ All results are made absolute and normalized. `--gui`, `--stdio`, and `--cli` la
 
 ### 1.5 Launch Mode Selection
 
-`chickpkg.Main` accepts exactly one mode. If several are given, precedence is `--stdio` > `--gui` > `--cli <command>`. With no mode, usage text is written to stderr and the process exits with status `2`.
+`chickpkg.Main` accepts exactly one mode. If several are given, precedence is `--stdio` > `--gui` > `--cli <command>`. Passing `--help` or `-h` writes usage text to stderr, leaves stdout empty, performs no lock acquisition or disk writes, and exits with status `0`. With no mode, usage text is written to stderr and the process exits with status `2`.
 
 Immediately at startup, before argument parsing, the Tool MUST redirect its language-level standard output (e.g. `System.out`) to stderr and retain a private handle to the real stdout. Only protocol frames (§2) or the single CLI result object (§5) may ever be written to the real stdout. Startup failures in `--stdio` mode MUST leave stdout empty, report the error on stderr and exit nonzero.
 
@@ -504,6 +504,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 
 | Option | Type | Used by |
 | --- | --- | --- |
+| `--help`, `-h` | flag | any mode (writes usage text to stderr, leaves stdout empty, performs no lock or disk writes, and exits `0`) |
 | `--id <id>` | value | `inspect`, `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-kubo` (fallback when `--name` is omitted) |
 | `--address <address>` | value | `inspect` (IPNS, DNSLink or CID, a nonblank value takes precedence over `--id`) |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
@@ -524,7 +525,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 | `--keep-pins`, `--allow-offline` | flag | `remove` |
 | `--published` | flag | `mfs-detach` |
 
-At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, an inapplicable option or a missing command-specific required option reports the same error object and exits `1`. For `publish`, `--ipns-key`, `--lifetime` and `--confirm-peer` require `--ipns`.
+At the parser level, `--help` and `-h` write usage text to stderr, leave stdout empty, perform no lock acquisition or disk writes, and exit `0` (unless preceded directly by a value option such as `--cli --help`, which fails the missing-value check below). A value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, an inapplicable option or a missing command-specific required option reports the same error object and exits `1`. For `publish`, `--ipns-key`, `--lifetime` and `--confirm-peer` require `--ipns`.
 
 ### 5.2 Output Contract
 
@@ -545,8 +546,8 @@ At the parser level, a value option whose next argument is missing or begins wit
 | --- | --- | --- |
 | `version-check` | — | `version`, `commit`, `endpoint` |
 | `inspect --address "<ipns://...\|bafy...>"` or `inspect --id <subscription>` | — | `address`, `sourceKind`, `resolvedCid`, `signed`, `signatureValid`, `signatureError`, `publisherIpnsId`, `delegatedIpns`, `packageId`, `packageName`, `version`, `fileCount`, `chartCount`, `charts[]` (first 200 paths), `warnings[]`. Requests fresh IPNS resolution (`nocache=true`) and reads via Kubo without saving trust, files or pins. Invalid signatures and missing required signatures set `ok=false` and exit 1. |
-| `recover` | — | `recovered` is true if the pending journal was processed under the data lock, false if none existed. Requires no Kubo connection. |
-| `status` | — | `activePeerId` (last saved peer), `subscriptions[]` with `id`, `name`, `address`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
+| `recover` | — | `recovered` is true if the pending journal was processed under the data lock (with the bounded backoff of Spec 04 §2.6), false if none existed. Requires no Kubo connection. |
+| `status` | — | `activePeerId` (last saved peer), `subscriptions[]` with `id`, `name`, `address`, `mode`, `sourceKind`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
 | `sync [--id]` | — | `results[]`: `id`, `name`, `resolvedCid`, `upToDate`, `downloadedFiles`, `deletedFiles`, `origBackups`, `addedCharts[]`, `warnings[]` |
 | `reconcile [--id] [--verify-hashes]` | — | `ReconcileReport` fields (Spec 04 §5) |
 | `peer-ack [--confirm-peer]` | — | `peerId` |
@@ -556,7 +557,7 @@ At the parser level, a value option whose next argument is missing or begins wit
 | `journal-quarantine` | — | `quarantinedPath` |
 | `config-get` | — | `last_active_peer_id`, `kubo`, `policy`, `subscriptions[]` (§5.4) |
 | `config-set` | JSON | — |
-| `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
+| `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
 | `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `source_sha256` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`, in which case `source_sha256` is `""`) |
 | `meta-save --dir` | JSON | `path` |
 | `key-gen --name [--scope] [--bind-package]` | — | public profile metadata: `key_id`, `display_name`, `name`, `kubo_key_name`, `key_algo`, `key_format`, `key_scope`, `public_key`, `ipns_id`, `created_at_epoch_ms`, `last_used_at_epoch_ms`, `sync_state`, optional `bound_package_id` |

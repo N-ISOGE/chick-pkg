@@ -188,7 +188,7 @@ Every `--cli` command accepts `--data-dir <dir>` and `--game-dir <dir>` and prin
 | Command | Purpose |
 | --- | --- |
 | `--cli version-check` | Checks Kubo `POST /api/v0/version`. |
-| `--cli status` | Reads subscriptions and the last saved peer’s pins offline. `activePeerId` identifies that saved peer. |
+| `--cli status` | Reads subscriptions (including `mode` and `sourceKind`) and the last saved peer’s pins offline without taking the data lock. `activePeerId` identifies that saved peer. |
 | `--cli inspect --address <address>` | Reads remote metadata. IPNS resolution uses `nocache=true`. |
 | `--cli reconcile [--id <id>] [--verify-hashes]` | Runs 3-plane reconciliation against the configured Kubo node and local files. |
 | `--cli peer-ack [--confirm-peer <peerId>]` | Explicitly acknowledges the current Kubo PeerID as `lastActivePeerId` (arms `keyExportPendingPeerId` on peer change). |

@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("CLI recover lock backoff, JSON schemas, help flags and flag errors",
+                ChickPkgTestSuite::testCliBackoffSchemasAndHelp);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5730,6 +5732,155 @@ public final class ChickPkgTestSuite {
             }
         } finally {
             WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testCliBackoffSchemasAndHelp() throws Exception {
+        Path parent = Files.createTempDirectory("cli-backoff-help");
+        try {
+            record RawCli(int exitCode, String stdout, String stderr) {}
+            java.util.function.Function<List<String>, RawCli> runRaw = rawArgs -> {
+                try {
+                    List<String> cmd = new ArrayList<>(List.of(
+                            Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                            "-cp", System.getProperty("java.class.path"),
+                            Main.class.getName()));
+                    cmd.addAll(rawArgs);
+                    Process p = new ProcessBuilder(cmd).start();
+                    var errFuture = CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
+                    String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                    String err = errFuture.join();
+                    return new RawCli(p.waitFor(), out, err);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            };
+
+            List<String> all29Commands = List.of(
+                    "version-check", "status", "inspect", "recover", "sync", "reconcile", "peer-ack",
+                    "unpin", "remove", "mfs-detach", "journal-quarantine", "config-get", "config-set",
+                    "scan-local", "meta-get", "meta-save", "key-gen", "key-list", "key-rename",
+                    "key-delete", "key-export-recovery", "key-import-recovery", "key-import-kubo",
+                    "sign", "verify-sig", "publish", "publish-ipns-only", "lookup", "verify-offline");
+
+            // 1. --help, -h, and --cli unpin --help: exit 0, empty stdout, 29 commands on stderr, zero disk writes.
+            Path helpData = Files.createDirectory(parent.resolve("help-data"));
+            for (List<String> args : List.of(
+                    List.of("--data-dir", helpData.toString(), "--help"),
+                    List.of("--data-dir", helpData.toString(), "-h"),
+                    List.of("--data-dir", helpData.toString(), "--cli", "unpin", "--help"))) {
+                RawCli res = runRaw.apply(args);
+                check(res.exitCode() == 0 && res.stdout().isEmpty(),
+                        "help flags exit 0 with empty stdout for " + args + ": exit=" + res.exitCode() + " out=" + res.stdout());
+                check(res.stderr().contains("--help | -h"), "usage summary lists --help | -h");
+                for (String sub : all29Commands) {
+                    check(res.stderr().contains("  --cli " + sub), "usage detail line missing for " + sub);
+                }
+                try (var entries = Files.list(helpData)) {
+                    check(entries.findAny().isEmpty(), "help flags create no files in --data-dir");
+                }
+            }
+
+            // 2. Value option directly followed by --help still fails missing-value check with exit 2.
+            RawCli missingVal = runRaw.apply(List.of("--data-dir", helpData.toString(), "--cli", "--help"));
+            check(missingVal.exitCode() == 2, "--cli --help exits 2");
+            var missingValJson = JsonCodec.parseObject(missingVal.stdout().trim());
+            check(Boolean.FALSE.equals(missingValJson.get("ok"))
+                    && String.valueOf(missingValJson.get("error")).contains("Missing option value: --cli"),
+                    "--cli --help reports missing value");
+
+            // 3. Clear missing-flag errors for key-import-kubo, sign, and publish-ipns-only.
+            Path data = Files.createDirectory(parent.resolve("data"));
+            Path pack = Files.createDirectory(parent.resolve("pack"));
+            Files.writeString(pack.resolve("chick-pkg.toml"), "key_scope='publisher'\n" + META);
+            Files.writeString(pack.resolve("song.bms"), "#TITLE HelpTest\n");
+
+            var importErr = JsonCodec.parseObject(cli(data, 1, "key-import-kubo"));
+            check(Boolean.FALSE.equals(importErr.get("ok"))
+                    && String.valueOf(importErr.get("error")).contains("--name or --id is required for key-import-kubo"),
+                    "key-import-kubo missing flag message: " + importErr);
+
+            var signNoKey = JsonCodec.parseObject(cli(data, 1, "sign", "--dir", pack.toString()));
+            check(Boolean.FALSE.equals(signNoKey.get("ok"))
+                    && String.valueOf(signNoKey.get("error")).contains("--dir and --key are required for sign"),
+                    "sign missing --key message: " + signNoKey);
+
+            var signNoDir = JsonCodec.parseObject(cli(data, 1, "sign", "--key", "test"));
+            check(Boolean.FALSE.equals(signNoDir.get("ok"))
+                    && String.valueOf(signNoDir.get("error")).contains("--dir and --key are required for sign"),
+                    "sign missing --dir message: " + signNoDir);
+
+            String sampleCid = "b" + "a".repeat(58);
+            var ipnsOnlyErr = JsonCodec.parseObject(cli(data, 1, "publish-ipns-only", "--id", "p1", "--cid", sampleCid));
+            check(Boolean.FALSE.equals(ipnsOnlyErr.get("ok"))
+                    && String.valueOf(ipnsOnlyErr.get("error")).contains("--id, --cid and --ipns-key (or --key) are required for publish-ipns-only"),
+                    "publish-ipns-only missing flag message: " + ipnsOnlyErr);
+
+            // 4. scan-local emits excluded_nested and omits duplicate excludedNestedPackages.
+            var scan = JsonCodec.parseObject(cli(data, 0, "scan-local", "--dir", pack.toString()));
+            check(Boolean.TRUE.equals(scan.get("ok"))
+                    && scan.containsKey("excluded_nested")
+                    && !scan.containsKey("excludedNestedPackages"),
+                    "scan-local emits excluded_nested without excludedNestedPackages: " + scan.keySet());
+
+            // 5. status emits mode and sourceKind without acquiring L0 lock.
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = "http://127.0.0.1:1";
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                    "sub-full", "Full Sub", "_dnslink.pack.example.org", true,
+                    ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription(
+                    "snap-idx", "Snap Idx", sampleCid, true,
+                    ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only));
+            cfg.save(data);
+
+            try (var heldL0 = AtomicFiles.acquireDataLock(data)) {
+                var status = JsonCodec.parseObject(cli(data, 0, "status"));
+                check(Boolean.TRUE.equals(status.get("ok")), "status succeeds while L0 is held");
+                var subs = JsonCodec.asList(status, "subscriptions");
+                check(subs != null && subs.size() == 2, "status returns 2 subscriptions");
+                Map<String, Map<String, Object>> byId = new HashMap<>();
+                for (Object item : subs) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> m = (Map<String, Object>) item;
+                    byId.put(String.valueOf(m.get("id")), m);
+                }
+                check("full_install".equals(byId.get("sub-full").get("mode"))
+                        && "subscription".equals(byId.get("sub-full").get("sourceKind")),
+                        "status full_install subscription fields: " + byId.get("sub-full"));
+                check("index_only".equals(byId.get("snap-idx").get("mode"))
+                        && "snapshot".equals(byId.get("snap-idx").get("sourceKind")),
+                        "status index_only snapshot fields: " + byId.get("snap-idx"));
+            }
+
+            // 6. recover waits out brief (<2000ms) L0 lock contention and succeeds offline with unreachable Kubo.
+            var lockAcquired = new CountDownLatch(1);
+            var holder = new Thread(() -> {
+                try (var l0 = AtomicFiles.acquireDataLock(data)) {
+                    lockAcquired.countDown();
+                    Thread.sleep(400);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }, "recover-l0-holder");
+            holder.start();
+            check(lockAcquired.await(10, TimeUnit.SECONDS), "holder acquired L0");
+            long t0 = System.nanoTime();
+            var recover = JsonCodec.parseObject(cli(data, 0, "recover"));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            holder.join(10_000);
+            check(Boolean.TRUE.equals(recover.get("ok"))
+                    && Boolean.FALSE.equals(recover.get("recovered"))
+                    && elapsedMs >= 250,
+                    "recover waited out brief L0 contention offline (" + elapsedMs + " ms): " + recover);
+        } finally {
+            WalUpdater.deleteTree(parent);
         }
     }
 }
