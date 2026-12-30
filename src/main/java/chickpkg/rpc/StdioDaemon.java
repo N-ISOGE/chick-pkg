@@ -205,6 +205,7 @@ public final class StdioDaemon {
             DebugLog.log("rpc.sync.accept", "target=" + Objects.toString(subscription, "*"));
             acceptJob(id, token, downloadWorker, () -> {
                 var results = service.syncSubscriptions(subscription, token, null);
+                flushPendingLibraryAdded();
                 return Map.of("packages", results.size(), "warnings",
                         results.stream().flatMap(r -> r.warnings().stream()).limit(20).toList());
             });
@@ -468,13 +469,18 @@ public final class StdioDaemon {
 
         // Flush any charts synced via launcher CLI since last session. Deferred while a journal is pending:
         // the queued paths may belong to a transaction that recovery is about to roll back.
-        if (libraryAddedSupported && !recoveryPending) {
-            try {
-                List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
-                if (!pending.isEmpty()) emitLibraryAdded(pending);
-            } catch (IOException e) {
-                logOut.println("WARNING: failed to drain pending library/added queue: " + e.getMessage());
-            }
+        if (!recoveryPending) {
+            flushPendingLibraryAdded();
+        }
+    }
+
+    private void flushPendingLibraryAdded() {
+        if (!libraryAddedSupported || ChickPkgConfig.hasPendingJournal(dataDir)) return;
+        try {
+            List<Path> pending = ChickPkgConfig.drainPendingAddedCharts(dataDir);
+            if (!pending.isEmpty()) emitLibraryAdded(pending);
+        } catch (IOException e) {
+            logOut.println("WARNING: failed to drain pending library/added queue: " + e.getMessage());
         }
     }
 

@@ -29,7 +29,7 @@
   - Emits `download/progress` notifications throttled to at least 100 ms.
   - Error codes act as chain-control signals: `-32001` (not found), `-32002` (policy/limit refused), `-32003` (Kubo/network error), and `-32004` (placement/validation error) include `error.data.fallbackUrl` when `hints.url` starts with `http://` or `https://` so the host or orchestrator can continue fallback chains; `-32800` (cancelled) omits `fallbackUrl` to stop the chain immediately.
 - **`$/cancelRequest`:** Cancels an active download (by request `id`, responding with `-32800`) or an async control job (by `jobId`, emitting a `CANCELLED` `chickpkg/jobStatus`).
-- **`library/added`:** Emitted only when negotiated, split into chunks of at most 10,000 paths and at most 1 MiB UTF-8 JSON bytes per line.
+- **`library/added`:** Emitted only when negotiated (drained after `initialize` and after `pack.syncNow` completes when no journal is pending, before `chickpkg/jobStatus` `SUCCEEDED`), split into chunks of at most 10,000 paths and at most 1 MiB UTF-8 JSON bytes per line.
 - **`shutdown` & `stdin` EOF:** Drains briefly (250 ms), cancels active downloads and async jobs, returns `{}`, and shuts down executors cleanly.
 
 ### Control RPC Extensions (`--stdio`)
@@ -37,7 +37,7 @@
 | Method | Params | Behavior |
 | --- | --- | --- |
 | `ipfs.healthCheck` | none | Synchronous. Calls Kubo `POST /api/v0/version` and `POST /api/v0/diag/healthy`. |
-| `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous (download worker, serialized with `download`): returns `{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`, then emits `chickpkg/jobStatus`. |
+| `pack.syncNow` | optional `id` or `subscriptionId` | Asynchronous (download worker, serialized with `download`): returns `{"accepted": true, "jobId": "...", "jobState": "ACCEPTED"}`, flushes `library/added` when `capabilities.libraryAdded` is `true` and no journal is pending, then emits `chickpkg/jobStatus`. |
 | `pack.reconcile` | optional `id`/`subscriptionId`, optional `verifyHashes` (`boolean`) | Asynchronous (maintenance worker): runs 3-plane reconciliation without holding the data lock during the Kubo audit and emits the `ReconcileReport` in `chickpkg/jobStatus.result`. |
 | `chart.resolve` | `sha256` and/or `md5` (hex), optional `includeParent` (boolean, default `false`) | Synchronous, read-only lookup on the control pool (9-second deadline; never queued behind a download). See [`chart.resolve`](#chartresolve-read-only-lookup) below. |
 | `ipfs.pinControl` | `action`: `list` / `pin` / `unpin`; `id`/`subscriptionId` or `cid`, optional `scope` | `list` is a synchronous read-only call. `pin` (requires `cid`) and `unpin` (by `id` or by `cid`) are asynchronous jobs (`ACCEPTED`, then `chickpkg/jobStatus` `SUCCEEDED` or `FAILED`). The `unpin` result is honest: `ok`, `seedingState` (`UNPINNED`, `SHARED`, `DRIFT_MFS` or `UNKNOWN`), `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `verified`, `ownershipReleased`, `peerKnown` and `warning`. An unknown target or an unavailable peer is reported as `ok: false` / `UNKNOWN`, never as `UNPINNED`. A raw-`cid` unpin re-inspects the pin and reports `seedingState`, `verified` and `pinKind`. |

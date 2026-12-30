@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("StdioDaemon pack.syncNow library/added outbox flush and capability gating",
+                ChickPkgTestSuite::testStdioPackSyncLibraryAdded);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -438,6 +440,7 @@ public final class ChickPkgTestSuite {
         private final LinkedBlockingQueue<String> lines = new LinkedBlockingQueue<>();
         private final Map<Object, Map<String, Object>> responses = new HashMap<>();
         private final List<Map<String, Object>> jobStatuses = new ArrayList<>();
+        private final List<Map<String, Object>> notifications = new ArrayList<>();
         private final Thread thread;
 
         DaemonSession(Path data, Path game) throws IOException {
@@ -501,12 +504,38 @@ public final class ChickPkgTestSuite {
             return null;
         }
 
+        /** Waits for a notification with the given method name (at least {@code minCount} received). */
+        Map<String, Object> awaitNotification(String method, int minCount, long timeoutMs) throws Exception {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (true) {
+                Map<String, Object> latest = null;
+                int count = 0;
+                for (var n : notifications) {
+                    if (method.equals(n.get("method"))) {
+                        count++;
+                        latest = n;
+                    }
+                }
+                if (count >= minCount) return latest;
+                if (!pump(deadline - System.currentTimeMillis()))
+                    throw new AssertionError("No " + method + " notification (#" + minCount + ")");
+            }
+        }
+
+        List<Map<String, Object>> notifications() throws Exception {
+            while (pump(0)) {
+                // drain lines that already arrived
+            }
+            return List.copyOf(notifications);
+        }
+
         private boolean pump(long timeoutMs) throws InterruptedException {
             String line = timeoutMs <= 0 ? lines.poll() : lines.poll(timeoutMs, TimeUnit.MILLISECONDS);
             if (line == null) return false;
             var msg = JsonCodec.parseObject(line);
             if (msg.get("id") != null && (msg.containsKey("result") || msg.containsKey("error")))
                 responses.put(msg.get("id"), msg);
+            if (msg.get("method") != null) notifications.add(msg);
             if ("chickpkg/jobStatus".equals(msg.get("method"))) jobStatuses.add(JsonCodec.asObject(msg, "params"));
             return true;
         }
@@ -5720,6 +5749,123 @@ public final class ChickPkgTestSuite {
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
             } finally {
                 server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testStdioPackSyncLibraryAdded() throws Exception {
+        Path root = Files.createTempDirectory("stdio-sync-library-added");
+        try {
+            // Case 1: capabilities.libraryAdded=true flushes library/added before jobStatus SUCCEEDED and removes outbox.
+            Path data1 = Files.createDirectories(root.resolve("case1/data"));
+            Path game1 = Files.createDirectories(root.resolve("case1/game"));
+            try (var kubo = new OpKubo()) {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = kubo.endpoint();
+                cfg.save(data1);
+                String cid1 = "b" + "m".repeat(58);
+                var pubKey1 = ChickPkgKeyStore.generateKey(data1, "sync-live-pub", ChickPkgToml.KeyScope.publisher);
+                consumerPack(root.resolve("case1/src"), "pack-live", cid1, "",
+                        Map.of("song/live.bms", "#TITLE LiveSync\n", "song/live.wav", "wav-live"),
+                        pubKey1, data1, kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data1, c -> c.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "pack-live", "Pack Live", cid1, true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install)));
+
+                try (var session = new DaemonSession(data1, game1)) {
+                    session.send(JsonCodec.stringify(Map.of(
+                            "jsonrpc", "2.0", "id", 1, "method", "initialize",
+                            "params", Map.of("protocolVersion", 1,
+                                    "capabilities", Map.of("libraryAdded", true),
+                                    "bmsRoots", List.of(game1.toAbsolutePath().normalize().toString())))));
+                    var initResp = session.await(1, 5000);
+                    check(initResp.get("error") == null, "initialize with libraryAdded=true succeeded: " + initResp);
+
+                    session.send(rpcRequest(2, "pack.syncNow", "{\"id\":\"pack-live\"}"));
+                    String jobId = JsonCodec.asString(JsonCodec.asObject(session.await(2, 5000), "result"), "jobId");
+                    var succeeded = session.awaitJob(jobId, "SUCCEEDED", 30_000);
+                    check(succeeded != null, "pack.syncNow succeeded");
+
+                    var notifs = session.notifications();
+                    int libraryAddedIdx = -1;
+                    int succeededIdx = -1;
+                    List<Object> addedFiles = List.of();
+                    for (int i = 0; i < notifs.size(); i++) {
+                        var n = notifs.get(i);
+                        String m = JsonCodec.asString(n, "method");
+                        var p = JsonCodec.asObject(n, "params");
+                        if ("library/added".equals(m) && libraryAddedIdx < 0) {
+                            libraryAddedIdx = i;
+                            addedFiles = JsonCodec.asList(p, "files");
+                        } else if ("chickpkg/jobStatus".equals(m) && p != null
+                                && jobId.equals(p.get("jobId")) && "SUCCEEDED".equals(p.get("jobState"))) {
+                            succeededIdx = i;
+                        }
+                    }
+                    Path expectedChart = game1.resolve("ipfs/Pack Live/song/live.bms").toAbsolutePath().normalize();
+                    check(libraryAddedIdx >= 0 && succeededIdx >= 0 && libraryAddedIdx < succeededIdx,
+                            "library/added emitted before jobStatus SUCCEEDED (libIdx=" + libraryAddedIdx
+                                    + ", okIdx=" + succeededIdx + ", notifs=" + notifs + ")");
+                    check(addedFiles != null && addedFiles.contains(expectedChart.toString()),
+                            "library/added contains synced chart path: " + addedFiles);
+                    check(Files.notExists(data1.resolve("pending-added.jsonl")),
+                            "pending-added.jsonl removed after pack.syncNow flush");
+                }
+            }
+
+            // Case 2: capabilities.libraryAdded=false emits no library/added and keeps pending-added.jsonl for later initialize.
+            Path data2 = Files.createDirectories(root.resolve("case2/data"));
+            Path game2 = Files.createDirectories(root.resolve("case2/game"));
+            try (var kubo = new OpKubo()) {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = kubo.endpoint();
+                cfg.save(data2);
+                String cid2 = "b" + "n".repeat(58);
+                var pubKey2 = ChickPkgKeyStore.generateKey(data2, "sync-defer-pub", ChickPkgToml.KeyScope.publisher);
+                consumerPack(root.resolve("case2/src"), "pack-defer", cid2, "",
+                        Map.of("song/defer.bms", "#TITLE DeferSync\n", "song/defer.wav", "wav-defer"),
+                        pubKey2, data2, kubo.bodies, kubo.ls);
+                ChickPkgConfig.update(data2, c -> c.subscriptions.add(new ChickPkgConfig.Subscription(
+                        "pack-defer", "Pack Defer", cid2, true,
+                        ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install)));
+
+                Path outbox = data2.resolve("pending-added.jsonl");
+                Path expectedChart = game2.resolve("ipfs/Pack Defer/song/defer.bms").toAbsolutePath().normalize();
+                try (var session = new DaemonSession(data2, game2)) {
+                    session.send(JsonCodec.stringify(Map.of(
+                            "jsonrpc", "2.0", "id", 1, "method", "initialize",
+                            "params", Map.of("protocolVersion", 1,
+                                    "capabilities", Map.of("libraryAdded", false),
+                                    "bmsRoots", List.of(game2.toAbsolutePath().normalize().toString())))));
+                    var initResp = session.await(1, 5000);
+                    check(initResp.get("error") == null, "initialize with libraryAdded=false succeeded: " + initResp);
+
+                    session.send(rpcRequest(2, "pack.syncNow", "{\"id\":\"pack-defer\"}"));
+                    String jobId = JsonCodec.asString(JsonCodec.asObject(session.await(2, 5000), "result"), "jobId");
+                    session.awaitJob(jobId, "SUCCEEDED", 30_000);
+
+                    boolean emittedAny = session.notifications().stream()
+                            .anyMatch(n -> "library/added".equals(JsonCodec.asString(n, "method")));
+                    check(!emittedAny, "no library/added emitted when capabilities.libraryAdded=false");
+                    check(Files.isRegularFile(outbox)
+                                    && Files.readString(outbox, StandardCharsets.UTF_8).contains(expectedChart.toString()),
+                            "pending-added.jsonl preserved on disk for later initialize");
+
+                    // A subsequent initialize with libraryAdded=true drains the preserved outbox.
+                    session.send(JsonCodec.stringify(Map.of(
+                            "jsonrpc", "2.0", "id", 3, "method", "initialize",
+                            "params", Map.of("protocolVersion", 1,
+                                    "capabilities", Map.of("libraryAdded", true),
+                                    "bmsRoots", List.of(game2.toAbsolutePath().normalize().toString())))));
+                    session.await(3, 5000);
+                    var deferredNotif = session.awaitNotification("library/added", 1, 5000);
+                    var deferredFiles = JsonCodec.asList(JsonCodec.asObject(deferredNotif, "params"), "files");
+                    check(deferredFiles != null && deferredFiles.contains(expectedChart.toString()),
+                            "later initialize drains preserved outbox: " + deferredFiles);
+                    check(Files.notExists(outbox), "pending-added.jsonl removed after later initialize");
+                }
             }
         } finally {
             WalUpdater.deleteTree(root);
