@@ -657,7 +657,7 @@ stateDiagram-v2
 ```
 
 - **WAL Crash Idempotency:** During recovery of `STAGING` / `BACKUP_OLD` / `MOVED_NEW`, `WalUpdater.recoverIfNeeded()` validates all backup and created paths first, restores files and previous `PackageRecord`, persists durable `Stage.ROLLED_BACK` to `tx.journal`, and only then deletes `.staging-<name>` and `tx.journal`. A crash mid-cleanup resumes cleanly as `ROLLED_BACK`. Kubo pin and MFS calls precede `COMMITTED`. Local recovery cannot reverse remote effects. `reconcile` reports drift without repairing it.
-- **Journal validation & quarantine:** state load and `recoverIfNeeded()` share one validator (`schemaVersion` present and `2` or `3`, known `stage`) and fail closed. `PackageService.quarantineCorruptJournal` (`--cli journal-quarantine`) is the only way out: under `L0` it renames a journal that fails validation to `tx.journal.corrupt-<epochMs>` and refuses a valid one.
+- **Journal validation & quarantine:** state load and `recoverIfNeeded()` share one validator (`schemaVersion` present and `2` or `3`, known `stage`, valid string `packageName`, and string `ipfsRoot` when present) and fail closed. `PackageService.quarantineCorruptJournal` (`--cli journal-quarantine`) is the only way out: under `L0` it renames a journal that fails validation to `tx.journal.corrupt-<epochMs>` (falling back to a non-replacing move when atomic rename is unsupported) and refuses a valid one.
 - **Junction Safety:** `WalUpdater.deleteTree` uses `Files.walkFileTree` (`NOFOLLOW_LINKS`) and calls `PathSafety.rejectSymlinkOrReparsePoint` on every visited directory so nested NTFS junctions cannot delete files outside the package folder.
 
 ### 5.3 File 3-Way Tracking

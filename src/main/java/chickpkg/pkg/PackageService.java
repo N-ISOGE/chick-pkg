@@ -1089,7 +1089,11 @@ public final class PackageService {
                 do {
                     destination = dataDir.resolve("tx.journal.corrupt-" + epoch++);
                 } while (Files.exists(destination, LinkOption.NOFOLLOW_LINKS));
-                return Files.move(journal, destination, StandardCopyOption.ATOMIC_MOVE);
+                try {
+                    return Files.move(journal, destination, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    return Files.move(journal, destination);
+                }
             }
             throw new IOException("Refusing to quarantine valid tx.journal");
         }

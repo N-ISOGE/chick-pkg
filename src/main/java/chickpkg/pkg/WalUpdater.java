@@ -81,13 +81,26 @@ public final class WalUpdater {
         Long version = parsed.exactIntValue();
         if (!parsed.fieldPresent() || (version != 2L && version != 3L))
             throw new IOException("Corrupt tx.journal: unsupported schemaVersion: " + version);
-        String stage = JsonCodec.asString(parsed.object(), "stage");
+        Map<String, Object> obj = parsed.object();
+        String stage = JsonCodec.asString(obj, "stage");
         try {
             Stage.valueOf(Objects.toString(stage, ""));
         } catch (IllegalArgumentException e) {
             throw new IOException("Corrupt tx.journal stage: " + stage, e);
         }
-        return parsed.object();
+        Object rawPkgName = obj.get("packageName");
+        if (!(rawPkgName instanceof String pkgName)) {
+            throw new IOException("Corrupt tx.journal: missing or non-string packageName");
+        }
+        try {
+            PathSafety.validatePackageName(pkgName);
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: invalid packageName: " + e.getMessage(), e);
+        }
+        if (obj.containsKey("ipfsRoot") && !(obj.get("ipfsRoot") instanceof String)) {
+            throw new IOException("Corrupt tx.journal: non-string ipfsRoot");
+        }
+        return obj;
     }
 
     /**

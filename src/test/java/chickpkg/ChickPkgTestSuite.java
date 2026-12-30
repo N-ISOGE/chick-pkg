@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("Shared journal validation for packageName and optional ipfsRoot with quarantine",
+                ChickPkgTestSuite::testCorruptJournalPackageNameAndIpfsRootValidation);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -2552,7 +2554,7 @@ public final class ChickPkgTestSuite {
                     "offline local audit");
             Path journal = data.resolve("tx.journal");
             for (String stage : List.of("STAGING", "COMMITTED")) {
-                String tx = JsonCodec.stringify(Map.of("schemaVersion", 3, "packageId", "sub", "stage", stage));
+                String tx = JsonCodec.stringify(Map.of("schemaVersion", 3, "packageId", "sub", "packageName", "Pack", "stage", stage));
                 Files.writeString(journal, tx);
                 var pending = svc.reconcile("sub", false, null).packages().get(0);
                 String expected = stage.equals("STAGING") ? "RECOVERY_PENDING" : "CLEANUP_PENDING";
@@ -5720,6 +5722,88 @@ public final class ChickPkgTestSuite {
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
             } finally {
                 server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testCorruptJournalPackageNameAndIpfsRootValidation() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-journal-val-");
+        try {
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path ipfs = Files.createDirectories(root.resolve("ipfs"));
+            Path journal = data.resolve("tx.journal");
+            var updater = new WalUpdater(data, ipfs, null);
+
+            List<String> corruptJournals = List.of(
+                    // Missing packageName
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\"}",
+                    // Null and non-string packageName
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":null}",
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":123}",
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":[\"Pack\"]}",
+                    // Traversal, separator, reserved, leading-dot, and blank packageName
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\"..\"}",
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\"a/b\"}",
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\"a\\\\b\"}",
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\"CON\"}",
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\".hidden\"}",
+                    "{\"schemaVersion\":3,\"stage\":\"MOVED_NEW\",\"packageId\":\"p1\",\"packageName\":\"   \"}",
+                    // Non-string ipfsRoot
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":\"Pack\",\"ipfsRoot\":42}",
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":\"Pack\",\"ipfsRoot\":null}",
+                    "{\"schemaVersion\":3,\"stage\":\"STAGING\",\"packageId\":\"p1\",\"packageName\":\"Pack\",\"ipfsRoot\":[\"/tmp\"]}"
+            );
+
+            List<Path> quarantinedFiles = new ArrayList<>();
+            for (int i = 0; i < corruptJournals.size(); i++) {
+                String raw = corruptJournals.get(i);
+                Files.writeString(journal, raw, StandardCharsets.UTF_8);
+                expectIOException("Corrupt tx.journal", () -> ChickPkgConfig.State.load(data));
+                expectIOException("Corrupt tx.journal", updater::recoverIfNeeded);
+                check(raw.equals(Files.readString(journal, StandardCharsets.UTF_8)),
+                        "failed load/recover leaves corrupt tx.journal intact: " + raw);
+
+                Path moved;
+                if (i % 2 == 0) {
+                    moved = PackageService.quarantineCorruptJournal(data);
+                } else {
+                    var res = JsonCodec.parseObject(cli(data, 0, "journal-quarantine"));
+                    check(Boolean.TRUE.equals(res.get("ok")), "CLI journal-quarantine ok for: " + raw);
+                    moved = Path.of(res.get("quarantinedPath").toString());
+                }
+                check(Files.notExists(journal)
+                                && moved.getFileName().toString().startsWith("tx.journal.corrupt-")
+                                && raw.equals(Files.readString(moved, StandardCharsets.UTF_8)),
+                        "quarantined corrupt journal preserves content: " + raw);
+                for (Path earlier : quarantinedFiles) {
+                    check(Files.isRegularFile(earlier) && !earlier.equals(moved),
+                            "earlier quarantined journal preserved: " + earlier);
+                }
+                quarantinedFiles.add(moved);
+            }
+
+            // Valid v2/v3 journals (omitted or string ipfsRoot) pass State.load and are refused by quarantine
+            List<String> validJournals = List.of(
+                    JsonCodec.stringify(Map.of("schemaVersion", 2, "stage", "STAGING",
+                            "packageId", "p1", "packageName", "Pack")),
+                    JsonCodec.stringify(Map.of("schemaVersion", 3, "stage", "COMMITTED",
+                            "packageId", "p1", "packageName", "Pack")),
+                    JsonCodec.stringify(Map.of("schemaVersion", 3, "stage", "STAGING",
+                            "packageId", "p1", "packageName", "Pack", "ipfsRoot", ipfs.toString()))
+            );
+            for (String valid : validJournals) {
+                Files.writeString(journal, valid, StandardCharsets.UTF_8);
+                var loaded = ChickPkgConfig.State.load(data);
+                check(loaded.packages.containsKey("p1"), "valid journal overlays state: " + valid);
+                expectIOException("Refusing to quarantine valid tx.journal",
+                        () -> PackageService.quarantineCorruptJournal(data));
+                var cliRefused = JsonCodec.parseObject(cli(data, 1, "journal-quarantine"));
+                check(Boolean.FALSE.equals(cliRefused.get("ok"))
+                                && valid.equals(Files.readString(journal, StandardCharsets.UTF_8)),
+                        "CLI refuses valid journal without moving it: " + valid);
+                Files.delete(journal);
             }
         } finally {
             WalUpdater.deleteTree(root);
