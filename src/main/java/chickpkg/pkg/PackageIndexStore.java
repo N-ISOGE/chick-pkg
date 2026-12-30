@@ -98,7 +98,7 @@ public final class PackageIndexStore {
                     || !(map.get("signedAtEpochMs") instanceof Long signedAt) || signedAt < 0
                     || !(map.get("signedFilesDigest") instanceof String digest))
                 throw new IOException("Invalid stored index for " + id);
-            var index = ChickPkgIndex.parse(JsonCodec.stringify(map.get("index")));
+            var index = ChickPkgIndex.fromMap(JsonCodec.asObject(map, "index"));
             return Optional.of(new StoredIndex(id, cid, resolved, signed, stale, signer, signedAt, digest, index));
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid stored package index", e);

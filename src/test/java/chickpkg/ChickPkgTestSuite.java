@@ -88,6 +88,7 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -350,10 +351,10 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private record ConsumerPack(ChickPkgIndex index, PackageSigner.SignedEnvelope envelope) {}
+    record ConsumerPack(ChickPkgIndex index, PackageSigner.SignedEnvelope envelope) {}
 
     /** Writes a package source tree with its derived index (and optional signature) and serves it under cid. */
-    private static ConsumerPack consumerPack(Path dir, String id, String cid, String extraToml, Map<String, String> files,
+    static ConsumerPack consumerPack(Path dir, String id, String cid, String extraToml, Map<String, String> files,
             ChickPkgKeyStore.KeyRecord key, Path keyHome, Map<String, String> bodies,
             Map<String, List<Map<String, Object>>> ls) throws Exception {
         Files.createDirectories(dir);
@@ -680,8 +681,8 @@ public final class ChickPkgTestSuite {
             String url = "https://example.com/chart";
             Path gammaB = ipfs.resolve("gamma/songB/b.bms").toAbsolutePath().normalize();
             try (var session = new DaemonSession(data, root)) {
-                session.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":"
-                        + "{\"protocolVersion\":1,\"bmsRoots\":[],\"capabilities\":{}}}");
+                session.send(JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize",
+                        "params", Map.of("protocolVersion", 1, "bmsRoots", List.of(ipfs.toString()), "capabilities", Map.of()))));
                 var init = session.await(1, 10000);
                 check(init.containsKey("result") && !JsonCodec.stringify(init).contains("chart.resolve"),
                         "initialize does not duplicate tool.json capabilities");
@@ -1655,7 +1656,7 @@ public final class ChickPkgTestSuite {
     }
 
     /** Stateful fake Kubo: pins, MFS, keys and content with a call log and per-endpoint hooks. */
-    private static final class OpKubo implements AutoCloseable {
+    static final class OpKubo implements AutoCloseable {
         interface Hook { boolean handle(HttpExchange ex, Map<String, List<String>> query) throws IOException; }
 
         final Map<String, String> bodies = new ConcurrentHashMap<>();
@@ -1777,7 +1778,7 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private interface TestBody { void run() throws Exception; }
+    interface TestBody { void run() throws Exception; }
 
     private static void run(String name, TestBody body) throws Exception {
         body.run();
@@ -1785,11 +1786,11 @@ public final class ChickPkgTestSuite {
         System.out.println("[PASS] " + name);
     }
 
-    private static void check(boolean cond, String msg) {
+    static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError("Assertion failed: " + msg);
     }
 
-    private static void expectIOException(String message, TestBody body) {
+    static void expectIOException(String message, TestBody body) {
         IOException error = expectThrows(IOException.class, message, body);
         check(error.getMessage().contains(message), "unexpected error: " + error);
     }
@@ -2552,7 +2553,8 @@ public final class ChickPkgTestSuite {
                     "offline local audit");
             Path journal = data.resolve("tx.journal");
             for (String stage : List.of("STAGING", "COMMITTED")) {
-                String tx = JsonCodec.stringify(Map.of("schemaVersion", 3, "packageId", "sub", "stage", stage));
+                String tx = JsonCodec.stringify(Map.of("schemaVersion", 3, "packageId", "sub", "packageName", "Pack",
+                        "stage", stage));
                 Files.writeString(journal, tx);
                 var pending = svc.reconcile("sub", false, null).packages().get(0);
                 String expected = stage.equals("STAGING") ? "RECOVERY_PENDING" : "CLEANUP_PENDING";
