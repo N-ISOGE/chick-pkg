@@ -1,6 +1,7 @@
 package chickpkg;
 
 import chickpkg.crypto.ChickPkgKeyStore;
+import chickpkg.crypto.KeyScope;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.*;
 import chickpkg.pkg.ChickPkgConfig.State;
@@ -78,7 +79,7 @@ final class ChickPkgJournalCliTest {
     private static void generations(Path data, OpKubo node) throws Exception {
         var svc = service(data, node);
         Path keys = data.resolve("author");
-        var signer = ChickPkgKeyStore.generateKey(keys, "signer", ChickPkgToml.KeyScope.publisher);
+        var signer = ChickPkgKeyStore.generateKey(keys, "signer", KeyScope.publisher);
         var pack = consumerPack(data.resolve("source"), "sample", CID, "", Map.of("song.bms", "#TITLE Song\n"),
                 signer, keys, node.bodies, node.ls);
         String id = "cid-" + CID.substring(0, 16);

@@ -754,7 +754,7 @@ public final class StdioDaemon {
     private static boolean isNetworkLike(IOException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
-                    || t instanceof java.net.http.HttpTimeoutException || t instanceof java.net.ProtocolException
+                    || KuboClient.isHttpTimeout(t) || t instanceof java.net.ProtocolException
                     || t instanceof javax.net.ssl.SSLException) {
                 return true;
             }

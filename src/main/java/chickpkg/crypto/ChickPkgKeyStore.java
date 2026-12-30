@@ -2,7 +2,6 @@ package chickpkg.crypto;
 
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
-import chickpkg.pkg.ChickPkgToml;
 import chickpkg.util.AtomicFiles;
 
 import javax.crypto.Cipher;
@@ -74,7 +73,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             String name,
             String keyAlgo,
             String keyFormat,
-            ChickPkgToml.KeyScope keyScope,
+            KeyScope keyScope,
             String publicKeyB64,
             String ipnsId,
             String privateKeyPkcs8B64,
@@ -92,14 +91,14 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             displayName = (displayName == null || displayName.isBlank()) ? name : displayName.trim();
             kuboKeyName = (kuboKeyName == null || kuboKeyName.isBlank()) ? name : kuboKeyName.trim();
             syncState = syncState == null
-                    ? (keyScope == ChickPkgToml.KeyScope.publisher
+                    ? (keyScope == KeyScope.publisher
                     ? PublisherProfileMeta.SyncState.LOCAL_ONLY
                     : PublisherProfileMeta.SyncState.PENDING_SYNC)
                     : syncState;
         }
 
         // Detached records have no on-disk authority for a Kubo export.
-        public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
+        public KeyRecord(String name, String keyAlgo, String keyFormat, KeyScope keyScope,
                 String publicKeyB64, String ipnsId, String privateKeyPkcs8B64, long createdAtEpochMs,
                 String boundPackageId, String displayName, String kuboKeyName, long lastUsedAtEpochMs,
                 PublisherProfileMeta.SyncState syncState) {
@@ -107,20 +106,20 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
                     createdAtEpochMs, boundPackageId, displayName, kuboKeyName, lastUsedAtEpochMs, syncState, null);
         }
 
-        public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
+        public KeyRecord(String name, String keyAlgo, String keyFormat, KeyScope keyScope,
                 String publicKeyB64, String ipnsId, String privateKeyPkcs8B64, long createdAtEpochMs,
                 String boundPackageId) {
             this(name, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, privateKeyPkcs8B64,
                     createdAtEpochMs, boundPackageId, name, name, 0L, null);
         }
 
-        public KeyRecord(String name, String keyAlgo, String keyFormat, ChickPkgToml.KeyScope keyScope,
+        public KeyRecord(String name, String keyAlgo, String keyFormat, KeyScope keyScope,
                 String publicKeyB64, String ipnsId, String privateKeyPkcs8B64, long createdAtEpochMs) {
             this(name, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, privateKeyPkcs8B64,
                     createdAtEpochMs, "", name, name, 0L, null);
         }
 
-        public KeyRecord(String name, ChickPkgToml.KeyScope keyScope, String publicKeyB64, String ipnsId,
+        public KeyRecord(String name, KeyScope keyScope, String publicKeyB64, String ipnsId,
                 String privateKeyPkcs8B64, long createdAtEpochMs) {
             this(name, DEFAULT_KEY_ALGO, DEFAULT_KEY_FORMAT, keyScope, publicKeyB64, ipnsId,
                     privateKeyPkcs8B64, createdAtEpochMs, "", name, name, 0L, null);
@@ -192,7 +191,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
     }
 
     @Override
-    public PublisherProfileMeta createProfile(String displayName, ChickPkgToml.KeyScope scope,
+    public PublisherProfileMeta createProfile(String displayName, KeyScope scope,
             String boundPackageId) throws IOException {
         return generateKey(dataDir, displayName, scope, boundPackageId).meta();
     }
@@ -210,7 +209,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
     @Override
     public PublisherSigner openSigner(String keyId) throws IOException {
         KeyRecord rec = loadKey(dataDir, keyId);
-        if (rec.keyScope() != ChickPkgToml.KeyScope.publisher) {
+        if (rec.keyScope() != KeyScope.publisher) {
             throw new IOException(ERR_SIGNING_REQUIRES_PUBLISHER);
         }
         PublisherProfileMeta meta = rec.meta();
@@ -241,17 +240,17 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
     // ── Static keystore operations ──────────────────────────────────────────
 
     /** Generates a new Ed25519 keypair under L0 data lock without overwriting an existing key. */
-    public static KeyRecord generateKey(Path dataDir, String displayName, ChickPkgToml.KeyScope scope) throws IOException {
+    public static KeyRecord generateKey(Path dataDir, String displayName, KeyScope scope) throws IOException {
         return generateKey(dataDir, displayName, scope, "");
     }
 
-    public static KeyRecord generateKey(Path dataDir, String displayName, ChickPkgToml.KeyScope scope,
+    public static KeyRecord generateKey(Path dataDir, String displayName, KeyScope scope,
             String boundPackageId) throws IOException {
         String cleanDisplay = validateDisplayName(displayName);
-        ChickPkgToml.KeyScope effectiveScope = scope == null ? ChickPkgToml.KeyScope.publisher : scope;
+        KeyScope effectiveScope = scope == null ? KeyScope.publisher : scope;
         String cleanBound = boundPackageId == null ? "" : boundPackageId.trim();
         if (!cleanBound.isEmpty()) {
-            if (effectiveScope != ChickPkgToml.KeyScope.package_scope) {
+            if (effectiveScope != KeyScope.package_scope) {
                 throw new IOException("Only package keys can be bound to a package id");
             }
             if (!PACKAGE_ID_PATTERN.matcher(cleanBound).matches()) {
@@ -288,7 +287,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
             }
             String ipnsId = ipnsIdFromRawPublicKey(rawPub);
             long now = System.currentTimeMillis();
-            PublisherProfileMeta.SyncState syncState = effectiveScope == ChickPkgToml.KeyScope.publisher
+            PublisherProfileMeta.SyncState syncState = effectiveScope == KeyScope.publisher
                     ? PublisherProfileMeta.SyncState.LOCAL_ONLY
                     : PublisherProfileMeta.SyncState.PENDING_SYNC;
 
@@ -399,7 +398,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         String format = Optional.ofNullable(JsonCodec.asString(m, "key_format")).orElse(DEFAULT_KEY_FORMAT).trim();
         String pubB64 = JsonCodec.asString(m, "public_key");
         String ipnsId = JsonCodec.asString(m, "ipns_id");
-        ChickPkgToml.KeyScope scope = ChickPkgToml.KeyScope.parseOptional(JsonCodec.asString(m, "key_scope"));
+        KeyScope scope = KeyScope.parseOptional(JsonCodec.asString(m, "key_scope"));
         if (scope == null) throw new IOException("Invalid keystore key_scope");
         if (pubB64 == null || pubB64.isBlank() || ipnsId == null || ipnsId.isBlank()) {
             throw new IOException("Corrupt keystore entry: " + keyId);
@@ -417,7 +416,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         if (bound.isEmpty() && m.containsKey("bound_package_id") && !isLegacy(m)) {
             throw new IOException("Empty bound_package_id must be omitted");
         }
-        if (!bound.isEmpty() && (scope != ChickPkgToml.KeyScope.package_scope
+        if (!bound.isEmpty() && (scope != KeyScope.package_scope
                 || !PACKAGE_ID_PATTERN.matcher(bound).matches())) {
             throw new IOException("Invalid bound_package_id");
         }
@@ -425,7 +424,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         Long lastUsed = JsonCodec.asLong(m, "last_used_at_epoch_ms");
         String rawSync = JsonCodec.asString(m, "sync_state");
         PublisherProfileMeta.SyncState syncState;
-        if (scope == ChickPkgToml.KeyScope.publisher) {
+        if (scope == KeyScope.publisher) {
             syncState = PublisherProfileMeta.SyncState.LOCAL_ONLY;
         } else if (rawSync == null || rawSync.isBlank()) {
             syncState = PublisherProfileMeta.SyncState.PENDING_SYNC;
@@ -595,7 +594,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         try (var ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, null)) {
             Path dir = keysDir(dataDir);
             var key = loadKey(dataDir, keyRef);
-            if (key.keyScope() != ChickPkgToml.KeyScope.package_scope) throw new IOException("Expected package key");
+            if (key.keyScope() != KeyScope.package_scope) throw new IOException("Expected package key");
             checkBinding(dir, listProfilesUnlocked(dir), packageId, key.keyId());
             if (packageId.equals(key.boundPackageId())) return key;
             if (!key.boundPackageId().isBlank()) throw new IOException("Key already bound to " + key.boundPackageId());
@@ -644,7 +643,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
      * Strictly refuses offline publisher keys.
      */
     public static String toPkcs8Pem(KeyRecord rec) throws IOException {
-        if (rec.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+        if (rec.keyScope() != KeyScope.package_scope) {
             throw new IOException(ERR_PUBLISHER_OFFLINE_ONLY);
         }
         Path dir = rec.keysDirectory();

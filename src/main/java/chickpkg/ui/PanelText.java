@@ -99,6 +99,7 @@ public final class PanelText {
         put("badge.unsaved", "UNSAVED", "未保存", "저장 안 됨");
         put("badge.offline", "KUBO_OFFLINE", "Kubo オフライン", "Kubo 오프라인");
         put("badge.peerChanged", "PEER_CHANGED", "ピア変更", "피어 변경");
+        put("badge.peerShort", "Peer %s", "ピア %s", "피어 %s");
         put("badge.degraded", "DEGRADED", "一部確認失敗", "일부 점검 실패");
         put("badge.peer", "Kubo v%s · Peer %s", "Kubo v%s · ピア %s", "Kubo v%s · 피어 %s");
         put("btn.check", "Check Kubo", "Kubo を確認", "Kubo 확인");
@@ -110,9 +111,9 @@ public final class PanelText {
                 "같은 연결 대상을 다시 확인해도 이 노드는 자동으로 승인되지 않습니다. 활성 피어로 쓰려면 직접 승인하세요.");
         put("peer.banner.previous", "Previous PeerID:", "前回の PeerID:", "이전 PeerID:");
         put("peer.banner.detected", "Detected PeerID:", "検出された PeerID:", "감지된 PeerID:");
-        put("peer.banner.keyExportNote", "Importing a pack IPNS key to Kubo still asks for confirmation.",
-                "パック IPNS キーを Kubo に取り込むときは、引き続き確認が表示されます。",
-                "팩 IPNS 키를 Kubo로 가져올 때는 계속 확인 창이 표시됩니다.");
+        put("peer.banner.keyExportNote", "Importing a pack IPNS key to Kubo still asks for confirmation; the publisher signing key never leaves this computer.",
+                "パック IPNS キーを Kubo に取り込むときは、引き続き確認が表示されます。発行者の署名キーはこのコンピューターから送信されません。",
+                "팩 IPNS 키를 Kubo로 가져올 때는 계속 확인 창이 표시됩니다. 발행자 서명 키는 이 컴퓨터 밖으로 보내지 않습니다.");
         put("btn.acceptPeer", "Accept new peer", "新しいピアを承認", "새 피어 승인");
         put("st.acceptingPeer", "Accepting new Kubo peer...", "新しい Kubo ピアを承認中...", "새 Kubo 피어 승인 중...");
         put("st.peerAccepted", "New peer accepted", "新しいピアを承認しました", "새 피어를 승인했습니다");
@@ -301,6 +302,8 @@ public final class PanelText {
         put("st.syncingFiles", "Syncing... %d/%d files (%s)", "同期中... %d/%d ファイル (%s)", "동기화 중... %d/%d 파일 (%s)");
         put("st.syncingBytes", "Syncing... %s", "同期中... %s", "동기화 중... %s");
         put("st.synced", "Sync complete: %d package(s)", "同期完了: %d 件", "동기화 완료: %d개");
+        put("sync.doneUnverified", "Sync complete (unverified): %d package(s)", "同期完了 (未検証): %d 件",
+                "동기화 완료 (미검증): %d개");
         put("sync.all", "Sync: all subscriptions", "同期: すべての購読", "동기화: 모든 구독");
         put("sync.one", "Sync: %s", "同期: %s", "동기화: %s");
         put("sync.stage.running", "Syncing", "同期中", "동기화 중");
@@ -314,6 +317,12 @@ public final class PanelText {
                 "로컬 정보를 새로 고치지 못했습니다: %s");
         put("sync.checkFailed", "Kubo status re-check failed: %s", "Kubo の状態再確認に失敗しました: %s",
                 "Kubo 상태 재확인 실패: %s");
+        put("sync.checkIncomplete", "Kubo status re-check incomplete (%s); package status is unverified",
+                "Kubo の状態再確認が完了しませんでした (%s)。パッケージの状態は未検証です",
+                "Kubo 상태 재확인이 완료되지 않았습니다(%s). 패키지 상태는 미검증입니다");
+        put("pub.refreshFailed", "Published, but could not refresh local data: %s",
+                "公開しましたが、ローカル情報の更新に失敗しました: %s",
+                "게시했지만 로컬 정보를 새로 고치지 못했습니다: %s");
         put("st.unpinned", "Unpinned %s", "%s のピンを解除しました", "%s 핀 해제됨");
         put("st.unpinUnverified", "Unpin of %s not confirmed", "%s のピン解除を確認できませんでした", "%s 핀 해제를 확인하지 못함");
         put("st.removed", "Removed %s", "%s を削除しました", "%s 제거됨");
@@ -328,19 +337,22 @@ public final class PanelText {
         put("btn.retry", "Retry", "再試行", "재시도");
         put("btn.retryIpns", "Retry IPNS only", "IPNS のみ再試行", "IPNS만 재시도");
         put("btn.dismiss", "Dismiss", "閉じる", "닫기");
-        put("pub.signing", "Publishing %s · Signing...", "%s を公開中 · 署名中...", "%s 게시 중 · 서명 중...");
-        put("pub.uploading", "Publishing %s · Uploading %d/%d (%s / %s)", "%s を公開中 · アップロード中 %d/%d (%s / %s)",
-                "%s 게시 중 · 업로드 중 %d/%d (%s / %s)");
-        put("pub.mfs", "Publishing %s · Linking MFS...", "%s を公開中 · MFS リンク中...", "%s 게시 중 · MFS 연결 중...");
-        put("pub.ipns", "Publishing %s · Publishing IPNS...", "%s を公開中 · IPNS 公開中...", "%s 게시 중 · IPNS 게시 중...");
+        // Publishing (게시) = stage 1 CID issuance (CID 발행: sign, upload, MFS) + optional stage 2 IPNS reflection (IPNS 반영·게시).
+        put("pub.signing", "Publishing %s · Issuing CID: signing...", "%s を公開中 · CID 発行: 署名中...",
+                "%s 게시 중 · CID 발행: 서명 중...");
+        put("pub.uploading", "Publishing %s · Issuing CID: uploading %d/%d (%s / %s)",
+                "%s を公開中 · CID 発行: アップロード中 %d/%d (%s / %s)", "%s 게시 중 · CID 발행: 업로드 중 %d/%d (%s / %s)");
+        put("pub.mfs", "Publishing %s · Issuing CID: linking MFS...", "%s を公開中 · CID 発行: MFS リンク中...",
+                "%s 게시 중 · CID 발행: MFS 연결 중...");
+        put("pub.ipns", "Publishing %s · Publishing to IPNS...", "%s を公開中 · IPNS に反映中...", "%s 게시 중 · IPNS 반영 중...");
         put("pub.cancelling", "Cancelling publish...", "公開をキャンセル中...", "게시 취소 중...");
         put("pub.ok", "Published %s · CID %s", "%s の公開完了 · CID %s", "%s 게시 완료 · CID %s");
         put("pub.okIpns", "Published %s · CID %s · IPNS active", "%s の公開完了 · CID %s · IPNS 公開済み",
                 "%s 게시 완료 · CID %s · IPNS 게시됨");
         put("pub.warnMfs", "Published %s · CID %s (MFS note: %s)", "%s の公開完了 · CID %s (MFS 注意: %s)",
                 "%s 게시 완료 · CID %s (MFS 주의: %s)");
-        put("pub.partialIpns", "CID uploaded (%s), IPNS failed: %s", "CID アップロード完了 (%s)、IPNS 失敗: %s",
-                "CID 업로드 완료 (%s), IPNS 실패: %s");
+        put("pub.partialIpns", "CID issued (%s), IPNS publish failed: %s", "CID 発行完了 (%s)、IPNS 公開失敗: %s",
+                "CID 발행 완료 (%s), IPNS 게시 실패: %s");
         put("pub.cancelled", "Publish cancelled", "公開がキャンセルされました", "게시 취소됨");
         put("pub.failed", "Publish failed: %s", "公開失敗: %s", "게시 실패: %s");
         put("pub.ipnsRetried", "IPNS published: %s", "IPNS を公開しました: %s", "IPNS 게시 완료: %s");
@@ -350,6 +362,7 @@ public final class PanelText {
         put("pub.stage.mfs", "MFS", "MFS", "MFS");
         put("pub.stage.ipns", "IPNS", "IPNS", "IPNS");
         put("pub.stage.done", "Done", "完了", "완료");
+        put("pub.stage.done_unverified", "Done (unverified)", "完了 (未検証)", "완료 (미검증)");
         put("pub.stage.partial", "Partial", "一部完了", "부분 완료");
         put("pub.stage.failed", "Failed", "失敗", "실패");
         put("pub.stage.cancelled", "Cancelled", "キャンセル", "취소됨");
@@ -357,15 +370,15 @@ public final class PanelText {
         put("pub.d.ok", "CID %s", "CID %s", "CID %s");
         put("pub.d.okIpns", "CID %s · IPNS active", "CID %s · IPNS 公開済み", "CID %s · IPNS 게시됨");
         put("pub.d.warnMfs", "CID %s (MFS note: %s)", "CID %s (MFS 注意: %s)", "CID %s (MFS 주의: %s)");
-        put("pub.ipnsStale", "CID uploaded (%s), IPNS not updated: the publication changed while publishing (retry IPNS to update the pointer)",
-                "CID アップロード完了 (%s)、IPNS は未更新: 公開中に公開内容が変わりました (IPNS を再試行してポインターを更新してください)",
-                "CID 업로드 완료 (%s), IPNS 미갱신: 게시 중 게시 내용이 바뀌었습니다 (IPNS를 재시도해 포인터를 갱신하세요)");
-        put("pub.partialCancelled", "CID uploaded (%s), IPNS publish cancelled",
-                "CID アップロード完了 (%s)、IPNS 公開はキャンセルされました",
-                "CID 업로드 완료 (%s), IPNS 게시가 취소되었습니다");
-        put("pub.partialUnknown", "CID uploaded (%s), IPNS outcome unknown: %s (retry to verify)",
-                "CID アップロード完了 (%s)、IPNS の結果が不明です: %s (再試行して確認してください)",
-                "CID 업로드 완료 (%s), IPNS 결과를 알 수 없습니다: %s (재시도하여 확인하세요)");
+        put("pub.ipnsStale", "IPNS not updated: a new CID was issued while reflecting %s to IPNS (retry IPNS to update the pointer)",
+                "IPNS 未更新: %s の IPNS 反映中に新しい CID が発行されました (IPNS を再試行してポインターを更新してください)",
+                "IPNS 미갱신: %s IPNS 반영 중 새 CID가 발행되었습니다 (IPNS를 재시도해 포인터를 갱신하세요)");
+        put("pub.partialCancelled", "CID issued (%s), IPNS publish cancelled",
+                "CID 発行完了 (%s)、IPNS 公開はキャンセルされました",
+                "CID 발행 완료 (%s), IPNS 게시가 취소되었습니다");
+        put("pub.partialUnknown", "CID issued (%s), IPNS outcome unknown: %s (retry to verify)",
+                "CID 発行完了 (%s)、IPNS の結果が不明です: %s (再試行して確認してください)",
+                "CID 발행 완료 (%s), IPNS 게시 결과를 알 수 없습니다: %s (재시도하여 확인하세요)");
         put("btn.copyCid", "Copy CID", "CID をコピー", "CID 복사");
         put("btn.copyIpns", "Copy IPNS", "IPNS をコピー", "IPNS 복사");
         put("btn.dismissRow", "×", "×", "×");
@@ -463,8 +476,37 @@ public final class PanelText {
         put("msg.reconcile.missingPubDir", "Missing publication directory",
                 "公開元フォルダーが見つかりません", "게시 원본 폴더가 없습니다");
         put("msg.reconcile.ipnsPending", "IPNS_PENDING: current CID has not been published to IPNS",
-                "IPNS 未公開: 現在の CID はまだ IPNS に公開されていません",
-                "IPNS 미게시: 현재 CID가 아직 IPNS에 게시되지 않았습니다");
+                "IPNS 未公開: 発行された CID はまだ IPNS に反映されていません",
+                "IPNS 미게시: 발행된 CID가 아직 IPNS에 반영되지 않았습니다");
+        // Apply-layer seeding / pin warnings (WalUpdater, PinOwnership).
+        put("msg.sync.partialSkippedFullPack", "Partial install skipped full_pack seeding and MFS",
+                "部分インストールのため、パッケージ全体のシードと MFS をスキップしました",
+                "부분 설치이므로 전체 패키지 시딩과 MFS를 건너뛰었습니다");
+        put("msg.sync.fullPackIncludesBga", "full_pack pins all content including excluded BGA.",
+                "full_pack は除外した BGA を含むすべての内容をピン留めします。",
+                "full_pack은 제외한 BGA를 포함해 모든 내용을 핀 고정합니다.");
+        put("msg.pin.seedingSkippedLegacyOwner", "Seeding skipped: invalid legacy owner ID",
+                "シードをスキップしました: 旧形式の所有者 ID が無効です", "시딩을 건너뛰었습니다: 이전 형식의 소유자 ID가 잘못되었습니다");
+        put("msg.pin.partialPeerUnavailable", "Kubo peer unavailable; partial install kept without seeding pins",
+                "Kubo ピアを確認できないため、シード用ピンなしで部分インストールを維持しました",
+                "Kubo 피어를 확인할 수 없어 시딩 핀 없이 부분 설치를 유지했습니다");
+        put("msg.pin.unresolvedCid", "Unresolved pin CID: %s", "ピンの CID を解決できません: %s", "핀 CID를 확인할 수 없습니다: %s");
+        put("msg.pin.unpinWithheldUnresolved", "Unpin withheld: unresolved CID for %s",
+                "ピン解除を保留しました: %s の CID を解決できません", "핀 해제를 보류했습니다: %s의 CID를 확인할 수 없습니다");
+        put("msg.pin.unpinWithheldUnknownType", "Unpin withheld: unknown pin type for %s",
+                "ピン解除を保留しました: %s のピン種別が不明です", "핀 해제를 보류했습니다: %s의 핀 종류를 알 수 없습니다");
+        put("msg.pin.mfsSkippedLegacyOwner", "MFS skipped: invalid legacy owner ID; pins unchanged",
+                "MFS をスキップしました: 旧形式の所有者 ID が無効です。ピンは変更していません",
+                "MFS를 건너뛰었습니다: 이전 형식의 소유자 ID가 잘못되었습니다. 핀은 변경하지 않았습니다");
+        put("msg.pin.peerUnverified", "Peer unverified; MFS and pin removal skipped",
+                "ピアを確認できないため、MFS とピン解除をスキップしました",
+                "피어를 확인할 수 없어 MFS와 핀 해제를 건너뛰었습니다");
+        put("msg.pin.mfsRefusedReplace", "DRIFT_MFS: refused to replace %s",
+                "MFS ずれ: %s の置き換えを拒否しました", "MFS 어긋남: %s 교체를 거부했습니다");
+        put("msg.pin.mfsRefusedRemove", "DRIFT_MFS: overlap or foreign entry, refused to remove %s",
+                "MFS ずれ: 重複または他の項目のため %s の削除を拒否しました",
+                "MFS 어긋남: 겹치거나 다른 항목이라 %s 삭제를 거부했습니다");
+        put("msg.pin.mfsSkipped", "MFS skipped: %s", "MFS をスキップしました: %s", "MFS를 건너뛰었습니다: %s");
         put("msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit",
                 "再確認: 検査中にパッケージまたは処理が変更されました",
                 "재확인: 검사 중 패키지 또는 트랜잭션이 변경되었습니다");
@@ -536,14 +578,17 @@ public final class PanelText {
 
     /**
      * Resolves a backend message into the locale. Unknown keys, and templates whose placeholders do not match
-     * the arguments, use the English fallback, so a raw {@code %s} never reaches the UI.
+     * the arguments in count or type, use the English fallback, so a raw {@code %s} never reaches the UI.
      */
     public static String formatMessage(Locale locale, LocalizedMessage msg) {
         if (msg == null) return "";
         String[] values = TEXT.get(msg.key());
         if (values == null) return msg.fallback();
+        String template = values[lang(locale)];
+        // Backend message templates use only %s; extra arguments would otherwise be dropped silently.
+        if (template.split("%s", -1).length - 1 != msg.args().size()) return msg.fallback();
         try {
-            return String.format(locale == null ? Locale.ROOT : locale, values[lang(locale)], msg.args().toArray());
+            return String.format(locale == null ? Locale.ROOT : locale, template, msg.args().toArray());
         } catch (IllegalFormatException e) {
             return msg.fallback();
         }
@@ -563,7 +608,11 @@ public final class PanelText {
     public static String badge(Locale locale, String nodeState, String version, String peerId, boolean peerChanged) {
         if (nodeState == null || "UNCHECKED".equals(nodeState)) return t(locale, "badge.unchecked");
         if ("KUBO_OFFLINE".equals(nodeState)) return t(locale, "badge.offline");
-        if (peerChanged) return t(locale, "badge.peerChanged");
+        if (peerChanged) {
+            String changed = t(locale, "badge.peerChanged");
+            return peerId == null || peerId.isBlank() ? changed
+                    : changed + " · " + t(locale, "badge.peerShort", shortPeer(peerId));
+        }
         String text = t(locale, "badge.peer", version, shortPeer(peerId));
         return "DEGRADED".equals(nodeState) ? text + " · " + t(locale, "badge.degraded") : text;
     }

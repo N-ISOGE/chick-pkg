@@ -161,7 +161,7 @@ public final class ChartDownloadService {
             if (signature.isEmpty()) return false;
             var env = PackageSigner.parseEnvelope(signature.get());
             var index = stored.index();
-            String digest = PackageSigner.computeFilesDigest(index.toManifestFiles());
+            String digest = LocalPackageSigner.computeFilesDigest(index.toManifestFiles());
             return digest.equals(env.filesDigest()) && digest.equals(stored.signedFilesDigest())
                     && env.ipnsId().equals(stored.signerIpnsId())
                     && (rec.trustedIpnsId.isBlank() || rec.trustedIpnsId.equals(env.ipnsId()))

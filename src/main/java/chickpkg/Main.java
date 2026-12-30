@@ -3,10 +3,11 @@ package chickpkg;
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PublisherProfileMeta;
-import chickpkg.pkg.ChickPkgToml;
+import chickpkg.crypto.KeyScope;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.BgaClassifier;
 import chickpkg.pkg.ChartDownloadService;
+import chickpkg.pkg.LocalPackageSigner;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.PackageService;
@@ -50,7 +51,7 @@ public final class Main {
                         options.put(option, "true");
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
-                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address" -> {
+                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address", "--locale" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         writeJson(errors, Map.of("ok", false, "error", "Missing option value: " + option));
                         System.exit(2);
@@ -91,7 +92,7 @@ public final class Main {
                 return;
             }
             if (gui) {
-                chickpkg.ui.ChickPkgGui.launch(dataDir, gameBaseDir);
+                chickpkg.ui.ChickPkgGui.launch(dataDir, gameBaseDir, options.get("--locale"));
                 return;
             }
             if (cliCommand != null) {
@@ -176,13 +177,14 @@ public final class Main {
                 var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
                 if (!json.keySet().containsAll(List.of("kubo", "policy", "subscriptions")))
                     throw new IOException("Missing configuration sections");
-                ChickPkgConfig.fromMap(json).save(dataDir);
+                // config-get omits [ui]; a round trip must not reset the stored locale.
+                ChickPkgConfig.replace(dataDir, json);
                 resp.put("ok", true);
             }
             case "key-gen" -> {
                 resp.put("ok", true);
                 resp.putAll(ChickPkgKeyStore.generateKey(dataDir, options.get("--name"),
-                        ChickPkgToml.KeyScope.parse(options.get("--scope")),
+                        KeyScope.parse(options.get("--scope")),
                         options.get("--bind-package")).toPublicMap());
             }
             case "key-list" -> {
@@ -313,19 +315,19 @@ public final class Main {
                 String ipnsKeyRef = options.get("--ipns-key");
                 if (ipnsKeyRef != null && !ipnsKeyRef.isBlank()) {
                     var ipnsKey = ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
-                    if (ipnsKey.keyScope() != ChickPkgToml.KeyScope.package_scope) {
+                    if (ipnsKey.keyScope() != KeyScope.package_scope) {
                         throw new IOException("IPNS delegation requires a package key");
                     }
-                    if (publisherKey.keyScope() != ChickPkgToml.KeyScope.publisher)
+                    if (publisherKey.keyScope() != KeyScope.publisher)
                         throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
                     var meta = BgaClassifier.scanLocalPackage(scanDir, dataDir).metadata();
-                    if (meta.keyScope != null && meta.keyScope != ChickPkgToml.KeyScope.publisher)
+                    if (meta.keyScope != null && meta.keyScope != KeyScope.publisher)
                         throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
                     var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
                     if (!bound.ipnsId().equals(ipnsKey.ipnsId())) throw new IOException("Keystore key changed");
                     delegatedIpns = bound.ipnsId();
                 }
-                var envelope = PackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
+                var envelope = LocalPackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
                 resp.put("ok", true);
                 resp.putAll(envelope.toMap());
                 resp.put("authoring_state", PackageSigner.AuthoringState.SIGNED.name());
@@ -333,7 +335,7 @@ public final class Main {
             case "verify-sig" -> {
                 if (scanDir == null) throw new IOException("--dir is required");
                 try {
-                    var result = PackageSigner.verifyLocalPackage(scanDir, options.get("--trusted"));
+                    var result = LocalPackageSigner.verifyLocalPackage(scanDir, options.get("--trusted"));
                     resp.put("ok", result.valid());
                     resp.put("valid", result.valid());
                     resp.put("reason", result.reason());
@@ -359,7 +361,7 @@ public final class Main {
                 resp.put("ignored_count", scan.ignoredPaths().size());
                 resp.put("song_dirs", scan.songDirs());
                 resp.put("excluded_nested", scan.excludedNestedPackages());
-                resp.put("authoring_state", PackageSigner.evaluateAuthoringState(scanDir).name());
+                resp.put("authoring_state", LocalPackageSigner.evaluateAuthoringState(scanDir).name());
                 resp.put("excludedNestedPackages", scan.excludedNestedPackages());
                 resp.put("warnings", scan.cp932Warnings());
                 resp.put("files", scan.files().values().stream().map(f -> Map.of("path", f.path(),
@@ -537,6 +539,7 @@ public final class Main {
 
     private static void printUsage() {
         System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|recover|inspect|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+        System.err.println("  --gui [--locale ko|ja|en]  (else CHICK_PKG_LOCALE / -Dchickpkg.locale, config.toml [ui] locale, host config, JVM default)");
         System.err.println("  --cli inspect --address <ipns://k51...|example.org|bafy...>  (or --id <subscription>)");
         System.err.println("  --cli recover  (offline journal recovery)");
         System.err.println("  --cli key-gen --name <displayName> [--scope publisher|package] [--bind-package <id>]");

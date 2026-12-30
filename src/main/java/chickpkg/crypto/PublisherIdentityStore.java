@@ -1,6 +1,5 @@
 package chickpkg.crypto;
 
-import chickpkg.pkg.ChickPkgToml;
 
 import java.io.IOException;
 import java.util.List;
@@ -12,7 +11,7 @@ import java.util.List;
 public interface PublisherIdentityStore {
     List<PublisherProfileMeta> listProfiles() throws IOException;
 
-    PublisherProfileMeta createProfile(String displayName, ChickPkgToml.KeyScope scope, String boundPackageId) throws IOException;
+    PublisherProfileMeta createProfile(String displayName, KeyScope scope, String boundPackageId) throws IOException;
 
     PublisherProfileMeta renameProfile(String keyId, String newDisplayName) throws IOException;
 

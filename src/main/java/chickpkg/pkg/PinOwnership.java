@@ -136,10 +136,10 @@ final class PinOwnership {
      * Without a peer ID the pins could not be attributed, so none are added and the verified install stands.
      */
     static void addPartialPins(KuboClient kubo, ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
-            Set<String> paths, KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
+            Set<String> paths, KuboClient.CancellationToken cancel, List<LocalizedMessage> warnings) throws IOException {
         if (cancel != null) cancel.throwIfCancelled();
         if (!safeOwnerId(record)) {
-            warnings.add("Seeding skipped: invalid legacy owner ID");
+            warnings.add(LocalizedMessage.of("msg.pin.seedingSkippedLegacyOwner", "Seeding skipped: invalid legacy owner ID"));
             return;
         }
         String peerId;
@@ -151,8 +151,8 @@ final class PinOwnership {
             peerId = "";
         }
         if (peerId.isBlank()) {
-            String warning = "Kubo peer unavailable; partial install kept without seeding pins";
-            warnings.add(warning);
+            warnings.add(LocalizedMessage.of("msg.pin.partialPeerUnavailable",
+                    "Kubo peer unavailable; partial install kept without seeding pins"));
             DebugLog.log("pin.partial", "pkg=" + record.id + " warning=peer_unavailable pinsSkipped=" + paths.size());
             return;
         }
@@ -162,7 +162,7 @@ final class PinOwnership {
         var directories = directoryPins(direct);
         for (String path : paths) {
             addInstalledPin(kubo, path, !directories.contains(path), pins.resolvedPins, cancel);
-            if (!pins.resolvedPins.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
+            if (!pins.resolvedPins.containsKey(path)) warnings.add(unresolved(path));
         }
         pins.directPins = new ArrayList<>(direct);
         record.directPins = new ArrayList<>(direct);
@@ -197,7 +197,7 @@ final class PinOwnership {
 
     static void replacePins(KuboClient kubo, ChickPkgConfig.State state, String peerId,
             ChickPkgConfig.State.OwnerKey owner, ChickPkgConfig.State.PeerPinRecord pins,
-            String root, Set<String> direct, KuboClient.CancellationToken cancel, List<String> warnings)
+            String root, Set<String> direct, KuboClient.CancellationToken cancel, List<LocalizedMessage> warnings)
             throws IOException {
         if (peerId == null || peerId.isBlank()) throw new IOException("Unverified peer; ownership retained");
         if (!root.isBlank() && !KuboClient.isValidCid(root)) throw new IOException("Invalid root CID");
@@ -213,7 +213,7 @@ final class PinOwnership {
             if (path.equals(root)) continue;
             if (prevResolved.containsKey(path)) nextResolved.put(path, prevResolved.get(path));
             addInstalledPin(kubo, path, !directories.contains(path), nextResolved, cancel);
-            if (!nextResolved.containsKey(path)) warnings.add("Unresolved pin CID: " + path);
+            if (!nextResolved.containsKey(path)) warnings.add(unresolved(path));
         }
         boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
         obsolete.remove(root);
@@ -244,7 +244,8 @@ final class PinOwnership {
             String cid = resolvePin(kubo, path, prevResolved);
             if (cid == null) {
                 retained.add(path);
-                warnings.add("Unpin withheld: unresolved CID for " + path);
+                warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnresolved",
+                        "Unpin withheld: unresolved CID for " + path, path));
                 continue;
             }
             if (activeResolvedCids.contains(cid) || protectedPins.contains(path) || protectedPins.contains(cid)) continue;
@@ -258,7 +259,8 @@ final class PinOwnership {
             if (actual == KuboClient.PinKind.UNKNOWN) {
                 retained.add(path);
                 nextResolved.put(path, cid);
-                warnings.add("Unpin withheld: unknown pin type for " + path);
+                warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnknownType",
+                        "Unpin withheld: unknown pin type for " + path, path));
             }
         }
         pins.pinnedCid = root;
@@ -283,14 +285,15 @@ final class PinOwnership {
 
     static void reconcilePins(KuboClient kubo, ChickPkgConfig.State state,
             ChickPkgConfig.State.PackageRecord record, String root, Set<String> direct,
-            KuboClient.CancellationToken cancel, List<String> warnings) throws IOException {
+            KuboClient.CancellationToken cancel, List<LocalizedMessage> warnings) throws IOException {
         if (!safeOwnerId(record)) {
-            warnings.add("MFS skipped: invalid legacy owner ID; pins unchanged");
+            warnings.add(LocalizedMessage.of("msg.pin.mfsSkippedLegacyOwner",
+                    "MFS skipped: invalid legacy owner ID; pins unchanged"));
             return;
         }
         String peerId = kubo.tryPeerId().orElse("");
         if (peerId.isBlank()) {
-            warnings.add("Peer unverified; MFS and pin removal skipped");
+            warnings.add(LocalizedMessage.of("msg.pin.peerUnverified", "Peer unverified; MFS and pin removal skipped"));
             // Older endpoints without /id support additive seeding only on an unscoped installation.
             if (!state.kuboPeers.isEmpty() || !state.lastActivePeerId.isBlank() || root.isBlank()) return;
             var added = new HashMap<String, String>();
@@ -327,13 +330,18 @@ final class PinOwnership {
                     pins.mfsCid = root;
                 } else {
                     if (pins.mfsPath.isBlank()) pins.mfsPath = path;
-                    warnings.add("DRIFT_MFS: refused to replace " + path);
+                    warnings.add(LocalizedMessage.of("msg.pin.mfsRefusedReplace", "DRIFT_MFS: refused to replace " + path, path));
                 }
             } else if (!removeLink(kubo, state, peerId, owner, pins)) {
-                warnings.add("DRIFT_MFS: overlap or foreign entry, refused to remove " + pins.mfsPath);
+                warnings.add(LocalizedMessage.of("msg.pin.mfsRefusedRemove",
+                        "DRIFT_MFS: overlap or foreign entry, refused to remove " + pins.mfsPath, pins.mfsPath));
             }
         } catch (IOException e) {
-            warnings.add("MFS skipped: " + e.getMessage());
+            warnings.add(LocalizedMessage.of("msg.pin.mfsSkipped", "MFS skipped: " + e.getMessage(), e.getMessage()));
         }
+    }
+
+    private static LocalizedMessage unresolved(String path) {
+        return LocalizedMessage.of("msg.pin.unresolvedCid", "Unresolved pin CID: " + path, path);
     }
 }

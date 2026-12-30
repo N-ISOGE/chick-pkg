@@ -89,6 +89,17 @@ public final class TomlCodec {
             Map<String, Object> policyUpdates,
             List<Map<String, Object>> subscriptions
     ) throws IOException {
+        return updateConfigDocument(existingToml, kuboUpdates, policyUpdates, subscriptions, null);
+    }
+
+    /** As above; {@code uiUpdates} (nullable = leave {@code [ui]} untouched) edits keys inside {@code [ui]}. */
+    public static String updateConfigDocument(
+            String existingToml,
+            Map<String, Object> kuboUpdates,
+            Map<String, Object> policyUpdates,
+            List<Map<String, Object>> subscriptions,
+            Map<String, Object> uiUpdates
+    ) throws IOException {
         MutableTomlTable doc = existingToml == null ? MutableTomlTable.create() : parseStrict(existingToml);
         MutableTomlTable kubo = getOrReplaceTable(doc, "kubo");
         for (var e : kuboUpdates.entrySet()) {
@@ -99,6 +110,12 @@ public final class TomlCodec {
             setIfChanged(policy, e.getKey(), e.getValue());
         }
         reconcileTableArrayById(doc, "subscriptions", subscriptions);
+        if (uiUpdates != null) {
+            MutableTomlTable ui = getOrReplaceTable(doc, "ui");
+            for (var e : uiUpdates.entrySet()) {
+                setIfChanged(ui, e.getKey(), e.getValue());
+            }
+        }
         return serializeChecked(doc, existingToml);
     }
 

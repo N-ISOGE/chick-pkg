@@ -7,7 +7,6 @@ import chickpkg.pkg.PackageService;
 import chickpkg.pkg.WalUpdater;
 import chickpkg.ui.ChickPkgGui;
 import chickpkg.ui.GuiHelpers;
-import chickpkg.ui.GuiHelpers.SyncRowStatus;
 import chickpkg.ui.PanelText;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -76,12 +75,15 @@ public final class ChickPkgGuiPackTest {
         check(PanelText.t(EN, "peer.banner.body").contains("will not accept this node automatically"), "peer.banner.body");
         check(PanelText.t(EN, "peer.banner.keyExportNote").contains("pack IPNS key"), "peer.banner.keyExportNote");
 
-        // KO glossary: IPNS publish is 게시 (never 발행); DEGRADED is a partial check failure.
+        // KO glossary: IPNS publish is 게시 / 반영; 발행 only ever names the CID commit; DEGRADED is a partial check failure.
         List<String> ipnsKo = List.of(PanelText.t(KO, "pub.ipns", "p"), PanelText.t(KO, "pub.okIpns", "p", "c"),
                 PanelText.t(KO, "pub.ipnsRetried", "i"), PanelText.t(KO, "pub.d.okIpns", "c"),
                 PanelText.t(KO, "pub.partialCancelled", "c"), PanelText.t(KO, "drift.IPNS_PENDING"),
                 PanelText.t(KO, "msg.reconcile.ipnsPending"));
-        for (String s : ipnsKo) check(s.contains("게시") && !s.contains("발행"), "KO IPNS publish term: " + s);
+        for (String s : ipnsKo) {
+            String withoutCid = s.replace("CID 발행", "").replace("발행된 CID", "").replace("CID가 발행", "");
+            check(s.contains("게시") && !withoutCid.contains("발행"), "KO IPNS publish term: " + s);
+        }
         String degradedKo = PanelText.badge(KO, "DEGRADED", "0.43.0", "12D3KooWabcdefgh", false);
         check(degradedKo.endsWith("일부 점검 실패") && !degradedKo.contains("성능 저하"), "KO DEGRADED: " + degradedKo);
 
@@ -89,12 +91,13 @@ public final class ChickPkgGuiPackTest {
         check(PanelText.badge(EN, "KUBO_OFFLINE", "", "", false).equals("KUBO_OFFLINE"), "EN offline token");
         check(PanelText.badge(EN, true, null, "", "", false).equals("UNSAVED"), "dirty unchecked badge");
         check(PanelText.badge(EN, true, "KUBO_OFFLINE", "", "", false).equals("UNSAVED · KUBO_OFFLINE"), "dirty offline");
-        check(PanelText.badge(EN, true, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("UNSAVED · PEER_CHANGED"),
-                "dirty peer change");
+        check(PanelText.badge(EN, true, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true)
+                .equals("UNSAVED · PEER_CHANGED · Peer 12D3…efgh"), "dirty peer change");
         check(PanelText.badge(EN, false, "ONLINE", "0.43.0", "12D3KooWabcdefgh", false)
                 .equals("Kubo v0.43.0 · Peer 12D3…efgh"), "clean online badge");
         check(PanelText.badge(KO, true, "KUBO_OFFLINE", "", "", false).equals("저장 안 됨 · Kubo 오프라인"), "KO dirty offline");
-        check(PanelText.badge(JA, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("ピア変更"), "JA peer badge");
+        check(PanelText.badge(JA, "ONLINE", "0.43.0", "12D3KooWabcdefgh", true).equals("ピア変更 · ピア 12D3…efgh"),
+                "JA peer badge");
 
         for (String key : List.of("btn.revert", "conn.dirtyBar", "tip.unsavedConn", "st.connSaved", "st.connReverted",
                 "dlg.unsavedConn", "badge.unsaved", "peer.banner.title", "peer.banner.previous", "peer.banner.detected",
@@ -163,15 +166,14 @@ public final class ChickPkgGuiPackTest {
         expectUnsupported("SyncSummary.warningMessages immutable",
                 () -> legacy.warningMessages().add(LocalizedMessage.fallbackOnly("x")));
 
-        // Reconcile entries: detailMessages parallels details with the same (mutable) policy; JSON unchanged.
+        // Reconcile entries: detailMessages parallels details and is immutable (see Group 38); JSON unchanged.
         var details = new ArrayList<>(List.of("Missing pin: x"));
         var entry = new PackageService.PackageReconcileEntry("id", "n", "o", "INSTALLED", "OK", false, "UNPINNED", CID,
                 "", "", "", "", EnumSet.noneOf(PackageService.DriftKind.class), details, "FULL");
         check(entry.detailMessages().size() == entry.details().size(), "package detailMessages parallel details");
-        entry.details().add("RECHECK");
-        entry.detailMessages().add(LocalizedMessage.fallbackOnly("RECHECK"));
-        check(entry.detailMessages().size() == 2 && !entry.toMap().containsKey("detailMessages"),
-                "package entry mutable like details, absent from JSON");
+        expectUnsupported("package detailMessages immutable",
+                () -> entry.detailMessages().add(LocalizedMessage.fallbackOnly("RECHECK")));
+        check(!entry.toMap().containsKey("detailMessages"), "package entry detailMessages absent from JSON");
         var pub = new PackageService.PublishedReconcileEntry("id", "n", "1", "", "OK", false, CID, "", "", "", "", "",
                 EnumSet.noneOf(PackageService.DriftKind.class), new ArrayList<>(List.of("a", "b")));
         check(pub.detailMessages().size() == 2 && !pub.toMap().containsKey("detailMessages"), "published entry parallel");
@@ -210,24 +212,10 @@ public final class ChickPkgGuiPackTest {
                 && GuiHelpers.isActiveSeeding("PINNED_FULL") && GuiHelpers.isActiveSeeding("PINNED_INSTALLED"),
                 "only confirmed pins count toward active seeding");
 
-        var cancelled = new KuboClient.CancelledException();
-        check(GuiHelpers.syncRowStatus(true, false, null) == SyncRowStatus.COMPLETED, "completed");
+        // Sync state transitions live in chickpkg.ui.SyncFlowModel (Group 38); the local refresh stays a warning.
         var readFailure = new IOException("local read failed");
         var refresh = GuiHelpers.refreshAfterSync(() -> { throw readFailure; });
-        check(refresh.value() == null && refresh.error() == readFailure
-                && GuiHelpers.syncRowStatus(true, true, refresh.error()) == SyncRowStatus.COMPLETED_UNCHECKED,
-                "late cancellation plus local read failure leaves committed sync done");
-        check(GuiHelpers.syncRowStatus(true, true, cancelled) == SyncRowStatus.COMPLETED_UNCHECKED,
-                "cancel during post-sync check keeps the sync completed");
-        check(GuiHelpers.syncRowStatus(true, false, new IOException("x")) == SyncRowStatus.COMPLETED_UNCHECKED,
-                "failed post-sync check keeps the sync completed");
-        check(GuiHelpers.syncRowStatus(false, false, cancelled) == SyncRowStatus.CANCELLED, "cancelled sync");
-        check(GuiHelpers.syncRowStatus(false, true, new IOException("lock")) == SyncRowStatus.CANCELLED,
-                "user cancel wins over the error type");
-        check(GuiHelpers.syncRowStatus(false, false, new IOException("x")) == SyncRowStatus.FAILED, "failed sync");
-        check(GuiHelpers.shouldCheckAfterSync(true, false), "check after completed sync");
-        check(!GuiHelpers.shouldCheckAfterSync(true, true), "no check after cancel request");
-        check(!GuiHelpers.shouldCheckAfterSync(false, false), "no automatic check after failure");
+        check(refresh.value() == null && refresh.error() == readFailure, "post-sync local read failure is captured");
 
         var full = ChickPkgConfig.SubscriptionMode.full_install;
         var index = ChickPkgConfig.SubscriptionMode.index_only;

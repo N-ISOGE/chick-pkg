@@ -1,7 +1,7 @@
 package chickpkg;
 
 import chickpkg.crypto.ChickPkgKeyStore;
-import chickpkg.crypto.PackageSigner;
+import chickpkg.crypto.KeyScope;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.*;
@@ -135,6 +135,20 @@ public final class ChickPkgCorePackTest {
         cli(data, 1, JsonCodec.stringify(config.toMap(null)), "config-set");
         cli(data, 1, "", "unpin", "--id", "missing");
         cli(data, 1, "", "remove", "--id", "missing");
+
+        // config-get omits [ui]: a config-get -> config-set round trip keeps the stored locale.
+        Path ui = Files.createDirectory(root.resolve("ui-roundtrip"));
+        Files.writeString(ui.resolve("config.toml"), "# keep\n[ui]\nlocale = \"ja\"\n");
+        var got = new LinkedHashMap<>(JsonCodec.parseObject(cli(ui, 0, "", "config-get")));
+        check(!got.containsKey("ui"), "config-get JSON stays backward-compatible (no ui)");
+        cli(ui, 0, JsonCodec.stringify(got), "config-set");
+        check(ChickPkgConfig.load(ui).uiLocale.equals("ja")
+                && Files.readString(ui.resolve("config.toml")).contains("# keep"), "config-set keeps [ui] locale");
+        got.put("ui", Map.of("locale", "ko"));
+        cli(ui, 0, JsonCodec.stringify(got), "config-set");
+        check(ChickPkgConfig.load(ui).uiLocale.equals("ko"), "explicit ui.locale is applied");
+        // --locale belongs to --gui only.
+        cli(ui, 1, "", "status", "--locale", "ko");
     }
 
     private static Map<String, Object> link(String name, String cid, int type) {
@@ -457,12 +471,12 @@ public final class ChickPkgCorePackTest {
         var reversed = new ChickPkgIndex(index.schemaVersion(), index.id(), index.version(), charts, files);
         check(index.toJson().equals(reversed.toJson()) && index.toJson().indexOf("Z.bms") < index.toJson().indexOf("a.bmson"),
                 "stable index order");
-        check(PackageSigner.computeFilesDigest(Map.of("CHICK-PKG-SIG.JSON", scan.files().get("Z.bms")))
+        check(LocalPackageSigner.computeFilesDigest(Map.of("CHICK-PKG-SIG.JSON", scan.files().get("Z.bms")))
                 .equals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "v3 metadata exclusion");
-        var publisher = ChickPkgKeyStore.generateKey(data, "author", ChickPkgToml.KeyScope.publisher);
-        var original = ChickPkgKeyStore.generateKey(data, "original", ChickPkgToml.KeyScope.package_scope);
+        var publisher = ChickPkgKeyStore.generateKey(data, "author", KeyScope.publisher);
+        var original = ChickPkgKeyStore.generateKey(data, "original", KeyScope.package_scope);
         ChickPkgKeyStore.bindPackageId(data, original.keyId(), "pack");
-        var next = ChickPkgKeyStore.generateKey(data, "next", ChickPkgToml.KeyScope.package_scope);
+        var next = ChickPkgKeyStore.generateKey(data, "next", KeyScope.package_scope);
         try {
             PackagePublisher.publish(data, root, source, publisher.keyId(), next.keyId(), false, true,
                     null, null, null, null, null, false);
