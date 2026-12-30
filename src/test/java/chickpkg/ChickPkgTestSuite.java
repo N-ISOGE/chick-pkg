@@ -4818,6 +4818,142 @@ public final class ChickPkgTestSuite {
         } finally {
             WalUpdater.deleteTree(root);
         }
+        testOnDemandWalRollbackOnApplyFailure();
+    }
+
+    private static void testOnDemandWalRollbackOnApplyFailure() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-ondemand-wal-rollback-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            String cidSub1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsub";
+            String cidSub2 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsu2";
+            String cidOnDemand = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbond";
+            String onDemandPkgId = "cid-" + cidOnDemand.substring(0, 16);
+            String subChart = "#TITLE SubChart\n#WAV01 a.ogg\n";
+            String onDemandChart = "#TITLE OnDemandChart\n#WAV01 first.ogg\n";
+            String firstOgg = "OGG-FIRST-PAYLOAD";
+
+            AtomicBoolean failOnDemandChartCat = new AtomicBoolean(true);
+            AtomicBoolean sawJournalDuringCatFault = new AtomicBoolean(false);
+            AtomicBoolean sawStagingDuringCatFault = new AtomicBoolean(false);
+            AtomicBoolean sawJournalDuringCancel = new AtomicBoolean(false);
+
+            HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            http.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/version" -> sendText(ex, 200, "{\"Version\":\"0.43.1\"}");
+                    case "/api/v0/diag/healthy" -> sendText(ex, 200, "ok");
+                    case "/api/v0/id" -> sendText(ex, 200, "{\"ID\":\"PeerRollback\"}");
+                    case "/api/v0/key/list" -> sendText(ex, 200, "{\"Keys\":[]}");
+                    case "/api/v0/pin/add", "/api/v0/pin/rm", "/api/v0/files/mkdir", "/api/v0/files/cp", "/api/v0/files/rm" ->
+                            sendText(ex, 200, "{}");
+                    case "/api/v0/pin/ls" -> sendText(ex, 200, "{\"Keys\":{}}");
+                    case "/api/v0/files/stat" -> sendText(ex, 500, "file does not exist");
+                    case "/api/v0/ls" -> {
+                        if (cidSub1.equals(arg) || cidSub2.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "sub.bms", "Hash", arg, "Type", 2)))))));
+                        } else if (cidOnDemand.equals(arg)) {
+                            sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "first.ogg", "Hash", cidOnDemand, "Type", 2),
+                                    Map.of("Name", "song.bms", "Hash", cidOnDemand, "Type", 2)))))));
+                        } else {
+                            sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
+                        }
+                    }
+                    case "/api/v0/cat" -> {
+                        if ((cidSub1 + "/sub.bms").equals(arg) || (cidSub2 + "/sub.bms").equals(arg)) {
+                            sendText(ex, 200, subChart);
+                        } else if ((cidOnDemand + "/first.ogg").equals(arg)) {
+                            sendText(ex, 200, firstOgg);
+                        } else if ((cidOnDemand + "/song.bms").equals(arg)) {
+                            Path jf = dataDir.resolve("tx.journal");
+                            Path stg = gameDir.resolve("ipfs/.staging-" + onDemandPkgId);
+                            if (failOnDemandChartCat.get()) {
+                                sawJournalDuringCatFault.set(Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS));
+                                sawStagingDuringCatFault.set(Files.isDirectory(stg, LinkOption.NOFOLLOW_LINKS));
+                                sendText(ex, 500, "simulated kubo cat error during staging");
+                            } else {
+                                sendText(ex, 200, onDemandChart);
+                            }
+                        } else {
+                            sendText(ex, 404, "not found");
+                        }
+                    }
+                    default -> sendText(ex, 404, "");
+                }
+            });
+            http.start();
+            try {
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = "http://127.0.0.1:" + http.getAddress().getPort();
+                cfg.seeding = ChickPkgConfig.Seeding.none;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-cat", "SubCat", cidSub1, true));
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub-cancel", "SubCancel", cidSub2, true));
+                cfg.save(dataDir);
+
+                var svc = new PackageService(dataDir, gameDir);
+                svc.syncSubscriptions(null, null, null);
+                String stateBeforeCatFault = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
+
+                // Case 1: Kubo cat failure during on-demand staging after tx.journal is written
+                expectIOException("simulated kubo cat error", () -> svc.downloadByRequest(
+                        sha256(onDemandChart), null, cidOnDemand, null, List.of(), null, null));
+                check(sawJournalDuringCatFault.get(), "on-demand rollback: tx.journal existed when cat faulted");
+                check(sawStagingDuringCatFault.get(), "on-demand rollback: .staging-cid-* existed when cat faulted");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cat fault");
+                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
+                        "on-demand rollback: .staging-cid-* removed after cat fault");
+                check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
+                        "on-demand rollback: target folder not left behind after cat fault");
+                check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCatFault),
+                        "on-demand rollback: state.json restored after cat fault");
+                var remCat = svc.removeSubscription("sub-cat", false);
+                check("sub-cat".equals(remCat.id()) && remCat.filesDeleted()
+                                && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cat"),
+                        "on-demand rollback: removeSubscription succeeds immediately after cat fault");
+
+                // Case 2: Cancellation during on-demand staging after tx.journal is written
+                failOnDemandChartCat.set(false);
+                var cancelTok = new KuboClient.CancellationToken();
+                KuboClient.ProgressCallback cancelAfterFirstFile = new KuboClient.ProgressCallback() {
+                    @Override
+                    public void onBytes(long bytesRead) {}
+
+                    @Override
+                    public void onFile(int done, int total, long bytesRead) {
+                        if (done >= 1) {
+                            sawJournalDuringCancel.set(Files.isRegularFile(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS));
+                            cancelTok.cancel();
+                        }
+                    }
+                };
+                String stateBeforeCancel = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
+                expectThrows(KuboClient.CancelledException.class, "on-demand cancelled during staging",
+                        () -> svc.downloadByRequest(
+                                sha256(onDemandChart), null, cidOnDemand, null, List.of(), cancelTok, cancelAfterFirstFile));
+                check(sawJournalDuringCancel.get(), "on-demand rollback: tx.journal existed when cancelled");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cancel");
+                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
+                        "on-demand rollback: .staging-cid-* removed after cancel");
+                check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
+                        "on-demand rollback: target folder not left behind after cancel");
+                check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCancel),
+                        "on-demand rollback: state.json restored after cancel");
+                var remCancel = svc.removeSubscription("sub-cancel", false);
+                check("sub-cancel".equals(remCancel.id()) && remCancel.filesDeleted()
+                                && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cancel"),
+                        "on-demand rollback: removeSubscription succeeds immediately after cancel");
+            } finally {
+                http.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
     }
 
     private static void testGsonTomlJCodecs() throws Exception {
