@@ -84,6 +84,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgTestSuite::testTwoTierTufLiteDelegation);
         run("Hardening regression suite: keystore, WAL, daemon, on-demand delegation, inspect (Group 35)",
                 ChickPkgTest::runAll);
+        run("Core safety, cross-platform ordering and package regressions (Group 36)",
+                ChickPkgCorePackTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -1345,8 +1347,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgConfig.update(data, c -> c.seeding = ChickPkgConfig.Seeding.full_pack);
             }
 
-            // P1: CLI unpin of unknown target reports ok=false (never fabricated ok=true).
-            var cliUnknownUnpin = JsonCodec.parseObject(cli(data, 0, "unpin", "--id", "does-not-exist", "--game-dir", root.toString()));
+            // P1: CLI unpin of unknown target reports ok=false with exit 1 (never fabricated ok=true).
+            var cliUnknownUnpin = JsonCodec.parseObject(cli(data, 1, "unpin", "--id", "does-not-exist", "--game-dir", root.toString()));
             check(Boolean.FALSE.equals(cliUnknownUnpin.get("ok")) && "UNKNOWN".equals(cliUnknownUnpin.get("seedingState")),
                     "#5 CLI unpin of unknown target reports ok=false and UNKNOWN: " + cliUnknownUnpin);
 
@@ -1657,6 +1659,7 @@ public final class ChickPkgTestSuite {
         final Map<String, String> bodies = new ConcurrentHashMap<>();
         final Map<String, List<Map<String, Object>>> ls = new ConcurrentHashMap<>();
         final Map<String, String> pins = new ConcurrentHashMap<>();
+        final Map<String, String> pinAliases = new ConcurrentHashMap<>();
         final Map<String, String> mfs = new ConcurrentHashMap<>();
         final Map<String, String> keys = new ConcurrentHashMap<>();
         final Map<String, Hook> hooks = new ConcurrentHashMap<>();
@@ -1712,10 +1715,14 @@ public final class ChickPkgTestSuite {
                         return;
                     }
                     pins.merge(arg, recursive ? "recursive" : "direct", (old, now) -> "recursive".equals(old) ? old : now);
-                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", KuboClient.isValidCid(arg) ? List.of(arg) : List.of())));
+                    String resolved = KuboClient.isValidCid(arg) ? arg
+                            : "b" + String.format("%058x", Math.abs(arg.hashCode())).replace('0', 'a').replace('1', 'b').replace('8', 'c').replace('9', 'd');
+                    if (!KuboClient.isValidCid(arg)) pinAliases.put(resolved, arg);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
                 }
                 case "pin/rm" -> {
-                    if (pins.remove(arg) == null) sendText(ex, 500, "not pinned or pinned indirectly");
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    if (pins.remove(key) == null) sendText(ex, 500, "not pinned or pinned indirectly");
                     else sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(arg))));
                 }
                 case "pin/ls" -> {
@@ -1726,7 +1733,8 @@ public final class ChickPkgTestSuite {
                         if (!recursiveOnly || "recursive".equals(v)) found.put(k, Map.of("Type", v));
                     });
                     for (String target : args) {
-                        String type = pins.get(target);
+                        String key = pinAliases.getOrDefault(target, target);
+                        String type = pins.get(key);
                         if (type == null || recursiveOnly && !"recursive".equals(type)) {
                             sendText(ex, 500, "path '" + target + "' is not pinned");
                             return;
@@ -2389,6 +2397,7 @@ public final class ChickPkgTestSuite {
         var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Song");
         var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", ROOT_CID)).toList();
         var pins = new ConcurrentHashMap<String, String>();
+        var pinAliases = new ConcurrentHashMap<String, String>();
         var mfs = new ConcurrentHashMap<String, String>();
         var info = new ConcurrentHashMap<String, String>();
         var calls = new CopyOnWriteArrayList<String>();
@@ -2415,17 +2424,22 @@ public final class ChickPkgTestSuite {
                 }
                 case "pin/add" -> {
                     pins.put(arg, first(q, "recursive"));
-                    sendText(ex, 200, "{}");
+                    String resolved = arg.equals(ROOT_CID) ? ROOT_CID
+                            : "b" + String.format("%058x", Math.abs(arg.hashCode())).replace('0', 'a').replace('1', 'b').replace('8', 'c').replace('9', 'd');
+                    if (!arg.equals(ROOT_CID)) pinAliases.put(resolved, arg);
+                    sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", List.of(resolved))));
                 }
                 case "pin/rm" -> {
-                    pins.remove(arg, first(q, "recursive"));
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    pins.remove(key, first(q, "recursive"));
                     sendText(ex, 200, "{}");
                 }
                 case "pin/ls" -> {
                     if (arg == null || arg.isBlank()) calls.add("unfiltered");
-                    boolean found = arg != null && pins.containsKey(arg)
-                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(arg)));
-                    String pinType = "true".equals(pins.get(arg)) ? "recursive" : "direct";
+                    String key = pinAliases.getOrDefault(arg, arg);
+                    boolean found = key != null && pins.containsKey(key)
+                            && ("all".equals(first(q, "type")) || "true".equals(pins.get(key)));
+                    String pinType = "true".equals(pins.get(key)) ? "recursive" : "direct";
                     sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", found ? Map.of(arg, Map.of("Type", pinType)) : Map.of())));
                 }
                 case "files/stat" -> {
