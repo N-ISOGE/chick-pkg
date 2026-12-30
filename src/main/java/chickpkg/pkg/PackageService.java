@@ -69,6 +69,7 @@ public final class PackageService {
     private final Path dataDir;
     private final Path gameBaseDir;
     private final ChickPkgManifest.Limits limits;
+    private final ChartDownloadService chartDownloader;
 
     public PackageService(Path dataDir, Path gameBaseDir) {
         this(dataDir, gameBaseDir, ChickPkgManifest.Limits.DEFAULT);
@@ -78,6 +79,7 @@ public final class PackageService {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.gameBaseDir = gameBaseDir.toAbsolutePath().normalize();
         this.limits = limits;
+        this.chartDownloader = new ChartDownloadService(this, this.dataDir, this.gameBaseDir, limits);
     }
 
     private record ConfigStamp(Path file, java.nio.file.attribute.FileTime modified, long size, Object key) {}
@@ -1602,7 +1604,7 @@ public final class PackageService {
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        return new ChartDownloadService(this, dataDir, gameBaseDir, limits)
+        return chartDownloader
                 .downloadByRequest(sha256, md5, ipfsHint, appendIpfsHint, parentMd5, cancel, progress);
     }
 
@@ -1695,21 +1697,36 @@ public final class PackageService {
             Map<String, ChickPkgManifest.FileEntry> out,
             List<String> cp932Warnings
     ) throws IOException {
-        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null, Set.of(), null);
+        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null, Set.of(), null, null);
+    }
+
+    void walkLsTree(
+            KuboClient kubo,
+            String cid,
+            List<KuboClient.LsLink> preloadedRootLinks,
+            Map<String, ChickPkgManifest.FileEntry> out,
+            List<String> cp932Warnings,
+            KuboClient.CancellationToken cancel
+    ) throws IOException {
+        walkLsTree(kubo, cid, "", out, cp932Warnings, null, Set.of(), cancel, preloadedRootLinks);
     }
 
     private void walkLsTree(KuboClient kubo, String cid, String prefix,
             Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings, ChickPkgToml meta,
             KuboClient.CancellationToken cancel) throws IOException {
         walkLsTree(kubo, cid, prefix, out, cp932Warnings, meta,
-                BgaClassifier.declaredSubpackagePathsLower(meta), cancel);
+                BgaClassifier.declaredSubpackagePathsLower(meta), cancel, null);
     }
 
     private void walkLsTree(KuboClient kubo, String cid, String prefix,
             Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings,
-            ChickPkgToml meta, Set<String> declared, KuboClient.CancellationToken cancel) throws IOException {
-        var links = kubo.listDir(cid, true, cancel);
+            ChickPkgToml meta, Set<String> declared, KuboClient.CancellationToken cancel,
+            List<KuboClient.LsLink> preloadedRootLinks) throws IOException {
         boolean root = prefix.isEmpty();
+        var links = (root && preloadedRootLinks != null
+                && preloadedRootLinks.stream().noneMatch(KuboClient.LsLink::isUnknownType))
+                ? preloadedRootLinks
+                : kubo.listDir(cid, true, cancel);
         if (!root && meta != null && !meta.absorbNested) {
             for (var link : links) {
                 if (ChickPkgToml.FILE_NAME.equalsIgnoreCase(link.name()) && !kubo.isDirectory(link)) return;
@@ -1730,7 +1747,7 @@ public final class PackageService {
             if (!seen.add(rel) || out.containsKey(rel)) throw new IOException("Duplicate payload path: " + rel);
             if (name.contains("/") || name.contains("\\")) throw new IOException("Invalid link name: " + name);
             if (directory) {
-                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta, declared, cancel);
+                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta, declared, cancel, null);
                 continue;
             }
             if (meta != null && BgaClassifier.isExcludedTraversalFile(name, rel, root, meta.absorbNested)) continue;
@@ -1738,7 +1755,8 @@ public final class PackageService {
                 throw new IOException("Entry count exceeds limit (" + limits.maxEntries() + ")");
             var category = PathSafety.isChartPath(rel)
                     ? ChickPkgManifest.Category.CHART : ChickPkgManifest.Category.OTHER;
-            out.put(rel, new ChickPkgManifest.FileEntry(rel, -1L, "", category, false));
+            long knownSize = link.size() > 0 ? link.size() : -1L;
+            out.put(rel, new ChickPkgManifest.FileEntry(rel, knownSize, "", category, false));
             if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
         }
     }

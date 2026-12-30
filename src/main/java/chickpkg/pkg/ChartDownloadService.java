@@ -9,9 +9,13 @@ import chickpkg.util.DebugLog;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * On-demand protocol v1 chart download & append-diff coordinator extracted from {@link PackageService}.
@@ -22,11 +26,64 @@ public final class ChartDownloadService {
     private static final long MAX_CHART_BYTES = 16L * 1024 * 1024;
     public static final int MAX_RESOLVE_CANDIDATES = 32;
     private static final long TRANSIENT_RETRY_MS = 15L;
+    private static final int MAX_CONFIG_CACHE_ENTRIES = 16;
+    private static final int MAX_STATE_CACHE_ENTRIES = 16;
+    private static final int MAX_INDEX_CACHE_ENTRIES = 256;
+    private static final int MAX_CHART_HASH_CACHE_ENTRIES = 4096;
+
+    public record CacheStats(long configHits, long configMisses, long stateHits, long stateMisses,
+            long indexHits, long indexMisses, long chartHashHits, long chartHashMisses) {}
+
+    private record FileStamp(FileTime modified, long size, Object key) {}
+    private record StampedValue<T>(FileStamp stamp, T value) {}
+    private record ChartHashes(String sha256, String md5) {}
+    private record AppendCommitResult(List<Path> charts, List<Path> matchedCharts) {}
+
+    private static final class BoundedCache<K, V> {
+        private final LinkedHashMap<K, V> map;
+
+        BoundedCache(int maxEntries) {
+            this.map = new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                    return size() > maxEntries;
+                }
+            };
+        }
+
+        synchronized V get(K key) {
+            return map.get(key);
+        }
+
+        synchronized void put(K key, V value) {
+            map.put(key, value);
+        }
+
+        synchronized void remove(K key) {
+            map.remove(key);
+        }
+    }
 
     private final PackageService service;
     private final Path dataDir;
     private final Path gameBaseDir;
     private final ChickPkgManifest.Limits limits;
+    private final BoundedCache<Path, StampedValue<ChickPkgConfig>> configCache =
+            new BoundedCache<>(MAX_CONFIG_CACHE_ENTRIES);
+    private final BoundedCache<Path, StampedValue<ChickPkgConfig.State>> stateCache =
+            new BoundedCache<>(MAX_STATE_CACHE_ENTRIES);
+    private final BoundedCache<Path, StampedValue<PackageIndexStore.StoredIndex>> indexCache =
+            new BoundedCache<>(MAX_INDEX_CACHE_ENTRIES);
+    private final BoundedCache<Path, StampedValue<ChartHashes>> chartHashCache =
+            new BoundedCache<>(MAX_CHART_HASH_CACHE_ENTRIES);
+    private final AtomicLong configHits = new AtomicLong();
+    private final AtomicLong configMisses = new AtomicLong();
+    private final AtomicLong stateHits = new AtomicLong();
+    private final AtomicLong stateMisses = new AtomicLong();
+    private final AtomicLong indexHits = new AtomicLong();
+    private final AtomicLong indexMisses = new AtomicLong();
+    private final AtomicLong chartHashHits = new AtomicLong();
+    private final AtomicLong chartHashMisses = new AtomicLong();
 
     ChartDownloadService(PackageService service, Path dataDir, Path gameBaseDir, ChickPkgManifest.Limits limits) {
         this.service = service;
@@ -39,6 +96,14 @@ public final class ChartDownloadService {
     public static ChartDownloadService readOnly(Path dataDir, Path gameBaseDir) {
         return new ChartDownloadService(null, dataDir.toAbsolutePath().normalize(),
                 gameBaseDir.toAbsolutePath().normalize(), ChickPkgManifest.Limits.DEFAULT);
+    }
+
+    public CacheStats cacheStats() {
+        return new CacheStats(
+                configHits.get(), configMisses.get(),
+                stateHits.get(), stateMisses.get(),
+                indexHits.get(), indexMisses.get(),
+                chartHashHits.get(), chartHashMisses.get());
     }
 
     /** The write lock stayed held by another operation for the whole download backoff window. */
@@ -104,6 +169,104 @@ public final class ChartDownloadService {
         return hash == null || hash.isBlank() ? null : hash.trim().toLowerCase(Locale.ROOT);
     }
 
+    private static FileStamp statRegularFile(Path file) throws IOException {
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+        if (!attrs.isRegularFile() || attrs.lastModifiedTime() == null) return null;
+        return new FileStamp(attrs.lastModifiedTime(), attrs.size(), attrs.fileKey());
+    }
+
+    private ChickPkgConfig loadConfigCached() throws IOException {
+        Path toml = dataDir.resolve("config.toml").toAbsolutePath().normalize();
+        FileStamp tomlStamp = statRegularFile(toml);
+        if (tomlStamp != null) {
+            var cached = configCache.get(toml);
+            if (cached != null && cached.stamp().equals(tomlStamp)) {
+                configHits.incrementAndGet();
+                return cached.value();
+            }
+            configMisses.incrementAndGet();
+            ChickPkgConfig loaded = ChickPkgConfig.load(dataDir);
+            if (tomlStamp.equals(statRegularFile(toml))) {
+                configCache.put(toml, new StampedValue<>(tomlStamp, loaded));
+            }
+            return loaded;
+        }
+        configCache.remove(toml);
+
+        Path json = dataDir.resolve("config.json").toAbsolutePath().normalize();
+        FileStamp jsonStamp = statRegularFile(json);
+        if (jsonStamp != null) {
+            var cached = configCache.get(json);
+            if (cached != null && cached.stamp().equals(jsonStamp)) {
+                configHits.incrementAndGet();
+                return cached.value();
+            }
+            configMisses.incrementAndGet();
+            ChickPkgConfig loaded = ChickPkgConfig.load(dataDir);
+            if (jsonStamp.equals(statRegularFile(json))) {
+                configCache.put(json, new StampedValue<>(jsonStamp, loaded));
+            }
+            return loaded;
+        }
+        configCache.remove(json);
+        return new ChickPkgConfig();
+    }
+
+    private ChickPkgConfig.State loadStateSnapshotCached() throws IOException {
+        Path file = dataDir.resolve("state.json").toAbsolutePath().normalize();
+        FileStamp stamp = statRegularFile(file);
+        if (stamp == null) {
+            stateCache.remove(file);
+            return new ChickPkgConfig.State();
+        }
+        var cached = stateCache.get(file);
+        if (cached != null && cached.stamp().equals(stamp)) {
+            stateHits.incrementAndGet();
+            return cached.value();
+        }
+        stateMisses.incrementAndGet();
+        ChickPkgConfig.State loaded = ChickPkgConfig.State.loadSnapshot(dataDir);
+        if (stamp.equals(statRegularFile(file))) {
+            stateCache.put(file, new StampedValue<>(stamp, loaded));
+        }
+        return loaded;
+    }
+
+    private Optional<PackageIndexStore.StoredIndex> loadIndexCached(String id) throws IOException {
+        Path file = PackageIndexStore.indexPath(dataDir, id).toAbsolutePath().normalize();
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            indexCache.remove(file);
+            return Optional.empty();
+        }
+        if (!attrs.isRegularFile()) {
+            indexCache.remove(file);
+            throw new IOException("Invalid artifact: " + file);
+        }
+        FileStamp stamp = attrs.lastModifiedTime() == null
+                ? null : new FileStamp(attrs.lastModifiedTime(), attrs.size(), attrs.fileKey());
+        if (stamp != null) {
+            var cached = indexCache.get(file);
+            if (cached != null && cached.stamp().equals(stamp)) {
+                indexHits.incrementAndGet();
+                return Optional.of(cached.value());
+            }
+        }
+        indexMisses.incrementAndGet();
+        Optional<PackageIndexStore.StoredIndex> loaded = PackageIndexStore.loadIndex(dataDir, id);
+        if (loaded.isPresent() && stamp != null && stamp.equals(statRegularFile(file))) {
+            indexCache.put(file, new StampedValue<>(stamp, loaded.get()));
+        }
+        return loaded;
+    }
+
     /**
      * Enabled subscriptions in config.toml order, with signed packs first. Unreadable or invalid generations are skipped,
      * except that {@code strict} rethrows filesystem errors so the read-only lookup can report staleness.
@@ -115,7 +278,7 @@ public final class ChartDownloadService {
         for (var sub : cfg.subscriptions) {
             if (!sub.enabled()) continue;
             try {
-                PackageIndexStore.loadIndex(dataDir, sub.id()).ifPresent(out::add);
+                loadIndexCached(sub.id()).ifPresent(out::add);
             } catch (IOException | RuntimeException e) {
                 if (strict && isTransient(e)) throw e instanceof IOException io ? io : new IOException(e);
                 // An invalid generation never resolves a chart.
@@ -142,11 +305,12 @@ public final class ChartDownloadService {
             var rec = state.packages.get(stored.id());
             if (rec == null || rec.name == null || rec.name.isBlank() || !KuboClient.isValidCid(stored.rootCid())
                     || !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
-            for (var chart : stored.index().charts()) {
-                if (sha != null ? sha.equals(chart.sha256()) : m.equals(chart.md5())) {
-                    if (!validGeneration(stored, rec)) break;
-                    return new IndexMatch(stored, chart, rec);
-                }
+            List<ChickPkgIndex.ChartEntry> matches = sha != null
+                    ? stored.index().chartsBySha256(sha)
+                    : stored.index().chartsByMd5(m);
+            if (!matches.isEmpty()) {
+                if (!validGeneration(stored, rec)) continue;
+                return new IndexMatch(stored, matches.get(0), rec);
             }
         }
         return null;
@@ -216,8 +380,8 @@ public final class ChartDownloadService {
         Snapshot snap = null;
         for (int attempt = 0; snap == null; attempt++) {
             try {
-                var cfg = ChickPkgConfig.load(dataDir);
-                snap = new Snapshot(cfg, ChickPkgConfig.State.loadSnapshot(dataDir), orderedIndexes(cfg, true));
+                var cfg = loadConfigCached();
+                snap = new Snapshot(cfg, loadStateSnapshotCached(), orderedIndexes(cfg, true));
             } catch (IOException e) {
                 // Windows atomic replacement can briefly deny access to a file being renamed.
                 if (!isTransient(e)) throw e;
@@ -238,10 +402,15 @@ public final class ChartDownloadService {
         for (var stored : snap.indexes()) {
             var rec = snap.state().packages.get(stored.id());
             if (rec != null && !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
-            for (var c : stored.index().charts()) {
-                if (sha != null ? sha.equals(c.sha256()) : m.equals(c.md5())) {
-                    found.add(new Candidate(stored.id(), c.path(), "direct", stored.rootCid(), stored.signed(), stored.stale()));
-                } else if (sha == null && m != null && includeParent && c.orgMd5().contains(m)) {
+            List<ChickPkgIndex.ChartEntry> directMatches = sha != null
+                    ? stored.index().chartsBySha256(sha)
+                    : stored.index().chartsByMd5(m);
+            for (var c : directMatches) {
+                found.add(new Candidate(stored.id(), c.path(), "direct", stored.rootCid(), stored.signed(), stored.stale()));
+            }
+            if (sha == null && m != null && includeParent) {
+                for (var c : stored.index().chartsByOrgMd5(m)) {
+                    if (m.equals(c.md5())) continue;
                     parents.add(new Candidate(stored.id(), c.path(), "parent", stored.rootCid(), stored.signed(), stored.stale()));
                 }
             }
@@ -263,7 +432,7 @@ public final class ChartDownloadService {
     }
 
     /** Installed chart located through the chart index and confirmed against the bytes on disk. */
-    private static Path localChart(Path ipfsRoot, ChickPkgConfig.State.PackageRecord rec, String sha256, String md5) {
+    private Path localChart(Path ipfsRoot, ChickPkgConfig.State.PackageRecord rec, String sha256, String md5) {
         String sha = lower(sha256);
         String m = lower(md5);
         // A requested SHA-256 is never satisfied through an MD5 index entry.
@@ -273,12 +442,54 @@ public final class ChartDownloadService {
         try {
             Path dir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
             Path p = PathSafety.resolveContained(dir, rel);
-            if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && matchesChartHash(p, sha, m))
+            if (matchesLocalChartCached(p, sha, m))
                 return p.toAbsolutePath().normalize();
         } catch (IOException ignored) {
             // Unreadable or unsafe paths are not hits.
         }
         return null;
+    }
+
+    private boolean matchesLocalChartCached(Path file, String sha, String m) {
+        Path norm = file.toAbsolutePath().normalize();
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            chartHashCache.remove(norm);
+            return false;
+        }
+        if (!attrs.isRegularFile() || attrs.size() > MAX_CHART_BYTES) {
+            chartHashCache.remove(norm);
+            return false;
+        }
+        FileStamp stamp = attrs.lastModifiedTime() == null
+                ? null : new FileStamp(attrs.lastModifiedTime(), attrs.size(), attrs.fileKey());
+        if (stamp != null) {
+            var cached = chartHashCache.get(norm);
+            if (cached != null && cached.stamp().equals(stamp)) {
+                chartHashHits.incrementAndGet();
+                return sha != null ? sha.equals(cached.value().sha256())
+                        : m != null && m.equals(cached.value().md5());
+            }
+        }
+        chartHashMisses.incrementAndGet();
+        ChartHashes hashes = computeChartHashes(file, MAX_CHART_BYTES);
+        if (hashes == null) {
+            chartHashCache.remove(norm);
+            return false;
+        }
+        if (stamp != null) {
+            try {
+                if (stamp.equals(statRegularFile(file))) {
+                    chartHashCache.put(norm, new StampedValue<>(stamp, hashes));
+                }
+            } catch (IOException ignored) {
+                // Fail-closed: do not cache if re-stat fails.
+            }
+        }
+        return sha != null ? sha.equals(hashes.sha256())
+                : m != null && m.equals(hashes.md5());
     }
 
     private static String shortHash(String hash) {
@@ -348,6 +559,7 @@ public final class ChartDownloadService {
 
                 Path baseDir = null;
                 List<Path> allCharts = new ArrayList<>();
+                List<Path> verifiedMatched = new ArrayList<>();
                 String resolvedIpfs = source.ipfsHint();
                 String resolvedAppend = source.appendIpfsHint();
                 boolean hasAppend = resolvedAppend != null && !resolvedAppend.isBlank();
@@ -379,28 +591,44 @@ public final class ChartDownloadService {
                     rec.address = resolvedIpfs;
                     rec.resolvedCid = cid;
                     rec.resolvedAtEpochMs = System.currentTimeMillis();
-                    var rootMeta = PackageService.probeRootMetadata(kubo, cid);
+                    var rootMeta = PackageService.probeRootMetadata(kubo, cid, cancel);
                     var manifest = service.verifiedManifest(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
                     final Path targetBaseDir = baseDir;
+                    final Path normTargetBase = targetBaseDir.toAbsolutePath().normalize();
+                    List<Path> unreplacedExisting = new ArrayList<>();
+                    AtomicBoolean walkedExisting = new AtomicBoolean(false);
                     ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
                     WalUpdater.StagingVerifier verifier = hasAppend ? WalUpdater.StagingVerifier.NONE : payloadDir -> {
-                        Set<String> replaced = new HashSet<>();
-                        for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
-                        for (var a : plan.deletions()) replaced.add(a.path().toLowerCase(Locale.ROOT));
-                        List<Path> candidates = new ArrayList<>();
-                        collectChartsUnder(payloadDir, candidates);
-                        if (Files.isDirectory(targetBaseDir, LinkOption.NOFOLLOW_LINKS)) {
-                            List<Path> existingCharts = new ArrayList<>();
-                            collectChartsUnder(targetBaseDir, existingCharts);
-                            Path normBase = targetBaseDir.toAbsolutePath().normalize();
-                            for (Path ep : existingCharts) {
-                                String rel = normBase.relativize(ep.toAbsolutePath().normalize()).toString().replace('\\', '/');
-                                if (!replaced.contains(rel.toLowerCase(Locale.ROOT))) candidates.add(ep);
+                        Path normPayload = payloadDir.toAbsolutePath().normalize();
+                        List<Path> stagedCharts = new ArrayList<>();
+                        collectChartsUnder(payloadDir, stagedCharts);
+                        for (Path p : stagedCharts) {
+                            if (matchesChartHash(p, sha256, md5)) {
+                                String rel = normPayload.relativize(p).toString().replace('\\', '/');
+                                verifiedMatched.add(PathSafety.resolveContained(normTargetBase, rel).toAbsolutePath().normalize());
+                                return;
                             }
                         }
-                        for (Path p : candidates) {
-                            if (matchesChartHash(p, sha256, md5)) return;
+                        if (Files.isDirectory(targetBaseDir, LinkOption.NOFOLLOW_LINKS)) {
+                            Set<String> replaced = new HashSet<>();
+                            for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                            for (var a : plan.deletions()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                            List<Path> existingCharts = new ArrayList<>();
+                            collectChartsUnder(targetBaseDir, existingCharts);
+                            walkedExisting.set(true);
+                            for (Path ep : existingCharts) {
+                                String rel = normTargetBase.relativize(ep).toString().replace('\\', '/');
+                                if (!replaced.contains(rel.toLowerCase(Locale.ROOT))) {
+                                    unreplacedExisting.add(ep);
+                                }
+                            }
+                            for (Path ep : unreplacedExisting) {
+                                if (matchesChartHash(ep, sha256, md5)) {
+                                    verifiedMatched.add(ep);
+                                    return;
+                                }
+                            }
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
@@ -417,7 +645,11 @@ public final class ChartDownloadService {
                         throw failure;
                     }
                     allCharts.addAll(applied.addedOrUpdatedCharts());
-                    collectChartsUnder(baseDir, allCharts);
+                    if (walkedExisting.get()) {
+                        allCharts.addAll(unreplacedExisting);
+                    } else {
+                        collectChartsUnder(baseDir, allCharts);
+                    }
                 }
 
                 if (hasAppend) {
@@ -427,17 +659,27 @@ public final class ChartDownloadService {
                     if (baseDir == null) {
                         throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
-                    List<Path> diffCharts = stageAndCommitAppendIpfs(
+                    AppendCommitResult diffResult = stageAndCommitAppendIpfs(
                             kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
-                    indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
-                    allCharts.addAll(diffCharts);
+                    indexAppendedCharts(state, ipfsRoot, baseDir, diffResult.charts());
+                    allCharts.addAll(diffResult.charts());
+                    verifiedMatched.addAll(diffResult.matchedCharts());
                 }
 
                 LinkedHashSet<Path> uniqueAll = new LinkedHashSet<>(allCharts);
-                List<Path> matched = new ArrayList<>();
-                for (Path p : uniqueAll) {
-                    if (matchesChartHash(p, sha256, md5)) {
-                        matched.add(p);
+                LinkedHashSet<Path> matched = new LinkedHashSet<>();
+                for (Path p : verifiedMatched) {
+                    if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                        Path norm = p.toAbsolutePath().normalize();
+                        matched.add(norm);
+                        uniqueAll.add(norm);
+                    }
+                }
+                if (matched.isEmpty()) {
+                    for (Path p : uniqueAll) {
+                        if (matchesChartHash(p, sha256, md5)) {
+                            matched.add(p);
+                        }
                     }
                 }
                 if (matched.isEmpty()) {
@@ -539,8 +781,10 @@ public final class ChartDownloadService {
             Path normChart = chart.toAbsolutePath().normalize();
             if (!normChart.startsWith(ownerDir) || !Files.isRegularFile(normChart, LinkOption.NOFOLLOW_LINKS)) continue;
             String rel = ownerDir.relativize(normChart).toString().replace('\\', '/');
-            owner.chartHashIndex.put("sha256:" + ThreeWayDiff.sha256OfFile(normChart), rel);
-            owner.chartHashIndex.put("md5:" + PackageService.md5OfFile(normChart), rel);
+            ChartHashes hashes = computeChartHashes(normChart, Long.MAX_VALUE);
+            if (hashes == null) continue;
+            owner.chartHashIndex.put("sha256:" + hashes.sha256(), rel);
+            owner.chartHashIndex.put("md5:" + hashes.md5(), rel);
             updated = true;
         }
         if (updated) state.save(dataDir);
@@ -551,7 +795,7 @@ public final class ChartDownloadService {
      * verifies the requested chart hash BEFORE touching baseDir, backs up colliding files to .orig if enabled,
      * and rolls back earlier moves if the commit fails.
      */
-    private List<Path> stageAndCommitAppendIpfs(
+    private AppendCommitResult stageAndCommitAppendIpfs(
             KuboClient kubo,
             ChickPkgConfig.State state,
             Path ipfsRoot,
@@ -572,7 +816,7 @@ public final class ChartDownloadService {
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
-            var rootMeta = PackageService.probeRootMetadata(kubo, diffCid);
+            var rootMeta = PackageService.probeRootMetadata(kubo, diffCid, cancel);
             List<KuboClient.LsLink> links = rootMeta.links();
             boolean signed = rootMeta.hasSignature();
             if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
@@ -595,7 +839,7 @@ public final class ChartDownloadService {
                     tree.putAll(manifest.files);
                     tree.remove(ChickPkgToml.FILE_NAME);
                 } else {
-                    service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                    service.walkLsTree(kubo, diffCid, links, tree, new ArrayList<>(), cancel);
                 }
                 PathSafety.checkCaseCollisions(tree.keySet());
                 for (var entry : tree.entrySet()) {
@@ -606,7 +850,8 @@ public final class ChartDownloadService {
                     if (cancel != null) cancel.throwIfCancelled();
                     long remaining = limits.maxPackageDownloadBytes() - cumulative;
                     Path staged = PathSafety.resolveContained(stagingDir, rel);
-                    long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
+                    long statSize = signed ? descriptor.fileSize()
+                            : (descriptor.fileSize() > 0 ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel));
                     KuboClient.CatResult res = kubo.catToFile(
                             diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
                             statSize >= 0 ? statSize : null, signed ? descriptor.sha256() : null, cancel, progress);
@@ -616,20 +861,19 @@ public final class ChartDownloadService {
             }
 
             // Verify requested chart hash inside staging BEFORE modifying baseDir!
-            boolean hasMatch = false;
+            Set<String> matchedRels = new LinkedHashSet<>();
             for (var e : stagedRelToFile.entrySet()) {
                 if (PathSafety.isChartPath(e.getKey()) && matchesChartHash(e.getValue(), sha256, md5)) {
-                    hasMatch = true;
-                    break;
+                    matchedRels.add(e.getKey());
                 }
             }
-            if (!hasMatch) {
+            if (matchedRels.isEmpty()) {
                 DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=fail cleaned=true");
                 throw new PackageService.NotFoundException("appendIpfs payload did not contain requested chart hash");
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(baseDir, stagedRelToFile, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
+            return commitAppend(baseDir, stagedRelToFile, matchedRels, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
         } finally {
             WalUpdater.deleteTree(stagingDir);
         }
@@ -660,10 +904,11 @@ public final class ChartDownloadService {
             throw new PackageService.PolicyRefusedException("Refusing to overwrite managed file: " + name);
     }
 
-    private static List<Path> commitAppend(Path baseDir, Map<String, Path> staged, boolean preserveOrig,
-            Set<String> managed) throws IOException {
+    private static AppendCommitResult commitAppend(Path baseDir, Map<String, Path> staged, Set<String> matchedRels,
+            boolean preserveOrig, Set<String> managed) throws IOException {
         List<AppendMove> moves = new ArrayList<>();
         List<Path> charts = new ArrayList<>();
+        List<Path> matchedCharts = new ArrayList<>();
         Set<Path> backups = new HashSet<>();
         Set<Path> directories = new LinkedHashSet<>();
         for (var entry : staged.entrySet()) {
@@ -680,7 +925,11 @@ public final class ChartDownloadService {
                 backups.add(backup);
             }
             moves.add(new AppendMove(entry.getValue(), target, backup));
-            if (PathSafety.isChartPath(entry.getKey())) charts.add(target.toAbsolutePath().normalize());
+            if (PathSafety.isChartPath(entry.getKey())) {
+                Path normTarget = target.toAbsolutePath().normalize();
+                charts.add(normTarget);
+                if (matchedRels.contains(entry.getKey())) matchedCharts.add(normTarget);
+            }
         }
 
         for (AppendMove move : moves) {
@@ -689,7 +938,7 @@ public final class ChartDownloadService {
             }
         }
         applyAppend(moves, directories);
-        return charts;
+        return new AppendCommitResult(charts, matchedCharts);
     }
 
     private static void collectMissingParents(Path parent, Set<Path> directories) throws IOException {
@@ -732,7 +981,7 @@ public final class ChartDownloadService {
         }
     }
 
-    private static Path findExistingChart(ChickPkgConfig.State state, Path ipfsRoot, String sha256, String md5) {
+    private Path findExistingChart(ChickPkgConfig.State state, Path ipfsRoot, String sha256, String md5) {
         for (ChickPkgConfig.State.PackageRecord rec : state.packages.values()) {
             Path p = localChart(ipfsRoot, rec, sha256, md5);
             if (p != null) return p;
@@ -740,7 +989,7 @@ public final class ChartDownloadService {
         return null;
     }
 
-    private static Path findBaseFolderByParentMd5(ChickPkgConfig.State state, Path ipfsRoot, List<String> parentMd5) {
+    private Path findBaseFolderByParentMd5(ChickPkgConfig.State state, Path ipfsRoot, List<String> parentMd5) {
         if (parentMd5 == null || parentMd5.isEmpty()) return null;
         for (String h : parentMd5) {
             Path p = findExistingChart(state, ipfsRoot, null, h);
@@ -774,6 +1023,35 @@ public final class ChartDownloadService {
             }
         }
         return false;
+    }
+
+    /**
+     * Computes SHA-256 and legacy BMS MD5 lookup key in a single stream pass.
+     * MD5 is strictly a legacy non-cryptographic BMS chart-table lookup key.
+     */
+    @SuppressWarnings("java:S4790")
+    private static ChartHashes computeChartHashes(Path file, long maxBytes) {
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile() || attrs.size() > maxBytes) return null;
+            MessageDigest s256 = MessageDigest.getInstance("SHA-256");
+            MessageDigest md5 = MessageDigest.getInstance("MD5");
+            byte[] buf = new byte[64 * 1024];
+            long total = 0L;
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > maxBytes) return null;
+                    s256.update(buf, 0, n);
+                    md5.update(buf, 0, n);
+                }
+            }
+            HexFormat hex = HexFormat.of();
+            return new ChartHashes(hex.formatHex(s256.digest()), hex.formatHex(md5.digest()));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            return null;
+        }
     }
 
     private static boolean matchesChartHash(Path file, String sha256, String md5) {

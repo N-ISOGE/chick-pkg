@@ -4,12 +4,20 @@ import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 import chickpkg.util.AtomicFiles;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Per-subscription metadata. Generation writers and readers share the service data lock. */
 public final class PackageIndexStore {
+    public static final long MAX_ARTIFACT_BYTES = 16L * 1024 * 1024;
+    private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-fA-F]{64}");
+
     private PackageIndexStore() {}
 
     public record StoredIndex(String id, String rootCid, long resolvedAtEpochMs, boolean signed, boolean stale,
@@ -44,6 +52,10 @@ public final class PackageIndexStore {
         return PathSafety.resolveContained(dir, id + ".json");
     }
 
+    static Path indexPath(Path dataDir, String id) throws IOException {
+        return artifact(dataDir, "indexes", id);
+    }
+
     static void validateGenerationPaths(Path dataDir, String id) throws IOException {
         for (String folder : List.of("indexes", "signatures")) {
             Path path = artifact(dataDir, folder, id);
@@ -53,9 +65,36 @@ public final class PackageIndexStore {
     }
 
     private static Optional<String> read(Path file) throws IOException {
-        if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid artifact: " + file);
-        return Optional.of(Files.readString(file));
+        return read(file, MAX_ARTIFACT_BYTES);
+    }
+
+    static Optional<String> read(Path file, long maxBytes) throws IOException {
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return Optional.empty();
+        }
+        if (!attrs.isRegularFile()) throw new IOException("Invalid artifact: " + file);
+        if (attrs.size() > maxBytes) {
+            throw new IOException("Artifact exceeds size limit (" + maxBytes + " bytes): " + file.getFileName());
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(attrs.size(), 64 * 1024));
+        byte[] buf = new byte[16 * 1024];
+        long total = 0L;
+        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("Artifact exceeds size limit (" + maxBytes + " bytes): " + file.getFileName());
+                }
+                out.write(buf, 0, n);
+            }
+        } catch (NoSuchFileException e) {
+            return Optional.empty();
+        }
+        return Optional.of(out.toString(StandardCharsets.UTF_8));
     }
 
     public static void saveVerifiedGeneration(Path dataDir, StoredIndex stored, String rawSignatureJson)
@@ -98,7 +137,9 @@ public final class PackageIndexStore {
                     || !(map.get("signedAtEpochMs") instanceof Long signedAt) || signedAt < 0
                     || !(map.get("signedFilesDigest") instanceof String digest))
                 throw new IOException("Invalid stored index for " + id);
-            var index = ChickPkgIndex.parse(JsonCodec.stringify(map.get("index")));
+            var indexMap = JsonCodec.asObject(map, "index");
+            if (indexMap == null) throw new IOException("Invalid stored index for " + id);
+            var index = ChickPkgIndex.fromMap(indexMap);
             return Optional.of(new StoredIndex(id, cid, resolved, signed, stale, signer, signedAt, digest, index));
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid stored package index", e);
@@ -139,7 +180,7 @@ public final class PackageIndexStore {
                 if (!path.equals(PathSafety.normalizeRelativePath(path)) || !(entry.getValue() instanceof Map<?, ?> stat)
                         || !(stat.get("size") instanceof Long size) || size < 0
                         || !(stat.get("mtimeMs") instanceof Long mtime)
-                        || !(stat.get("sha256") instanceof String sha) || !sha.matches("[0-9a-fA-F]{64}"))
+                        || !(stat.get("sha256") instanceof String sha) || !SHA256_HEX.matcher(sha).matches())
                     return Map.of();
                 result.put(path, new CachedStat(size, mtime, sha));
             }

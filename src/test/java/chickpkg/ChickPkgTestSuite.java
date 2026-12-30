@@ -88,6 +88,8 @@ public final class ChickPkgTestSuite {
                 ChickPkgCorePackTest::runAll);
         run("GUI UX & localization pack: share address, gating, sync cancel, peer accept, messages (Group 37)",
                 ChickPkgGuiPackTest::runAll);
+        run("Single-pass index parsing, O(1) maps, stat-validated cache and append RPC/hash efficiency (Group 38)",
+                ChickPkgTestSuite::testIndexCacheAndSinglePassPerf);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5720,6 +5722,361 @@ public final class ChickPkgTestSuite {
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
             } finally {
                 server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testIndexCacheAndSinglePassPerf() throws Exception {
+        Path root = Files.createTempDirectory("chickpkg-perf-cache-");
+        try {
+            Path dataDir = Files.createDirectories(root.resolve("data"));
+            Path gameDir = Files.createDirectories(root.resolve("game"));
+            String cidUnsigned = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cidSigned = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+
+            // 1. Single-pass loadIndex + strict schemaVersion rejection + oversized artifact cap + stat cache regex
+            String shaA = "a".repeat(64);
+            String md5A = "1".repeat(32);
+            String orgMd5Parent = "2".repeat(32);
+            var validIndex = new ChickPkgIndex(
+                    ChickPkgIndex.SCHEMA_VERSION,
+                    "pack-a",
+                    "2026-12-29-r1",
+                    List.of(new ChickPkgIndex.ChartEntry("song/a.bms", md5A, shaA, List.of(orgMd5Parent, orgMd5Parent))),
+                    List.of(new ChickPkgIndex.FileEntry("song/a.bms", 12, shaA, ChickPkgManifest.Category.CHART, false)));
+            // Direct fromMap round-trip & O(1) index map assertions
+            var reparsedFromMap = ChickPkgIndex.fromMap(validIndex.toMap());
+            check(reparsedFromMap.equals(validIndex), "fromMap round-trip equals original index");
+            check(reparsedFromMap.chartsBySha256(shaA.toUpperCase(Locale.ROOT)).size() == 1, "O(1) bySha256 case-insensitive hit");
+            check(reparsedFromMap.chartsByMd5(md5A.toUpperCase(Locale.ROOT)).size() == 1, "O(1) byMd5 hit");
+            check(reparsedFromMap.chartsByOrgMd5(orgMd5Parent).size() == 1, "O(1) byOrgMd5 deduplicates per-chart org_md5");
+            check(reparsedFromMap.chartsBySha256("f".repeat(64)).isEmpty(), "O(1) miss returns empty list");
+
+            var storedA = new PackageIndexStore.StoredIndex(
+                    "pack-a", cidUnsigned, 1_700_000_000_000L, false, false, "", 0L, "", validIndex);
+            PackageIndexStore.saveVerifiedGeneration(dataDir, storedA, null);
+            var loadedA = PackageIndexStore.loadIndex(dataDir, "pack-a");
+            check(loadedA.isPresent() && loadedA.get().index().equals(validIndex), "single-pass loadIndex loads stored index");
+
+            // Strict exact-integer schemaVersion rejection inside stored index JSON
+            Path badIndexFile = dataDir.resolve("indexes").resolve("bad-schema.json");
+            for (String badSchema : List.of("1.0", "1e0", "\"1\"", "true", "null", "2", "0")) {
+                String raw = """
+                        {
+                          "id": "bad-schema",
+                          "rootCid": "%s",
+                          "resolvedAtEpochMs": 1000,
+                          "signed": false,
+                          "stale": false,
+                          "signerIpnsId": "",
+                          "signedAtEpochMs": 0,
+                          "signedFilesDigest": "",
+                          "index": {
+                            "schemaVersion": %s,
+                            "id": "bad-schema",
+                            "version": "2026-12-29-r1",
+                            "charts": [],
+                            "files": []
+                          }
+                        }
+                        """.formatted(cidUnsigned, badSchema);
+                Files.writeString(badIndexFile, raw, StandardCharsets.UTF_8);
+                expectIOException("schema", () -> PackageIndexStore.loadIndex(dataDir, "bad-schema"));
+            }
+            // Non-object index field rejected
+            Files.writeString(badIndexFile, """
+                    {"id":"bad-schema","rootCid":"%s","resolvedAtEpochMs":1000,"signed":false,"stale":false,
+                     "signerIpnsId":"","signedAtEpochMs":0,"signedFilesDigest":"","index":"not-an-object"}
+                    """.formatted(cidUnsigned), StandardCharsets.UTF_8);
+            expectIOException("Invalid stored index", () -> PackageIndexStore.loadIndex(dataDir, "bad-schema"));
+            Files.deleteIfExists(badIndexFile);
+
+            // Oversized index artifact rejected cleanly
+            Path hugeFile = dataDir.resolve("indexes").resolve("huge-pack.json");
+            try (var ch = java.nio.channels.FileChannel.open(hugeFile,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ch.position(PackageIndexStore.MAX_ARTIFACT_BYTES);
+                ch.write(java.nio.ByteBuffer.wrap(new byte[]{' '}));
+            }
+            expectIOException("size limit", () -> PackageIndexStore.loadIndex(dataDir, "huge-pack"));
+            Files.deleteIfExists(hugeFile);
+
+            // Stat cache precompiled hex pattern accepts valid sha256 and rejects invalid sha256
+            PackageIndexStore.saveStatCache(dataDir, "pack-a", new PackageIndexStore.StatCache(
+                    cidUnsigned, "digest-1", gameDir.resolve("ipfs").toString(),
+                    Map.of("song/a.bms", new PackageIndexStore.CachedStat(12, 1000L, shaA))));
+            var loadedStat = PackageIndexStore.loadStatCache(dataDir, "pack-a", cidUnsigned, "digest-1",
+                    gameDir.resolve("ipfs").toString());
+            check(loadedStat.size() == 1 && shaA.equals(loadedStat.get("song/a.bms").sha256()),
+                    "stat cache accepts valid 64-hex sha256");
+            PackageIndexStore.saveStatCache(dataDir, "pack-a", new PackageIndexStore.StatCache(
+                    cidUnsigned, "digest-1", gameDir.resolve("ipfs").toString(),
+                    Map.of("song/a.bms", new PackageIndexStore.CachedStat(12, 1000L, "not-a-valid-sha256"))));
+            check(PackageIndexStore.loadStatCache(dataDir, "pack-a", cidUnsigned, "digest-1",
+                    gameDir.resolve("ipfs").toString()).isEmpty(), "stat cache rejects invalid sha256");
+
+            // 2. Signed-first priority, direct-vs-parent exclusion, and MAX_RESOLVE_CANDIDATES truncation
+            String sharedMd5 = "3".repeat(32);
+            String shaUnsigned = "b".repeat(64);
+            String shaSigned = "c".repeat(64);
+            var unsignedIdx = new ChickPkgIndex(
+                    ChickPkgIndex.SCHEMA_VERSION, "pack-unsigned", "2026-12-29-r1",
+                    List.of(new ChickPkgIndex.ChartEntry("s/u.bms", sharedMd5, shaUnsigned, List.of(sharedMd5))),
+                    List.of(new ChickPkgIndex.FileEntry("s/u.bms", 10, shaUnsigned, ChickPkgManifest.Category.CHART, false)));
+            var signedCharts = new ArrayList<ChickPkgIndex.ChartEntry>();
+            var signedFiles = new ArrayList<ChickPkgIndex.FileEntry>();
+            signedCharts.add(new ChickPkgIndex.ChartEntry("s/s00.bms", sharedMd5, shaSigned, List.of(sharedMd5)));
+            signedFiles.add(new ChickPkgIndex.FileEntry("s/s00.bms", 10, shaSigned, ChickPkgManifest.Category.CHART, false));
+            String truncMd5 = "4".repeat(32);
+            for (int i = 0; i < ChartDownloadService.MAX_RESOLVE_CANDIDATES + 6; i++) {
+                String p = String.format(Locale.ROOT, "trunc/c%02d.bms", i);
+                String s = String.format(Locale.ROOT, "%064x", i + 100);
+                signedCharts.add(new ChickPkgIndex.ChartEntry(p, truncMd5, s, List.of()));
+                signedFiles.add(new ChickPkgIndex.FileEntry(p, 10, s, ChickPkgManifest.Category.CHART, false));
+            }
+            var signedIdx = new ChickPkgIndex(
+                    ChickPkgIndex.SCHEMA_VERSION, "pack-signed", "2026-12-29-r1", signedCharts, signedFiles);
+
+            // List unsigned FIRST in config.toml; signed MUST still win priority in resolveReadOnly
+            var cfg = new ChickPkgConfig();
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-unsigned", "pack-unsigned",
+                    "ipfs://" + cidUnsigned, true, ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only));
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack-signed", "pack-signed",
+                    "ipfs://" + cidSigned, true, ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only));
+            cfg.save(dataDir);
+            PackageIndexStore.saveVerifiedGeneration(dataDir, new PackageIndexStore.StoredIndex(
+                    "pack-unsigned", cidUnsigned, 1000L, false, false, "", 0L, "", unsignedIdx), null);
+            PackageIndexStore.saveVerifiedGeneration(dataDir, new PackageIndexStore.StoredIndex(
+                    "pack-signed", cidSigned, 1000L, true, false, "k51qzi5uqu5signed", 1000L, "d".repeat(64), signedIdx),
+                    "{\"schema\":3}");
+
+            var resolver = ChartDownloadService.readOnly(dataDir, gameDir);
+            var prioRes = resolver.resolveReadOnly(null, sharedMd5, true);
+            check("index_hit".equals(prioRes.status()), "sharedMd5 resolves as index_hit");
+            check(prioRes.candidates().size() == 2, "direct md5 hit excluded from parent duplicates: " + prioRes.candidates());
+            check("pack-signed".equals(prioRes.candidates().get(0).packageId())
+                    && prioRes.candidates().get(0).signed()
+                    && "direct".equals(prioRes.candidates().get(0).kind()),
+                    "signed pack ordered before unsigned pack");
+            check("pack-unsigned".equals(prioRes.candidates().get(1).packageId())
+                    && !prioRes.candidates().get(1).signed()
+                    && "direct".equals(prioRes.candidates().get(1).kind()),
+                    "unsigned pack ordered second as direct");
+
+            var truncRes = resolver.resolveReadOnly(null, truncMd5, false);
+            check("index_hit".equals(truncRes.status())
+                    && truncRes.truncated()
+                    && truncRes.candidates().size() == ChartDownloadService.MAX_RESOLVE_CANDIDATES
+                    && "trunc/c00.bms".equals(truncRes.candidates().get(0).relativePath())
+                    && String.format(Locale.ROOT, "trunc/c%02d.bms", ChartDownloadService.MAX_RESOLVE_CANDIDATES - 1)
+                            .equals(truncRes.candidates().get(ChartDownloadService.MAX_RESOLVE_CANDIDATES - 1).relativePath()),
+                    "MAX_RESOLVE_CANDIDATES truncation preserves deterministic order");
+
+            // 3. Warm resolveReadOnly cache hits & immediate invalidation on config/state/index/chart/tx.journal
+            Path localPkgDir = Files.createDirectories(gameDir.resolve("ipfs").resolve("local-pack"));
+            Path localChartFile = localPkgDir.resolve("local.bms");
+            String localChartBody = "#TITLE CachedLocal\n#ARTIST Test\n";
+            Files.writeString(localChartFile, localChartBody, StandardCharsets.UTF_8);
+            String localSha = ThreeWayDiff.sha256OfFile(localChartFile);
+            String localMd5 = PackageService.md5OfFile(localChartFile);
+
+            var state = new ChickPkgConfig.State();
+            var localRec = new ChickPkgConfig.State.PackageRecord();
+            localRec.id = "local-pack";
+            localRec.name = "local-pack";
+            localRec.lastCid = cidUnsigned;
+            localRec.chartHashIndex.put("sha256:" + localSha, "local.bms");
+            localRec.chartHashIndex.put("md5:" + localMd5, "local.bms");
+            state.packages.put("local-pack", localRec);
+            state.save(dataDir);
+
+            // Cold local_hit populates state + local chart hash cache
+            var localHit1 = resolver.resolveReadOnly(localSha, null, false);
+            check("local_hit".equals(localHit1.status()), "cold local_hit succeeds");
+            var statsBeforeWarm = resolver.cacheStats();
+
+            // Warm local_hit, index_hit, and not_found MUST hit caches with zero new misses
+            var localHit2 = resolver.resolveReadOnly(localSha, null, false);
+            var localHitMd5 = resolver.resolveReadOnly(null, localMd5, false);
+            var warmIndexHit = resolver.resolveReadOnly(shaSigned, null, false);
+            var warmNotFound = resolver.resolveReadOnly("e".repeat(64), null, false);
+            check("local_hit".equals(localHit2.status()) && "local_hit".equals(localHitMd5.status()),
+                    "warm local_hit by sha256 and md5");
+            check("index_hit".equals(warmIndexHit.status()) && "not_found".equals(warmNotFound.status()),
+                    "warm index_hit and not_found");
+            var statsAfterWarm = resolver.cacheStats();
+            check(statsAfterWarm.configMisses() == statsBeforeWarm.configMisses()
+                    && statsAfterWarm.configHits() >= statsBeforeWarm.configHits() + 4,
+                    "warm calls hit config cache with zero reloads");
+            check(statsAfterWarm.stateMisses() == statsBeforeWarm.stateMisses()
+                    && statsAfterWarm.stateHits() >= statsBeforeWarm.stateHits() + 4,
+                    "warm calls hit state cache with zero reloads");
+            check(statsAfterWarm.indexMisses() == statsBeforeWarm.indexMisses()
+                    && statsAfterWarm.indexHits() >= statsBeforeWarm.indexHits() + 8,
+                    "warm calls hit index cache with zero reloads");
+            check(statsAfterWarm.chartHashMisses() == statsBeforeWarm.chartHashMisses()
+                    && statsAfterWarm.chartHashHits() >= statsBeforeWarm.chartHashHits() + 2,
+                    "warm local_hit uses cached chart hash with zero re-hashing");
+
+            // Invalidation on modified local chart bytes
+            Files.writeString(localChartFile, localChartBody + "#TAMPERED 1\n", StandardCharsets.UTF_8);
+            var afterTamper = resolver.resolveReadOnly(localSha, null, false);
+            check("not_found".equals(afterTamper.status()),
+                    "modified local chart bytes immediately invalidate chart hash cache");
+
+            // Invalidation on modified indexes/<id>.json
+            String newSha = "9".repeat(64);
+            String newMd5 = "8".repeat(32);
+            var updatedUnsignedIdx = new ChickPkgIndex(
+                    ChickPkgIndex.SCHEMA_VERSION, "pack-unsigned", "2026-12-29-r2",
+                    List.of(
+                            new ChickPkgIndex.ChartEntry("s/u.bms", sharedMd5, shaUnsigned, List.of()),
+                            new ChickPkgIndex.ChartEntry("s/new.bms", newMd5, newSha, List.of())),
+                    List.of(
+                            new ChickPkgIndex.FileEntry("s/u.bms", 10, shaUnsigned, ChickPkgManifest.Category.CHART, false),
+                            new ChickPkgIndex.FileEntry("s/new.bms", 12, newSha, ChickPkgManifest.Category.CHART, false)));
+            PackageIndexStore.saveVerifiedGeneration(dataDir, new PackageIndexStore.StoredIndex(
+                    "pack-unsigned", cidUnsigned, 2000L, false, false, "", 0L, "", updatedUnsignedIdx), null);
+            var afterIndexUpdate = resolver.resolveReadOnly(newSha, null, false);
+            check("index_hit".equals(afterIndexUpdate.status())
+                    && "s/new.bms".equals(afterIndexUpdate.candidates().get(0).relativePath()),
+                    "updated index file immediately invalidates index cache");
+
+            // Invalidation on modified config.toml (disabling pack-unsigned)
+            cfg.subscriptions.set(0, new ChickPkgConfig.Subscription("pack-unsigned", "pack-unsigned",
+                    "ipfs://" + cidUnsigned, false, ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.index_only));
+            cfg.save(dataDir);
+            check("not_found".equals(resolver.resolveReadOnly(newSha, null, false).status()),
+                    "updated config.toml immediately invalidates config cache");
+
+            // Invalidation on modified state.json (restoring valid local chart + updating state)
+            Files.writeString(localChartFile, localChartBody, StandardCharsets.UTF_8);
+            check("local_hit".equals(resolver.resolveReadOnly(localSha, null, false).status()),
+                    "restored local chart returns local_hit");
+            state.packages.remove("local-pack");
+            state.save(dataDir);
+            check("not_found".equals(resolver.resolveReadOnly(localSha, null, false).status()),
+                    "updated state.json immediately invalidates state cache");
+
+            // tx.journal fail-closed stale_local check still fires even with warm caches
+            Path journal = dataDir.resolve("tx.journal");
+            Files.writeString(journal, "{\"stage\":\"PREPARING\",\"packageId\":\"pack-signed\"}", StandardCharsets.UTF_8);
+            check("stale_local".equals(resolver.resolveReadOnly(shaSigned, null, false).status()),
+                    "tx.journal forces stale_local even on warm cache");
+            Files.deleteIfExists(journal);
+            check("index_hit".equals(resolver.resolveReadOnly(shaSigned, null, false).status()),
+                    "removing tx.journal restores warm index_hit");
+
+            // StdioDaemon reuses readOnlyResolver across chart.resolve RPCs
+            String daemonInput = JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 1, "method", "chart.resolve",
+                    "params", Map.of("sha256", shaSigned))) + "\n"
+                    + JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 2, "method", "chart.resolve",
+                    "params", Map.of("sha256", shaSigned))) + "\n"
+                    + JsonCodec.stringify(Map.of("jsonrpc", "2.0", "id", 3, "method", "shutdown")) + "\n";
+            var daemonOut = new ByteArrayOutputStream();
+            var daemonErr = new ByteArrayOutputStream();
+            var daemon = new StdioDaemon(dataDir, gameDir,
+                    new ByteArrayInputStream(daemonInput.getBytes(StandardCharsets.UTF_8)),
+                    daemonOut, new PrintStream(daemonErr, true, StandardCharsets.UTF_8));
+            daemon.run();
+            int resolveOk = 0;
+            for (String line : daemonOut.toString(StandardCharsets.UTF_8).split("\\R")) {
+                if (line.isBlank()) continue;
+                var msg = JsonCodec.parseObject(line);
+                var result = JsonCodec.asObject(msg, "result");
+                if (result != null && "index_hit".equals(result.get("status"))) resolveOk++;
+            }
+            check(resolveOk == 2, "StdioDaemon serves repeated warm chart.resolve requests: got=" + resolveOk);
+
+            // 4. Single-pass append hashing & zero duplicate listDir / statFileSize RPCs on stageAndCommitAppendIpfs
+            Path appendData = Files.createDirectories(root.resolve("append-data"));
+            Path appendGame = Files.createDirectories(root.resolve("append-game"));
+            Path baseSongDir = Files.createDirectories(appendGame.resolve("ipfs").resolve("base-pack").resolve("song1"));
+            Path baseChart = baseSongDir.resolve("orig.bms");
+            Files.writeString(baseChart, "#TITLE BaseSong\n", StandardCharsets.UTF_8);
+            String baseSha = ThreeWayDiff.sha256OfFile(baseChart);
+            String baseMd5 = PackageService.md5OfFile(baseChart);
+
+            String diffCid = "bafybeibwzifw52ttrkqlikfzext5akxu7lz4xiwjgwzmqcpdzmp3n5vnbe";
+            byte[] diffChartBytes = "#TITLE AppendDiff\n#DIFFICULTY 5\n".getBytes(StandardCharsets.UTF_8);
+            byte[] extraChartBytes = "#TITLE AppendExtra\n#DIFFICULTY 4\n".getBytes(StandardCharsets.UTF_8);
+            Path tmpHashDir = Files.createDirectories(root.resolve("tmp-hash"));
+            Path tmpDiff = Files.write(tmpHashDir.resolve("diff.bms"), diffChartBytes);
+            Path tmpExtra = Files.write(tmpHashDir.resolve("extra.bms"), extraChartBytes);
+            String diffSha = ThreeWayDiff.sha256OfFile(tmpDiff);
+            String diffMd5 = PackageService.md5OfFile(tmpDiff);
+            String extraSha = ThreeWayDiff.sha256OfFile(tmpExtra);
+            String extraMd5 = PackageService.md5OfFile(tmpExtra);
+
+            AtomicInteger lsCalls = new AtomicInteger();
+            AtomicInteger statCalls = new AtomicInteger();
+            AtomicInteger catCalls = new AtomicInteger();
+            HttpServer appendServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            appendServer.createContext("/api/v0/", ex -> {
+                var query = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(query, "arg");
+                switch (ex.getRequestURI().getPath()) {
+                    case "/api/v0/ls" -> {
+                        lsCalls.incrementAndGet();
+                        var links = List.of(
+                                Map.of("Name", "diff.bms", "Hash", cidUnsigned, "Type", 2, "Size", diffChartBytes.length),
+                                Map.of("Name", "extra.bms", "Hash", cidSigned, "Type", 2, "Size", extraChartBytes.length));
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", links)))));
+                    }
+                    case "/api/v0/files/stat" -> {
+                        statCalls.incrementAndGet();
+                        sendText(ex, 500, "statFileSize should not be called when LsLink provides size");
+                    }
+                    case "/api/v0/cat" -> {
+                        catCalls.incrementAndGet();
+                        byte[] body = arg.endsWith("/diff.bms") ? diffChartBytes
+                                : arg.endsWith("/extra.bms") ? extraChartBytes : null;
+                        if (body == null) {
+                            sendText(ex, 404, "not found");
+                        } else {
+                            ex.sendResponseHeaders(200, body.length);
+                            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+                        }
+                    }
+                    default -> sendText(ex, 404, "unknown");
+                }
+            });
+            appendServer.start();
+            try {
+                var appendCfg = new ChickPkgConfig();
+                appendCfg.kuboEndpoint = "http://127.0.0.1:" + appendServer.getAddress().getPort();
+                appendCfg.save(appendData);
+                var appendState = new ChickPkgConfig.State();
+                var baseRec = new ChickPkgConfig.State.PackageRecord();
+                baseRec.id = "base-pack";
+                baseRec.name = "base-pack";
+                baseRec.lastCid = cidUnsigned;
+                baseRec.chartHashIndex.put("sha256:" + baseSha, "song1/orig.bms");
+                baseRec.chartHashIndex.put("md5:" + baseMd5, "song1/orig.bms");
+                appendState.packages.put("base-pack", baseRec);
+                appendState.save(appendData);
+
+                var svc = new PackageService(appendData, appendGame);
+                var outcome = svc.downloadByRequest(diffSha, diffMd5, null, "ipfs://" + diffCid,
+                        List.of(baseMd5), null, null);
+                check(outcome.matchedCharts().size() == 1
+                        && outcome.matchedCharts().get(0).equals(baseSongDir.resolve("diff.bms").toAbsolutePath().normalize()),
+                        "append download returns verified matched chart");
+                check(lsCalls.get() == 1, "zero duplicate listDir RPC on appendIpfs: lsCalls=" + lsCalls.get());
+                check(statCalls.get() == 0, "zero statFileSize RPC when LsLink provides size: statCalls=" + statCalls.get());
+                check(catCalls.get() == 2, "each diff file fetched once: catCalls=" + catCalls.get());
+
+                var reloadedState = ChickPkgConfig.State.load(appendData);
+                var updatedRec = reloadedState.packages.get("base-pack");
+                check("song1/diff.bms".equals(updatedRec.chartHashIndex.get("sha256:" + diffSha))
+                        && "song1/diff.bms".equals(updatedRec.chartHashIndex.get("md5:" + diffMd5))
+                        && "song1/extra.bms".equals(updatedRec.chartHashIndex.get("sha256:" + extraSha))
+                        && "song1/extra.bms".equals(updatedRec.chartHashIndex.get("md5:" + extraMd5)),
+                        "single-pass indexAppendedCharts indexes both sha256 and md5 for all appended charts");
+            } finally {
+                appendServer.stop(0);
             }
         } finally {
             WalUpdater.deleteTree(root);

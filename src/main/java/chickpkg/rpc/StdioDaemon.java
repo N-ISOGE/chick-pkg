@@ -42,6 +42,7 @@ public final class StdioDaemon {
     private final OutputStream protocolOut;
     private final PrintStream logOut;
     private final PackageService service;
+    private final ChartDownloadService readOnlyResolver;
     private final ExecutorService downloadWorker;
     // Serializes the L0 transfer writers (download, pack.syncNow). Maintenance jobs (reconcile,
     // pin/unpin) hold L0 only briefly and run on their own worker so they never block a download.
@@ -77,6 +78,7 @@ public final class StdioDaemon {
         this.protocolOut = stdout;
         this.logOut = stderr;
         this.service = new PackageService(dataDir, gameBaseDir);
+        this.readOnlyResolver = ChartDownloadService.readOnly(dataDir, gameBaseDir);
         this.downloadWorker = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "chickpkg-download-worker");
             t.setDaemon(true);
@@ -325,7 +327,7 @@ public final class StdioDaemon {
             return;
         }
         boolean includeParent = Boolean.TRUE.equals(parent);
-        runControl(id, () -> boundedResolution(id, ChartDownloadService.readOnly(dataDir, gameBaseDir)
+        runControl(id, () -> boundedResolution(id, readOnlyResolver
                 .resolveReadOnly(sha256, md5Hex, includeParent)));
     }
 

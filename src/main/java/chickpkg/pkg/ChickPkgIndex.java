@@ -9,8 +9,7 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 /** Derived chart lookup and the file descriptors used to reconstruct the signed digest. */
-public record ChickPkgIndex(int schemaVersion, String id, String version,
-        List<ChartEntry> charts, List<FileEntry> files) {
+public final class ChickPkgIndex {
     public static final String FILE_NAME = "chick-pkg-index.json";
     public static final int SCHEMA_VERSION = 1;
     private static final Pattern VERSION = Pattern.compile(
@@ -27,16 +26,128 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
     public record FileEntry(String path, long fileSize, String sha256, ChickPkgManifest.Category category,
             boolean preserve) {}
 
-    public ChickPkgIndex {
-        charts = List.copyOf(charts);
-        files = List.copyOf(files);
+    private final int schemaVersion;
+    private final String id;
+    private final String version;
+    private final List<ChartEntry> charts;
+    private final List<FileEntry> files;
+    private final Map<String, List<ChartEntry>> bySha256;
+    private final Map<String, List<ChartEntry>> byMd5;
+    private final Map<String, List<ChartEntry>> byOrgMd5;
+
+    public ChickPkgIndex(int schemaVersion, String id, String version,
+            List<ChartEntry> charts, List<FileEntry> files) {
+        this.schemaVersion = schemaVersion;
+        this.id = id;
+        this.version = version;
+        this.charts = List.copyOf(charts);
+        this.files = List.copyOf(files);
+        var shaMap = new HashMap<String, List<ChartEntry>>();
+        var md5Map = new HashMap<String, List<ChartEntry>>();
+        var orgMap = new HashMap<String, List<ChartEntry>>();
+        for (var chart : this.charts) {
+            if (chart.sha256() != null && !chart.sha256().isBlank()) {
+                shaMap.computeIfAbsent(chart.sha256().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(chart);
+            }
+            if (chart.md5() != null && !chart.md5().isBlank()) {
+                md5Map.computeIfAbsent(chart.md5().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(chart);
+            }
+            if (!chart.orgMd5().isEmpty()) {
+                var seenOrg = new HashSet<String>();
+                for (String org : chart.orgMd5()) {
+                    if (org == null || org.isBlank()) continue;
+                    String key = org.toLowerCase(Locale.ROOT);
+                    if (seenOrg.add(key)) {
+                        orgMap.computeIfAbsent(key, k -> new ArrayList<>()).add(chart);
+                    }
+                }
+            }
+        }
+        this.bySha256 = freezeIndexMap(shaMap);
+        this.byMd5 = freezeIndexMap(md5Map);
+        this.byOrgMd5 = freezeIndexMap(orgMap);
+    }
+
+    private static Map<String, List<ChartEntry>> freezeIndexMap(Map<String, List<ChartEntry>> source) {
+        if (source.isEmpty()) return Map.of();
+        var frozen = new HashMap<String, List<ChartEntry>>(source.size());
+        for (var entry : source.entrySet()) {
+            frozen.put(entry.getKey(), List.copyOf(entry.getValue()));
+        }
+        return Map.copyOf(frozen);
+    }
+
+    public int schemaVersion() {
+        return schemaVersion;
+    }
+
+    public String id() {
+        return id;
+    }
+
+    public String version() {
+        return version;
+    }
+
+    public List<ChartEntry> charts() {
+        return charts;
+    }
+
+    public List<FileEntry> files() {
+        return files;
+    }
+
+    public List<ChartEntry> chartsBySha256(String sha256) {
+        if (sha256 == null || sha256.isBlank()) return List.of();
+        return bySha256.getOrDefault(sha256.toLowerCase(Locale.ROOT), List.of());
+    }
+
+    public List<ChartEntry> chartsByMd5(String md5) {
+        if (md5 == null || md5.isBlank()) return List.of();
+        return byMd5.getOrDefault(md5.toLowerCase(Locale.ROOT), List.of());
+    }
+
+    public List<ChartEntry> chartsByOrgMd5(String orgMd5) {
+        if (orgMd5 == null || orgMd5.isBlank()) return List.of();
+        return byOrgMd5.getOrDefault(orgMd5.toLowerCase(Locale.ROOT), List.of());
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof ChickPkgIndex that)) return false;
+        return schemaVersion == that.schemaVersion
+                && Objects.equals(id, that.id)
+                && Objects.equals(version, that.version)
+                && Objects.equals(charts, that.charts)
+                && Objects.equals(files, that.files);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(schemaVersion, id, version, charts, files);
+    }
+
+    @Override
+    public String toString() {
+        return "ChickPkgIndex[schemaVersion=" + schemaVersion + ", id=" + id + ", version=" + version
+                + ", charts=" + charts + ", files=" + files + "]";
     }
 
     public static ChickPkgIndex parse(String jsonText) throws IOException {
         var parsed = JsonCodec.parseObjectWithExactIntField(jsonText, "schemaVersion");
         if (!Long.valueOf(SCHEMA_VERSION).equals(parsed.exactIntValue()))
             throw new IOException("Unsupported package index schema");
-        var root = parsed.object();
+        return fromMap(parsed.object());
+    }
+
+    public static ChickPkgIndex fromMap(Map<String, Object> root) throws IOException {
+        if (root == null) throw new IOException("Invalid package index");
+        // JsonCodec.parseObject maps exact JSON integers to Long and floats/exponents/overflows to Double.
+        Object rawSchema = root.get("schemaVersion");
+        if (!(rawSchema instanceof Long || rawSchema instanceof Integer)
+                || ((Number) rawSchema).longValue() != SCHEMA_VERSION)
+            throw new IOException("Unsupported package index schema");
         String id = JsonCodec.asString(root, "id");
         String version = JsonCodec.asString(root, "version");
         if (id == null || id.isBlank() || version == null || !version.isEmpty() && !VERSION.matcher(version).matches())
