@@ -505,7 +505,7 @@ public final class PackageService {
         return new RootMetadata(links, names);
     }
 
-    private record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
+    record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
             String toml, ChickPkgToml meta) {
         PackageSigner.SignedEnvelope envelope() throws IOException {
             try {
@@ -579,7 +579,7 @@ public final class PackageService {
         return new RemoteGeneration(index, manifest, signature, toml, meta);
     }
 
-    private void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
+    void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
         var stored = new PackageIndexStore.StoredIndex(rec.id, rec.resolvedCid, rec.resolvedAtEpochMs,
                 generation.signature() != null, false, rec.trustedIpnsId, rec.signedAtEpochMs,
                 rec.signedFilesDigest, generation.index());
@@ -793,7 +793,7 @@ public final class PackageService {
         boolean includeSub = scope != UnpinScope.PUBLISHED_ONLY;
         boolean includePub = scope != UnpinScope.SUBSCRIPTION_ONLY;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = includeSub ? state.packages.get(id) : null;
             boolean hasPub = includePub && state.published.containsKey(id);
@@ -873,7 +873,8 @@ public final class PackageService {
                 boolean released = !targets.isEmpty() && targets.stream().allMatch(entry -> entry.pins().isEmpty());
                 if (blocked) warnings.add("DRIFT_MFS: overlapping or foreign entry retained");
                 String warning = String.join("; ", warnings);
-                boolean shared = previousPins.stream().anyMatch(cid -> state.isCidPinnedByOther(peerId, null, cid));
+                boolean shared = !previousPins.isEmpty()
+                        && !Collections.disjoint(previousPins, PinOwnership.protectedPins(state, peerId, null));
                 String seeding = blocked ? "DRIFT_MFS" : !released ? "UNKNOWN"
                         : shared ? "SHARED" : "UNPINNED";
                 boolean pinsReleased = removed && targets.stream().allMatch(e -> e.pins().directPins.isEmpty());
@@ -898,7 +899,6 @@ public final class PackageService {
             if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Pending transaction journal exists; run sync or recovery before removing subscriptions");
             }
-            ChickPkgConfig.State.load(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var cfg = ChickPkgConfig.load(dataDir);
             var sub = cfg.subscriptions.stream().filter(s -> id.equals(s.id())).findFirst().orElse(null);
@@ -1038,7 +1038,7 @@ public final class PackageService {
     public void unpinRawCid(String cid) throws IOException {
         if (!KuboClient.isValidCid(cid)) throw new IOException("Invalid CID: " + cid);
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var cfg = config();
             try (var kubo = openKubo(cfg)) {
@@ -1061,7 +1061,7 @@ public final class PackageService {
     /** Forget this peer's tracking only. The remote entry is not inspected or changed. */
     public void detachMfsDrift(String id, boolean published) throws IOException {
         try (var lock = AtomicFiles.acquireDataLock(dataDir); var kubo = openKubo()) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             String peerId = kubo.tryPeerId().orElseThrow(() -> new IOException("Peer unavailable"));
             var peer = state.kuboPeers.get(peerId);
@@ -1097,7 +1097,7 @@ public final class PackageService {
 
     public String acknowledgePeer(String expectedPeerId) throws IOException {
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             try (var kubo = openKubo(config())) {
                 String peerId = kubo.tryPeerId().orElse("");
@@ -1158,7 +1158,7 @@ public final class PackageService {
         }
         boolean alreadyPresent;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
-            ChickPkgConfig.State.load(dataDir);
+            WalUpdater.validatePendingJournal(dataDir);
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var cfg = config();
             try (var kubo = openKubo(cfg)) {
@@ -1606,7 +1606,7 @@ public final class PackageService {
                 .downloadByRequest(sha256, md5, ipfsHint, appendIpfsHint, parentMd5, cancel, progress);
     }
 
-    ChickPkgManifest verifiedManifest(KuboClient kubo, String cid, String fallbackId,
+    RemoteGeneration verifiedGeneration(KuboClient kubo, String cid, String fallbackId,
             KuboClient.CancellationToken cancel, Set<String> metadata,
             ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust)
             throws IOException {
@@ -1622,7 +1622,7 @@ public final class PackageService {
             }
         }
         remote.verify(candidate, trust);
-        return remote.manifest();
+        return remote;
     }
 
     private RemoteGeneration readGeneration(KuboClient kubo, String rootCid, String fallbackId,

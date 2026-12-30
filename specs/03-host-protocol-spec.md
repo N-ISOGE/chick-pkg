@@ -97,7 +97,7 @@ All results are made absolute and normalized. `--gui`, `--stdio`, and `--cli` la
 
 `chickpkg.Main` accepts exactly one mode. If several are given, precedence is `--stdio` > `--gui` > `--cli <command>`. With no mode, usage text is written to stderr and the process exits with status `2`.
 
-Immediately at startup, before argument parsing, the Tool MUST redirect its language-level standard output (e.g. `System.out`) to stderr and retain a private handle to the real stdout. Only protocol frames (§2) or the single CLI result object (§5) may ever be written to the real stdout.
+Immediately at startup, before argument parsing, the Tool MUST redirect its language-level standard output (e.g. `System.out`) to stderr and retain a private handle to the real stdout. Only protocol frames (§2) or the single CLI result object (§5) may ever be written to the real stdout. Startup failures in `--stdio` mode MUST leave stdout empty, report the error on stderr and exit nonzero.
 
 ---
 
@@ -505,7 +505,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 | Option | Type | Used by |
 | --- | --- | --- |
 | `--id <id>` | value | `inspect`, `sync`, `reconcile`, `unpin`, `remove`, `mfs-detach`, `publish-ipns-only`, `verify-offline`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-kubo` (fallback when `--name` is omitted) |
-| `--address <address>` | value | `inspect` (IPNS, DNSLink or CID, takes precedence over `--id`) |
+| `--address <address>` | value | `inspect` (IPNS, DNSLink or CID, a nonblank value takes precedence over `--id`) |
 | `--dir <path>` | value | `scan-local`, `meta-get`, `meta-save`, `sign`, `verify-sig`, `publish` |
 | `--name <name>` | value | `key-gen` (display name), `key-rename` (new display name), `key-import-kubo` (package key ID or name) |
 | `--key <name>` | value | `sign` (offline publisher key), `publish` (offline publisher key), `publish-ipns-only` (legacy fallback for `--ipns-key`) |
@@ -524,7 +524,7 @@ java -cp "lib/*" chickpkg.Main --cli <command> [options] [--data-dir <dir>] [--g
 | `--keep-pins`, `--allow-offline` | flag | `remove` |
 | `--published` | flag | `mfs-detach` |
 
-At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, or a missing command-specific required option, reports the same error object and exits `1`.
+At the parser level, a value option whose next argument is missing or begins with `--`, or any unrecognized option, MUST print `{"ok":false,"error":"…"}` to stdout and exit `2`. An unknown command, an inapplicable option or a missing command-specific required option reports the same error object and exits `1`. For `publish`, `--ipns-key`, `--lifetime` and `--confirm-peer` require `--ipns`.
 
 ### 5.2 Output Contract
 
@@ -535,7 +535,7 @@ At the parser level, a value option whose next argument is missing or begins wit
 5. A `publish` that committed a CID but then failed a later step (an IPNS error) is a **partial** failure. It writes `{"ok": false, "partial": true, "reason": "<reason>", "partialResult": {…}, "error": "<message>"}` and exits `1`. `reason` is `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN` or `FAILED` (Spec 02 §6.5). `partialResult` has the same keys as a successful publish result and contains the committed `cid`, with `ipnsPublished` equal to `false`. A host MUST treat such a result as a stored CID that still lacks an IPNS update and MAY retry with `publish-ipns-only`. A failure before the CID is committed carries no `partial` member.
 6. `verify-offline` reports every verification outcome as a normal object. `ok` is `true` only for status `PASS`, and any other status (`DRIFT`, `INCOMPLETE`, `FAIL`) exits `1` with `ok` equal to `false`. An invalid `--mode` or a missing `--id` is an ordinary failure (item 3).
 7. Exit `2` is reserved for parser-level usage errors (§5.1, §1.5).
-8. Normal results are written as UTF-8 followed by LF. Error objects emitted through `println` use the platform line separator.
+8. All CLI results and errors, including argument parsing failures, MUST use UTF-8 followed by a single LF.
 
 ### 5.3 Commands
 
@@ -581,7 +581,7 @@ At the parser level, a value option whose next argument is missing or begins wit
 - `mfs-detach` clears the local MFS tracking (`mfsPath`, `mfsCid`) of a package, or of a publication with `--published`, on the current peer, without any change to the remote MFS entry (Spec 04 §4.6). It is the operator's *Detach* choice for a `DRIFT_MFS` entry.
 - `journal-quarantine` moves a `tx.journal` that fails validation to `tx.journal.corrupt-<epochMs>` and reports the new path in `quarantinedPath`. It refuses a valid journal (Spec 04 §2.3).
 
-`meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. It is honored in the same call that supplies `absorb_nested`. When honored, the save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
+`meta-save` stdin MUST be an object with nonblank string fields `id`, `name`, and `version`, an array of strings `authors`, a boolean `preserve_stagefile`, and optionally a string `event` and a boolean `absorb_nested`. A blank or omitted `event` removes the `event` key from the file. An omitted `absorb_nested` leaves the existing value unchanged, and a wrong-typed `event`, `preserve_stagefile` or `absorb_nested` fails with `Expected string event and boolean preserve_stagefile / absorb_nested`. The optional string `source_sha256` is the value returned earlier by `meta-get`. `meta-save` MUST honor a supplied `source_sha256` independently of `absorb_nested`. The save fails with `Metadata changed since it was loaded` if the file's current hash differs. Authors are an array and are written verbatim, so a name containing a comma is preserved.
 
 `key-gen` defaults `--scope` to `publisher`; `--bind-package <id>` is valid only with `--scope package`. Display names allow spaces and Unicode (1–80 chars, no control characters); `self` (any case) is rejected. `key-import-kubo` accepts only Tier 2 `package` keys (`Publisher keys are offline-only and cannot be imported to Kubo`). `sign` and `publish` require an offline `publisher` key for `--key` (`Package signing requires an offline publisher key`), perform a full key-pair consistency check, and optionally embed `delegated_ipns` from a Tier 2 `package` key (`--ipns-key`). `publish --ipns` MUST fail before signing unless `--ipns-key` names a `package` key (`IPNS publishing requires a package key (--ipns-key)` / `IPNS publishing requires a package key`), binding the package key to the package ID on first use (Spec 02 §6.4). A `publisher` key publishes the CID alone without `--ipns`. `--cli sign --ipns-key` MUST enforce `bindPackageId` against the manifest ID, including the reverse uniqueness check. The envelope MUST omit `delegated_ipns` for CID-only signing. If present, the value MUST be a non-empty canonical lowercase base36 Ed25519 k51 distinct from the publisher.
 
