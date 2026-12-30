@@ -170,6 +170,26 @@ final class PinOwnership {
         if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
     }
 
+    static boolean resolveLegacyPins(KuboClient kubo, ChickPkgConfig.State state, KuboClient.CancellationToken cancel)
+            throws IOException {
+        boolean allResolved = true;
+        for (var legacy : state.legacyUnattributed.values()) {
+            for (String entry : legacy.directPins) {
+                if (cancel != null) cancel.throwIfCancelled();
+                if (entry == null || entry.isBlank() || KuboClient.isValidCid(entry) || entry.indexOf('/') < 0) continue;
+                String cached = legacy.resolvedPins.get(entry);
+                if (KuboClient.isValidCid(cached)) continue;
+                String resolved = resolvePin(kubo, entry, legacy.resolvedPins);
+                if (KuboClient.isValidCid(resolved)) {
+                    legacy.resolvedPins.put(entry, resolved);
+                } else {
+                    allResolved = false;
+                }
+            }
+        }
+        return allResolved;
+    }
+
     static Set<String> protectedPins(ChickPkgConfig.State state, String peerId, ChickPkgConfig.State.OwnerKey exclude) {
         var protectedPins = new HashSet<String>();
         var peer = state.kuboPeers.get(peerId);
@@ -180,6 +200,7 @@ final class PinOwnership {
         for (var legacy : state.legacyUnattributed.values()) {
             protectedPins.add(legacy.pinnedCid);
             protectedPins.addAll(legacy.directPins);
+            protectedPins.addAll(legacy.resolvedPins.values());
         }
         return protectedPins;
     }
@@ -218,8 +239,13 @@ final class PinOwnership {
         boolean downgrade = !root.isBlank() && !direct.isEmpty() && root.equals(old) && !pins.directPins.contains(old);
         obsolete.remove(root);
         obsolete.removeAll(direct);
-        Set<String> protectedPins = downgrade || !obsolete.isEmpty() ? protectedPins(state, peerId, owner) : Set.of();
-        boolean sharedRoot = downgrade && protectedPins.contains(root);
+        boolean legacyResolved = true;
+        Set<String> protectedPins = Set.of();
+        if (downgrade || !obsolete.isEmpty()) {
+            legacyResolved = resolveLegacyPins(kubo, state, cancel);
+            protectedPins = protectedPins(state, peerId, owner);
+        }
+        boolean sharedRoot = downgrade && (!legacyResolved || protectedPins.contains(root));
         if (downgrade && !sharedRoot) {
             if (cancel != null) cancel.throwIfCancelled();
             KuboClient.PinKind actualOld = kubo.pinType(old);
@@ -239,28 +265,33 @@ final class PinOwnership {
         List<String> ordered = new ArrayList<>(obsolete);
         ordered.sort(Comparator.comparingInt(PinOwnership::depth).reversed());
         Set<String> retained = new LinkedHashSet<>(direct);
-        for (String path : ordered) {
-            if (cancel != null) cancel.throwIfCancelled();
-            String cid = resolvePin(kubo, path, prevResolved);
-            if (cid == null) {
-                retained.add(path);
-                warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnresolved",
-                        "Unpin withheld: unresolved CID for " + path, path));
-                continue;
-            }
-            if (activeResolvedCids.contains(cid) || protectedPins.contains(path) || protectedPins.contains(cid)) continue;
-            KuboClient.PinKind actual = probed.get(cid);
-            if (actual == null) {
-                actual = kubo.pinType(cid);
-                probed.put(cid, actual);
-                if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
-                else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);
-            }
-            if (actual == KuboClient.PinKind.UNKNOWN) {
-                retained.add(path);
-                nextResolved.put(path, cid);
-                warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnknownType",
-                        "Unpin withheld: unknown pin type for " + path, path));
+        if (!legacyResolved && (downgrade || !ordered.isEmpty())) {
+            warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldLegacyUnresolved",
+                    "Unpin withheld: unresolved legacy v1 pin path"));
+        } else {
+            for (String path : ordered) {
+                if (cancel != null) cancel.throwIfCancelled();
+                String cid = resolvePin(kubo, path, prevResolved);
+                if (cid == null) {
+                    retained.add(path);
+                    warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnresolved",
+                            "Unpin withheld: unresolved CID for " + path, path));
+                    continue;
+                }
+                if (activeResolvedCids.contains(cid) || protectedPins.contains(path) || protectedPins.contains(cid)) continue;
+                KuboClient.PinKind actual = probed.get(cid);
+                if (actual == null) {
+                    actual = kubo.pinType(cid);
+                    probed.put(cid, actual);
+                    if (actual == KuboClient.PinKind.RECURSIVE) kubo.pinRemove(cid, true);
+                    else if (actual == KuboClient.PinKind.DIRECT) kubo.pinRemove(cid, false);
+                }
+                if (actual == KuboClient.PinKind.UNKNOWN) {
+                    retained.add(path);
+                    nextResolved.put(path, cid);
+                    warnings.add(LocalizedMessage.of("msg.pin.unpinWithheldUnknownType",
+                            "Unpin withheld: unknown pin type for " + path, path));
+                }
             }
         }
         pins.pinnedCid = root;
@@ -324,8 +355,9 @@ final class PinOwnership {
             if (!root.isBlank() && direct.isEmpty()) {
                 String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
                 String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
-                if (!state.isMfsPathUsedByOther(peerId, owner, path)
-                        && safeMfsLink(kubo, path, previous, root)) {
+                if (state.isMfsPathUsedByOther(peerId, owner, path)) {
+                    warnings.add(LocalizedMessage.of("msg.pin.mfsRefusedReplace", "DRIFT_MFS: refused to replace " + path, path));
+                } else if (safeMfsLink(kubo, path, previous, root)) {
                     pins.mfsPath = path;
                     pins.mfsCid = root;
                 } else {

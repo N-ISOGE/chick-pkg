@@ -136,9 +136,13 @@ public final class PackageService {
         }
     }
 
-    private static String delegation(KuboClient.ParsedAddress address) throws IOException {
-        if (!"ipns".equals(address.kind()) || !address.target().regionMatches(true, 0, "k51", 0, 3)) return "";
-        return PackageSigner.validateDelegatedIpns(address.target(), null);
+    static String delegation(KuboClient.ParsedAddress address) throws IOException {
+        if (!"ipns".equals(address.kind())) return "";
+        String validated = PackageSigner.validateDelegatedIpns(address.target(), null);
+        if (validated.isEmpty()) {
+            throw new IOException("IPNS address requires a canonical lowercase k51 Ed25519 key: " + address.target());
+        }
+        return validated;
     }
 
     /** Only the installed generation (including the address of a pre-migration record) defines this constraint. */
@@ -152,10 +156,6 @@ public final class PackageService {
         if ("CID".equals(rec.sourceKind) || "DNSLINK".equals(rec.sourceKind)) return "";
         if (rec.sourceKind.isBlank())
             return rec.address == null || rec.address.isBlank() ? "" : delegation(KuboClient.parseAddress(rec.address));
-        if ("IPNS".equals(rec.sourceKind)) {
-            var address = KuboClient.parseAddress(rec.address);
-            if ("ipns".equals(address.kind()) && delegation(address).isEmpty()) return "";
-        }
         throw new IOException("Missing or inconsistent stored IPNS delegation");
     }
 
@@ -1050,8 +1050,12 @@ public final class PackageService {
                     if (kubo.pinType(cid) == KuboClient.PinKind.ABSENT) return;
                     throw new PolicyRefusedException("Peer unverified; pin retained");
                 }
+                boolean legacyResolved = PinOwnership.resolveLegacyPins(kubo, state, null);
                 if (state.isCidPinnedByAny(peerId, cid)) {
                     throw new PolicyRefusedException("CID is owned by a managed package or publication; unpin by ID instead");
+                }
+                if (!legacyResolved) {
+                    throw new PolicyRefusedException("Unresolved legacy v1 pin path; pin retained");
                 }
                 KuboClient.PinKind kind = kubo.pinType(cid);
                 if (kind == KuboClient.PinKind.ABSENT || kind == KuboClient.PinKind.INDIRECT) return;
@@ -1520,7 +1524,8 @@ public final class PackageService {
                 }
             }
             boolean changed = !peerId.isBlank() && !previous.isBlank() && !previous.equals(peerId);
-            var peer = state.kuboPeers.getOrDefault(reachable ? peerId : previous,
+            String auditPeerKey = reachable ? peerId : previous;
+            var peer = state.kuboPeers.getOrDefault(auditPeerKey,
                     new ChickPkgConfig.State.PeerKuboState());
             for (var rec : state.packages.values()) {
                 token.throwIfCancelled();
@@ -1573,12 +1578,15 @@ public final class PackageService {
                 // Reload without the transient journal lifecycle overlay. Merge only audit metadata.
                 var snapshot = ChickPkgConfig.State.loadSnapshot(dataDir);
                 boolean journalChanged = journalPresent != Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
+                var latestPeer = snapshot.kuboPeers.getOrDefault(auditPeerKey,
+                        new ChickPkgConfig.State.PeerKuboState());
                 for (int i = 0; i < packages.size(); i++) {
                     var entry = packages.get(i);
                     var latest = snapshot.packages.get(entry.id());
                     if (journalChanged || latest == null || !Objects.equals(entry.lastCid(), latest.lastCid)
                             || !Objects.equals(entry.installedScope(), latest.installedScope)
-                            || !Objects.equals(state.packages.get(entry.id()).resolvedCid, latest.resolvedCid)) {
+                            || !Objects.equals(state.packages.get(entry.id()).resolvedCid, latest.resolvedCid)
+                            || !samePeerPins(peer.packages.get(entry.id()), latestPeer.packages.get(entry.id()))) {
                         packages.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
                                 "msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit")));
                     }
@@ -1587,7 +1595,8 @@ public final class PackageService {
                     var entry = published.get(i);
                     var latest = snapshot.published.get(entry.id());
                     if (latest == null || !entry.cid().equals(latest.cid)
-                            || latest.ipnsPublished != state.published.get(entry.id()).ipnsPublished) {
+                            || latest.ipnsPublished != state.published.get(entry.id()).ipnsPublished
+                            || !samePeerPins(peer.published.get(entry.id()), latestPeer.published.get(entry.id()))) {
                         published.set(i, entry.withDetail(DriftKind.RECHECK, LocalizedMessage.of(
                                 "msg.reconcile.recheckPublication", "RECHECK: publication changed during audit")));
                     }
@@ -1614,6 +1623,17 @@ public final class PackageService {
                     peerId, previous, changed, checkedAt, !state.legacyUnattributed.isEmpty(),
                     packages, published, keys.drifts, keys.details);
         }
+    }
+
+    private static boolean samePeerPins(PeerPinRecord a, PeerPinRecord b) {
+        if (a == b) return true;
+        PeerPinRecord left = a != null ? a : new PeerPinRecord();
+        PeerPinRecord right = b != null ? b : new PeerPinRecord();
+        return Objects.equals(left.pinnedCid, right.pinnedCid)
+                && Objects.equals(left.directPins, right.directPins)
+                && Objects.equals(left.resolvedPins, right.resolvedPins)
+                && Objects.equals(left.mfsPath, right.mfsPath)
+                && Objects.equals(left.mfsCid, right.mfsCid);
     }
 
     /** Delegates on-demand protocol v1 chart downloads & append diffs to {@link ChartDownloadService}. */

@@ -22,6 +22,7 @@ final class ChickPkgJournalCliTest {
             journals(root.resolve("wal"), node);
             generations(root.resolve("downloads"), node);
             pins(root.resolve("pins"), node);
+            legacyPathPinProtection(root.resolve("legacy-pins"), node);
             cli(root.resolve("cli"));
         } finally {
             WalUpdater.deleteTree(root);
@@ -132,6 +133,7 @@ final class ChickPkgJournalCliTest {
         String shared = "b" + "c".repeat(58);
         String legacy = "b" + "d".repeat(58);
         String unique = "b" + "e".repeat(58);
+        String legacyPathCid = "b" + "f".repeat(58);
         other.pinnedCid = CID;
         other.resolvedPins.put("another/path", shared);
         state.legacyUnattributed.put("old", new State.LegacyPinRecord(legacy, List.of("old/path")));
@@ -142,14 +144,117 @@ final class ChickPkgJournalCliTest {
             target.resolvedPins.put(path, i < 2 ? unique : i % 2 == 0 ? legacy : shared);
         }
         target.directPins.add("old/path");
-        target.resolvedPins.put("old/path", "b" + "f".repeat(58));
+        target.resolvedPins.put("old/path", legacyPathCid);
         state.save(data);
         node.calls.clear();
         node.pins.put(unique, "recursive");
-        var result = svc.unpinSubscription("target");
-        check(result.ownershipReleased() && "SHARED".equals(result.seedingState()), "release only this owner");
-        check(node.callsOf("pin/ls").equals(List.of("pin/ls " + unique)) && node.callsOf("pin/rm").size() == 1
-                && !node.pins.containsKey(unique), "shared pins protected and equivalent probes coalesced: " + node.calls);
+        node.hooks.put("pin/ls", (ex, q) -> {
+            List<String> args = q.getOrDefault("arg", List.of());
+            if (args.equals(List.of("old/path"))) {
+                replyJson(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(legacyPathCid, Map.of("Type", "recursive")))));
+                return true;
+            }
+            return false;
+        });
+        try {
+            var result = svc.unpinSubscription("target");
+            check(result.ownershipReleased() && "SHARED".equals(result.seedingState()), "release only this owner");
+            check(node.callsOf("pin/ls").equals(List.of("pin/ls old/path", "pin/ls " + unique))
+                    && node.callsOf("pin/rm").size() == 1
+                    && !node.pins.containsKey(unique), "shared pins protected and equivalent probes coalesced: " + node.calls);
+            var after = State.load(data);
+            check(legacyPathCid.equals(after.legacyUnattributed.get("old").resolvedPins.get("old/path"))
+                    && !after.kuboPeers.get(node.peerId).packages.containsKey("old"),
+                    "legacy resolved CID cached and quarantined");
+        } finally {
+            node.hooks.remove("pin/ls");
+        }
+    }
+
+    private static void legacyPathPinProtection(Path data, OpKubo node) throws Exception {
+        var svc = service(data, node);
+        String oldRoot = "b" + "g".repeat(58);
+        String newRoot = "b" + "h".repeat(58);
+        String sharedLeaf = "b" + "i".repeat(58);
+        String uniqueLeaf = "b" + "j".repeat(58);
+        String legacyPath = oldRoot + "/song.bms";
+
+        // 1. Resolved shared v1 leaf CID is protected during replacePins and unpinRawCid.
+        var state = new State();
+        state.legacyUnattributed.put("v1-pack", new State.LegacyPinRecord(oldRoot, List.of(legacyPath)));
+        var v2 = new State.PeerPinRecord();
+        v2.directPins.add(newRoot + "/song.bms");
+        v2.resolvedPins.put(newRoot + "/song.bms", sharedLeaf);
+        v2.directPins.add(newRoot + "/unique.bms");
+        v2.resolvedPins.put(newRoot + "/unique.bms", uniqueLeaf);
+        state.peerState(node.peerId).packages.put("v2-pack", v2);
+        state.save(data);
+
+        node.pins.clear();
+        node.pins.put(sharedLeaf, "recursive");
+        node.pins.put(uniqueLeaf, "recursive");
+        node.calls.clear();
+        node.hooks.put("pin/ls", (ex, q) -> {
+            List<String> args = q.getOrDefault("arg", List.of());
+            if (args.equals(List.of(legacyPath))) {
+                replyJson(ex, 200, JsonCodec.stringify(Map.of("Keys", Map.of(sharedLeaf, Map.of("Type", "recursive")))));
+                return true;
+            }
+            return false;
+        });
+        try {
+            var res = svc.unpinSubscription("v2-pack");
+            check(res.ownershipReleased() && node.pins.containsKey(sharedLeaf) && !node.pins.containsKey(uniqueLeaf),
+                    "shared legacy v1 leaf preserved while unique v2 leaf removed: " + node.pins);
+            var reloaded = State.load(data);
+            check(sharedLeaf.equals(reloaded.legacyUnattributed.get("v1-pack").resolvedPins.get(legacyPath))
+                    && !reloaded.kuboPeers.get(node.peerId).packages.containsKey("v1-pack"),
+                    "legacy resolvedPins persisted and permanently quarantined");
+            expectPolicyRefused(() -> svc.unpinRawCid(sharedLeaf));
+            check(node.pins.containsKey(sharedLeaf), "unpinRawCid preserves resolved legacy v1 leaf");
+        } finally {
+            node.hooks.remove("pin/ls");
+        }
+
+        // 2. Unresolved legacy v1 path fails closed: no pin/rm in replacePins and PolicyRefusedException in unpinRawCid.
+        String otherLeaf = "b" + "k".repeat(58);
+        var state2 = new State();
+        state2.legacyUnattributed.put("v1-broken", new State.LegacyPinRecord("", List.of("missing-root/song.bms")));
+        var v2Other = new State.PeerPinRecord();
+        v2Other.directPins.add(newRoot + "/other.bms");
+        v2Other.resolvedPins.put(newRoot + "/other.bms", otherLeaf);
+        state2.peerState(node.peerId).packages.put("v2-other", v2Other);
+        state2.save(data);
+
+        node.pins.clear();
+        node.pins.put(otherLeaf, "recursive");
+        node.calls.clear();
+        var res2 = svc.unpinSubscription("v2-other");
+        check(res2.ownershipReleased() && res2.warning().contains("unresolved legacy v1 pin path")
+                && node.pins.containsKey(otherLeaf) && node.callsOf("pin/rm").isEmpty(),
+                "unresolved legacy v1 path withholds pin/rm while releasing v2 ownership: " + res2);
+        expectPolicyRefused(() -> svc.unpinRawCid(otherLeaf));
+        check(node.pins.containsKey(otherLeaf) && node.callsOf("pin/rm").isEmpty(),
+                "unpinRawCid fails closed when legacy v1 path is unresolved");
+    }
+
+    private static void replyJson(com.sun.net.httpserver.HttpExchange ex, int status, String body) throws java.io.IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ex.sendResponseHeaders(status, bytes.length);
+        try (var out = ex.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    private interface Action { void run() throws Exception; }
+
+    private static void expectPolicyRefused(Action action) throws Exception {
+        try {
+            action.run();
+        } catch (PackageService.PolicyRefusedException expected) {
+            return;
+        }
+        throw new AssertionError("Expected PolicyRefusedException");
     }
 
     private static void cli(Path data) throws Exception {

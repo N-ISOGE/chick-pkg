@@ -50,6 +50,9 @@ public final class ChickPkgCorePackTest {
             traversal(root);
             author(root);
             pinLsAvoidsIndirectScan();
+            ipnsK51FailClosed(root.resolve("ipns-k51"));
+            mfsOverlapGuard(root.resolve("mfs-overlap"));
+            reconcileLock2PeerPinChange(root.resolve("reconcile-lock2"));
         } finally {
             WalUpdater.deleteTree(root);
         }
@@ -523,6 +526,335 @@ public final class ChickPkgCorePackTest {
             }
             check(node.calls.stream().noneMatch(c -> c.startsWith("pin/ls?") && c.contains("type=all")),
                     "never issues type=all indirect DAG scan: " + node.calls);
+        }
+    }
+
+    private static void ipnsK51FailClosed(Path root) throws Exception {
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path keysDir = Files.createDirectories(root.resolve("keys"));
+        var publisher = ChickPkgKeyStore.generateKey(keysDir, "pub", KeyScope.publisher);
+        var pointer = ChickPkgKeyStore.generateKey(keysDir, "ptr", KeyScope.package_scope);
+        var pointer2 = ChickPkgKeyStore.generateKey(keysDir, "ptr2", KeyScope.package_scope);
+        String validK51 = pointer.ipnsId();
+        String fakeK51 = "k51" + "a".repeat(59);
+
+        // 1. KuboClient.parseAddress accepts canonical lowercase k51, DNSLink, and CID.
+        check(new KuboClient.ParsedAddress("ipns", validK51).equals(KuboClient.parseAddress(validK51)), "bare k51");
+        check(new KuboClient.ParsedAddress("ipns", validK51).equals(KuboClient.parseAddress("ipns://" + validK51)), "ipns:// k51");
+        check(new KuboClient.ParsedAddress("ipns", validK51).equals(KuboClient.parseAddress("/ipns/" + validK51)), "/ipns/ k51");
+        check(new KuboClient.ParsedAddress("dnslink", "example.org").equals(KuboClient.parseAddress("example.org")), "dnslink");
+        check(new KuboClient.ParsedAddress("dnslink", "example.org").equals(KuboClient.parseAddress("ipns://example.org")), "ipns dnslink");
+        check(new KuboClient.ParsedAddress("cid", ROOT).equals(KuboClient.parseAddress(ROOT)), "cid");
+
+        // 2. KuboClient.parseAddress rejects non-k51 IPNS encodings, uppercase k51, bare k2k4, and malformed targets.
+        for (String bad : List.of(
+                "ipns://12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                "ipns://bafzaajaiaejcbzdibmxyzdjbbehgvizh6g24eat4w564225464225464225",
+                "ipns://k2k4r8n9c2w2abcdef0123456789abcdef0123456789abcdef0123456789",
+                "/ipns/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                "k2k4r8n9c2w2abcdef0123456789abcdef0123456789abcdef0123456789",
+                validK51.toUpperCase(Locale.ROOT),
+                "ipns://" + validK51.toUpperCase(Locale.ROOT),
+                validK51 + "/path?q=1",
+                validK51 + " extra",
+                validK51.substring(0, 10) + "\n" + validK51.substring(10),
+                "ipns://example..org",
+                "ipns://example.org\u007f")) {
+            refused(() -> KuboClient.parseAddress(bad));
+        }
+
+        // 3. convertSubscriptionSource and verifyOffline fail closed on invalid k51 or missing stored IPNS delegation.
+        try (var node = new Node()) {
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = node.endpoint();
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Sub", "ipns://" + validK51, true,
+                    ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install));
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+            refused(() -> svc.convertSubscriptionSource("sub", "ipns://12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                    ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install, true));
+            refused(() -> svc.convertSubscriptionSource("sub", "ipns://" + fakeK51,
+                    ChickPkgConfig.SourceKind.subscription, ChickPkgConfig.SubscriptionMode.full_install, true));
+
+            Path source = Files.createDirectories(root.resolve("pack-src"));
+            Files.writeString(source.resolve("chick-pkg.toml"), "schema=1\nid='sub'\nname='Sub'\nversion='2026-1-1'\n");
+            Files.writeString(source.resolve("song.bms"), CHART);
+            var signed = LocalPackageSigner.signLocalPackage(source, data, publisher, 0L, validK51);
+            var index = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(source, data), source);
+            PackageIndexStore.saveVerifiedGeneration(data,
+                    new PackageIndexStore.StoredIndex("sub", ROOT, System.currentTimeMillis(), true, false,
+                            publisher.ipnsId(), signed.signedAtEpochMs(), signed.filesDigest(), index),
+                    Files.readString(source.resolve(chickpkg.crypto.PackageSigner.SIG_FILE_NAME)));
+            var state = new State();
+            var rec = new State.PackageRecord();
+            rec.id = "sub";
+            rec.name = "Sub";
+            rec.sourceKind = "IPNS";
+            rec.address = "ipns://" + validK51;
+            rec.delegatedIpns = "";
+            rec.trustedIpnsId = publisher.ipnsId();
+            rec.resolvedCid = ROOT;
+            rec.signedAtEpochMs = signed.signedAtEpochMs();
+            rec.signedFilesDigest = signed.filesDigest();
+            rec.authenticatedPackageId = "sub";
+            state.packages.put("sub", rec);
+            state.save(data);
+            var offline = svc.verifyOffline("sub", PackageService.OfflineVerifyMode.FULL);
+            check(offline.status() == PackageService.OfflineVerifyStatus.FAIL,
+                    "stored IPNS record without delegatedIpns must fail offline verify: " + offline);
+
+            // 4. ChartDownloadService rejects non-k51 and invalid-Ed25519 k51 hints before remote resolution.
+            node.calls.clear();
+            for (String badHint : List.of(
+                    "ipns://12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                    "ipns://bafzaajaiaejcbzdibmxyzdjbbehgvizh6g24eat4w564225464225464225",
+                    "ipns://k2k4r8n9c2w2abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "ipns://" + fakeK51)) {
+                refused(() -> svc.downloadByRequest("0".repeat(64), null, badHint, null, null, null, null));
+            }
+            check(!node.called("name/resolve"), "ipfsHint rejected before name/resolve: " + node.calls);
+
+            // Set up an installed on-demand base so appendIpfsHint reaches append validation.
+            String baseId = "cid-" + ROOT.substring(0, 16);
+            Path baseDir = Files.createDirectories(cfg.resolveIpfsRoot(root).resolve(baseId));
+            Path chartFile = baseDir.resolve("song.bms");
+            Files.writeString(chartFile, CHART);
+            String baseMd5 = PackageService.md5OfFile(chartFile);
+            var baseState = State.load(data);
+            var baseRec = new State.PackageRecord();
+            baseRec.id = baseId;
+            baseRec.name = baseId;
+            baseRec.origin = "ON_DEMAND";
+            baseRec.lastCid = ROOT;
+            baseRec.resolvedCid = ROOT;
+            baseRec.sourceKind = "IPNS";
+            baseRec.address = "ipns://" + validK51;
+            baseRec.delegatedIpns = validK51;
+            baseRec.trustedIpnsId = publisher.ipnsId();
+            baseRec.chartHashIndex.put("sha256:" + ThreeWayDiff.sha256OfFile(chartFile), "song.bms");
+            baseRec.chartHashIndex.put("md5:" + baseMd5, "song.bms");
+            baseState.packages.put(baseId, baseRec);
+            baseState.save(data);
+
+            node.calls.clear();
+            for (String badAppend : List.of(
+                    "ipns://12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                    "ipns://k2k4r8n9c2w2abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "ipns://" + fakeK51)) {
+                refused(() -> svc.downloadByRequest("1".repeat(64), null, null, badAppend, List.of(baseMd5), null, null));
+            }
+            check(!node.called("name/resolve"), "appendIpfsHint rejected before name/resolve: " + node.calls);
+
+            // Conflicting IPNS hint against existing delegated on-demand record is rejected.
+            refused(() -> svc.downloadByRequest("2".repeat(64), null, "ipns://" + pointer2.ipnsId(), null, null, null, null));
+        }
+    }
+
+    private static void mfsOverlapGuard(Path root) throws Exception {
+        try (var node = new ChickPkgTestSuite.OpKubo()) {
+            Path data = Files.createDirectories(root.resolve("data"));
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = node.endpoint();
+            cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+            cfg.subscriptions.add(new ChickPkgConfig.Subscription("pack", "Pack", ROOT, true,
+                    ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install));
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+            node.ls.put(ROOT, List.of(
+                    Map.of("Name", "chick-pkg.toml", "Hash", SUB, "Type", 2, "Size", META.length()),
+                    Map.of("Name", "song.bms", "Hash", SONG, "Type", 2, "Size", CHART.length())));
+            node.bodies.put(ROOT + "/chick-pkg.toml", META);
+            node.bodies.put(ROOT + "/song.bms", CHART);
+
+            // 1. Exact overlap: another owner holds /chick-pkg/sub/pack.
+            var state = new State();
+            var pub = new State.PublishedRecord();
+            pub.id = "pub";
+            pub.cid = DIR;
+            state.published.put("pub", pub);
+            var pubPins = new State.PeerPinRecord();
+            pubPins.pinnedCid = DIR;
+            pubPins.mfsPath = "/chick-pkg/sub/pack";
+            pubPins.mfsCid = DIR;
+            state.peerState(node.peerId).published.put("pub", pubPins);
+            state.save(data);
+            node.mfs.put("/chick-pkg/sub/pack", DIR);
+
+            var outExact = svc.syncSubscriptions("pack", null, null);
+            var packExact = State.load(data).peerState(node.peerId).packages.get("pack");
+            check(packExact.mfsPath.isEmpty() && packExact.mfsCid.isEmpty()
+                    && outExact.get(0).warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
+                    "exact overlap must not write phantom mfsPath: " + packExact.mfsPath + " / " + outExact.get(0).warnings());
+            var unpinExact = svc.unpinTarget("pub", PackageService.UnpinScope.PUBLISHED_ONLY);
+            check(unpinExact.ownershipReleased() && !unpinExact.mfsDriftBlocked() && !node.mfs.containsKey("/chick-pkg/sub/pack"),
+                    "legitimate owner removeLink succeeds after exact overlap rejection: " + unpinExact);
+
+            // 2. Nested overlap: another owner holds /chick-pkg/sub/pack/child.
+            var state2 = State.load(data);
+            state2.published.put("pub", pub);
+            var nestedPins = new State.PeerPinRecord();
+            nestedPins.pinnedCid = DIR;
+            nestedPins.mfsPath = "/chick-pkg/sub/pack/child";
+            nestedPins.mfsCid = DIR;
+            state2.peerState(node.peerId).published.put("pub", nestedPins);
+            state2.packages.get("pack").lastCid = "";
+            state2.save(data);
+            node.mfs.put("/chick-pkg/sub/pack/child", DIR);
+
+            var outNested = svc.syncSubscriptions("pack", null, null);
+            var packNested = State.load(data).peerState(node.peerId).packages.get("pack");
+            check(packNested.mfsPath.isEmpty() && packNested.mfsCid.isEmpty()
+                    && outNested.get(0).warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
+                    "nested overlap must not write phantom mfsPath: " + packNested.mfsPath);
+            var unpinNested = svc.unpinTarget("pub", PackageService.UnpinScope.PUBLISHED_ONLY);
+            check(unpinNested.ownershipReleased() && !unpinNested.mfsDriftBlocked()
+                    && !node.mfs.containsKey("/chick-pkg/sub/pack/child"),
+                    "legitimate owner removeLink succeeds after nested overlap rejection: " + unpinNested);
+
+            // 3. Unowned foreign Kubo MFS entry still records mfsPath and preserves foreign MFS data.
+            var state3 = State.load(data);
+            state3.published.clear();
+            state3.peerState(node.peerId).published.clear();
+            state3.packages.get("pack").lastCid = "";
+            state3.save(data);
+            node.mfs.clear();
+            node.mfs.put("/chick-pkg/sub/pack", SONG);
+
+            var outForeign = svc.syncSubscriptions("pack", null, null);
+            var packForeign = State.load(data).peerState(node.peerId).packages.get("pack");
+            check("/chick-pkg/sub/pack".equals(packForeign.mfsPath) && packForeign.mfsCid.isEmpty()
+                    && SONG.equals(node.mfs.get("/chick-pkg/sub/pack"))
+                    && outForeign.get(0).warnings().stream().anyMatch(w -> w.contains("DRIFT_MFS")),
+                    "unowned foreign Kubo MFS entry records mfsPath for DRIFT_MFS without deleting foreign data");
+        }
+    }
+
+    private static void reconcileLock2PeerPinChange(Path root) throws Exception {
+        try (var node = new ChickPkgTestSuite.OpKubo()) {
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path pubDir = Files.createDirectories(root.resolve("pub-dir"));
+            var cfg = new ChickPkgConfig();
+            cfg.kuboEndpoint = node.endpoint();
+            cfg.save(data);
+            var svc = new PackageService(data, root);
+
+            // Helper to seed state with one package and one publication on node.peerId.
+            Runnable seed = () -> {
+                try {
+                    var state = new State();
+                    state.lastActivePeerId = node.peerId;
+                    var rec = new State.PackageRecord();
+                    rec.id = "pack";
+                    rec.name = "Pack";
+                    rec.lastCid = ROOT;
+                    rec.resolvedCid = ROOT;
+                    state.packages.put("pack", rec);
+                    var pub = new State.PublishedRecord();
+                    pub.id = "pub";
+                    pub.name = "Pub";
+                    pub.cid = DIR;
+                    pub.localDir = pubDir.toString();
+                    state.published.put("pub", pub);
+                    var pkgPins = new State.PeerPinRecord();
+                    pkgPins.pinnedCid = ROOT;
+                    pkgPins.mfsPath = "/chick-pkg/sub/pack";
+                    pkgPins.mfsCid = ROOT;
+                    state.peerState(node.peerId).packages.put("pack", pkgPins);
+                    var pubPins = new State.PeerPinRecord();
+                    pubPins.pinnedCid = DIR;
+                    pubPins.mfsPath = "/chick-pkg/pub/pub";
+                    pubPins.mfsCid = DIR;
+                    state.peerState(node.peerId).published.put("pub", pubPins);
+                    state.save(data);
+                    node.pins.clear();
+                    node.pins.put(ROOT, "recursive");
+                    node.pins.put(DIR, "recursive");
+                    node.mfs.clear();
+                    node.mfs.put("/chick-pkg/sub/pack", ROOT);
+                    node.mfs.put("/chick-pkg/pub/pub", DIR);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+
+            // 1. Unchanged PeerPinRecord produces no RECHECK.
+            seed.run();
+            var clean = svc.reconcile(null, false, null);
+            check(!clean.packages().get(0).drifts().contains(PackageService.DriftKind.RECHECK)
+                    && !clean.published().get(0).drifts().contains(PackageService.DriftKind.RECHECK),
+                    "unchanged PeerPinRecord has no RECHECK");
+
+            // 2. Concurrent unpinTarget between Lock 1 and Lock 2 triggers RECHECK on both package and publication.
+            seed.run();
+            var unpinTriggered = new java.util.concurrent.atomic.AtomicBoolean();
+            node.hooks.put("pin/ls", (ex, q) -> {
+                if (unpinTriggered.compareAndSet(false, true)) {
+                    try {
+                        svc.unpinTarget("pack", PackageService.UnpinScope.SUBSCRIPTION_ONLY);
+                        svc.unpinTarget("pub", PackageService.UnpinScope.PUBLISHED_ONLY);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return false;
+            });
+            try {
+                var rep = svc.reconcile(null, false, null);
+                check(rep.packages().get(0).drifts().contains(PackageService.DriftKind.RECHECK)
+                        && rep.published().get(0).drifts().contains(PackageService.DriftKind.RECHECK),
+                        "concurrent unpinTarget triggers RECHECK: " + rep.packages().get(0).drifts()
+                                + " / " + rep.published().get(0).drifts());
+            } finally {
+                node.hooks.remove("pin/ls");
+            }
+
+            // 3. Concurrent detachMfsDrift between Lock 1 and Lock 2 triggers RECHECK on both package and publication.
+            seed.run();
+            var detachTriggered = new java.util.concurrent.atomic.AtomicBoolean();
+            node.hooks.put("pin/ls", (ex, q) -> {
+                if (detachTriggered.compareAndSet(false, true)) {
+                    try {
+                        svc.detachMfsDrift("pack", false);
+                        svc.detachMfsDrift("pub", true);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return false;
+            });
+            try {
+                var rep = svc.reconcile(null, false, null);
+                check(rep.packages().get(0).drifts().contains(PackageService.DriftKind.RECHECK)
+                        && rep.published().get(0).drifts().contains(PackageService.DriftKind.RECHECK),
+                        "concurrent detachMfsDrift triggers RECHECK: " + rep.packages().get(0).drifts()
+                                + " / " + rep.published().get(0).drifts());
+            } finally {
+                node.hooks.remove("pin/ls");
+            }
+
+            // 4. Offline/unverified peer with blank peerId and blank previous does not emit spurious RECHECK.
+            var offlineState = new State();
+            var offlineRec = new State.PackageRecord();
+            offlineRec.id = "pack";
+            offlineRec.name = "Pack";
+            offlineRec.lastCid = ROOT;
+            offlineState.packages.put("pack", offlineRec);
+            offlineState.save(data);
+            node.hooks.put("id", (ex, q) -> {
+                byte[] bytes = "not found".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(404, bytes.length);
+                try (var out = ex.getResponseBody()) {
+                    out.write(bytes);
+                }
+                return true;
+            });
+            try {
+                var rep = svc.reconcile(null, false, null);
+                check(!rep.packages().get(0).drifts().contains(PackageService.DriftKind.RECHECK),
+                        "offline/unverified peer produces no spurious RECHECK");
+            } finally {
+                node.hooks.remove("id");
+            }
         }
     }
 }

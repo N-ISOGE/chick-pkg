@@ -790,6 +790,7 @@ public final class ChickPkgConfig {
         public static final class LegacyPinRecord {
             public String pinnedCid = "";
             public List<String> directPins = new ArrayList<>();
+            public Map<String, String> resolvedPins = new LinkedHashMap<>();
 
             public LegacyPinRecord() {}
 
@@ -802,11 +803,19 @@ public final class ChickPkgConfig {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("pinnedCid", pinnedCid);
                 m.put("directPins", List.copyOf(directPins));
+                if (!resolvedPins.isEmpty()) m.put("resolvedPins", new LinkedHashMap<>(resolvedPins));
                 return m;
             }
 
             public static LegacyPinRecord fromMap(Map<String, Object> m) {
-                return new LegacyPinRecord(JsonCodec.asString(m, "pinnedCid"), readPins(m));
+                var r = new LegacyPinRecord(JsonCodec.asString(m, "pinnedCid"), readPins(m));
+                Map<String, Object> rp = JsonCodec.asObject(m, "resolvedPins");
+                if (rp != null) {
+                    for (var e : rp.entrySet()) {
+                        if (e.getValue() instanceof String s && !s.isBlank()) r.resolvedPins.put(e.getKey(), s);
+                    }
+                }
+                return r;
             }
         }
 
@@ -871,7 +880,14 @@ public final class ChickPkgConfig {
 
         private boolean legacyOwns(String cid) {
             for (var legacy : legacyUnattributed.values()) {
-                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)) return true;
+                if (cid.equals(legacy.pinnedCid) || legacy.directPins.contains(cid)
+                        || legacy.resolvedPins.containsValue(cid)) {
+                    return true;
+                }
+                for (String entry : legacy.directPins) {
+                    if (entry == null || entry.isBlank() || KuboClient.isValidCid(entry) || entry.indexOf('/') < 0) continue;
+                    if (!KuboClient.isValidCid(legacy.resolvedPins.get(entry))) return true;
+                }
             }
             return false;
         }

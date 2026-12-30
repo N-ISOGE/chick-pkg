@@ -493,6 +493,9 @@ public final class PanelText {
         put("msg.pin.unresolvedCid", "Unresolved pin CID: %s", "ピンの CID を解決できません: %s", "핀 CID를 확인할 수 없습니다: %s");
         put("msg.pin.unpinWithheldUnresolved", "Unpin withheld: unresolved CID for %s",
                 "ピン解除を保留しました: %s の CID を解決できません", "핀 해제를 보류했습니다: %s의 CID를 확인할 수 없습니다");
+        put("msg.pin.unpinWithheldLegacyUnresolved", "Unpin withheld: unresolved legacy v1 pin path",
+                "ピン解除を保留しました: 旧形式 v1 ピンパスの CID を解決できません",
+                "핀 해제를 보류했습니다: 이전 v1 핀 경로의 CID를 확인할 수 없습니다");
         put("msg.pin.unpinWithheldUnknownType", "Unpin withheld: unknown pin type for %s",
                 "ピン解除を保留しました: %s のピン種別が不明です", "핀 해제를 보류했습니다: %s의 핀 종류를 알 수 없습니다");
         put("msg.pin.mfsSkippedLegacyOwner", "MFS skipped: invalid legacy owner ID; pins unchanged",

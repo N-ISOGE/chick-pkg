@@ -354,6 +354,7 @@ public final class ChartDownloadService {
 
                 if (resolvedIpfs != null && !resolvedIpfs.isBlank()) {
                     KuboClient.ParsedAddress parsed = KuboClient.parseAddress(resolvedIpfs);
+                    PackageService.delegation(parsed);
                     String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
                     // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
                     String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
@@ -369,11 +370,17 @@ public final class ChartDownloadService {
                     rec.origin = "ON_DEMAND";
                     rec.id = pkgId;
                     rec.name = pkgId;
-                    // A CID alias of an already delegated generation must retain both verification layers.
-                    if (existingRec != null && !"ipns".equals(parsed.kind())
-                            && !PackageService.storedDelegation(existingRec).isEmpty()) {
-                        resolvedIpfs = "ipns://" + PackageService.storedDelegation(existingRec);
-                        parsed = KuboClient.parseAddress(resolvedIpfs);
+                    // A CID or conflicting IPNS hint for an already delegated generation must preserve both verification layers.
+                    String existingDelegation = existingRec == null ? "" : PackageService.storedDelegation(existingRec);
+                    if (!existingDelegation.isEmpty()) {
+                        if ("ipns".equals(parsed.kind())) {
+                            if (!existingDelegation.equals(PackageService.delegation(parsed))) {
+                                throw new IOException("Conflicting IPNS delegation for existing on-demand package: " + pkgId);
+                            }
+                        } else {
+                            resolvedIpfs = "ipns://" + existingDelegation;
+                            parsed = KuboClient.parseAddress(resolvedIpfs);
+                        }
                     }
                     var trust = PackageService.sourceTrust(parsed, state, rec);
                     rec.address = resolvedIpfs;

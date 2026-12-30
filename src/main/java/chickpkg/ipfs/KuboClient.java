@@ -43,6 +43,7 @@ public final class KuboClient implements AutoCloseable {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
     private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}");
+    private static final Pattern CANONICAL_K51 = Pattern.compile("k51[0-9a-z]{59}");
     private static final Pattern IPFS_PATH = Pattern.compile("(?:^|/)ipfs/([^/?#]+)");
     private static final Pattern IPNS_PATH = Pattern.compile("(?:^|/)ipns/([^/?#]+)");
     private static final Pattern MULTIADDR =
@@ -221,20 +222,34 @@ public final class KuboClient implements AutoCloseable {
         if (s.contains(".") && !s.contains("/") && !s.contains(" ") && !s.contains("://")) {
             return classifyIpnsTarget(s);
         }
-        if (s.startsWith("k51") || s.startsWith("k2k4")) {
-            return new ParsedAddress("ipns", s);
+        if (s.startsWith("k51")) {
+            return classifyIpnsTarget(s);
         }
         throw new IOException("Unrecognized CID / IPNS / DNSLink address: " + raw);
     }
 
     private static ParsedAddress classifyIpnsTarget(String target) throws IOException {
-        if (target == null || target.isBlank() || target.contains("..") || target.indexOf('\0') >= 0) {
+        if (target == null || target.isBlank() || target.contains("..") || hasUnsafeTargetChar(target)) {
             throw new IOException("Invalid IPNS/DNSLink target: " + target);
         }
         if (target.contains(".") && !target.startsWith("k51") && !target.startsWith("k2k4")) {
             return new ParsedAddress("dnslink", target);
         }
-        return new ParsedAddress("ipns", target);
+        if (CANONICAL_K51.matcher(target).matches()) {
+            return new ParsedAddress("ipns", target);
+        }
+        throw new IOException("IPNS address requires a canonical lowercase k51 Ed25519 key: " + target);
+    }
+
+    private static boolean hasUnsafeTargetChar(String target) {
+        for (int i = 0; i < target.length(); i++) {
+            char c = target.charAt(i);
+            if (c <= 0x20 || c == 0x7F || Character.isWhitespace(c)
+                    || c == '/' || c == '\\' || c == '?' || c == '#') {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String stripSuffix(String s) {
