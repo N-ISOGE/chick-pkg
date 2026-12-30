@@ -539,20 +539,22 @@ At the parser level, a value option whose next argument is missing or begins wit
 
 ### 5.3 Commands
 
+`status` and `config-get` make zero Kubo RPCs. Their seeding and pin fields describe the last saved peer. A missing record for that peer displays `UNPINNED` and an empty CID. These fields cannot establish current node identity.
+
 | Command | stdin | Result keys (besides `ok`) |
 | --- | --- | --- |
 | `version-check` | — | `version`, `commit`, `endpoint` |
-| `inspect --address "<ipns://...\|bafy...>"` or `inspect --id <subscription>` | — | `address`, `sourceKind`, `resolvedCid`, `signed`, `signatureValid`, `signatureError`, `publisherIpnsId`, `delegatedIpns`, `packageId`, `packageName`, `version`, `fileCount`, `chartCount`, `charts[]` (first 200 paths), `warnings[]`. Reads via Kubo without saving trust, files or pins. Invalid signatures and missing required signatures set `ok=false` and exit 1. |
+| `inspect --address "<ipns://...\|bafy...>"` or `inspect --id <subscription>` | — | `address`, `sourceKind`, `resolvedCid`, `signed`, `signatureValid`, `signatureError`, `publisherIpnsId`, `delegatedIpns`, `packageId`, `packageName`, `version`, `fileCount`, `chartCount`, `charts[]` (first 200 paths), `warnings[]`. Requests fresh IPNS resolution (`nocache=true`) and reads via Kubo without saving trust, files or pins. Invalid signatures and missing required signatures set `ok=false` and exit 1. |
 | `recover` | — | `recovered` is true if the pending journal was processed under the data lock, false if none existed. Requires no Kubo connection. |
-| `status` | — | `subscriptions[]`: `id`, `name`, `address`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
+| `status` | — | `activePeerId` (last saved peer), `subscriptions[]` with `id`, `name`, `address`, `lifecycle`, `seedingState`, `trustedIpnsId`, `keyScope`, `lastCid`, `pinnedCid`, `lastSyncEpochMs` |
 | `sync [--id]` | — | `results[]`: `id`, `name`, `resolvedCid`, `upToDate`, `downloadedFiles`, `deletedFiles`, `origBackups`, `addedCharts[]`, `warnings[]` |
 | `reconcile [--id] [--verify-hashes]` | — | `ReconcileReport` fields (Spec 04 §5) |
 | `peer-ack [--confirm-peer]` | — | `peerId` |
-| `unpin --id [--scope]` | — | `id`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `warning`, `verified`, `ownershipReleased`, `peerKnown`, `seedingState` (Spec 04 §4.6) |
-| `remove --id [--keep-pins] [--allow-offline]` | — | `id`, `releasePins`, `deletedDir`, `filesDeleted`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `kuboOfflineSkipped`, `warning` (`ok` is `false` for an unknown subscription) |
+| `unpin --id [--scope]` | — | `id`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `warning`, `verified`, `ownershipReleased`, `peerKnown`, `seedingState` (Spec 04 §4.6). `UNKNOWN` returns `ok=false` and exits 1. Inspect `mfsDriftBlocked` separately. |
+| `remove --id [--keep-pins] [--allow-offline]` | — | `id`, `releasePins`, `deletedDir`, `filesDeleted`, `pinsRemoved`, `mfsRemoved`, `mfsDriftBlocked`, `kuboOfflineSkipped`, `warning` (an unknown subscription sets `ok=false` and exits 1) |
 | `mfs-detach --id [--published]` | — | `id`, `published`, `detached` |
 | `journal-quarantine` | — | `quarantinedPath` |
-| `config-get` | — | `kubo`, `policy`, `subscriptions[]` (§5.4) |
+| `config-get` | — | `last_active_peer_id`, `kubo`, `policy`, `subscriptions[]` (§5.4) |
 | `config-set` | JSON | — |
 | `scan-local --dir` | — | `id`, `name`, `version`, `ignored_count`, `song_dirs`, `excluded_nested`, `excludedNestedPackages`, `authoring_state`, `warnings`, `files[]` (`path`, `category`, `sha256`, `fileSize`, `preserve`) |
 | `meta-get --dir` | — | `exists`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `source_sha256` (from `chick-pkg.toml`, or suggested defaults when `exists` is `false`, in which case `source_sha256` is `""`) |

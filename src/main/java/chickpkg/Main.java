@@ -342,20 +342,22 @@ public final class Main {
                 List<Map<String, Object>> items = new ArrayList<>();
                 for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
                     ChickPkgConfig.State.PackageRecord rec = st.packages.get(sub.id());
+                    var pinView = st.packagePinView(rec);
                     Map<String, Object> item = new LinkedHashMap<>();
                     item.put("id", sub.id());
                     item.put("name", sub.name());
                     item.put("address", sub.source());
                     item.put("lifecycle", ChickPkgConfig.lifecycleOf(sub, rec).name());
-                    item.put("seedingState", rec == null ? "UNPINNED" : rec.seedingState().name());
+                    item.put("seedingState", pinView.seedingState().name());
                     item.put("trustedIpnsId", rec == null ? "" : rec.trustedIpnsId);
                     item.put("keyScope", rec == null ? "" : rec.keyScope);
                     item.put("lastCid", rec == null ? "" : rec.lastCid);
-                    item.put("pinnedCid", rec == null ? "" : rec.pinnedCid);
+                    item.put("pinnedCid", pinView.pinnedCid());
                     item.put("lastSyncEpochMs", rec == null ? 0L : rec.lastSyncEpochMs);
                     items.add(item);
                 }
                 resp.put("ok", true);
+                resp.put("activePeerId", st.lastActivePeerId == null ? "" : st.lastActivePeerId);
                 resp.put("subscriptions", items);
             }
             case "sync" -> {
@@ -478,7 +480,7 @@ public final class Main {
         out.write((JsonCodec.stringify(resp) + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
         if (Boolean.FALSE.equals(resp.get("valid"))
-                || ("verify-offline".equals(cmd) || "inspect".equals(cmd)) && Boolean.FALSE.equals(resp.get("ok")))
+                || Set.of("verify-offline", "inspect", "unpin", "remove").contains(cmd) && Boolean.FALSE.equals(resp.get("ok")))
             System.exit(1);
     }
 
