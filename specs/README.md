@@ -26,6 +26,7 @@ Where a specification and the reference implementation disagree, the disagreemen
 | 02 | [Signing & Trust](./02-signing-and-trust-spec.md) | Ed25519 keys and scopes, `chick-pkg-sig.json` envelope, files digest, IPNS identity binding, rollback and signer-change rejection, snapshot versus subscription trust, offline self-verification. |
 | 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json` (`song.download`, `library.notify`, `chart.resolve`), process isolation, `--stdio` NDJSON JSON-RPC 2.0, four-step `download` order, read-only `chart.resolve`, error codes, legacy table IPFS hints, `--cli` (including `lookup` and `verify-offline`), `--gui`. |
 | 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` and `PARTIAL_APPLY`, `state.json` v2, `config.toml` (`source_kind`, `mode`), per-subscription index, signature and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
+| 05 | [Stage 2 Subpackages (v0.2+ Draft)](./05-stage2-subpackages-spec.md) | *Planned for v0.2+ (out of scope for v0.1.0 runtime).* Dual-mode lock-first recursive subpackage resolution (`locked` default vs. `--refresh-subpackages`), 2-file contract (`chick-pkg-index.json` `subpackages[]` + embedded `chick-pkg-sig-v4`), 5-step execution pipeline and state transition table, CLI/GUI/failure-code contracts, and lock-free (`L0`-free) recursive `verify-offline`. |
 
 Related non-normative documentation:
 

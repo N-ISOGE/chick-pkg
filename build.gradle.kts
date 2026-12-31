@@ -93,7 +93,8 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             "01-package-format-spec.md",
             "02-signing-and-trust-spec.md",
             "03-host-protocol-spec.md",
-            "04-sync-wal-and-state-spec.md"
+            "04-sync-wal-and-state-spec.md",
+            "05-stage2-subpackages-spec.md"
         )
         for (name in specsRequired) {
             checkLinks(specsDir, specsDir.resolve(name), "specs/$name")

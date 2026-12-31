@@ -81,6 +81,8 @@ After trimming, `ipns` and `public_key` MUST contain neither characters below U+
 
 A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Both dynamic fields, when supplied, MUST identify the same key at verification.
 
+*Informative note:* In `v0.2+` Stage 2 recursive resolution, `chick-pkg.toml` retains this exact intent-only declaration boundary while publish-time lock snapshots (`resolved_cid`, `files_digest`, `signed_at_epoch_ms`) live in `chick-pkg-index.json`; see [Stage 2 Subpackages](./05-stage2-subpackages-spec.md).
+
 ### 2.3 Lossless editing
 
 The metadata editor MUST require nonblank `id`, `name` and `version`. It MUST parse an existing document before editing and reject a present schema other than integer `1`. It MAY supply a missing schema. It MUST update only `schema`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile` and, when the caller supplies a value, `absorb_nested` at the root, removing the legacy `meta.authors` and `meta.event` entries. An omitted `absorb_nested` leaves the existing key untouched. When `event` is null or blank the editor MUST remove the root `event` key instead of writing `event = ""`. It MAY remove an emptied parent table only when no elements or attached comments remain.
