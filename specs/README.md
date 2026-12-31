@@ -4,7 +4,7 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-00` (Suite Index) |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema/Protocol Versions | Host protocol `1` · `state.json` `schemaVersion` `2` (reads `1`) · `tx.journal` `schemaVersion` `3` (reads `2`) · `tool.json` `manifestVersion` `1` · `chick-pkg-index.json` `schemaVersion` `1` · `chick-pkg-sig.json` `schema` `1` |
+| Schema/Protocol Versions | Host protocol `1` · `state.json` `schemaVersion` `2` (reads `1`) · `tx.journal` `schemaVersion` `3` (reads `2`) · `tool.json` `manifestVersion` `1` · `chick-pkg-index.json` `schemaVersion` `1` (embedded `chick-pkg-sig-v4` signature) |
 | Reference Implementation | `chick-pkg` 0.1.0 (Java 17, `src/main/java/chickpkg/`) |
 
 ## 1. Purpose
@@ -22,10 +22,10 @@ Where a specification and the reference implementation disagree, the disagreemen
 
 | ID | Document | Scope |
 | --- | --- | --- |
-| 01 | [Package Format](./01-package-format-spec.md) | `chick-pkg.toml` metadata, derived `chick-pkg-index.json` index, `chick-pkg.json` manifest, file categories, leaf-chart tracing, BGA classification, reserved metadata names, path rules, limits. |
-| 02 | [Signing & Trust](./02-signing-and-trust-spec.md) | Ed25519 keys and scopes, `chick-pkg-sig.json` envelope, files digest, IPNS identity binding, rollback and signer-change rejection, snapshot versus subscription trust, offline self-verification. |
+| 01 | [Package Format](./01-package-format-spec.md) | Pure 2-file wire format (`chick-pkg.toml` + `chick-pkg-index.json`), `package_kind`, `[x.*]` extensions, pre-frozen Stage 2 `[sabun]` and `[[subpackages]]` schemas, leaf-chart tracing, BGA classification, reserved metadata names, path rules, Kubo delegation & 16 MiB metadata cap. |
+| 02 | [Signing & Trust](./02-signing-and-trust-spec.md) | 2-tier Ed25519 keys and scopes, embedded `chick-pkg-sig-v4` signature inside `chick-pkg-index.json`, files digest, IPNS delegation binding, rollback and signer-change rejection, snapshot versus subscription trust, offline self-verification. |
 | 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json` (`song.download`, `library.notify`, `chart.resolve`), process isolation, `--stdio` NDJSON JSON-RPC 2.0, four-step `download` order, read-only `chart.resolve`, error codes, legacy table IPFS hints, `--cli` (including `lookup` and `verify-offline`), `--gui`. |
-| 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` and `PARTIAL_APPLY`, `state.json` v2, `config.toml` (`source_kind`, `mode`), per-subscription index, signature and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
+| 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` and `PARTIAL_APPLY`, `state.json` v2 (with `legacyUnattributed` v1 quarantine), `config.toml` (`source_kind`, `mode`), single-file atomic per-subscription generation (`indexes/<id>.json`) and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
 
 Related non-normative documentation:
 
@@ -64,8 +64,7 @@ The following table lists selected versioned artifacts. Not every format carries
 | Host protocol | `initialize.params.protocolVersion` | `1` | Hosts MUST send integer `1`; the reference daemon treats an absent or non-integral value as unspecified and compares the low 32 bits of a parsed signed 64-bit integer against `1` (see [Spec 03 §2.4](./03-host-protocol-spec.md#24-initialize)) |
 | `tool.json` | `manifestVersion`, `rpc.protocol` | `1`, `[1]` | — (written by the Tool, read by the Host) |
 | `tool.json` | `capabilities["song.download"]`, `capabilities["library.notify"]`, `capabilities["chart.resolve"]` | `[1]`, `[1]`, `[1]` | — (a Host reads them from the manifest, not from `initialize`) |
-| `chick-pkg-index.json` | `schemaVersion` | `1` | `1` only (exact integer, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)) |
-| `chick-pkg-sig.json` | `schema` | `1` | `1` only ([Spec 02 §3](./02-signing-and-trust-spec.md#3-signature-envelope--chick-pkg-sigjson)) |
+| `chick-pkg-index.json` | `schemaVersion`, `signature.schema` | `1`, `1` (`chick-pkg-sig-v4`) | `1` only (exact integer, [Spec 01 §6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson) & [Spec 02 §3](./02-signing-and-trust-spec.md#3-embedded-signature-envelope--chick-pkg-indexjsonsignature)) |
 | `state.json` | `schemaVersion` | `2` | `1`, `2` (absent is treated as `1`) |
 | `tx.journal` | `schemaVersion` | `3` | `2`, `3` (MUST be present for recovery) |
 
@@ -92,3 +91,17 @@ The reference implementation guarantees the following; alternative implementatio
 3. **Codec encapsulation.** All JSON parsing and serialization passes through a single strict codec (`chickpkg.json.JsonCodec`) and all TOML through a single codec (`chickpkg.toml.TomlCodec`). No other module references codec-library types; this is enforced by a build-time boundary check. Replacing a codec library therefore cannot change any wire or on-disk format defined in this suite.
 4. **Strict JSON profile.** Every JSON document defined in this suite is RFC 8259 JSON parsed in strict mode with: duplicate object keys rejected, maximum nesting depth 64, non-finite numbers rejected, trailing content rejected, and integer tokens fitting a signed 64-bit integer preserved exactly (other numeric tokens are decoded as finite doubles). Serialization disables HTML escaping (`<`, `>`, `&`, `=`, `'` are emitted literally) and serializes `null` values explicitly.
 5. **Strict TOML profile.** TOML documents are parsed as TOML v1.0; any parse error MUST cause a fail-closed refusal without rewriting the file.
+
+## 6. Three-Tier Release Train
+
+To keep wire formats stable without inflating the initial release scope, `chick-pkg` follows a 3-tier release train:
+
+1. **`v0.1.0` — Base Release Gate (wire & schema freeze):**
+   - Pure 2-file package wire format (`chick-pkg.toml` + `chick-pkg-index.json` with embedded `chick-pkg-sig-v4` signature). Separate `chick-pkg-sig.json`, explicit `chick-pkg.json`, TOML-without-index remote traversal, and unindexed plain-tree package sync are retired.
+   - Maximize Kubo delegation: artificial client-side payload size and file-count caps (8 GiB / 16 GiB / 4 GiB / 100,000 entries) are retired; only the 16 MiB metadata cap (`KuboClient.MAX_MANIFEST_BYTES`) and 16 MiB on-demand chart hash verification cap remain.
+   - Stage 2 schema pre-freeze (schema and `chick-pkg-sig-v4` signature coverage **only**, no Stage 2 runtime): `package_kind` (`pack` | `sabun` | `collection`), `[x.*]` TOML extension namespaces, `[sabun]` base-package binding fields, and `[[subpackages]]` (`required`, optional `mode`) are frozen in `v0.1.0` so `v0.2+` can add runtime support without a breaking wire migration.
+   - `state.json` v2 (preserving `legacyUnattributed` v1 pin quarantine), WAL v3, 2-tier TUF-lite keys, and single-file atomic `<dataDir>/indexes/<id>.json` generation storage.
+2. **`v0.1.x` — Incremental Operational Improvements:**
+   - Additive operational enhancements on top of the frozen `v0.1.0` wire contract: configurable `trusted_publisher` pinning, optional external `KeySyncBackend` / inline drift remediation, lock granularity and Kubo RPC efficiency improvements.
+3. **`v0.2+` — Stage 2 Runtime:**
+   - Runtime execution of the pre-frozen Stage 2 schemas: recursive `[[subpackages]]` resolution/synchronization and `[sabun]` overlay runtime, remaining wire-compatible with packages signed under `v0.1.0`.

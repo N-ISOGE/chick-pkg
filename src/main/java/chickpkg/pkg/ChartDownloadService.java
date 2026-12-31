@@ -26,19 +26,17 @@ public final class ChartDownloadService {
     private final PackageService service;
     private final Path dataDir;
     private final Path gameBaseDir;
-    private final ChickPkgManifest.Limits limits;
 
-    ChartDownloadService(PackageService service, Path dataDir, Path gameBaseDir, ChickPkgManifest.Limits limits) {
+    ChartDownloadService(PackageService service, Path dataDir, Path gameBaseDir) {
         this.service = service;
         this.dataDir = dataDir;
         this.gameBaseDir = gameBaseDir;
-        this.limits = limits;
     }
 
     /** Lookup-only instance: never opens Kubo, takes the data lock, recovers the WAL or writes. */
     public static ChartDownloadService readOnly(Path dataDir, Path gameBaseDir) {
         return new ChartDownloadService(null, dataDir.toAbsolutePath().normalize(),
-                gameBaseDir.toAbsolutePath().normalize(), ChickPkgManifest.Limits.DEFAULT);
+                gameBaseDir.toAbsolutePath().normalize());
     }
 
     /** The write lock stayed held by another operation for the whole download backoff window. */
@@ -157,10 +155,9 @@ public final class ChartDownloadService {
             String delegation = PackageService.storedDelegation(rec);
             if (!stored.signed()) return delegation.isEmpty() && rec.trustedIpnsId.isBlank()
                     && rec.authenticatedPackageId.isBlank();
-            var signature = PackageIndexStore.loadSignature(dataDir, stored.id());
-            if (signature.isEmpty()) return false;
-            var env = PackageSigner.parseEnvelope(signature.get());
             var index = stored.index();
+            var env = index.signature();
+            if (env == null) return false;
             String digest = LocalPackageSigner.computeFilesDigest(index.toManifestFiles());
             return digest.equals(env.filesDigest()) && digest.equals(stored.signedFilesDigest())
                     && env.ipnsId().equals(stored.signerIpnsId())
@@ -168,7 +165,8 @@ public final class ChartDownloadService {
                     && (rec.authenticatedPackageId.isBlank() || rec.authenticatedPackageId.equals(env.id()))
                     && (rec.signedFilesDigest.isBlank() || rec.signedFilesDigest.equals(digest))
                     && rec.signedAtEpochMs <= env.signedAtEpochMs()
-                    && PackageSigner.verifyEnvelope(env, index.id(), index.version(), null, digest, null,
+                    && PackageSigner.verifyEnvelope(env, index.id(), index.version(), index.packageKind(),
+                            null, digest, index.sabun(), index.subpackages(),
                             rec.trustedIpnsId, delegation).valid();
         } catch (IOException | IllegalArgumentException invalid) {
             return false;
@@ -343,7 +341,7 @@ public final class ChartDownloadService {
                     + " md5=" + shortHash(md5));
 
             try (KuboClient kubo = service.openKubo(cfg)) {
-                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE);
                 updater.recoverIfNeeded();
 
                 Path baseDir = null;
@@ -497,7 +495,7 @@ public final class ChartDownloadService {
         };
         WalUpdater.ApplyResult applied;
         try (KuboClient kubo = service.openKubo(cfg)) {
-            var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+            var updater = new WalUpdater(dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE);
             try {
                 applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.seeding, cfg.includeBga,
                         cancel, progress, verifier);
@@ -577,13 +575,10 @@ public final class ChartDownloadService {
         try {
             var rootMeta = PackageService.probeRootMetadata(kubo, diffCid);
             List<KuboClient.LsLink> links = rootMeta.links();
-            boolean signed = rootMeta.hasSignature();
-            if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
-            long cumulative = 0;
             if (links.isEmpty()) {
+                if (trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
                 Path tmp = stagingDir.resolve("single-payload");
-                KuboClient.CatResult res = kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
-                cumulative += res.bytes();
+                kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
                 String ext = looksLikeJson(tmp) ? ".bmson" : ".bms";
                 String rel = PathSafety.normalizeRelativePath(diffCid.substring(0, Math.min(20, diffCid.length())) + ext);
                 Path finalStaged = PathSafety.resolveContained(stagingDir, rel);
@@ -591,13 +586,16 @@ public final class ChartDownloadService {
                 stagedRelToFile.put(rel, finalStaged);
             } else {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-                if (signed) {
-                    // Only authenticated descriptors may supply payload. Never append the source's own metadata.
-                    var manifest = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta.names(),
-                            state, candidate, trust).manifest();
-                    tree.putAll(manifest.files);
+                boolean signed = false;
+                if (rootMeta.names().contains(ChickPkgIndex.FILE_NAME)) {
+                    // Pure 2-file package: verify generation (including embedded signature if present or required).
+                    var generation = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta.names(),
+                            state, candidate, trust);
+                    signed = generation.isSigned();
+                    tree.putAll(generation.manifest().files);
                     tree.remove(ChickPkgToml.FILE_NAME);
                 } else {
+                    if (trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
                     service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
                 }
                 PathSafety.checkCaseCollisions(tree.keySet());
@@ -607,13 +605,11 @@ public final class ChartDownloadService {
                     if (signed && (descriptor.fileSize() < 0 || descriptor.sha256().isBlank()))
                         throw new IOException("Incomplete signed file descriptor: " + rel);
                     if (cancel != null) cancel.throwIfCancelled();
-                    long remaining = limits.maxPackageDownloadBytes() - cumulative;
                     Path staged = PathSafety.resolveContained(stagingDir, rel);
                     long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
-                    KuboClient.CatResult res = kubo.catToFile(
-                            diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
+                    kubo.catToFile(
+                            diffCid + "/" + rel, staged, Long.MAX_VALUE,
                             statSize >= 0 ? statSize : null, signed ? descriptor.sha256() : null, cancel, progress);
-                    cumulative += res.bytes();
                     stagedRelToFile.put(rel, staged);
                 }
             }

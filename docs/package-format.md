@@ -26,6 +26,7 @@ Every field is type-checked strictly: a value of the wrong TOML type (for exampl
 
 ```toml
 absorb_nested = false             # true = absorb subfolders that have their own chick-pkg.toml
+package_kind = "pack"             # optional: "pack" (default) | "sabun" | "collection"
 key_scope = "publisher"           # optional for signing. A package key can only maintain the IPNS pointer.
 
 [bga]
@@ -38,22 +39,37 @@ patterns = ["work/**", "**/*.psd"]   # extra exclusions at packaging/index time 
 [preserve]
 paths = ["song01/custom.bms"]     # never overwrite a locally modified copy
 
+# Stage 2 schema pre-freeze (validated & signed in v0.1.0; overlay/recursive runtime ships in v0.2+)
 [sabun]
 org_md5 = ["fedcba9876543210fedcba9876543210"]   # base charts referenced by a diff pack
+base_id = "base-pack"                            # optional base package id
+base_cid = "bafy..."                             # optional fixed base CID (mutually exclusive with base_ipns/base_public_key)
+overlay_mode = "add_only"                        # "add_only" (default when base target set) | "override"
 
 [[subpackages]]
 id = "extra-pack"
 path = "extra"                    # defaults to id
 cid = "bafy..."                   # fixed snapshot (covered by parent signature)
+required = true                   # optional, defaults to true
+mode = "pinned"                   # optional: "pinned" | "dynamic"
 
 [[subpackages]]
 id = "live-pack"
 ipns = "k51..."                   # dynamic tracking (or public_key = "...")
+required = false
+mode = "dynamic"
+
+[x.mytool]                        # reserved vendor/tool extension namespace ([x.<namespace>] tables)
+custom_tag = "demo"
 ```
 
 Only a `publisher` key can sign a package. The parser recognizes `key_scope = "package"`, but signing rejects it. To delegate an IPNS pointer, use `--ipns-key` with a separate `package` key.
 
-Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
+`package_kind` defaults to `"pack"` and must be one of `"pack"`, `"sabun"`, or `"collection"`. `[x.<namespace>]` accepts arbitrary extension sub-tables (each namespace under `[x]` must be a table with a non-blank name).
+
+`[sabun]` and `[[subpackages]]` schemas are **frozen in `v0.1.0`** and covered by `chick-pkg-sig-v4`, while automatic sabun overlay and recursive subpackage sync runtime are deferred to **`v0.2+` (Stage 2)**:
+- `[sabun]` accepts only `org_md5`, `base_id`, `base_cid`, `base_ipns`, `base_public_key`, and `overlay_mode` (`"add_only"` or `"override"`). `base_cid` cannot be combined with `base_ipns`/`base_public_key`.
+- Each `[[subpackages]]` entry accepts only `id`, `path`, `cid`, `ipns`, `public_key`, `required` (boolean, default `true`), and optional `mode` (`"pinned"` or `"dynamic"`). Each entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*: it parses, but publishing a package that contains one is refused.
 
 ### Glob Rules
 
@@ -96,7 +112,7 @@ my-pack/
 | Same filename across songs (`bga.mp4`) | `#BMPxx`, `#VIDEOFILE`, `#STAGEFILE` resolve strictly relative to the referencing chart's folder. |
 | Author-bundled extras (`.bms_`, `.xxx`, `readme.txt`) | Preserved as regular files. |
 | Nested `chick-pkg.toml` | Excluded as an independent package by default; set `absorb_nested = true` to absorb. |
-| Diff packs (`[sabun]`) | Treated as normal packages without a special overlay merge engine; `org_md5` is descriptive metadata. |
+| Diff packs (`[sabun]`) | In `v0.1.0`, treated as normal packages without an overlay merge engine (`[sabun]` schema and `chick-pkg-sig-v4` coverage are frozen; overlay runtime ships in `v0.2+`). |
 
 ### Path Safety & Original Filenames
 Filenames are preserved exactly as authored (including valid special characters and mojibake filenames referenced by charts; BMS headers parse UTF-8 with CP932 fallback). Only unsafe paths are rejected:
@@ -104,11 +120,11 @@ Filenames are preserved exactly as authored (including valid special characters 
 - Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`)
 - Forbidden characters (`< > : " / \ | ? *`, control chars) or trailing dot/space
 - Case-insensitive (NTFS) path collisions
-- Reserved metadata names: `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` in **any letter case** (`CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase files may sit at the package root, and they are metadata, not payload. The same rule applies to a `chick-pkg.json` file list, to the derived `chick-pkg-index.json` file list and to packages read from IPFS.
+- Reserved metadata names: `chick-pkg.toml`, `chick-pkg-index.json`, `chick-pkg-sig.json`, `chick-pkg.sig.json`, and `chick-pkg.json` in **any letter case** (`CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json`, `Chick-Pkg.toml`, ...) are refused as ordinary files. Only the exact lowercase `chick-pkg.toml` and `chick-pkg-index.json` may sit at the package root as metadata, not payload. The same rule applies to the derived `chick-pkg-index.json` file list and to packages read from IPFS.
 - The plugin data directory (`--data-dir`) must not be inside the package folder, and the package folder must not be inside the data directory. Either overlap stops the scan with `Package and data directories must not overlap`.
 
 ### 2-Tier Ignore
-Default built-in ignores always skip dot-directories (`.git/`, etc.), the root `chick-pkg-index.json` and `chick-pkg-sig.json` (both are generated at publish time), and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns` (see [Glob Rules](#glob-rules)). Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
+Default built-in ignores always skip dot-directories (`.git/`, etc.), the root reserved metadata files (`chick-pkg-index.json`, `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`), and OS/runtime clutter at packaging time: `.beatoraja-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`. Extend with `[ignore].patterns` (see [Glob Rules](#glob-rules)). Ignored files never enter the index. Always verify with `--cli scan-local --dir <path>` before publishing.
 
 ---
 
@@ -122,38 +138,17 @@ Default built-in ignores always skip dot-directories (`.git/`, etc.), the root `
 
 ---
 
-## 4. Client Resolution Order, `chick-pkg.json` & Safety Limits
+## 4. Pure 2-File Resolution, Derived Index & Kubo Delegation
 
-Clients inspect a package root CID in order:
-1. **`chick-pkg-index.json`** (derived package index, `schemaVersion: 1`, written by the standard publisher; see [Derived Index](#derived-index-chick-pkg-indexjson))
-2. **`chick-pkg.toml`** (standard author metadata; the standard publisher writes `chick-pkg.toml` + `chick-pkg-index.json` + `chick-pkg-sig.json`)
-3. **`chick-pkg.json`** (optional explicit index, `schemaVersion: 1`, supported for external/pre-indexed packs)
-4. **Plain tree** (legacy difficulty-table fallback; see [Legacy Table IPFS Rules](legacy-table-ipfs.md))
+Clients resolve every `chick-pkg` package root CID strictly via the **pure 2-file wire format**:
+1. **`chick-pkg-index.json`** (required derived package index, `schemaVersion: 1`, carrying `files[]`, `toml`, `charts[]`, and the optional embedded `signature` object; see [Derived Index](#derived-index-chick-pkg-indexjson)).
+2. **`chick-pkg.toml`** (required author metadata, bound by SHA-256 and byte length to `chick-pkg-index.json`'s `toml` descriptor).
 
-```json
-{
-  "schemaVersion": 1,
-  "id": "sample-pack",
-  "name": "Sample Pack",
-  "version": "2026-12-28-r1",
-  "charts": [
-    {
-      "path": "song01/another.bms",
-      "md5": "0123456789abcdef0123456789abcdef",
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "org_md5": ["fedcba9876543210fedcba9876543210"]
-    }
-  ],
-  "files": [
-    { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "category": "chart", "preserve": false },
-    { "path": "song01/bga.mp4", "fileSize": 12451840, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "category": "bga", "preserve": false }
-  ]
-}
-```
+Legacy remote package fallbacks (`chick-pkg-sig.json`, explicit `chick-pkg.json`, TOML-only remote tree traversal, and unindexed plain-tree package sync) are retired in `v0.1.0`. For legacy difficulty-table `hints.appendIpfs` diff placement, see [Legacy Table IPFS Rules](legacy-table-ipfs.md).
 
 ### Derived Index (`chick-pkg-index.json`)
 
-`--cli publish` (and the GUI) generates `chick-pkg-index.json` from the same scan that it signs and uploads it next to `chick-pkg-sig.json`. You never write it by hand. It lets a subscriber learn every file, size, SHA-256 and chart hash of a release by reading three small files (index, TOML, signature) instead of walking the whole tree.
+`--cli sign` and `--cli publish` (and the GUI) generate `chick-pkg-index.json` from the scan and embed the `chick-pkg-sig-v4` signature inside its `signature` object (unsigned indexes omit `signature`). You never write it by hand. It lets a subscriber learn every file, size, SHA-256, chart hash, and signature of a release by reading two small files (`chick-pkg-index.json` and `chick-pkg.toml`) instead of walking the whole tree.
 
 ```json
 {
@@ -171,7 +166,21 @@ Clients inspect a package root CID in order:
   "files": [
     { "path": "song01/another.bms", "fileSize": 48120, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "category": "chart", "preserve": false }
   ],
-  "toml": { "path": "chick-pkg.toml", "fileSize": 123, "sha256": "0c9a9dcba4408f8027f8643656a2e440b17987512e61263caa9c1c44611c6826", "category": "other", "preserve": false }
+  "toml": { "path": "chick-pkg.toml", "fileSize": 123, "sha256": "0c9a9dcba4408f8027f8643656a2e440b17987512e61263caa9c1c44611c6826", "category": "other", "preserve": false },
+  "signature": {
+    "schema": 1,
+    "key_algo": "ed25519",
+    "key_format": "pem-pkcs8-cleartext",
+    "key_scope": "publisher",
+    "id": "sample-pack",
+    "version": "2026-12-28-r1",
+    "files_digest": "…",
+    "signed_at_epoch_ms": 1735344000000,
+    "public_key": "…",
+    "ipns_id": "k51…",
+    "delegated_ipns": "",
+    "signature": "…"
+  }
 }
 ```
 
@@ -182,14 +191,14 @@ Clients inspect a package root CID in order:
 | `files[]` | Every retained payload file **except** the root TOML. All five fields (`path`, `fileSize`, `sha256`, `category`, `preserve`) are required. Reserved metadata names are refused. |
 | `toml` | The root `chick-pkg.toml` descriptor (same five fields, path exactly `chick-pkg.toml`, never category `chart`). It takes part in the signed digest. |
 | `charts[]` | One lookup entry per chart: `path`, `md5`, `sha256` and optional `org_md5` (base-chart MD5 hints from `[sabun].org_md5`). Every chart must match a `files[]` entry with category `chart` and the **same `sha256`**, otherwise the whole index is rejected (`Chart disagrees with indexed file`). |
+| `signature` | Optional embedded `chick-pkg-sig-v4` envelope (required for `subscription` sources; optional for literal-CID `snapshot` sources). Must not be covered by `files_digest`. |
 
-The index itself and `chick-pkg-sig.json` are excluded from `files_digest`, so adding or regenerating them never invalidates a signature. Charts' `md5` and `org_md5` are lookup hints only; a download always re-verifies the requested hash against real bytes. Subscribers keep the verified index and signature under `<dataDir>/indexes/<id>.json` and `<dataDir>/signatures/<id>.json` (never inside `ipfs/<name>/`), and a volatile stat cache under `<dataDir>/cache/<id>.json` that only skips re-hashing unchanged managed files. The normative rules are in the repository-only [Package Format spec](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson) (not part of the bundled docs).
+The index itself (and its embedded `signature`) is excluded from `files_digest`, so regenerating `chick-pkg-index.json` never invalidates a signature. Charts' `md5` and `org_md5` are lookup hints only; a download always re-verifies the requested hash against real bytes. Subscribers keep the verified index (including its embedded signature) atomically in a single file `<dataDir>/indexes/<id>.json` (never inside `ipfs/<name>/`), and a volatile stat cache under `<dataDir>/cache/<id>.json` that only skips re-hashing unchanged managed files. The normative rules are in the repository-only [Package Format spec](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson) (not part of the bundled docs).
 
-### Default Resource Limits
-- Max package download: **8 GiB**
-- Max total extraction size: **16 GiB**
-- Max single file size: **4 GiB**
-- Max file entries: **100,000**
+### Resource Limits & Kubo Delegation
+`chick-pkg` delegates package payload sizing, chunking, streaming, and storage quotas to Kubo and the host OS — artificial client-side payload byte and entry-count caps are retired in `v0.1.0`:
+- **Metadata file cap:** **16 MiB** (`chick-pkg-index.json` and `chick-pkg.toml`)
+- **On-demand chart hash verification cap:** **16 MiB** per chart file
 
 Updates use 3-way SHA-256 diffing (`MANAGED`, `MODIFIED_BY_USER` → `.orig` backup/preserve, `USER_DELETED`, `UNTRACKED`) and a same-volume, four-stage local recovery journal (`tx.journal` v3: `STAGING -> BACKUP_OLD -> MOVED_NEW -> COMMITTED`). File moves are separate. Recovery restores local state, while remote pin and MFS changes may require operator action.
 

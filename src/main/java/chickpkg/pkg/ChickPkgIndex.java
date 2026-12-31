@@ -1,5 +1,9 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.PackageSigner;
+import chickpkg.crypto.PackageSigner.SabunBinding;
+import chickpkg.crypto.PackageSigner.SignedEnvelope;
+import chickpkg.crypto.PackageSigner.SubpackageEntry;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 
@@ -8,9 +12,23 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** Derived chart lookup and the file descriptors used to reconstruct the signed digest. */
-public record ChickPkgIndex(int schemaVersion, String id, String version,
-        List<ChartEntry> charts, List<FileEntry> files) {
+/**
+ * Pure 2-file package index ({@code chick-pkg-index.json}, {@code schemaVersion = 1}):
+ * derived chart lookup, file descriptors used to reconstruct {@code files_digest},
+ * {@code package_kind}, Stage 2 {@code [sabun]} / {@code [[subpackages]]} schema fields,
+ * and the optional embedded {@code chick-pkg-sig-v4} signature envelope.
+ */
+public record ChickPkgIndex(
+        int schemaVersion,
+        String id,
+        String version,
+        String packageKind,
+        SabunBinding sabun,
+        List<SubpackageEntry> subpackages,
+        List<ChartEntry> charts,
+        List<FileEntry> files,
+        SignedEnvelope signature
+) {
     public static final String FILE_NAME = "chick-pkg-index.json";
     public static final int SCHEMA_VERSION = 1;
     private static final Pattern VERSION = Pattern.compile(
@@ -28,8 +46,21 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             boolean preserve) {}
 
     public ChickPkgIndex {
+        packageKind = (packageKind == null || packageKind.isEmpty()) ? PackageSigner.DEFAULT_PACKAGE_KIND : packageKind;
+        sabun = sabun == null ? SabunBinding.EMPTY : sabun;
+        subpackages = subpackages == null ? List.of() : List.copyOf(subpackages);
         charts = List.copyOf(charts);
         files = List.copyOf(files);
+    }
+
+    public ChickPkgIndex(int schemaVersion, String id, String version,
+            List<ChartEntry> charts, List<FileEntry> files) {
+        this(schemaVersion, id, version, PackageSigner.DEFAULT_PACKAGE_KIND, SabunBinding.EMPTY,
+                List.of(), charts, files, null);
+    }
+
+    public ChickPkgIndex withSignature(SignedEnvelope env) {
+        return new ChickPkgIndex(schemaVersion, id, version, packageKind, sabun, subpackages, charts, files, env);
     }
 
     public static ChickPkgIndex parse(String jsonText) throws IOException {
@@ -43,6 +74,61 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
         String version = JsonCodec.asString(root, "version");
         if (id == null || id.isBlank() || version == null || !version.isEmpty() && !VERSION.matcher(version).matches())
             throw new IOException("Invalid package index id or version");
+
+        String packageKind = PackageSigner.DEFAULT_PACKAGE_KIND;
+        if (root.containsKey("package_kind")) {
+            if (!(root.get("package_kind") instanceof String pk)) {
+                throw new IOException("Invalid package_kind in index");
+            }
+            packageKind = ChickPkgToml.PackageKind.parseExact(pk).wireValue();
+        }
+
+        SabunBinding sabun = SabunBinding.EMPTY;
+        if (root.containsKey("sabun")) {
+            if (!(root.get("sabun") instanceof Map<?, ?> rawSabun)) {
+                throw new IOException("Invalid sabun object in index");
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> sm = (Map<String, Object>) rawSabun;
+            for (String k : List.of("base_id", "base_cid", "base_ipns", "base_public_key", "overlay_mode")) {
+                if (!(sm.getOrDefault(k, "") instanceof String)) {
+                    throw new IOException("Invalid index sabun." + k);
+                }
+            }
+            sabun = new SabunBinding(
+                    (String) sm.getOrDefault("base_id", ""),
+                    (String) sm.getOrDefault("base_cid", ""),
+                    (String) sm.getOrDefault("base_ipns", ""),
+                    (String) sm.getOrDefault("base_public_key", ""),
+                    (String) sm.getOrDefault("overlay_mode", "")
+            );
+        }
+
+        var subpackages = new ArrayList<SubpackageEntry>();
+        if (root.containsKey("subpackages")) {
+            for (Object item : list(root.get("subpackages"), "subpackages")) {
+                if (!(item instanceof Map<?, ?> raw)) throw new IOException("Invalid index subpackage");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> sm = (Map<String, Object>) raw;
+                if (!(sm.get("id") instanceof String subId) || subId.isBlank()
+                        || !(sm.get("path") instanceof String subPath) || subPath.isBlank()) {
+                    throw new IOException("Invalid index subpackage id or path");
+                }
+                for (String k : List.of("cid", "ipns", "public_key")) {
+                    if (!(sm.getOrDefault(k, "") instanceof String)) throw new IOException("Invalid index subpackage " + k);
+                }
+                boolean required = true;
+                if (sm.containsKey("required")) {
+                    if (!(sm.get("required") instanceof Boolean b)) throw new IOException("Invalid index subpackage required");
+                    required = b;
+                }
+                subpackages.add(new SubpackageEntry(subId, subPath,
+                        (String) sm.getOrDefault("cid", ""),
+                        (String) sm.getOrDefault("ipns", ""),
+                        (String) sm.getOrDefault("public_key", ""),
+                        required));
+            }
+        }
 
         var files = new LinkedHashMap<String, FileEntry>();
         for (Object raw : list(root.get("files"), "files")) {
@@ -69,7 +155,22 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             }
             charts.add(new ChartEntry(path, hex(chart.get("md5"), MD5), sha, org));
         }
-        return new ChickPkgIndex(SCHEMA_VERSION, id, version, charts, List.copyOf(files.values()));
+
+        SignedEnvelope signature = null;
+        if (root.containsKey("signature")) {
+            Object rawSig = root.get("signature");
+            if (rawSig != null) {
+                if (!(rawSig instanceof Map<?, ?> sigMap)) {
+                    throw new IOException("Invalid embedded signature object in index");
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> typedSig = (Map<String, Object>) sigMap;
+                signature = PackageSigner.parseEnvelopeMap(typedSig);
+            }
+        }
+
+        return new ChickPkgIndex(SCHEMA_VERSION, id, version, packageKind, sabun, subpackages,
+                charts, List.copyOf(files.values()), signature);
     }
 
     private static List<?> list(Object value, String field) throws IOException {
@@ -116,7 +217,8 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             }
         }
         if (toml != null) files.add(toml);
-        return new ChickPkgIndex(SCHEMA_VERSION, meta.id, meta.version, charts, files);
+        return new ChickPkgIndex(SCHEMA_VERSION, meta.id, meta.version, meta.packageKind.wireValue(),
+                meta.sabunBinding, meta.subpackages, charts, files, null);
     }
 
     public Map<String, ChickPkgManifest.FileEntry> toManifestFiles() {
@@ -133,6 +235,15 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
         root.put("schemaVersion", schemaVersion);
         root.put("id", id);
         root.put("version", version);
+        root.put("package_kind", packageKind);
+        if (!sabun.isEmpty()) root.put("sabun", sabun.toMap());
+        if (!subpackages.isEmpty()) {
+            var subs = new ArrayList<Map<String, Object>>();
+            for (var s : subpackages.stream().sorted(Comparator.comparing(SubpackageEntry::id, String::compareTo)).toList()) {
+                subs.add(s.toMap());
+            }
+            root.put("subpackages", subs);
+        }
         var chartList = new ArrayList<Map<String, Object>>();
         for (var c : charts.stream().sorted(Comparator.comparing(ChartEntry::path, String::compareTo)).toList()) {
             var item = new LinkedHashMap<String, Object>();
@@ -155,6 +266,7 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             else payload.add(item);
         }
         root.put("files", payload);
+        if (signature != null) root.put("signature", signature.toMap());
         return root;
     }
 

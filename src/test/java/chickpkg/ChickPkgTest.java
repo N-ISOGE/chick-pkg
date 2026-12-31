@@ -94,7 +94,7 @@ public final class ChickPkgTest {
         var result = cli(data, 1, "sign", "--dir", source.toString(), "--key", pub.keyId(),
                 "--ipns-key", pointer.keyId());
         check(result.get("error").toString().contains("Key already bound to other-pack")
-                && Files.notExists(source.resolve(PackageSigner.SIG_FILE_NAME)), "sign refuses foreign binding");
+                && Files.notExists(source.resolve(ChickPkgIndex.FILE_NAME)), "sign refuses foreign binding");
         var delegated = ChickPkgKeyStore.generateKey(data, "delegated", package_scope);
         cli(data, 0, "sign", "--dir", source.toString(), "--key", pub.keyId(), "--ipns-key", delegated.keyId());
         check("sample".equals(ChickPkgKeyStore.loadKey(data, delegated.keyId()).boundPackageId()), "first binding");
@@ -306,12 +306,16 @@ public final class ChickPkgTest {
         service.syncSubscriptions("sub", null, null);
         var sub = ChickPkgConfig.State.load(data).packages.get("sub");
         check(pointer.ipnsId().equals(sub.delegatedIpns) && "IPNS".equals(sub.sourceKind), "stored index trust");
-        Path sig = data.resolve("signatures/sub.json");
-        String good = Files.readString(sig);
-        String wrong = node.files.get(NEXT).get(PackageSigner.SIG_FILE_NAME);
-        check(PackageSigner.parseEnvelope(good).filesDigest().equals(PackageSigner.parseEnvelope(wrong).filesDigest()),
+        Path idxPath = data.resolve("indexes/sub.json");
+        String goodIdx = Files.readString(idxPath);
+        var goodStored = JsonCodec.parseObject(goodIdx);
+        var goodIndexObj = JsonCodec.asObject(goodStored, "index");
+        var wrongIndex = ChickPkgIndex.parse(node.files.get(NEXT).get(ChickPkgIndex.FILE_NAME));
+        check(PackageSigner.parseEnvelopeMap(JsonCodec.asObject(goodIndexObj, "signature")).filesDigest()
+                        .equals(wrongIndex.signature().filesDigest()),
                 "same files, wrong delegation");
-        Files.writeString(sig, wrong);
+        goodIndexObj.put("signature", wrongIndex.signature().toMap());
+        Files.writeString(idxPath, JsonCodec.stringifyPretty(goodStored));
         cfg.subscriptions.clear();
         cfg.save(data);
         var full = PackageService.OfflineVerifyMode.FULL;
@@ -320,7 +324,7 @@ public final class ChickPkgTest {
         cfg.subscriptions.add(new ChickPkgConfig.Subscription("sub", "Sample", "ipns://" + other.ipnsId(), true));
         cfg.save(data);
         refused("No IPFS hint", () -> service.downloadByRequest(sha, null, null, null, null, null, null));
-        Files.writeString(sig, good);
+        Files.writeString(idxPath, goodIdx);
         service.downloadByRequest(sha, null, null, null, null, null, null);
         check(service.verifyOffline("sub", PackageService.OfflineVerifyMode.INSTALLED_ONLY).status()
                 == PackageService.OfflineVerifyStatus.PASS, "stored delegation survives changed subscription");
@@ -357,7 +361,7 @@ public final class ChickPkgTest {
         for (String path : List.of("CHICK-PKG.JSON", "Chick-Pkg.toml", "CHICK-PKG-INDEX.JSON",
                 "chick-pkg-sig.JSON", "song.bms")) {
             node.files.put(DIFF, Map.of("diff.bms", diff, path, "overwrite"));
-            refused(path.equals("CHICK-PKG.JSON") || path.equals("song.bms") ? "managed file" : "Reserved metadata",
+            refused(path.equals("song.bms") ? "managed file" : "Reserved",
                     request);
             check(Files.notExists(base.resolve("diff.bms")) && SONG.equals(Files.readString(parent))
                     && "keep".equals(Files.readString(base.resolve("chick-pkg.json"))), "append isolation: " + path);
@@ -369,12 +373,13 @@ public final class ChickPkgTest {
         Files.writeString(source.resolve("extra.txt"), "fresh");
         node.sign(DIFF, source, signer, "");
         var files = node.files.get(DIFF);
-        String signature = files.get(PackageSigner.SIG_FILE_NAME);
-        var invalid = JsonCodec.parseObject(signature);
-        invalid.put("signature", Base64.getEncoder().encodeToString(new byte[64]));
-        files.put(PackageSigner.SIG_FILE_NAME, JsonCodec.stringify(invalid));
+        String goodIndexJson = files.get(ChickPkgIndex.FILE_NAME);
+        var invalidIdx = JsonCodec.parseObject(goodIndexJson);
+        var invalidSig = JsonCodec.asObject(invalidIdx, "signature");
+        invalidSig.put("signature", Base64.getEncoder().encodeToString(new byte[64]));
+        files.put(ChickPkgIndex.FILE_NAME, JsonCodec.stringify(invalidIdx));
         refused("Invalid Ed25519 signature", request);
-        files.put(PackageSigner.SIG_FILE_NAME, signature);
+        files.put(ChickPkgIndex.FILE_NAME, goodIndexJson);
         files.put("extra.txt", "wrong");
         refused("SHA-256 mismatch", request);
         check(Files.notExists(base.resolve("diff.bms")) && Files.notExists(base.resolve("extra.txt")),

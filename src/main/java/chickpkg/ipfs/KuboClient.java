@@ -782,7 +782,7 @@ public final class KuboClient implements AutoCloseable {
                      StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             streamWithWatchdog(in, cancel, (buf, n) -> {
                 written[0] += n;
-                if (written[0] > maxBytes) {
+                if (maxBytes > 0 && maxBytes != Long.MAX_VALUE && written[0] > maxBytes) {
                     throw new IOException("File exceeds maximum allowed size (" + maxBytes + " bytes): " + cidPath);
                 }
                 digest.update(buf, 0, n);

@@ -79,7 +79,7 @@ tools/chick-pkg/
 
 The Tool resolves two directories at startup.
 
-**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `indexes/`, `signatures/`, `cache/`, `chick-pkg.lock`, `locks/`, `pending-added.jsonl`, `debug.log`, and `debug.log.lock`. Precedence, first match wins:
+**Data directory (`dataDir`)** — holds `config.toml`, `state.json`, `tx.journal`, `keys/`, `indexes/`, `cache/`, `chick-pkg.lock`, `locks/`, `pending-added.jsonl`, `debug.log`, and `debug.log.lock`. Precedence, first match wins:
 
 1. `--data-dir <dir>` command-line option.
 2. `CHICK_PKG_HOME` environment variable (non-blank).
@@ -234,8 +234,8 @@ flowchart TD
    1. Resolve the address; non-CID forms go through `name/resolve` (Spec 04 §4). Addresses are trimmed. `ipfs://` and `ipns://` are recognized case-insensitively and any suffix beginning with `/`, `?`, or `#` is stripped. Embedded `/ipfs/` and `/ipns/` path components are recognized. A leading `_dnslink.` is stripped before name resolution. A `name/resolve` response is accepted when its `Path` parses as a CID.
    2. The on-demand package id and folder name MUST be `cid-` + the first 16 characters of the resolved CID. Remote metadata (`chick-pkg.toml` `name`, manifest `name`) MUST NOT select the folder, preventing a remote package from hijacking an existing folder.
    3. The record's `origin` is `ON_DEMAND` unless an existing record already carries an origin.
-   4. For `ipns://<package-k51>`, the Tool MUST apply the same two checks as `syncOne` (Spec 02 §5.2). Require `chick-pkg-sig.json` and match the non-empty canonical lowercase base36 `delegated_ipns` to the package pointer. Verify the v3 signature under a distinct offline `publisher` and enforce the record’s publisher pin or TOFU on first contact. A missing signature also fails for any previously trusted signer.
-   5. Read metadata in this order: `chick-pkg-index.json` (Spec 01 §6), else `chick-pkg.toml` (Spec 01), else `chick-pkg.json`, else a plain legacy tree (§4). A signed package MUST have one of the three manifests; signatures are verified per Spec 02.
+   4. For `ipns://<package-k51>`, the Tool MUST apply the same two checks as `syncOne` (Spec 02 §5.2). Require an embedded `chick-pkg-sig-v4` signature inside `chick-pkg-index.json` and match the non-empty canonical lowercase base36 `delegated_ipns` to the package pointer. Verify the v4 signature under a distinct offline `publisher` and enforce the record’s publisher pin or TOFU on first contact. A missing signature also fails for any previously trusted signer.
+   5. Require `chick-pkg-index.json` (Spec 01 §6) at the package root; unindexed remote package roots are rejected (`Package root must contain chick-pkg-index.json`). Embedded signatures are verified per Spec 02.
    6. Compute the 3-way plan and apply it through the WAL (Spec 04 §1–§2). When `hints.appendIpfs` is absent, the apply MUST run with the staging verifier of §3.3.
 6. **Diff hint (`hints.appendIpfs`).** Processed after step 5 per §4.3.
 7. **Final match.** Collect charts as follows: a local index hit returns only the matched path; a base-package download collects charts from the package tree; an append-only request collects only the charts committed from the diff; a combined request unions the base and diff chart lists. Deduplicate, and prioritize matching paths before the 10,000-entry cap of §2.5.3. If none match, respond `-32001` `Downloaded IPFS content did not contain requested chart hash`.
@@ -465,20 +465,16 @@ Historic difficulty tables carry per-chart fields that Hosts map onto `download`
 1. All IPFS access MUST go through the configured Kubo RPC endpoint (Spec 04 §4). Public-gateway RPC MUST NOT be used.
 2. `policy.gateway_fallback` is reserved and currently has no effect. HTTP fallback is delegated to the Host through `error.data.fallbackUrl`; the Tool never fetches `hints.url`.
 
-### 4.2 Plain Legacy Trees (`hints.ipfs` without manifest)
+### 4.2 On-Demand Package Roots (`hints.ipfs`)
 
-1. Enumerated with `ls` using `resolve-type=true`. An entry whose type is still unspecified is treated as a directory iff listing it returns links.
-2. Each relative path is normalized and validated (Spec 01 path rules), the tree is rejected on case-insensitive collisions, and the entry count limit applies.
-3. Files are classified `CHART` (chart extension, §2.5.1) or `OTHER`. No video-BGA classification is applied to manifest-less trees. Non-CP932-encodable paths produce a warning, not a failure.
-4. Sizes and SHA-256 are recorded from the actual streamed bytes; when no size is known, `files/stat` supplies an expected size for truncation detection. A failed stat leaves the expected size unspecified.
-5. Unsigned plain trees are accepted only when no delegated package pointer or pinned signer requires a signature (§2.5.2 step 5.4).
+In `v0.1.0`, every `hints.ipfs` package root MUST conform to the pure 2-file format (`chick-pkg-index.json` + `chick-pkg.toml`, Spec 01 §1). Legacy unindexed plain trees, TOML-without-index roots, and `chick-pkg.json` roots are retired and rejected (`Package root must contain chick-pkg-index.json`). Unsigned indexed snapshots are accepted only when no delegated package pointer or pinned signer requires a signature (§2.5.2 step 5.4).
 
 ### 4.3 Append Diffs (`hints.appendIpfs`)
 
 1. **Base folder.** The package folder from `hints.ipfs` in the same request; otherwise the parent directory of the first locally indexed chart (in `hints.parentMd5` order) whose MD5 matches. If none exists, the Tool MUST respond `-32002` `Diff package requires base song folder (org_md5 not found locally)`. Symlinked or reparse-point base folders MUST be rejected.
 2. **Staging.** Payload is staged under `<ipfsRoot>/.staging-diff-<first 16 chars of CID>/`, which is deleted on entry and on every exit path.
 3. **Single-file payload** (`ls` returns no links): streamed with a **16 MiB** cap and named `<first 20 chars of CID><ext>`. The extension MUST be `.bmson` iff, after skipping an optional UTF-8 BOM (`EF BB BF`) and ASCII whitespace (space, tab, CR, LF) within the first 64 bytes, the first byte is `{`; otherwise `.bms`. As for directory payloads (item 4), the staged chart MUST match the requested hash, else `-32001` with zero trace.
-4. **Directory payload:** every file is staged under the per-file and cumulative package limits with case-collision rejection. Entries use `files/stat` size verification when `files/stat` supplies a nonnegative size; a failed stat leaves the expected size unspecified. Then at least one staged **chart** MUST match the requested hash, else `-32001` with zero trace.
+4. **Directory payload:** every file is staged with path-safety validation, reserved metadata path refusal (`chick-pkg.toml`, `chick-pkg-index.json`, `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`), and case-collision rejection (without artificial client-side payload byte caps; Kubo delegation applies). Entries use `files/stat` size verification when `files/stat` supplies a nonnegative size; a failed stat leaves the expected size unspecified. Then at least one staged **chart** MUST match the requested hash, else `-32001` with zero trace.
 5. **Commit.** For each staged file, the target is resolved with containment checks inside the base folder:
    - Absent target: created (with any missing parent directories).
    - Existing target: if `policy.preserve_orig` is `false` or the target is not a regular file, the whole commit MUST be refused with `-32002` before any move. Otherwise the existing file is moved to the first free name among `<file>.orig`, `<file>.orig.1` … `<file>.orig.999`.
