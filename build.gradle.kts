@@ -63,6 +63,8 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             "publishing.md",
             "legacy-table-ipfs.md",
             "protocol.md",
+            "release-cutline.md",
+            "release-cutline.ko.md",
             "guides/README.md",
             "guides/quickstart-player.md",
             "guides/quickstart-author.md",

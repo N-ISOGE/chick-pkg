@@ -318,3 +318,16 @@ For the JSON vector, the file bytes are ASCII `abc` without a newline. Expect `n
 | The tree contains `s/a.bms`, `s/fx/v.avi`, `s/fx/v.bmp`, `s/free.mp4` and `s/title.mp4`. The chart contains `#BMP01 fx/v.bmp`, a CR and `#BANNER title.mp4` in that order. | With defaults, `s/fx/v.avi` and `s/free.mp4` are BGA. `s/fx/v.bmp` and `s/title.mp4` are OTHER. |
 
 See the [signing vector](./02-signing-and-trust-spec.md) for a byte-level example and the [package guide](../docs/package-format.md) for authoring guidance.
+
+## 8. `v0.1.0` Schema Freeze & Stage 2 Forward-Compatibility
+
+Sections 1–7 document the active `main` baseline. Before tagging `v0.1.0` (**Track A**, see [suite index §6](./README.md#6-release-train-cutline--breaking-change-gate) and [Release Cutline](../docs/release-cutline.md)), the package format freezes on the following `schema = 1` / `schemaVersion = 1` contract so that `v0.1.x` and `v0.2+ (Stage 2)` require no breaking schema changes:
+
+| Contract Area | `chick-pkg.toml` (`schema = 1`) | `chick-pkg-index.json` (`schemaVersion = 1`) | Runtime Status |
+| --- | --- | --- | --- |
+| **Pure 2-file root** | Required root author metadata; `[x.*]` reserved as the structured extension namespace under TOML v1.0 | Required root derived index with embedded `chick-pkg-sig-v4` (`files_digest` + `charts_digest`, `key_format` removed, optional `expires_at_epoch_ms` slot) | **Track A (`v0.1.0` pre-tag):** replaces separate `chick-pkg-sig.json` and removes legacy `chick-pkg.json` / plain-tree package metadata fallbacks |
+| **Transfer limits** | 16 MiB remote metadata read cap retained | 16 MiB remote metadata read cap retained | **Track A (`v0.1.0` pre-tag):** deprecate fixed `Limits.DEFAULT` payload download/extraction byte caps (§3.3) in favor of Kubo streaming delegation |
+| **`[[subpackages]]` (Stage 2 schema)** | Declares author **intent** (`id`, `path`, fixed `cid` OR dynamic `ipns` / `public_key`; §2.2) | Carries the **resolved / locked subpackage snapshot** corresponding to the TOML declaration | **Schema frozen in Track A** (`verifySubpackageChain` aligned to 2-tier keys); automatic recursive remote sync runtime deferred to **Track C (`v0.2+`)** |
+| **`[sabun]` (Stage 2 schema)** | Declares `org_md5` and forward-compatible **base-package binding & overlay rules** under `[sabun]` | Carries normalized `charts[].org_md5` base-chart lookup hints (§6.2) | **Schema frozen in Track A**; automatic overlay merge & conflict resolution runtime deferred to **Track C (`v0.2+`)** |
+
+Implementations targeting `v0.1.0` MUST preserve `schema = 1` (`chick-pkg.toml`) and `schemaVersion = 1` (`chick-pkg-index.json`) compatibility for both `[[subpackages]]` and `[sabun]` declarations while keeping Stage 2 runtime execution out of `v0.1.0`.

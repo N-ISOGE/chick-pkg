@@ -560,3 +560,15 @@ Reconciliation is **read-only with respect to files, pins, and MFS**. It reports
 5. **Redaction** (applied to event, detail and correlation ID): every Unicode control character (category `Cc`, including CR, LF, U+007F and U+0085), the line and paragraph separators U+2028 and U+2029, and the bidirectional formatting controls (U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069) become spaces, so one event can never span or visually forge a line. The values of the URL query parameters `token`, `access_token`, `api_key` and `auth` become `[REDACTED]`, as does the value of an `X-API-Key` header. PEM `-----BEGIN … PRIVATE KEY-----` through end of line → `[REDACTED_KEY]`. `privateKeyPkcs8B64` / `private_key_pkcs8` / `private_key` values → `private_key=[REDACTED]`. `Authorization` values → `Authorization=[REDACTED]`. `Bearer <token>` → `Bearer [REDACTED]`. Event and detail are sanitized and truncated independently to 600 UTF-16 code units plus `...` when exceeded; the complete line may therefore exceed 600 characters.
 6. Successful bulk Kubo calls (`cat`, `pin/add`, `pin/ls`) faster than **500 ms** are not logged. Chart hashes in routing events are shortened to 12 characters.
 7. Logging failures MUST be swallowed and MUST NOT affect the operation being logged.
+
+---
+
+## 6. Release Train Cutline Alignment
+
+Sync, WAL, persistent state, and Kubo ownership work follows the milestone priority rule in [suite index §6](./README.md#6-release-train-cutline--breaking-change-gate) and [Release Cutline](../docs/release-cutline.md) ([한국어](../docs/release-cutline.ko.md)):
+
+| Track | Scope for Sync, WAL, State & Kubo Ownership |
+| --- | --- |
+| **Track A (`v0.1.0` Pre-Tag Required)** | Pure 2-file indexed sync (`chick-pkg.toml` + `chick-pkg-index.json` with embedded `chick-pkg-sig-v4`), removal of legacy package metadata fallbacks while **preserving `legacyUnattributed` v1 pin quarantine (§3.3–§3.4)**, v1→v2 upgrade / orphan-pin / partial `sourceCid` cleanup, and delegation of payload transfer byte limits to Kubo streaming (retaining the 16 MiB remote metadata cap). |
+| **Track B (`v0.1.x` Deferred — Non-Functional & Ops)** | `L0` lock granularity and concurrency/throughput optimizations (§2.6), IPNS `resolveName` `nocache` and publish/resolve latency tuning (§4.1), external `KeySyncBackend` (`drive.appdata` PKCE outside `chickpkg.crypto`), GUI inline drift remediation UX, and publisher key rotation / optional `expires_at` warnings. |
+| **Track C (`v0.2+` Stage 2 Runtime Deferred)** | `[[subpackages]]` automatic recursive remote sync runtime, `[sabun]` overlay merge and conflict resolution runtime (schemas pre-frozen in [Spec 01 §8](./01-package-format-spec.md#8-v010-schema-freeze--stage-2-forward-compatibility)), and local content-addressed storage (CAS) with hardlink deduplication. |

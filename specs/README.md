@@ -31,6 +31,7 @@ Related non-normative documentation:
 
 - [Project README](../README.md) — overview, installation, and build.
 - [Documentation index](../docs/README.md) — guides, architecture, and UML.
+- [Release Cutline & Roadmap](../docs/release-cutline.md) ([한국어](../docs/release-cutline.ko.md)) — authoritative `v0.1.0` / `v0.1.x` / `v0.2+` cutline and PR triage rules.
 
 ## 3. Conformance Language
 
@@ -92,3 +93,30 @@ The reference implementation guarantees the following; alternative implementatio
 3. **Codec encapsulation.** All JSON parsing and serialization passes through a single strict codec (`chickpkg.json.JsonCodec`) and all TOML through a single codec (`chickpkg.toml.TomlCodec`). No other module references codec-library types; this is enforced by a build-time boundary check. Replacing a codec library therefore cannot change any wire or on-disk format defined in this suite.
 4. **Strict JSON profile.** Every JSON document defined in this suite is RFC 8259 JSON parsed in strict mode with: duplicate object keys rejected, maximum nesting depth 64, non-finite numbers rejected, trailing content rejected, and integer tokens fitting a signed 64-bit integer preserved exactly (other numeric tokens are decoded as finite doubles). Serialization disables HTML escaping (`<`, `>`, `&`, `=`, `'` are emitted literally) and serializes `null` values explicitly.
 5. **Strict TOML profile.** TOML documents are parsed as TOML v1.0; any parse error MUST cause a fail-closed refusal without rewriting the file.
+
+## 6. Release Train Cutline & Breaking-Change Gate
+
+To prevent post-release wire and schema breakage, milestone gating follows one strict priority rule: **functional, wire-format, trust, and file-schema freeze (Track A)** MUST complete before tagging `v0.1.0`, strictly ahead of **non-functional optimizations and operational enhancements (Track B, `v0.1.x`)** and **Stage 2 runtime engines (Track C, `v0.2+`)**. See [Release Cutline & Roadmap](../docs/release-cutline.md) ([한국어](../docs/release-cutline.ko.md)) for PR triage and operational checklists.
+
+### 6.1 Milestone Freeze Table
+
+| Area / Artifact | Current `main` Baseline | Track A — `v0.1.0` Pre-Tag Freeze (Required) | Track B (`v0.1.x`) / Track C (`v0.2+`) Deferral |
+| --- | --- | --- | --- |
+| **Package root layout** | 3-file root (`chick-pkg.toml`, `chick-pkg-index.json`, `chick-pkg-sig.json`) + legacy `chick-pkg.json` / plain-tree fallback | **Pure 2-file root** (`chick-pkg.toml` `schema = 1` + `chick-pkg-index.json` `schemaVersion = 1`) with embedded signature; remove legacy package metadata fallbacks | Additive-only evolution within `schemaVersion = 1` |
+| **Signature payload** | `chick-pkg-sig-v3` (`chick-pkg-sig.json`, includes `key_format`, `files_digest`) | **Embedded `chick-pkg-sig-v4`** (`files_digest` + `charts_digest`, `key_format` removed, optional `expires_at_epoch_ms` slot, 2-tier `verifySubpackageChain` alignment) | Track B: publisher key rotation chain & optional `expires_at` warnings |
+| **TOML & Index schemas** | `chick-pkg.toml` `schema = 1`, `chick-pkg-index.json` `schemaVersion = 1` | Freeze `[x.*]` TOML extension namespace, `[[subpackages]]` intent vs. index locked snapshot schema, and `[sabun]` base-package binding & overlay rules schema ([Spec 01 §8](./01-package-format-spec.md#8-v010-schema-freeze--stage-2-forward-compatibility)) | Track C: `[[subpackages]]` auto recursive remote sync runtime; `[sabun]` overlay merge & conflict resolution runtime |
+| **Transfer limits** | Fixed `Limits.DEFAULT` caps ([Spec 01 §3.3](./01-package-format-spec.md#33-limits)) | Deprecate fixed payload download/extraction caps and delegate streaming limits to Kubo; retain **16 MiB** remote metadata read cap only | Track B: RPC / IPNS latency & `nocache` tuning |
+| **State, WAL & Kubo** | `state.json` v2 (`legacyUnattributed` quarantine), `tx.journal` v3, `L1 -> L0` locks | Preserve `legacyUnattributed` v1 pin quarantine; complete v1→v2 upgrade, orphan-pin, and partial `sourceCid` cleanup ([Spec 04 §6](./04-sync-wal-and-state-spec.md#6-release-train-cutline-alignment)) | Track B: `L0` lock granularity / concurrency, `KeySyncBackend` (`drive.appdata` PKCE outside `chickpkg.crypto`), GUI inline drift UX; Track C: local CAS & hardlink deduplication |
+| **Distribution & Docs** | `verifyDistZip`, `verifyBundleDocs`, `verifyArchitectureBoundaries` | Enforce 10/10 `verifyDistZip` contract checks, `verifyBundleDocs`, EN/KO cutline sync, and full `./gradlew --no-daemon check distZip --warning-mode all` | Ongoing CI enforcement |
+
+### 6.2 Frozen Architectural Invariants (Breaking-Change Gate)
+
+No release or pull request MAY violate these seven frozen invariants:
+
+1. Standalone **Java 17 + JavaFX 17 Modena** UI (`--stdio` and `--cli` never load JavaFX; no Swing reversion).
+2. **Zero host `beatoraja` class contracts** (`verifyJarExcludesHostApi` passes).
+3. **Pinned zero-transitive runtime classpath** (`chick-pkg.jar`, `gson-2.15.0.jar`, `tomlj-2.2.0.jar` with verified SHA-256).
+4. **2-tier TUF-lite key separation** (offline `publisher` keys never leave `<dataDir>/keys/` or enter Kubo).
+5. **Strict `L1 -> L0` lock ordering & read-only startup** (zero Kubo RPC on GUI open; no unconditional startup WAL replay).
+6. **`legacyUnattributed` v1 pin quarantine & MFS CID guard** (v1 pins stay quarantined; MFS mutations verify live CID via `files/stat`).
+7. **Strict fail-closed codecs & acyclic package DAG** (`JsonCodec`, `TomlCodec` v1.0 `Keep.LAYOUT`, `verifyArchitectureBoundaries`).
