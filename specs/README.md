@@ -27,10 +27,11 @@ Where a specification and the reference implementation disagree, the disagreemen
 | 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json` (`song.download`, `library.notify`, `chart.resolve`), process isolation, `--stdio` NDJSON JSON-RPC 2.0, four-step `download` order, read-only `chart.resolve`, error codes, legacy table IPFS hints, `--cli` (including `lookup` and `verify-offline`), `--gui`. |
 | 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` and `PARTIAL_APPLY`, `state.json` v2, `config.toml` (`source_kind`, `mode`), per-subscription index, signature and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, reconciliation, diagnostic logging. |
 
-Related non-normative documentation:
+Related non-normative documentation and translations:
 
 - [Project README](../README.md) — overview, installation, and build.
 - [Documentation index](../docs/README.md) — guides, architecture, and UML.
+- [한국어 번역 스펙 인덱스 (Korean Specification Suite)](./ko/README.md) — 1:1 Korean translation of this suite.
 
 ## 3. Conformance Language
 

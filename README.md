@@ -58,18 +58,18 @@ Plugin data resolves in order: `--data-dir` → `CHICK_PKG_HOME` → `-Dchickpkg
 
 Documentation is organized into three layers:
 
-1. **Quick Guides (Human-Friendly, 1-Page)** — [`docs/guides/`](docs/guides/README.md):
+1. **Quick Guides (Human-Friendly, 1-Page)** — [`docs/guides/`](docs/guides/README.md) ([한국어](docs/ko/guides/README.md)):
    - [Player Quick Guide](docs/guides/quickstart-player.md)
    - [Author Quick Guide](docs/guides/quickstart-author.md)
    - [Operator & Seeder Cheat Sheet](docs/guides/quickstart-operator.md)
-2. **Technical Reference** — [`docs/`](docs/README.md) (bundled in `distZip`):
+2. **Technical Reference** — [`docs/`](docs/README.md) ([한국어](docs/ko/README.md)) (bundled in `distZip`):
    - [Overview & Setup (EN / JA / KO)](docs/README.md)
    - [Architecture & UML Reference](docs/architecture-uml.md)
    - [Host Protocol v1, Settings, State & CLI](docs/protocol.md)
    - [Package Format (`chick-pkg.toml`)](docs/package-format.md)
    - [Publishing & Signing Guide](docs/publishing.md)
    - [Legacy Difficulty-Table IPFS Rules](docs/legacy-table-ipfs.md)
-3. **Normative Open Specifications (RFC-2119)** — [`specs/`](specs/README.md) (repository-only; not bundled in `distZip`):
+3. **Normative Open Specifications (RFC-2119)** — [`specs/`](specs/README.md) ([한국어](specs/ko/README.md)) (repository-only; not bundled in `distZip`):
    - Package format, 2-tier signing & trust, host protocol, and sync WAL & state.
 
 ## Build & Test

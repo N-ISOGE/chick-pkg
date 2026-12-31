@@ -83,6 +83,11 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 
 - [Open Specifications](https://github.com/N-ISOGE/chick-pkg/tree/main/specs) (RFC-2119 repository-only suite; not part of the bundled docs)
 
+#### Korean Translations (`docs/ko/`)
+
+- [한국어 문서 전체 인덱스 (Korean Documentation Index)](ko/README.md)
+- [한국어 규범 스펙 (Korean Open Specifications)](https://github.com/N-ISOGE/chick-pkg/tree/main/specs/ko) (저장소 전용; `distZip`에 미포함)
+
 ---
 
 ## 日本語（要約 — 詳細仕様は上記 English を正本とします）

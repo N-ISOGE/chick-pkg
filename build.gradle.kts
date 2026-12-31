@@ -53,9 +53,10 @@ tasks.named<Jar>("jar") {
 
 val verifyBundleDocs = tasks.register("verifyBundleDocs") {
     group = "verification"
-    description = "Verify root README, all bundled docs and the repository-only specs/ suite exist, are non-empty, and contain no broken relative links."
+    description = "Verify root README, all bundled EN/KO docs and repository-only EN/KO specs/ suites exist with 1:1 parity, translation headers, and no broken relative links."
     doLast {
         val docsDir = file("docs")
+        val docsKoDir = docsDir.resolve("ko")
         val required = listOf(
             "README.md",
             "architecture-uml.md",
@@ -69,25 +70,59 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             "guides/quickstart-operator.md"
         )
         val linkRegex = Regex("""\[[^\]]+]\(([^)#]+)(?:#[^)]+)?\)""")
-        fun checkLinks(baseDir: File, docFile: File, label: String) {
+        val headerRegex = Regex("""^<!-- Translation Source: ([^\s|]+) \| Version: [^\s|]+ \| Base Commit: [0-9a-fA-F]{7,40} -->$""")
+        fun collectMarkdown(root: File, excludeTopDir: String? = null): List<String> =
+            root.walkTopDown()
+                .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                .map { it.relativeTo(root).invariantSeparatorsPath }
+                .filter { excludeTopDir == null || !it.startsWith("$excludeTopDir/") }
+                .sorted()
+                .toList()
+        fun checkLinks(baseDir: File, docFile: File, label: String, stayWithinDir: File? = null) {
             check(docFile.isFile) { "Missing required doc: $label" }
             val content = docFile.readText(Charsets.UTF_8)
             check(content.isNotBlank()) { "Doc is empty: $label" }
+            val boundary = stayWithinDir?.toPath()?.toAbsolutePath()?.normalize()
             for (match in linkRegex.findAll(content)) {
                 val target = match.groupValues[1].trim()
                 if (target.startsWith("http://") || target.startsWith("https://") || target.startsWith("mailto:")) continue
-                check(baseDir.resolve(target).normalize().exists()) {
+                val resolved = baseDir.resolve(target).normalize()
+                check(resolved.exists()) {
                     "Broken relative link '$target' in $label"
+                }
+                if (boundary != null) {
+                    check(resolved.toPath().toAbsolutePath().normalize().startsWith(boundary)) {
+                        "Bundled doc link '$target' in $label escapes docs/ boundary"
+                    }
                 }
             }
         }
-        checkLinks(projectDir, file("README.md"), "README.md")
-        for (name in required) {
-            val docFile = docsDir.resolve(name)
-            checkLinks(docFile.parentFile, docFile, "docs/$name")
+        fun checkTranslationHeader(docFile: File, expectedSource: String, label: String) {
+            val firstLine = docFile.readText(Charsets.UTF_8).lineSequence().firstOrNull()?.trimEnd('\r').orEmpty()
+            val match = headerRegex.matchEntire(firstLine)
+            check(match != null && match.groupValues[1] == expectedSource) {
+                "Missing or invalid translation header in $label (expected Translation Source: $expectedSource)"
+            }
         }
-        // Repository-only open specifications: validated here but intentionally NOT packaged into distZip.
+        checkLinks(projectDir, file("README.md"), "README.md")
+        val enDocs = collectMarkdown(docsDir, excludeTopDir = "ko")
+        val koDocs = collectMarkdown(docsKoDir)
+        check(enDocs == koDocs) {
+            "EN/KO docs parity mismatch: missing in docs/ko=${enDocs - koDocs.toSet()}, extra in docs/ko=${koDocs - enDocs.toSet()}"
+        }
+        for (name in required) {
+            check(name in enDocs) { "Missing required doc: docs/$name" }
+        }
+        for (name in enDocs) {
+            val enFile = docsDir.resolve(name)
+            checkLinks(enFile.parentFile, enFile, "docs/$name", stayWithinDir = docsDir)
+            val koFile = docsKoDir.resolve(name)
+            checkLinks(koFile.parentFile, koFile, "docs/ko/$name", stayWithinDir = docsDir)
+            checkTranslationHeader(koFile, "docs/$name", "docs/ko/$name")
+        }
+        // Repository-only open specifications: validated here (EN + KO) but intentionally NOT packaged into distZip.
         val specsDir = file("specs")
+        val specsKoDir = specsDir.resolve("ko")
         val specsRequired = listOf(
             "README.md",
             "01-package-format-spec.md",
@@ -95,8 +130,20 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             "03-host-protocol-spec.md",
             "04-sync-wal-and-state-spec.md"
         )
+        val enSpecs = collectMarkdown(specsDir, excludeTopDir = "ko")
+        val koSpecs = collectMarkdown(specsKoDir)
+        check(enSpecs == koSpecs) {
+            "EN/KO specs parity mismatch: missing in specs/ko=${enSpecs - koSpecs.toSet()}, extra in specs/ko=${koSpecs - enSpecs.toSet()}"
+        }
         for (name in specsRequired) {
-            checkLinks(specsDir, specsDir.resolve(name), "specs/$name")
+            check(name in enSpecs) { "Missing required spec: specs/$name" }
+        }
+        for (name in enSpecs) {
+            val enFile = specsDir.resolve(name)
+            checkLinks(enFile.parentFile, enFile, "specs/$name")
+            val koFile = specsKoDir.resolve(name)
+            checkLinks(koFile.parentFile, koFile, "specs/ko/$name")
+            checkTranslationHeader(koFile, "specs/$name", "specs/ko/$name")
         }
     }
 }
@@ -314,6 +361,19 @@ val verifyDistZip = tasks.register("verifyDistZip") {
             check("\"lib/*\"" in toolText) { "tool.json must reference \"lib/*\" on its launch classpath" }
             val notices = zip.getEntry("chick-pkg/licenses/THIRD_PARTY_NOTICES.md")
             check(notices != null && notices.size > 0) { "distZip missing or empty chick-pkg/licenses/THIRD_PARTY_NOTICES.md" }
+            // Verify all docs/ and docs/ko/ Markdown files are bundled and specs/ (including specs/ko/) is excluded.
+            val docsDir = file("docs")
+            val expectedDocs = docsDir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                .map { "chick-pkg/docs/" + it.relativeTo(docsDir).invariantSeparatorsPath }
+                .sorted()
+                .toList()
+            for (docEntryName in expectedDocs) {
+                val docEntry = zip.getEntry(docEntryName)
+                check(docEntry != null && docEntry.size > 0) { "distZip missing or empty $docEntryName" }
+            }
+            val leakedSpecs = names.filter { it.startsWith("chick-pkg/specs/") || "/specs/" in it }
+            check(leakedSpecs.isEmpty()) { "distZip must not bundle specs/: $leakedSpecs" }
         }
     }
 }
