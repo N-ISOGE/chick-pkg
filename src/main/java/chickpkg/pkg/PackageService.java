@@ -254,191 +254,328 @@ public final class PackageService {
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        // Same 2 s L0 backoff as download; in the daemon both run serialized on the download worker.
+        List<String> targetIds = new ArrayList<>();
+        // Phase 1 (short L0): recover pending journal, GC unleased orphans, and collect enabled targets.
         try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
                 cancel == null ? null : cancel::isCancelled)) {
-            ChickPkgConfig cfg = config();
+            ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
             Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
-            List<SyncSummary> results = new ArrayList<>();
-            List<Path> allAddedCharts = new ArrayList<>();
-            Throwable syncFailure = null;
-            try (KuboClient kubo = openKubo(cfg)) {
-                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
-                updater.recoverIfNeeded();
-                ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
-                cfg.updateSubscriptions(state, dataDir);
-                for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
-                    if (!sub.enabled()) continue;
-                    if (targetIdOrNull != null && !targetIdOrNull.isBlank() && !sub.id().equals(targetIdOrNull)) {
-                        continue;
-                    }
-                    SyncSummary s = syncOne(sub, cfg, state, ipfsRoot, kubo, updater, cancel, progress);
-                    results.add(s);
-                    allAddedCharts.addAll(s.addedCharts());
+            new WalUpdater(dataDir, ipfsRoot, null, limits, WalUpdater.FaultInjector.NONE).recoverIfNeeded();
+            WalUpdater.gcOrphanStagingDirs(dataDir, ipfsRoot);
+            ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
+            cfg.updateSubscriptions(state, dataDir);
+            for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
+                if (!sub.enabled()) continue;
+                if (targetIdOrNull != null && !targetIdOrNull.isBlank() && !sub.id().equals(targetIdOrNull)) {
+                    continue;
                 }
-            } catch (IOException | RuntimeException e) {
-                syncFailure = e;
-                throw e;
-            } finally {
-                // Earlier packs are already committed even if a later pack failed or was cancelled.
-                try {
-                    ChickPkgConfig.appendPendingAddedChartsLocked(dataDir, allAddedCharts);
-                } catch (IOException flushFailure) {
-                    if (syncFailure == null) throw flushFailure;
-                    syncFailure.addSuppressed(flushFailure);
-                }
+                targetIds.add(sub.id());
             }
-            return results;
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {
             throw new IOException(e.getMessage(), e);
         }
+
+        List<SyncSummary> results = new ArrayList<>();
+        List<Path> allAddedCharts = new ArrayList<>();
+        Throwable syncFailure = null;
+        try {
+            for (String subId : targetIds) {
+                SyncSummary s = syncOne(subId, cancel, progress);
+                if (s != null) {
+                    results.add(s);
+                    allAddedCharts.addAll(s.addedCharts());
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            syncFailure = e;
+            throw e;
+        } finally {
+            // Earlier packs are already committed even if a later pack failed or was cancelled.
+            if (!allAddedCharts.isEmpty()) {
+                try {
+                    ChickPkgConfig.appendPendingAddedCharts(dataDir, allAddedCharts);
+                } catch (IOException flushFailure) {
+                    if (syncFailure == null) throw flushFailure;
+                    syncFailure.addSuppressed(flushFailure);
+                }
+            }
+        }
+        return results;
+    }
+
+    static boolean sameOptimisticRecord(ChickPkgConfig.State.PackageRecord snap,
+            ChickPkgConfig.State.PackageRecord live) {
+        if (snap == null) return live == null;
+        if (live == null) return false;
+        return Objects.equals(snap.name, live.name)
+                && Objects.equals(snap.installRoot, live.installRoot)
+                && Objects.equals(snap.lastCid, live.lastCid)
+                && Objects.equals(snap.resolvedCid, live.resolvedCid)
+                && snap.lastSyncEpochMs == live.lastSyncEpochMs
+                && snap.resolvedAtEpochMs == live.resolvedAtEpochMs
+                && Objects.equals(snap.trustedIpnsId, live.trustedIpnsId)
+                && Objects.equals(snap.authenticatedPackageId, live.authenticatedPackageId)
+                && snap.signedAtEpochMs == live.signedAtEpochMs
+                && Objects.equals(snap.signedFilesDigest, live.signedFilesDigest)
+                && Objects.equals(snap.delegatedIpns, live.delegatedIpns);
     }
 
     private SyncSummary syncOne(
-            ChickPkgConfig.Subscription sub,
-            ChickPkgConfig cfg,
-            ChickPkgConfig.State state,
-            Path ipfsRoot,
-            KuboClient kubo,
-            WalUpdater updater,
+            String subId,
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        ChickPkgConfig.validateNewSubscriptionId(sub.id());
-        ChickPkgConfig.State.PackageRecord rec = state.packages.get(sub.id());
-        if (rec == null) {
-            rec = new ChickPkgConfig.State.PackageRecord();
-            rec.id = sub.id();
-            rec.name = PathSafety.validatePackageName(sub.name());
-        } else {
-            // Keep the WAL rollback snapshot independent of the candidate signer and CID.
-            rec = ChickPkgConfig.State.PackageRecord.fromMap(sub.id(), rec.toMap());
+        ChickPkgConfig.validateNewSubscriptionId(subId);
+
+        // Phase 1 (short L0): snapshot subscription config, ipfsRoot, PackageRecord, and trust anchors.
+        ChickPkgConfig snapCfg;
+        Path snapIpfsRoot;
+        ChickPkgConfig.Subscription snapSub;
+        ChickPkgConfig.State.PackageRecord snapRec;
+        ChickPkgConfig.State.PackageRecord candidate;
+        KuboClient.ParsedAddress parsed;
+        boolean snapshot;
+        boolean kindChanged;
+        SourceTrust snapTrust;
+        try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                cancel == null ? null : cancel::isCancelled)) {
+            snapCfg = ChickPkgConfig.load(dataDir);
+            snapIpfsRoot = snapCfg.resolveIpfsRoot(gameBaseDir);
+            new WalUpdater(dataDir, snapIpfsRoot, null, limits, WalUpdater.FaultInjector.NONE).recoverIfNeeded();
+            ChickPkgConfig.State snapState = ChickPkgConfig.State.load(dataDir);
+            snapSub = snapCfg.subscriptions.stream().filter(s -> s.id().equals(subId)).findFirst().orElse(null);
+            if (snapSub == null || !snapSub.enabled()) return null;
+            ChickPkgConfig.State.PackageRecord existing = snapState.packages.get(snapSub.id());
+            snapRec = existing == null ? null : ChickPkgConfig.State.PackageRecord.fromMap(snapSub.id(), existing.toMap());
+            if (existing == null) {
+                candidate = new ChickPkgConfig.State.PackageRecord();
+                candidate.id = snapSub.id();
+                candidate.name = PathSafety.validatePackageName(snapSub.name());
+            } else {
+                candidate = ChickPkgConfig.State.PackageRecord.fromMap(snapSub.id(), existing.toMap());
+            }
+            parsed = KuboClient.parseAddress(snapSub.source());
+            snapshot = snapSub.sourceKind() == SourceKind.snapshot;
+            if (snapshot != "cid".equals(parsed.kind())) throw new IOException("Source kind does not match address");
+            kindChanged = candidate.address != null && !candidate.address.isBlank() && !candidate.resolvedCid.isBlank()
+                    && ChickPkgConfig.Subscription.inferKind(candidate.address) != snapSub.sourceKind();
+            if (snapshot && kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
+            if (snapshot && !parsed.target().equals(candidate.resolvedCid.isBlank() ? candidate.lastCid : candidate.resolvedCid))
+                clearTrust(candidate);
+            snapTrust = sourceTrust(parsed, snapState, candidate);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
         }
-        var parsed = KuboClient.parseAddress(sub.source());
-        boolean snapshot = sub.sourceKind() == SourceKind.snapshot;
-        if (snapshot != "cid".equals(parsed.kind())) throw new IOException("Source kind does not match address");
-        boolean kindChanged = rec.address != null && !rec.address.isBlank() && !rec.resolvedCid.isBlank()
-                && ChickPkgConfig.Subscription.inferKind(rec.address) != sub.sourceKind();
-        if (snapshot && kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
-        if (snapshot && !parsed.target().equals(rec.resolvedCid.isBlank() ? rec.lastCid : rec.resolvedCid))
-            clearTrust(rec);
-        var trust = sourceTrust(parsed, state, rec);
+
+        // Phase 2 (lock-free, no tx.journal): resolve, verify, diff, and stage into leased .staging-<name>-<uuid>.
         if (cancel != null) cancel.throwIfCancelled();
-        String resolvedCid;
-        try {
-            resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
-        } catch (IOException e) {
-            if (kindChanged) throw e;
-            return offlineFallback(state, rec, e);
-        }
-
-        Set<String> metadata;
-        try {
-            metadata = probeRootMetadata(kubo, resolvedCid, cancel).names();
-        } catch (IOException e) {
-            if (kindChanged || !isConnectivityFailure(e)) throw e;
-            return offlineFallback(state, rec, e);
-        }
-        boolean indexed = metadata.contains(ChickPkgIndex.FILE_NAME);
-        boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
-        if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
-        boolean same = resolvedCid.equals(rec.lastCid) && !rec.files.isEmpty();
-        rec.address = sub.source();
-        if (!signed && (trust.requiresSignature() || (indexed && !snapshot)))
-            throw new IOException("Missing signature for trusted package");
-        if (!indexed && sub.mode() == SubscriptionMode.index_only)
-            throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
-
-        var extraWarnings = new ArrayList<LocalizedMessage>();
-        ChickPkgManifest manifest;
-        RemoteGeneration generation = null;
-        if (!indexed && !signed && same && (rec.includeBga || rec.tracksExclusions)) {
-            Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
-            rec.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
-                    path, f.fileSize(), f.sha256(), f.category(), f.preserve())));
-            manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, rec.id, rec.name, "",
-                    "", List.of(), files, List.of());
-        } else {
+        WalUpdater.StagedPayload staged = null;
+        boolean commitStarted = false;
+        try (KuboClient kubo = openKubo(snapCfg)) {
+            String resolvedCid;
             try {
-                var remote = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
-                remote.verify(rec, trust);
-                manifest = remote.manifest();
-                if (indexed) generation = remote;
+                resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
             } catch (IOException e) {
-                if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
-                return offlineFallback(state, rec, e);
+                if (kindChanged) throw e;
+                return offlineFallbackLocked(snapSub.id(), snapIpfsRoot, snapRec, e, cancel);
             }
-        }
-        if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
-        for (String p : manifest.cp932Warnings)
-            extraWarnings.add(LocalizedMessage.of("msg.sync.nonCp932",
-                    "Non-CP932 path (LR2 compatibility warning): " + p, p));
-        if (cancel != null) cancel.throwIfCancelled();
-        boolean sameIndex = resolvedCid.equals(rec.resolvedCid);
-        String previousCid = rec.resolvedCid;
-        rec.resolvedCid = resolvedCid;
-        rec.resolvedAtEpochMs = System.currentTimeMillis();
-        rec.stale = false;
-        if (sub.mode() == SubscriptionMode.index_only) {
-            // Metadata-only updates retain installed files and existing pin/MFS ownership.
-            if (cfg.seeding == ChickPkgConfig.Seeding.full_pack)
-                extraWarnings.add(LocalizedMessage.of("msg.sync.indexOnlySkippedFullPack",
-                        "Index-only sync skipped full_pack seeding and MFS"));
-            rec.pendingIndexCid = resolvedCid;
-            rec.lifecycle = rec.lastCid == null || rec.lastCid.isBlank() ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
-                    : same || "PARTIAL".equals(rec.installedScope) ? ChickPkgConfig.PackageLifecycle.INSTALLED
-                    : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
-            saveGeneration(rec, generation);
-            state.packages.put(rec.id, rec);
-            state.save(dataDir);
-            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(),
-                    fallbacks(extraWarnings), extraWarnings);
-        }
 
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
-        var hints = indexed && same && ipfsRoot.toString().equals(rec.installRoot)
-                ? PackageIndexStore.loadStatCache(dataDir, rec.id, resolvedCid, rec.signedFilesDigest, ipfsRoot.toString())
-                : Map.<String, PackageIndexStore.CachedStat>of();
-        var plan = ThreeWayDiff.compute(rec.files, manifest.files, packageDir, cfg.includeBga, cfg.preserveOrig, hints);
-        rec.installedScope = cfg.includeBga ? "FULL" : "NON_BGA";
-        rec.pendingIndexCid = "";
-        rec.lifecycle = ChickPkgConfig.PackageLifecycle.APPLYING;
-        WalUpdater.ApplyResult applied;
-        try {
-            applied = updater.apply(state, rec, resolvedCid, manifest, plan, cfg.seeding, cfg.includeBga, cancel,
-                    progress, WalUpdater.StagingVerifier.NONE, generation == null ? null : generation.toml());
-        } catch (IOException | RuntimeException failure) {
-            // Roll back incomplete moves before the failed job becomes visible to the caller.
+            Set<String> metadata;
             try {
-                updater.recoverIfNeeded();
-            } catch (IOException | RuntimeException recovery) {
-                failure.addSuppressed(recovery);
+                metadata = probeRootMetadata(kubo, resolvedCid, cancel).names();
+            } catch (IOException e) {
+                if (kindChanged || !isConnectivityFailure(e)) throw e;
+                return offlineFallbackLocked(snapSub.id(), snapIpfsRoot, snapRec, e, cancel);
             }
-            throw failure;
+            boolean indexed = metadata.contains(ChickPkgIndex.FILE_NAME);
+            boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
+            if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, snapSub.id());
+            boolean same = resolvedCid.equals(candidate.lastCid) && !candidate.files.isEmpty();
+            candidate.address = snapSub.source();
+            if (!signed && (snapTrust.requiresSignature() || (indexed && !snapshot)))
+                throw new IOException("Missing signature for trusted package");
+            if (!indexed && snapSub.mode() == SubscriptionMode.index_only)
+                throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
+
+            var extraWarnings = new ArrayList<LocalizedMessage>();
+            ChickPkgManifest manifest;
+            RemoteGeneration generation = null;
+            if (!indexed && !signed && same && (candidate.includeBga || candidate.tracksExclusions)) {
+                Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
+                candidate.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
+                        path, f.fileSize(), f.sha256(), f.category(), f.preserve())));
+                manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, candidate.id, candidate.name, "",
+                        "", List.of(), files, List.of());
+            } else {
+                try {
+                    var remote = readGeneration(kubo, resolvedCid, candidate.id, candidate.name, cancel, metadata);
+                    remote.verify(candidate, snapTrust);
+                    manifest = remote.manifest();
+                    if (indexed) generation = remote;
+                } catch (IOException e) {
+                    if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
+                    return offlineFallbackLocked(snapSub.id(), snapIpfsRoot, snapRec, e, cancel);
+                }
+            }
+            if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
+            for (String p : manifest.cp932Warnings)
+                extraWarnings.add(LocalizedMessage.of("msg.sync.nonCp932",
+                        "Non-CP932 path (LR2 compatibility warning): " + p, p));
+            if (cancel != null) cancel.throwIfCancelled();
+
+            boolean sameIndex = resolvedCid.equals(candidate.resolvedCid);
+            String previousCid = candidate.resolvedCid;
+            candidate.resolvedCid = resolvedCid;
+            candidate.resolvedAtEpochMs = System.currentTimeMillis();
+            candidate.stale = false;
+
+            Path packageDir = null;
+            if (snapSub.mode() != SubscriptionMode.index_only) {
+                packageDir = PathSafety.validateContainedChildDir(snapIpfsRoot,
+                        PathSafety.validatePackageName(candidate.name));
+                var hints = indexed && same && snapIpfsRoot.toString().equals(candidate.installRoot)
+                        ? PackageIndexStore.loadStatCache(dataDir, candidate.id, resolvedCid,
+                                candidate.signedFilesDigest, snapIpfsRoot.toString())
+                        : Map.<String, PackageIndexStore.CachedStat>of();
+                var plan = ThreeWayDiff.compute(candidate.files, manifest.files, packageDir,
+                        snapCfg.includeBga, snapCfg.preserveOrig, hints);
+                WalUpdater stager = new WalUpdater(dataDir, snapIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                staged = stager.stageOnly(candidate.id, candidate.name, resolvedCid, manifest, plan, cancel,
+                        progress, WalUpdater.StagingVerifier.NONE, generation == null ? null : generation.toml(), false);
+            }
+
+            // Phase 3 (short L0): recover if needed, optimistically re-validate config/state/trust, and commit.
+            try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled)) {
+                ChickPkgConfig liveCfg = ChickPkgConfig.load(dataDir);
+                Path liveIpfsRoot = liveCfg.resolveIpfsRoot(gameBaseDir);
+                WalUpdater updater = new WalUpdater(dataDir, liveIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                updater.recoverIfNeeded();
+                if (!liveIpfsRoot.equals(snapIpfsRoot)) {
+                    throw new IOException("Sync aborted: ipfs_root changed during staging");
+                }
+                ChickPkgConfig.Subscription liveSub = liveCfg.subscriptions.stream()
+                        .filter(s -> s.id().equals(snapSub.id())).findFirst().orElse(null);
+                if (liveSub == null || !liveSub.enabled() || !liveSub.equals(snapSub)
+                        || (snapSub.mode() != SubscriptionMode.index_only
+                                && (liveCfg.includeBga != snapCfg.includeBga
+                                        || liveCfg.preserveOrig != snapCfg.preserveOrig))) {
+                    throw new IOException("Sync aborted: subscription configuration changed during staging");
+                }
+                ChickPkgConfig.State liveState = ChickPkgConfig.State.load(dataDir);
+                ChickPkgConfig.State.PackageRecord liveRec = liveState.packages.get(snapSub.id());
+                if (!sameOptimisticRecord(snapRec, liveRec)) {
+                    throw new IOException("Sync aborted: package state changed during staging");
+                }
+                ChickPkgConfig.State.PackageRecord trustCheck = liveRec == null
+                        ? new ChickPkgConfig.State.PackageRecord()
+                        : ChickPkgConfig.State.PackageRecord.fromMap(snapSub.id(), liveRec.toMap());
+                if (snapshot && !parsed.target().equals(trustCheck.resolvedCid.isBlank()
+                        ? trustCheck.lastCid : trustCheck.resolvedCid)) {
+                    clearTrust(trustCheck);
+                }
+                SourceTrust liveTrust = sourceTrust(parsed, liveState, trustCheck);
+                if (!liveTrust.equals(snapTrust)) {
+                    throw new IOException("Sync aborted: trust anchor changed during staging");
+                }
+                if (liveRec != null) {
+                    candidate.pinnedCid = liveRec.pinnedCid;
+                    candidate.directPins = new ArrayList<>(liveRec.directPins);
+                }
+
+                if (snapSub.mode() == SubscriptionMode.index_only) {
+                    // Metadata-only updates retain installed files and existing pin/MFS ownership.
+                    if (liveCfg.seeding == ChickPkgConfig.Seeding.full_pack)
+                        extraWarnings.add(LocalizedMessage.of("msg.sync.indexOnlySkippedFullPack",
+                                "Index-only sync skipped full_pack seeding and MFS"));
+                    candidate.pendingIndexCid = resolvedCid;
+                    candidate.lifecycle = candidate.lastCid == null || candidate.lastCid.isBlank()
+                            ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
+                            : same || "PARTIAL".equals(candidate.installedScope)
+                                    ? ChickPkgConfig.PackageLifecycle.INSTALLED
+                                    : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
+                    saveGeneration(candidate, generation);
+                    liveState.packages.put(candidate.id, candidate);
+                    liveState.save(dataDir);
+                    WalUpdater.gcOrphanStagingDirs(dataDir, liveIpfsRoot);
+                    return new SyncSummary(candidate.id, candidate.name, resolvedCid, sameIndex, 0, 0, 0, List.of(),
+                            fallbacks(extraWarnings), extraWarnings);
+                }
+
+                candidate.installedScope = liveCfg.includeBga ? "FULL" : "NON_BGA";
+                candidate.pendingIndexCid = "";
+                candidate.lifecycle = ChickPkgConfig.PackageLifecycle.APPLYING;
+                WalUpdater.ApplyResult applied;
+                commitStarted = true;
+                try {
+                    applied = updater.commitStaged(liveState, candidate, staged, liveCfg.seeding,
+                            liveCfg.includeBga, cancel);
+                } catch (IOException | RuntimeException failure) {
+                    // Roll back incomplete moves before the failed job becomes visible to the caller.
+                    try {
+                        updater.recoverIfNeeded();
+                    } catch (IOException | RuntimeException recovery) {
+                        failure.addSuppressed(recovery);
+                    }
+                    throw failure;
+                }
+                if (generation != null) {
+                    saveGeneration(candidate, generation);
+                    saveStats(candidate, packageDir);
+                } else if (!previousCid.isEmpty() && !sameIndex) {
+                    PackageIndexStore.deletePackageArtifacts(dataDir, candidate.id);
+                }
+                WalUpdater.gcOrphanStagingDirs(dataDir, liveIpfsRoot);
+                List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
+                allWarnings.addAll(applied.warningMessages());
+                return new SyncSummary(
+                        snapSub.id(),
+                        candidate.name,
+                        resolvedCid,
+                        same && applied.downloadedFiles() == 0 && applied.deletedFiles() == 0,
+                        applied.downloadedFiles(),
+                        applied.deletedFiles(),
+                        applied.origBackups(),
+                        applied.addedOrUpdatedCharts(),
+                        fallbacks(allWarnings),
+                        allWarnings
+                );
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException(e.getMessage(), e);
+            }
+        } finally {
+            if (staged != null && !commitStarted) {
+                staged.lease().cleanup();
+            }
         }
-        if (generation != null) {
-            saveGeneration(rec, generation);
-            saveStats(rec, packageDir);
-        } else if (!previousCid.isEmpty() && !sameIndex) {
-            PackageIndexStore.deletePackageArtifacts(dataDir, rec.id);
+    }
+
+    private SyncSummary offlineFallbackLocked(String subId, Path snapIpfsRoot,
+            ChickPkgConfig.State.PackageRecord snapRec, IOException failure,
+            KuboClient.CancellationToken cancel) throws IOException {
+        if (failure instanceof KuboClient.CancelledException) throw failure;
+        if (snapRec == null) throw failure;
+        try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                cancel == null ? null : cancel::isCancelled)) {
+            ChickPkgConfig liveCfg = ChickPkgConfig.load(dataDir);
+            Path liveIpfsRoot = liveCfg.resolveIpfsRoot(gameBaseDir);
+            new WalUpdater(dataDir, liveIpfsRoot, null, limits, WalUpdater.FaultInjector.NONE).recoverIfNeeded();
+            if (!liveIpfsRoot.equals(snapIpfsRoot)) throw failure;
+            ChickPkgConfig.State liveState = ChickPkgConfig.State.load(dataDir);
+            var prior = liveState.packages.get(subId);
+            if (prior == null) throw failure;
+            return offlineFallback(liveState, prior, failure);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
         }
-        // Apply-layer warnings arrive structured from their source; nothing is parsed back from English text.
-        List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
-        allWarnings.addAll(applied.warningMessages());
-        return new SyncSummary(
-                sub.id(),
-                rec.name,
-                resolvedCid,
-                same && applied.downloadedFiles() == 0 && applied.deletedFiles() == 0,
-                applied.downloadedFiles(),
-                applied.deletedFiles(),
-                applied.origBackups(),
-                applied.addedOrUpdatedCharts(),
-                fallbacks(allWarnings),
-                allWarnings
-        );
     }
 
     private static List<String> fallbacks(List<LocalizedMessage> messages) {
@@ -1002,6 +1139,7 @@ public final class PackageService {
                     if (Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
                         WalUpdater.deleteTree(stagingDir);
                     }
+                    WalUpdater.gcOrphanStagingDirs(dataDir, ipfsRoot);
                 }
             }
 

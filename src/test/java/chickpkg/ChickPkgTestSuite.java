@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Optimistic lock-free staging: concurrent ops, race conflict, ipfs_root change, orphan GC, WAL recovery (Group 40)",
+                ChickPkgOptimisticStagingTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -4895,10 +4897,10 @@ public final class ChickPkgTestSuite {
                             sendText(ex, 200, firstOgg);
                         } else if ((cidOnDemand + "/song.bms").equals(arg)) {
                             Path jf = dataDir.resolve("tx.journal");
-                            Path stg = gameDir.resolve("ipfs/.staging-" + onDemandPkgId);
+                            boolean hasStaging = hasMatchingStagingDir(gameDir.resolve("ipfs"), onDemandPkgId);
                             if (failOnDemandChartCat.get()) {
                                 sawJournalDuringCatFault.set(Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS));
-                                sawStagingDuringCatFault.set(Files.isDirectory(stg, LinkOption.NOFOLLOW_LINKS));
+                                sawStagingDuringCatFault.set(hasStaging);
                                 sendText(ex, 500, "simulated kubo cat error during staging");
                             } else {
                                 sendText(ex, 200, onDemandChart);
@@ -4923,24 +4925,24 @@ public final class ChickPkgTestSuite {
                 svc.syncSubscriptions(null, null, null);
                 String stateBeforeCatFault = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
 
-                // Case 1: Kubo cat failure during on-demand staging after tx.journal is written
+                // Case 1: Kubo cat failure during lock-free on-demand staging (no tx.journal written yet)
                 expectIOException("simulated kubo cat error", () -> svc.downloadByRequest(
                         sha256(onDemandChart), null, cidOnDemand, null, List.of(), null, null));
-                check(sawJournalDuringCatFault.get(), "on-demand rollback: tx.journal existed when cat faulted");
-                check(sawStagingDuringCatFault.get(), "on-demand rollback: .staging-cid-* existed when cat faulted");
-                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cat fault");
-                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
-                        "on-demand rollback: .staging-cid-* removed after cat fault");
+                check(!sawJournalDuringCatFault.get(), "on-demand staging: tx.journal not written during network transfer");
+                check(sawStagingDuringCatFault.get(), "on-demand staging: .staging-cid-*-<uuid> existed when cat faulted");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal absent after cat fault");
+                check(!hasMatchingStagingDir(gameDir.resolve("ipfs"), onDemandPkgId),
+                        "on-demand rollback: .staging-cid-*-<uuid> removed after cat fault");
                 check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
                         "on-demand rollback: target folder not left behind after cat fault");
                 check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCatFault),
-                        "on-demand rollback: state.json restored after cat fault");
+                        "on-demand rollback: state.json unchanged after cat fault");
                 var remCat = svc.removeSubscription("sub-cat", false);
                 check("sub-cat".equals(remCat.id()) && remCat.filesDeleted()
                                 && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cat"),
                         "on-demand rollback: removeSubscription succeeds immediately after cat fault");
 
-                // Case 2: Cancellation during on-demand staging after tx.journal is written
+                // Case 2: Cancellation during lock-free on-demand staging (no tx.journal written yet)
                 failOnDemandChartCat.set(false);
                 var cancelTok = new KuboClient.CancellationToken();
                 KuboClient.ProgressCallback cancelAfterFirstFile = new KuboClient.ProgressCallback() {
@@ -4959,10 +4961,10 @@ public final class ChickPkgTestSuite {
                 expectThrows(KuboClient.CancelledException.class, "on-demand cancelled during staging",
                         () -> svc.downloadByRequest(
                                 sha256(onDemandChart), null, cidOnDemand, null, List.of(), cancelTok, cancelAfterFirstFile));
-                check(sawJournalDuringCancel.get(), "on-demand rollback: tx.journal existed when cancelled");
-                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cancel");
-                check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
-                        "on-demand rollback: .staging-cid-* removed after cancel");
+                check(!sawJournalDuringCancel.get(), "on-demand staging: tx.journal not written when cancelled");
+                check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal absent after cancel");
+                check(!hasMatchingStagingDir(gameDir.resolve("ipfs"), onDemandPkgId),
+                        "on-demand rollback: .staging-cid-*-<uuid> removed after cancel");
                 check(Files.notExists(gameDir.resolve("ipfs/" + onDemandPkgId)),
                         "on-demand rollback: target folder not left behind after cancel");
                 check(Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8).equals(stateBeforeCancel),
@@ -5731,5 +5733,16 @@ public final class ChickPkgTestSuite {
         } finally {
             WalUpdater.deleteTree(root);
         }
+    }
+
+    private static boolean hasMatchingStagingDir(Path ipfsRoot, String pkgId) {
+        if (!Files.isDirectory(ipfsRoot)) return false;
+        try (var ds = Files.newDirectoryStream(ipfsRoot, ".staging-" + pkgId + "-*")) {
+            for (Path p : ds) {
+                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) return true;
+            }
+        } catch (IOException ignored) {
+        }
+        return false;
     }
 }

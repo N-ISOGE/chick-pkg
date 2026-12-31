@@ -561,7 +561,7 @@ sequenceDiagram
     participant Svc as PackageService
     participant Kubo as Kubo RPC
 
-    Note over Host,Kubo: pack.syncNow holds L0 across its transfer, so it runs on DW in arrival order with download
+    Note over Host,Kubo: pack.syncNow and download release L0 during lock-free network staging and hold L0 only for short snapshot/commit sections
     Host->>Daemon: pack.reconcile
     Daemon-->>Host: accepted, jobId, jobState ACCEPTED
     Daemon->>MW: job (one at a time, FIFO)
@@ -656,7 +656,7 @@ stateDiagram-v2
     DISABLED --> INSTALLED : re-enabled
 ```
 
-- **WAL Crash Idempotency:** During recovery of `STAGING` / `BACKUP_OLD` / `MOVED_NEW`, `WalUpdater.recoverIfNeeded()` validates all backup and created paths first, restores files and previous `PackageRecord`, persists durable `Stage.ROLLED_BACK` to `tx.journal`, and only then deletes `.staging-<name>` and `tx.journal`. A crash mid-cleanup resumes cleanly as `ROLLED_BACK`. Kubo pin and MFS calls precede `COMMITTED`. Local recovery cannot reverse remote effects. `reconcile` reports drift without repairing it.
+- **WAL Crash Idempotency & Optimistic Lock-Free Staging:** `PackageService.syncSubscriptions` and `ChartDownloadService.downloadByRequest` stage downloads outside `L0` into unique `.staging-<safePkgName>-<uuid>` directories guarded by an OS `FileLock` on `.lease` without writing `tx.journal`, then acquire a short `L0` section to optimistically re-validate preconditions and commit `BACKUP_OLD → MOVED_NEW → COMMITTED` (recording `stagingDirName` in `tx.journal`). During recovery of `STAGING` / `BACKUP_OLD` / `MOVED_NEW`, `WalUpdater.recoverIfNeeded()` validates all backup, created, and `stagingDirName` paths first, restores files and previous `PackageRecord`, persists durable `Stage.ROLLED_BACK` to `tx.journal`, and only then deletes the staging directory and `tx.journal`. Unleased orphan `.staging-*` directories are garbage-collected under `L0` via non-blocking `.lease` probes when `tx.journal` is absent. Kubo pin and MFS calls precede `COMMITTED`. Local recovery cannot reverse remote effects. `reconcile` reports drift without repairing it.
 - **Journal validation & quarantine:** state load and `recoverIfNeeded()` share one validator (`schemaVersion` present and `2` or `3`, known `stage`) and fail closed. `PackageService.quarantineCorruptJournal` (`--cli journal-quarantine`) is the only way out: under `L0` it renames a journal that fails validation to `tx.journal.corrupt-<epochMs>` and refuses a valid one.
 - **Junction Safety:** `WalUpdater.deleteTree` uses `Files.walkFileTree` (`NOFOLLOW_LINKS`) and calls `PathSafety.rejectSymlinkOrReparsePoint` on every visited directory so nested NTFS junctions cannot delete files outside the package folder.
 

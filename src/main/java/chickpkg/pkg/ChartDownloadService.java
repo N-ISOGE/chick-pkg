@@ -307,109 +307,169 @@ public final class ChartDownloadService {
             KuboClient.ProgressCallback progress
     ) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
-            ChickPkgConfig cfg = service.config();
-            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
-            PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
-            Files.createDirectories(ipfsRoot);
+        ChartSource source = new ChartSource(ipfsHint, appendIpfsHint, parentMd5 == null ? List.of() : parentMd5);
 
-            new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
-            ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
-            Path existing = findExistingChart(state, ipfsRoot, sha256, md5);
+        // Phase 1 (short L0): recover pending journal, GC unleased orphans, check local hit, and snapshot config/state.
+        ChickPkgConfig snapCfg;
+        Path snapIpfsRoot;
+        ChickPkgConfig.State snapState;
+        IndexMatch indexed;
+        Path snapAppendBaseDir = null;
+        try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
+            snapCfg = ChickPkgConfig.load(dataDir);
+            snapIpfsRoot = snapCfg.resolveIpfsRoot(gameBaseDir);
+            PathSafety.rejectSymlinkOrReparsePoint(snapIpfsRoot);
+            Files.createDirectories(snapIpfsRoot);
+
+            new WalUpdater(dataDir, snapIpfsRoot, null).recoverIfNeeded();
+            WalUpdater.gcOrphanStagingDirs(dataDir, snapIpfsRoot);
+            snapState = ChickPkgConfig.State.load(dataDir);
+            Path existing = findExistingChart(snapState, snapIpfsRoot, sha256, md5);
             if (existing != null) {
                 DebugLog.logElapsed("download.route", t0, "branch=local_hit sha256=" + shortHash(sha256)
                         + " md5=" + shortHash(md5));
                 return new PackageService.DownloadOutcome(List.of(existing), List.of(existing));
             }
 
-            IndexMatch indexed = resolveChartSource(cfg, state, sha256, md5);
-            if (indexed != null) {
-                DebugLog.log("download.route", "branch=index pkg=" + indexed.stored().id() + " sha256="
-                        + shortHash(sha256) + " md5=" + shortHash(md5));
-                return installSong(cfg, state, ipfsRoot, indexed, sha256, md5, cancel, progress);
-            }
-
-            ChartSource source = new ChartSource(ipfsHint, appendIpfsHint, parentMd5 == null ? List.of() : parentMd5);
-            if (source.isEmpty()) {
-                DebugLog.logElapsed("download.route", t0, "branch=fast_not_found sha256=" + shortHash(sha256)
-                        + " md5=" + shortHash(md5));
-                throw new PackageService.NotFoundException("No IPFS hint or subscribed package match for requested chart");
-            }
-            boolean hasIpfsSrc = source.ipfsHint() != null && !source.ipfsHint().isBlank();
-            boolean hasAppendSrc = source.appendIpfsHint() != null && !source.appendIpfsHint().isBlank();
-            String branch = (hasIpfsSrc && hasAppendSrc) ? "hints_ipfs+append"
-                    : hasIpfsSrc ? "hints_ipfs" : "hints_append";
-            DebugLog.log("download.route", "branch=" + branch + " sha256=" + shortHash(sha256)
-                    + " md5=" + shortHash(md5));
-
-            try (KuboClient kubo = service.openKubo(cfg)) {
-                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
-                updater.recoverIfNeeded();
-
-                Path baseDir = null;
-                List<Path> allCharts = new ArrayList<>();
-                String resolvedIpfs = source.ipfsHint();
-                String resolvedAppend = source.appendIpfsHint();
-                boolean hasAppend = resolvedAppend != null && !resolvedAppend.isBlank();
-
-                if (resolvedIpfs != null && !resolvedIpfs.isBlank()) {
-                    KuboClient.ParsedAddress parsed = KuboClient.parseAddress(resolvedIpfs);
-                    String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target());
-                    // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
-                    String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
-                    ChickPkgConfig.State.PackageRecord existingRec = state.packages.get(pkgId);
-                    if (existingRec != null && (!"ON_DEMAND".equals(existingRec.origin)
-                            || (!existingRec.lastCid.isBlank() && !cid.equals(existingRec.lastCid))))
-                        throw new IOException("On-demand package ID collision: " + pkgId);
-                    if (cfg.subscriptions.stream().anyMatch(sub -> pkgId.equalsIgnoreCase(sub.id())))
-                        throw new IOException("On-demand package ID conflicts with subscription: " + pkgId);
-                    ChickPkgConfig.State.PackageRecord rec = existingRec == null
-                            ? new ChickPkgConfig.State.PackageRecord()
-                            : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
-                    rec.origin = "ON_DEMAND";
-                    rec.id = pkgId;
-                    rec.name = pkgId;
-                    // A CID alias of an already delegated generation must retain both verification layers.
-                    if (existingRec != null && !"ipns".equals(parsed.kind())
-                            && !PackageService.storedDelegation(existingRec).isEmpty()) {
-                        resolvedIpfs = "ipns://" + PackageService.storedDelegation(existingRec);
-                        parsed = KuboClient.parseAddress(resolvedIpfs);
+            indexed = resolveChartSource(snapCfg, snapState, sha256, md5);
+            if (indexed == null) {
+                if (source.isEmpty()) {
+                    DebugLog.logElapsed("download.route", t0, "branch=fast_not_found sha256=" + shortHash(sha256)
+                            + " md5=" + shortHash(md5));
+                    throw new PackageService.NotFoundException("No IPFS hint or subscribed package match for requested chart");
+                }
+                boolean hasIpfsSrc = source.ipfsHint() != null && !source.ipfsHint().isBlank();
+                boolean hasAppendSrc = source.appendIpfsHint() != null && !source.appendIpfsHint().isBlank();
+                if (!hasIpfsSrc && hasAppendSrc) {
+                    snapAppendBaseDir = findBaseFolderByParentMd5(snapState, snapIpfsRoot, source.parentMd5());
+                    if (snapAppendBaseDir == null) {
+                        throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
-                    var trust = PackageService.sourceTrust(parsed, state, rec);
-                    rec.address = resolvedIpfs;
-                    rec.resolvedCid = cid;
-                    rec.resolvedAtEpochMs = System.currentTimeMillis();
-                    var rootMeta = PackageService.probeRootMetadata(kubo, cid);
-                    var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
-                    var manifest = generation.manifest();
-                    if (generation.index() != null) PackageIndexStore.validateGenerationPaths(dataDir, pkgId);
-                    baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
-                    final Path targetBaseDir = baseDir;
-                    ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir, cfg.includeBga, cfg.preserveOrig);
-                    WalUpdater.StagingVerifier verifier = hasAppend ? WalUpdater.StagingVerifier.NONE : payloadDir -> {
-                        Set<String> replaced = new HashSet<>();
-                        for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
-                        for (var a : plan.deletions()) replaced.add(a.path().toLowerCase(Locale.ROOT));
-                        List<Path> candidates = new ArrayList<>();
-                        collectChartsUnder(payloadDir, candidates);
-                        if (Files.isDirectory(targetBaseDir, LinkOption.NOFOLLOW_LINKS)) {
-                            List<Path> existingCharts = new ArrayList<>();
-                            collectChartsUnder(targetBaseDir, existingCharts);
-                            Path normBase = targetBaseDir.toAbsolutePath().normalize();
-                            for (Path ep : existingCharts) {
-                                String rel = normBase.relativize(ep.toAbsolutePath().normalize()).toString().replace('\\', '/');
-                                if (!replaced.contains(rel.toLowerCase(Locale.ROOT))) candidates.add(ep);
-                            }
+                }
+            }
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e.getMessage(), e);
+        }
+
+        if (indexed != null) {
+            DebugLog.log("download.route", "branch=index pkg=" + indexed.stored().id() + " sha256="
+                    + shortHash(sha256) + " md5=" + shortHash(md5));
+            return installSong(snapCfg, snapIpfsRoot, indexed, sha256, md5, cancel, progress);
+        }
+
+        boolean hasIpfsSrc = source.ipfsHint() != null && !source.ipfsHint().isBlank();
+        boolean hasAppendSrc = source.appendIpfsHint() != null && !source.appendIpfsHint().isBlank();
+        String branch = (hasIpfsSrc && hasAppendSrc) ? "hints_ipfs+append"
+                : hasIpfsSrc ? "hints_ipfs" : "hints_append";
+        DebugLog.log("download.route", "branch=" + branch + " sha256=" + shortHash(sha256)
+                + " md5=" + shortHash(md5));
+
+        try (KuboClient kubo = service.openKubo(snapCfg)) {
+            Path baseDir = snapAppendBaseDir;
+            List<Path> allCharts = new ArrayList<>();
+            String resolvedIpfs = source.ipfsHint();
+            String resolvedAppend = source.appendIpfsHint();
+            boolean hasAppend = hasAppendSrc;
+
+            if (hasIpfsSrc) {
+                // Phase 2 (lock-free, no tx.journal): resolve, verify, diff, and stage into leased .staging-<pkgId>-<uuid>.
+                KuboClient.ParsedAddress parsed = KuboClient.parseAddress(resolvedIpfs);
+                String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
+                // Derive folder strictly from cid-<prefix>, NOT remote manifest.name
+                String pkgId = "cid-" + cid.substring(0, Math.min(16, cid.length()));
+                ChickPkgConfig.State.PackageRecord existingRec = snapState.packages.get(pkgId);
+                if (existingRec != null && (!"ON_DEMAND".equals(existingRec.origin)
+                        || (!existingRec.lastCid.isBlank() && !cid.equals(existingRec.lastCid))))
+                    throw new IOException("On-demand package ID collision: " + pkgId);
+                if (snapCfg.subscriptions.stream().anyMatch(sub -> pkgId.equalsIgnoreCase(sub.id())))
+                    throw new IOException("On-demand package ID conflicts with subscription: " + pkgId);
+                ChickPkgConfig.State.PackageRecord snapExisting = existingRec == null ? null
+                        : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
+                ChickPkgConfig.State.PackageRecord rec = existingRec == null
+                        ? new ChickPkgConfig.State.PackageRecord()
+                        : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, existingRec.toMap());
+                rec.origin = "ON_DEMAND";
+                rec.id = pkgId;
+                rec.name = pkgId;
+                // A CID alias of an already delegated generation must retain both verification layers.
+                if (existingRec != null && !"ipns".equals(parsed.kind())
+                        && !PackageService.storedDelegation(existingRec).isEmpty()) {
+                    resolvedIpfs = "ipns://" + PackageService.storedDelegation(existingRec);
+                    parsed = KuboClient.parseAddress(resolvedIpfs);
+                }
+                var snapTrust = PackageService.sourceTrust(parsed, snapState, rec);
+                rec.address = resolvedIpfs;
+                rec.resolvedCid = cid;
+                rec.resolvedAtEpochMs = System.currentTimeMillis();
+                var rootMeta = PackageService.probeRootMetadata(kubo, cid, cancel);
+                var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta.names(), snapState, rec, snapTrust);
+                var manifest = generation.manifest();
+                if (generation.index() != null) PackageIndexStore.validateGenerationPaths(dataDir, pkgId);
+                baseDir = PathSafety.validateContainedChildDir(snapIpfsRoot, pkgId);
+                final Path targetBaseDir = baseDir;
+                ThreeWayDiff.DiffPlan plan = ThreeWayDiff.compute(rec.files, manifest.files, baseDir,
+                        snapCfg.includeBga, snapCfg.preserveOrig);
+                WalUpdater.StagingVerifier verifier = hasAppend ? WalUpdater.StagingVerifier.NONE : payloadDir -> {
+                    Set<String> replaced = new HashSet<>();
+                    for (var a : plan.downloads()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                    for (var a : plan.deletions()) replaced.add(a.path().toLowerCase(Locale.ROOT));
+                    List<Path> candidates = new ArrayList<>();
+                    collectChartsUnder(payloadDir, candidates);
+                    if (Files.isDirectory(targetBaseDir, LinkOption.NOFOLLOW_LINKS)) {
+                        List<Path> existingCharts = new ArrayList<>();
+                        collectChartsUnder(targetBaseDir, existingCharts);
+                        Path normBase = targetBaseDir.toAbsolutePath().normalize();
+                        for (Path ep : existingCharts) {
+                            String rel = normBase.relativize(ep.toAbsolutePath().normalize()).toString().replace('\\', '/');
+                            if (!replaced.contains(rel.toLowerCase(Locale.ROOT))) candidates.add(ep);
                         }
-                        for (Path p : candidates) {
-                            if (matchesChartHash(p, sha256, md5)) return;
-                        }
-                        throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
-                    };
+                    }
+                    for (Path p : candidates) {
+                        if (matchesChartHash(p, sha256, md5)) return;
+                    }
+                    throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
+                };
+                WalUpdater stager = new WalUpdater(dataDir, snapIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                WalUpdater.StagedPayload staged = stager.stageOnly(pkgId, pkgId, cid, manifest, plan, cancel,
+                        progress, verifier, generation.toml(), false);
+
+                // Phase 3 (short L0): recover if needed, optimistically re-validate, and commit.
+                boolean commitStarted = false;
+                try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
+                    ChickPkgConfig liveCfg = ChickPkgConfig.load(dataDir);
+                    Path liveIpfsRoot = liveCfg.resolveIpfsRoot(gameBaseDir);
+                    WalUpdater updater = new WalUpdater(dataDir, liveIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                    updater.recoverIfNeeded();
+                    if (!liveIpfsRoot.equals(snapIpfsRoot)) {
+                        throw new IOException("Download aborted: ipfs_root changed during staging");
+                    }
+                    if (liveCfg.includeBga != snapCfg.includeBga || liveCfg.preserveOrig != snapCfg.preserveOrig
+                            || liveCfg.subscriptions.stream().anyMatch(sub -> pkgId.equalsIgnoreCase(sub.id()))) {
+                        throw new IOException("Download aborted: configuration changed during staging");
+                    }
+                    ChickPkgConfig.State liveState = ChickPkgConfig.State.load(dataDir);
+                    ChickPkgConfig.State.PackageRecord liveExisting = liveState.packages.get(pkgId);
+                    if (!PackageService.sameOptimisticRecord(snapExisting, liveExisting)) {
+                        throw new IOException("Download aborted: package state changed during staging");
+                    }
+                    ChickPkgConfig.State.PackageRecord trustCheck = liveExisting == null
+                            ? new ChickPkgConfig.State.PackageRecord()
+                            : ChickPkgConfig.State.PackageRecord.fromMap(pkgId, liveExisting.toMap());
+                    var liveTrust = PackageService.sourceTrust(parsed, liveState, trustCheck);
+                    if (!liveTrust.equals(snapTrust)) {
+                        throw new IOException("Download aborted: trust anchor changed during staging");
+                    }
+                    if (liveExisting != null) {
+                        rec.pinnedCid = liveExisting.pinnedCid;
+                        rec.directPins = new ArrayList<>(liveExisting.directPins);
+                    }
                     WalUpdater.ApplyResult applied;
+                    commitStarted = true;
                     try {
-                        applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                                cfg.includeBga, cancel, progress, verifier, generation.toml());
+                        applied = updater.commitStaged(liveState, rec, staged, liveCfg.seeding,
+                                liveCfg.includeBga, cancel);
                     } catch (IOException | RuntimeException failure) {
                         try {
                             updater.recoverIfNeeded();
@@ -419,39 +479,37 @@ public final class ChartDownloadService {
                         throw failure;
                     }
                     if (generation.index() != null) service.saveGeneration(rec, generation);
+                    WalUpdater.gcOrphanStagingDirs(dataDir, liveIpfsRoot);
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
-                }
-
-                if (hasAppend) {
-                    if (baseDir == null) {
-                        baseDir = findBaseFolderByParentMd5(state, ipfsRoot, source.parentMd5());
-                    }
-                    if (baseDir == null) {
-                        throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
-                    }
-                    List<Path> diffCharts = stageAndCommitAppendIpfs(
-                            kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
-                    indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
-                    allCharts.addAll(diffCharts);
-                }
-
-                LinkedHashSet<Path> uniqueAll = new LinkedHashSet<>(allCharts);
-                List<Path> matched = new ArrayList<>();
-                for (Path p : uniqueAll) {
-                    if (matchesChartHash(p, sha256, md5)) {
-                        matched.add(p);
+                } catch (IOException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new IOException(e.getMessage(), e);
+                } finally {
+                    if (!commitStarted) {
+                        staged.lease().cleanup();
                     }
                 }
-                if (matched.isEmpty()) {
-                    throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
-                }
-                return new PackageService.DownloadOutcome(List.copyOf(matched), new ArrayList<>(uniqueAll));
             }
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
+
+            if (hasAppend) {
+                List<Path> diffCharts = stageAndCommitAppendIpfs(
+                        kubo, snapCfg, snapState, snapIpfsRoot, baseDir, resolvedAppend, sha256, md5, cancel, progress);
+                allCharts.addAll(diffCharts);
+            }
+
+            LinkedHashSet<Path> uniqueAll = new LinkedHashSet<>(allCharts);
+            List<Path> matched = new ArrayList<>();
+            for (Path p : uniqueAll) {
+                if (matchesChartHash(p, sha256, md5)) {
+                    matched.add(p);
+                }
+            }
+            if (matched.isEmpty()) {
+                throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
+            }
+            return new PackageService.DownloadOutcome(List.copyOf(matched), new ArrayList<>(uniqueAll));
         }
     }
 
@@ -459,13 +517,18 @@ public final class ChartDownloadService {
      * Lazy song-unit install: fetches only the files in the requested chart's song directory from the stored,
      * verified generation root and applies them with PARTIAL_APPLY. Never queues library/added.
      */
-    private PackageService.DownloadOutcome installSong(ChickPkgConfig cfg, ChickPkgConfig.State state, Path ipfsRoot,
+    private PackageService.DownloadOutcome installSong(ChickPkgConfig snapCfg, Path snapIpfsRoot,
             IndexMatch match, String sha256, String md5, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress) throws IOException {
         var stored = match.stored();
         var index = stored.index();
-        // Keep the WAL rollback snapshot independent of the in-progress record.
+        var snapRec = ChickPkgConfig.State.PackageRecord.fromMap(stored.id(), match.record().toMap());
         var rec = ChickPkgConfig.State.PackageRecord.fromMap(stored.id(), match.record().toMap());
+        if (!rec.installRoot.isBlank()
+                && !snapIpfsRoot.equals(Path.of(rec.installRoot).toAbsolutePath().normalize())) {
+            throw new IOException("Refusing partial install across different installRoot: "
+                    + rec.installRoot + " -> " + snapIpfsRoot);
+        }
         String chartPath = match.chart().path();
         String songDir = BgaClassifier.parentRel(chartPath);
         var songDirs = new HashSet<String>();
@@ -484,8 +547,8 @@ public final class ChartDownloadService {
         rec.files.forEach((path, f) -> {
             if (songFiles.containsKey(path)) previous.put(path, f);
         });
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
-        var plan = ThreeWayDiff.compute(previous, songFiles, packageDir, cfg.includeBga, cfg.preserveOrig);
+        Path packageDir = PathSafety.validateContainedChildDir(snapIpfsRoot, PathSafety.validatePackageName(rec.name));
+        var plan = ThreeWayDiff.compute(previous, songFiles, packageDir, snapCfg.includeBga, snapCfg.preserveOrig);
         var subset = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(), rec.name, index.version(),
                 "", charts, songFiles, List.of());
         WalUpdater.StagingVerifier verifier = payloadDir -> {
@@ -496,18 +559,61 @@ public final class ChartDownloadService {
                 throw new PackageService.NotFoundException("Indexed song did not contain requested chart hash");
         };
         WalUpdater.ApplyResult applied;
-        try (KuboClient kubo = service.openKubo(cfg)) {
-            var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
-            try {
-                applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.seeding, cfg.includeBga,
-                        cancel, progress, verifier);
-            } catch (IOException | RuntimeException failure) {
-                try {
-                    updater.recoverIfNeeded();
-                } catch (IOException | RuntimeException recovery) {
-                    failure.addSuppressed(recovery);
+        try (KuboClient kubo = service.openKubo(snapCfg)) {
+            // Phase 2 (lock-free, no tx.journal): stage song files into leased .staging-<safePkgName>-<uuid>.
+            var stager = new WalUpdater(dataDir, snapIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+            WalUpdater.StagedPayload staged = stager.stageOnly(stored.id(), rec.name, stored.rootCid(), subset,
+                    plan, cancel, progress, verifier, null, true);
+
+            // Phase 3 (short L0): recover if needed, optimistically re-validate, and commit PARTIAL_APPLY.
+            boolean commitStarted = false;
+            try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
+                ChickPkgConfig liveCfg = ChickPkgConfig.load(dataDir);
+                Path liveIpfsRoot = liveCfg.resolveIpfsRoot(gameBaseDir);
+                var updater = new WalUpdater(dataDir, liveIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                updater.recoverIfNeeded();
+                if (!liveIpfsRoot.equals(snapIpfsRoot)) {
+                    throw new IOException("Download aborted: ipfs_root changed during staging");
                 }
-                throw failure;
+                boolean subEnabled = liveCfg.subscriptions.stream()
+                        .anyMatch(s -> s.id().equals(stored.id()) && s.enabled());
+                if (!subEnabled || liveCfg.includeBga != snapCfg.includeBga
+                        || liveCfg.preserveOrig != snapCfg.preserveOrig) {
+                    throw new IOException("Download aborted: subscription configuration changed during staging");
+                }
+                ChickPkgConfig.State liveState = ChickPkgConfig.State.load(dataDir);
+                ChickPkgConfig.State.PackageRecord liveRec = liveState.packages.get(stored.id());
+                if (!PackageService.sameOptimisticRecord(snapRec, liveRec)) {
+                    throw new IOException("Download aborted: package state changed during staging");
+                }
+                var liveStored = PackageIndexStore.loadIndex(dataDir, stored.id()).orElse(null);
+                if (liveStored == null || !stored.rootCid().equals(liveStored.rootCid())
+                        || !stored.signedFilesDigest().equals(liveStored.signedFilesDigest())
+                        || !validGeneration(liveStored, liveRec)) {
+                    throw new IOException("Download aborted: stored index generation changed during staging");
+                }
+                var commitRec = ChickPkgConfig.State.PackageRecord.fromMap(stored.id(), liveRec.toMap());
+                commitStarted = true;
+                try {
+                    applied = updater.commitStaged(liveState, commitRec, staged, liveCfg.seeding,
+                            liveCfg.includeBga, cancel);
+                } catch (IOException | RuntimeException failure) {
+                    try {
+                        updater.recoverIfNeeded();
+                    } catch (IOException | RuntimeException recovery) {
+                        failure.addSuppressed(recovery);
+                    }
+                    throw failure;
+                }
+                WalUpdater.gcOrphanStagingDirs(dataDir, liveIpfsRoot);
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException(e.getMessage(), e);
+            } finally {
+                if (!commitStarted) {
+                    staged.lease().cleanup();
+                }
             }
         }
         Path installed = PathSafety.resolveContained(packageDir, chartPath).toAbsolutePath().normalize();
@@ -550,43 +656,44 @@ public final class ChartDownloadService {
     }
 
     /**
-     * Stages an entire appendIpfs diff (single file or nested directory) in an isolated staging dir,
-     * verifies the requested chart hash BEFORE touching baseDir, backs up colliding files to .orig if enabled,
-     * and rolls back earlier moves if the commit fails.
+     * Stages an entire appendIpfs diff (single file or nested directory) in a leased staging dir outside L0,
+     * verifies the requested chart hash BEFORE acquiring L0 or touching baseDir, then re-validates under a short
+     * L0 commit, backs up colliding files to .orig if enabled, indexes committed charts, and rolls back on failure.
      */
     private List<Path> stageAndCommitAppendIpfs(
             KuboClient kubo,
-            ChickPkgConfig.State state,
-            Path ipfsRoot,
+            ChickPkgConfig snapCfg,
+            ChickPkgConfig.State snapState,
+            Path snapIpfsRoot,
             Path baseDir,
             String appendIpfsHint,
             String sha256,
             String md5,
-            boolean preserveOrig,
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
         PathSafety.rejectSymlinkOrReparsePoint(baseDir);
         KuboClient.ParsedAddress diffAddr = KuboClient.parseAddress(appendIpfsHint);
         var candidate = new ChickPkgConfig.State.PackageRecord();
-        var trust = PackageService.sourceTrust(diffAddr, state, candidate);
-        String diffCid = "cid".equals(diffAddr.kind()) ? diffAddr.target() : kubo.resolveName(diffAddr.target());
-        Path stagingDir = Files.createTempDirectory(ipfsRoot, ".staging-diff-");
+        var snapTrust = PackageService.sourceTrust(diffAddr, snapState, candidate);
+        String diffCid = "cid".equals(diffAddr.kind()) ? diffAddr.target() : kubo.resolveName(diffAddr.target(), cancel);
+        WalUpdater.StagingLease lease = WalUpdater.openStagingLease(snapIpfsRoot, "diff");
+        Path stagingPayload = lease.payloadDir();
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
-            var rootMeta = PackageService.probeRootMetadata(kubo, diffCid);
+            var rootMeta = PackageService.probeRootMetadata(kubo, diffCid, cancel);
             List<KuboClient.LsLink> links = rootMeta.links();
             boolean signed = rootMeta.hasSignature();
-            if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
+            if (!signed && snapTrust.requiresSignature()) throw new IOException("Missing signature for trusted package");
             long cumulative = 0;
             if (links.isEmpty()) {
-                Path tmp = stagingDir.resolve("single-payload");
+                Path tmp = stagingPayload.resolve("single-payload");
                 KuboClient.CatResult res = kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
                 cumulative += res.bytes();
                 String ext = looksLikeJson(tmp) ? ".bmson" : ".bms";
                 String rel = PathSafety.normalizeRelativePath(diffCid.substring(0, Math.min(20, diffCid.length())) + ext);
-                Path finalStaged = PathSafety.resolveContained(stagingDir, rel);
+                Path finalStaged = PathSafety.resolveContained(stagingPayload, rel);
                 ChickPkgConfig.moveWithBackoff(tmp, finalStaged);
                 stagedRelToFile.put(rel, finalStaged);
             } else {
@@ -594,7 +701,7 @@ public final class ChartDownloadService {
                 if (signed) {
                     // Only authenticated descriptors may supply payload. Never append the source's own metadata.
                     var manifest = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta.names(),
-                            state, candidate, trust).manifest();
+                            snapState, candidate, snapTrust).manifest();
                     tree.putAll(manifest.files);
                     tree.remove(ChickPkgToml.FILE_NAME);
                 } else {
@@ -608,7 +715,7 @@ public final class ChartDownloadService {
                         throw new IOException("Incomplete signed file descriptor: " + rel);
                     if (cancel != null) cancel.throwIfCancelled();
                     long remaining = limits.maxPackageDownloadBytes() - cumulative;
-                    Path staged = PathSafety.resolveContained(stagingDir, rel);
+                    Path staged = PathSafety.resolveContained(stagingPayload, rel);
                     long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
                     KuboClient.CatResult res = kubo.catToFile(
                             diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
@@ -618,7 +725,7 @@ public final class ChartDownloadService {
                 }
             }
 
-            // Verify requested chart hash inside staging BEFORE modifying baseDir!
+            // Verify requested chart hash inside staging BEFORE acquiring L0 or modifying baseDir!
             boolean hasMatch = false;
             for (var e : stagedRelToFile.entrySet()) {
                 if (PathSafety.isChartPath(e.getKey()) && matchesChartHash(e.getValue(), sha256, md5)) {
@@ -632,9 +739,40 @@ public final class ChartDownloadService {
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(baseDir, stagedRelToFile, preserveOrig, managedPaths(state, ipfsRoot, baseDir));
+            // Phase 3 (short L0): recover if needed, optimistically re-validate ipfsRoot/baseDir/trust, and commit.
+            try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
+                ChickPkgConfig liveCfg = ChickPkgConfig.load(dataDir);
+                Path liveIpfsRoot = liveCfg.resolveIpfsRoot(gameBaseDir);
+                new WalUpdater(dataDir, liveIpfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE).recoverIfNeeded();
+                if (!liveIpfsRoot.equals(snapIpfsRoot)) {
+                    throw new IOException("Append aborted: ipfs_root changed during staging");
+                }
+                if (liveCfg.preserveOrig != snapCfg.preserveOrig) {
+                    throw new IOException("Append aborted: configuration changed during staging");
+                }
+                PathSafety.rejectSymlinkOrReparsePoint(baseDir);
+                if (!Files.isDirectory(baseDir, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Append aborted: base folder no longer exists");
+                }
+                ChickPkgConfig.State liveState = ChickPkgConfig.State.load(dataDir);
+                var trustCheck = new ChickPkgConfig.State.PackageRecord();
+                var liveTrust = PackageService.sourceTrust(diffAddr, liveState, trustCheck);
+                if (!liveTrust.equals(snapTrust)) {
+                    throw new IOException("Append aborted: trust anchor changed during staging");
+                }
+                List<Path> diffCharts = commitAppend(baseDir, stagedRelToFile, liveCfg.preserveOrig,
+                        managedPaths(liveState, liveIpfsRoot, baseDir));
+                indexAppendedCharts(liveState, liveIpfsRoot, baseDir, diffCharts);
+                lease.cleanup();
+                WalUpdater.gcOrphanStagingDirs(dataDir, liveIpfsRoot);
+                return diffCharts;
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException(e.getMessage(), e);
+            }
         } finally {
-            WalUpdater.deleteTree(stagingDir);
+            lease.cleanup();
         }
     }
 

@@ -123,6 +123,7 @@ Changing `mode` from `full_install` to `index_only` (for example through `config
   "ipfsRoot": "/abs/game/ipfs",
   "packageId": "sample-pack",
   "packageName": "Sample Pack",
+  "stagingDirName": ".staging-Sample Pack-550e8400-e29b-41d4-a716-446655440000",
   "targetCid": "bafy…",
   "backups": ["song/a.bms"],
   "createdTargets": ["song/new.ogg"],
@@ -138,12 +139,13 @@ Changing `mode` from `full_install` to `index_only` (for example through `config
 | `ipfsRoot` | Absolute placement root at write time. |
 | `packageId` | State-record key used during recovery and lifecycle overlay. |
 | `packageName` | Folder name; re-validated on recovery. |
+| `stagingDirName` | Optional (v3 additive). Exact `.staging-<safePkgName>-<uuid>` directory name used by optimistic lock-free staging; validated on recovery to start with `.staging-` and resolve as a contained direct child of `ipfsRoot`. When omitted, recovery falls back to `.staging-<packageName>`. |
 | `targetCid` | Target content CID retained in the rollback-completion journal. |
 | `backups` | Package-relative paths copied to the rollback area. |
 | `createdTargets` | Package-relative paths of downloads whose targets did not exist before the move. |
 | `prevRecord` | Snapshot of the previous package record, or `null` if there was none. |
 
-Entries in `backups` and `createdTargets` MUST be package-relative. `ipfsRoot` is absolute and is checked against the trusted current root. Recovery MUST reconstruct every absolute path from the **current** trusted `ipfsRoot` and the validated `packageName`, never from absolute paths in the journal: `packageDir = <ipfsRoot>/<packageName>`, `stagingDir = <ipfsRoot>/.staging-<packageName>`, with `payload/` and `rollback/` subdirectories.
+Entries in `backups` and `createdTargets` MUST be package-relative. `ipfsRoot` is absolute and is checked against the trusted current root. Recovery MUST reconstruct every absolute path from the **current** trusted `ipfsRoot` and the validated `packageName` / optional `stagingDirName`, never from absolute paths in the journal: `packageDir = <ipfsRoot>/<packageName>`, `stagingDir = <ipfsRoot>/<stagingDirName>` (defaulting to `<ipfsRoot>/.staging-<packageName>` when `stagingDirName` is absent), with `payload/` and `rollback/` subdirectories.
 
 ### 2.2 Apply Stages
 
@@ -162,8 +164,12 @@ stateDiagram-v2
     ROLLED_BACK --> [*]: staging deleted, journal deleted
 ```
 
-0. **Preconditions.** Recover any existing journal; check cancellation; validate `record.name` as a package name; reject a symlinked or reparse-point `ipfsRoot`; enforce the planned-size limit (§1.5); snapshot the existing record as `prevRecord`.
-1. **`STAGING`.** Write the journal, then wipe and recreate `payload/` and `rollback/`. Fetch each planned download into `payload/<path>` with:
+0. **3-phase optimistic lock-free staging (sync & download).** Subscription sync (`PackageService.syncSubscriptions`) and chart downloads (`ChartDownloadService.downloadByRequest`: `installSong`, `hints.ipfs`, `appendIpfs`) split work into three phases:
+   - **Phase 1 (short `L0`):** recover any pending journal, garbage-collect unleased orphan `.staging-*` directories when `tx.journal` is absent, and read a snapshot of `config.toml`, `state.json`, and trust anchors before releasing `L0`.
+   - **Phase 2 (lock-free, no `tx.journal`):** perform Kubo resolution, signature/manifest verification, 3-way diff planning, and file transfer into a unique directory `<ipfsRoot>/.staging-<safePkgName>-<uuid>` guarded by a non-blocking OS `FileLock` on `.lease` (with `payload/` and `rollback/` subdirectories). Run `StagingVerifier` (Spec 03 §3.3) before committing. On any failure or cancellation, close `.lease` first (required on Windows NTFS) and delete the staging directory; `tx.journal` is never written during network transfer, so `chart.resolve` never reports `stale_local` while a transfer is in flight.
+   - **Phase 3 (short `L0` optimistic commit):** re-acquire `L0`, recover if needed, and re-validate that `ipfsRoot`, subscription/policy settings, `PackageRecord` state, TOFU trust anchors, and planned local file hashes still match the Phase 1 snapshot. If any precondition changed (for example, a concurrent sync committed first or `ipfs_root` changed mid-transfer), abort fail-closed, close `.lease`, and delete the staging directory without writing `tx.journal` or mutating `packageDir`, `state.json`, or Kubo pins. Otherwise execute `BACKUP_OLD → MOVED_NEW → COMMITTED` writing `tx.journal` with `stagingDirName`, release `.lease` before deleting `stagingDir` at `COMMITTED`, and run orphan `.staging-*` GC.
+   - **Orphan `.staging-*` GC:** runs under `L0` only when `tx.journal` is absent. For each non-symlink `.staging-*` directory under `ipfsRoot`, it performs a **non-blocking** probe (`waitMs = 0`) on `.lease`; if the probe succeeds, it closes the probe handle first and deletes the orphan tree. Actively `.lease`-locked staging directories are preserved, and `L0` MUST NEVER wait on `.lease`.
+1. **Direct 1-shot `STAGING` (legacy/direct apply).** When `WalUpdater.apply` is invoked directly, write the journal at `STAGING`, wipe and recreate `payload/` and `rollback/`, fetch each planned download with:
    - a cap of min(per-file limit, remaining package budget);
    - the expected size from H2, or from `files/stat` when H2 has neither size nor hash;
    - the expected SHA-256 from H2 when known.
@@ -195,7 +201,7 @@ Cancellation is cooperative and is checked at selected boundaries (file operatio
 Recovery MUST run before every sync and at the start of every apply. On-demand downloads recover offline before lookup and again after opening Kubo when a remote hint is needed. Subscription sync attempts immediate recovery after an apply failure; an on-demand apply failure may leave the journal for the next recovery. Staging-verifier failures explicitly attempt cleanup (§2.2 step 1).
 
 1. No journal file → nothing to do.
-2. Parse strictly (suite index §5) with the single journal validator shared with the state-load overlay below. `schemaVersion` MUST be **present** and an exact integer in **{2, 3}** (writers write `3`), `stage` MUST be a known stage and `packageName` MUST be a string that passes package-name validation (Spec 01). Otherwise refuse with an error (`Corrupt tx.journal: …`) and perform **no filesystem mutation**. A missing or unsupported `schemaVersion` is rejected on both paths.
+2. Parse strictly (suite index §5) with the single journal validator shared with the state-load overlay below. `schemaVersion` MUST be **present** and an exact integer in **{2, 3}** (writers write `3`), `stage` MUST be a known stage, `packageName` MUST be a string that passes package-name validation (Spec 01), and optional `stagingDirName` (when present) MUST be a `.staging-`-prefixed single safe path segment resolving inside `ipfsRoot`. Otherwise refuse with an error (`Corrupt tx.journal: …`) and perform **no filesystem mutation**. A missing or unsupported `schemaVersion` is rejected on both paths.
 3. If the journal has `ipfsRoot` and it differs from the current `ipfsRoot`, refuse (`Restore previous ipfs_root before journal recovery`).
 4. Check containment of the package and staging directories under the configured `ipfsRoot` using the validated name.
 5. **`COMMITTED`:** delete the staging tree, set the record (if any) to `INSTALLED`, save, delete the journal.
@@ -238,7 +244,7 @@ Two OS file locks serialize persistent state. They are always acquired in the or
 1. Every persistent-state read-modify-write section in every launch mode (GUI, CLI, daemon) MUST hold an exclusive OS file lock on `L0`. The lock is not re-entrant.
 2. **Backoff.** Acquiring `L0` polls every **25 ms** for up to **2,000 ms**, checking cancellation between polls, and then fails with `Another chick-pkg operation is already in progress in this JVM` or `Another chick-pkg operation is already in progress (<lockFile>)`. A holder in the same JVM counts as contention in the same way as another process. A `download` request reports the final failure as `Data lock busy: another chick-pkg write still holds it after 2000 ms` (Spec 03 §2.5.2 step 1). The library outbox append and drain (Spec 03 §2.8) do not wait and fail immediately. `chart.resolve` and `--cli lookup` never take `L0` (Spec 03 §2.10).
 3. **Process coordination.** Reserve the canonical lock path inside the JVM before opening its channel. Release the OS lock and close the channel before freeing that reservation. A second descriptor closed by a contender can release the process’s POSIX lock.
-4. **Short sections.** `L0` MUST NOT be held across long lock-free Kubo operations: the audit of `reconcile` (§5.2) and the upload and `name/publish` of a publication (Spec 02 §6.3, §4.4 below). `download` and `pack.syncNow` currently hold `L0` across their transfer and pin commit and therefore run serialized on the daemon's download worker (Spec 03 §2.2). Outside those transfer writes, the only Kubo calls allowed inside `L0` are brief control checks (`/api/v0/id`, `pin/ls`) and the pin and MFS ownership commits (`pin/add`, `pin/rm`, `files/*`), each bounded by the timeouts of §4.1, so that ownership records and Kubo state change in one critical section. Unpin by ID is such a commit and runs as an asynchronous daemon job (Spec 03 §2.9), so that no control deadline can abandon a running holder.
+4. **Short sections.** `L0` MUST NOT be held across long lock-free Kubo operations: the audit of `reconcile` (§5.2), the network resolution/verification/staging phases of `download` and `pack.syncNow` (§2.2), and the upload and `name/publish` of a publication (Spec 02 §6.3, §4.4 below). `download` and `pack.syncNow` hold `L0` only for their short snapshot and optimistic re-validation + WAL commit sections; their per-staging `.lease` OS lock is purely a liveness marker for orphan GC and MUST NEVER be waited on while holding `L0` (no new `L1` lock category is introduced). Outside those short commits, the only Kubo calls allowed inside `L0` are brief control checks (`/api/v0/id`, `pin/ls`) and the pin and MFS ownership commits (`pin/add`, `pin/rm`, `files/*`), each bounded by the timeouts of §4.1, so that ownership records and Kubo state change in one critical section. Unpin by ID is such a commit and runs as an asynchronous daemon job (Spec 03 §2.9), so that no control deadline can abandon a running holder.
 5. **`L1` before `L0`.** A publication takes `L1` first and takes `L0` only for short commits while holding it. Waiting for `L1` is cancellable and polls every 250 ms without a deadline, so two processes that publish the same IPNS ID are serialized while different IDs proceed in parallel. A thread that holds `L0` and tries to acquire `L1` MUST fail immediately with `IllegalStateException` (`Lock hierarchy violation`) rather than wait, because the reverse order can deadlock.
 
 ### 2.7 Removal Guards
