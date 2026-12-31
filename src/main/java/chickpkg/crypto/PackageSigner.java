@@ -392,6 +392,30 @@ public final class PackageSigner {
             SignedEnvelope childEnvelopeOrNull,
             String childFilesDigest
     ) throws IOException {
+        return verifySubpackageChain(parentEnvelope, subpackageId, childActualCid, childEnvelopeOrNull,
+                childFilesDigest, null, null, null);
+    }
+
+    /**
+     * Chained subpackage verification with optional {@code chick-pkg-index.json} lock overlay
+     * ({@code overlayPinCid}, {@code overlayFilesDigest}) and ancestor cycle detection.
+     */
+    public static VerificationResult verifySubpackageChain(
+            SignedEnvelope parentEnvelope,
+            String subpackageId,
+            String childActualCid,
+            SignedEnvelope childEnvelopeOrNull,
+            String childFilesDigest,
+            String overlayPinCid,
+            String overlayFilesDigest,
+            Set<String> ancestorIds
+    ) throws IOException {
+        if (parentEnvelope.id().equals(subpackageId)
+                || (ancestorIds != null && ancestorIds.contains(subpackageId))) {
+            return new VerificationResult(false, "Circular subpackage reference detected: " + subpackageId,
+                    parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(),
+                    AuthoringState.INVALID);
+        }
         SubpackageEntry ref = parentEnvelope.subpackages().stream()
                 .filter(s -> s.id().equals(subpackageId))
                 .findFirst()
@@ -400,16 +424,37 @@ public final class PackageSigner {
             return new VerificationResult(false, "Subpackage not declared in signed parent manifest: " + subpackageId,
                     "", "", KeyScope.publisher, AuthoringState.DIRTY);
         }
+        String pinOverlay = overlayPinCid == null ? "" : overlayPinCid.trim();
+        String digestOverlay = overlayFilesDigest == null ? "" : overlayFilesDigest.trim();
         if (ref.isPinned()) {
+            if (!pinOverlay.isEmpty() && !ref.cid().equals(pinOverlay)) {
+                return new VerificationResult(false,
+                        "Subpackage overlay pin_cid conflicts with fixed cid: " + subpackageId,
+                        parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(),
+                        AuthoringState.INVALID);
+            }
             if (childActualCid == null || !ref.cid().equals(childActualCid)) {
                 return new VerificationResult(false,
                         "Pinned subpackage CID mismatch: expected " + ref.cid() + ", got " + childActualCid,
                         parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
             }
+            if (!digestOverlay.isEmpty()
+                    && (childFilesDigest == null || !digestOverlay.equalsIgnoreCase(childFilesDigest))) {
+                return new VerificationResult(false,
+                        "Subpackage overlay files_digest mismatch: " + subpackageId,
+                        parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(),
+                        AuthoringState.INVALID);
+            }
             return new VerificationResult(true, "Pinned subpackage CID verified by parent signature",
                     parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.SIGNED);
         }
         if (ref.isDynamic()) {
+            if (!pinOverlay.isEmpty() && (childActualCid == null || !pinOverlay.equals(childActualCid))) {
+                return new VerificationResult(false,
+                        "Overlay pin_cid mismatch: expected " + pinOverlay + ", got " + childActualCid,
+                        parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(),
+                        AuthoringState.INVALID);
+            }
             if (childEnvelopeOrNull == null) {
                 return new VerificationResult(false, "Dynamic subpackage requires signed child manifest",
                         "", "", KeyScope.publisher, AuthoringState.DIRTY);
@@ -417,6 +462,12 @@ public final class PackageSigner {
             if (childFilesDigest == null || childFilesDigest.isBlank()) {
                 return new VerificationResult(false, "Dynamic subpackage verification requires actual child files_digest",
                         "", "", KeyScope.publisher, AuthoringState.DIRTY);
+            }
+            if (!digestOverlay.isEmpty() && !digestOverlay.equalsIgnoreCase(childFilesDigest)) {
+                return new VerificationResult(false,
+                        "Subpackage overlay files_digest mismatch: " + subpackageId,
+                        parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(),
+                        AuthoringState.INVALID);
             }
             if (!ref.publicKey().isEmpty() && !ref.ipns().isEmpty()) {
                 byte[] pk1 = ChickPkgKeyStore.resolveTrustedPublicKey(ref.publicKey());

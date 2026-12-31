@@ -240,6 +240,7 @@ Producers MUST emit UTF-8 JSON and Readers MUST apply the [strict JSON profile](
 | `charts` | array of objects | Optional, default empty. Each chart is defined below. |
 | `files` | array of objects | Required, MAY be empty. Lists every retained payload file **except** the root `chick-pkg.toml`. |
 | `toml` | object | Optional file descriptor of the root `chick-pkg.toml`. When present it participates in `files_digest`. |
+| `subpackages` | array of objects | Optional lock overlay for declared `[[subpackages]]` entries (section 6.4). Omitted when empty. |
 
 Each `files[]` member and the `toml` member is an object with all five members below. None has a default.
 
@@ -270,6 +271,33 @@ Malformed hash text anywhere in the document fails with `Invalid index hash`.
 4. **Limits.** The `files` plus `toml` count MUST NOT exceed the entry limit (100,000), each `fileSize` MUST NOT exceed the single-file limit and the sum MUST NOT exceed the extraction limit (section 3.3), checked with the remaining-budget arithmetic of the reference (`Index exceeds entry limit`, `Indexed file exceeds extraction limits`). A Client MAY warn about paths that cannot be encoded as CP932 (section 4).
 5. **Producer derivation.** The Producer derives the index from the same scan that it signs. `charts[]` contains one entry per retained `CHART` file with `md5` computed from the file bytes, `sha256` from the scan and `org_md5` set to the normalized `[sabun].org_md5` list when nonempty. The `toml` member holds the root `chick-pkg.toml` descriptor and `files[]` holds every other retained file, including policy-excluded BGA. A Producer MUST write the index text before signing and MUST upload exactly those bytes (Signing and Trust, section 6.3). The index limits the generation to 16 MiB of JSON (`Package index exceeds size limit`).
 6. **Hints are not proofs.** A Client MUST verify any requested chart hash against bytes that it has staged or installed ([Host Protocol](./03-host-protocol-spec.md#25-download-songdownload-v1)). A match in `charts[].md5` or `org_md5` alone MUST NOT satisfy a request.
+
+### 6.4 Optional subpackage lock overlay
+
+Producers MAY include an optional `subpackages` array inside `chick-pkg-index.json` (`schemaVersion = 1`) to pin dynamic `[[subpackages]]` snapshots without modifying `chick-pkg.toml` or introducing additional root metadata files. The `[[subpackages]]` XOR rules of section 2.2 remain unchanged.
+
+**Entrypoint boundary.** A Client MUST always resolve the external parent `ipns` or `cid` address via Kubo first to obtain the parent root CID, then read the bundled `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json`, and verify the parent signature ([Signing and Trust](./02-signing-and-trust-spec.md#52-subscriptions-and-tofu)) before interpreting any subpackage declaration or lock overlay.
+
+Each `subpackages[]` item MUST be an object with the following members. Duplicate `id` values fail with `Duplicate index subpackage id: <id>`.
+
+| Member | Type | Rule |
+| --- | --- | --- |
+| `id` | string | Required. Trimmed value MUST match `[a-z0-9][a-z0-9-]{0,63}` and MUST refer to a declared `[[subpackages]]` entry (`Undeclared subpackage overlay: <id>`). |
+| `pin_cid` | string | Optional, default `""`. When present MUST be a string; when nonempty MUST match the CID pattern of section 2.2 (`Invalid index subpackage pin_cid: <id>`). |
+| `files_digest` | string | Optional, default `""`. When present MUST be a string; when nonempty MUST be 64 hexadecimal digits, lowercased by the reader (`Invalid index hash`). |
+
+**Resolution priority table:**
+
+| `chick-pkg.toml` declaration | `chick-pkg-index.json` overlay | Mode | Runtime rule | Reproducible |
+| --- | --- | --- | --- | --- |
+| Fixed `cid` | Absent, or `pin_cid == cid` | `pinned_toml` | Resolve `cid`; verify `files_digest` when supplied. | Yes |
+| Fixed `cid` | `pin_cid != cid` | **Error** | Reject immediately (`Subpackage overlay pin_cid conflicts with fixed cid: <id>`). | — |
+| Dynamic `ipns`/`public_key` | Nonempty `pin_cid` | `dynamic_pinned_overlay` | Prefer `pin_cid` (skip live IPNS lookup); verify optional `files_digest` and child signature against `public_key`/`ipns`. | Yes |
+| Dynamic `ipns`/`public_key` | Absent or empty `pin_cid` | `dynamic_live_ipns` | Fall back to live `ipns` resolution, verify child signature against `public_key`/`ipns`, and emit an explicit non-reproducibility warning. | No (warning) |
+| Unresolved | Absent | `unresolved` | Publishing refused; chain verification fails. | No |
+| Unresolved | Present | **Error** | Reject (`Cannot overlay unresolved subpackage: <id>`). | — |
+
+A declaration whose `id` equals the parent package ID or any ancestor ID MUST fail with `Circular subpackage reference detected: <id>`. Automatic recursive remote subpackage downloading (Stage 2) is deferred to `v0.2+`; in `v0.1.0` clients validate overlays, surface resolution modes and warnings in `inspect`, sync and `verify-offline`, and verify individual child links via `verifySubpackageChain`.
 
 ## 7. Conformance and test vectors
 

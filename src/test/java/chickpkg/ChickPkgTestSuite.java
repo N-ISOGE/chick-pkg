@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Optional subpackages[] lock overlay on chick-pkg-index.json (Group 40)",
+                SubpackageLockOverlayTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 

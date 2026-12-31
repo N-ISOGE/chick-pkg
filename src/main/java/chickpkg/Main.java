@@ -513,6 +513,7 @@ public final class Main {
                 resp.put("driftFiles", result.driftFiles());
                 resp.put("missingFiles", result.missingFiles());
                 resp.put("tamperedFiles", result.tamperedFiles());
+                resp.put("warnings", result.warnings());
             }
             default -> throw new IOException("Unknown --cli command: " + cmd);
         }

@@ -210,20 +210,32 @@ public final class PackageService {
             String error = "";
             String publisher = "", delegated = "";
             ChickPkgManifest manifest = null;
+            List<ChickPkgIndex.ResolvedSubpackage> resolvedSubpackages = List.of();
             try {
                 var remote = readGeneration(kubo, cid, "unidentified", "unidentified", null, metadata);
                 manifest = remote.manifest();
+                List<PackageSigner.SubpackageEntry> declaredSubs = remote.meta() == null
+                        ? List.of() : remote.meta().subpackages;
                 if (signed) {
                     var envelope = remote.envelope();
                     publisher = envelope.ipnsId();
                     delegated = envelope.delegatedIpns();
                     remote.verifySigned(envelope, candidate, trust);
+                    declaredSubs = envelope.subpackages();
                     if (trust.trustedSigner().isBlank())
                         warnings.add("Compare the publisher ID with an independent source before trusting it.");
                 } else {
                     warnings.add("Unsigned package");
                     if (trust.requiresSignature() || remote.index() != null && !"CID".equals(trust.sourceKind()))
                         error = "Missing signature for trusted package";
+                }
+                List<ChickPkgIndex.SubpackageOverlay> overlays = remote.index() == null
+                        ? List.of() : remote.index().subpackages();
+                if (error.isEmpty() && (!declaredSubs.isEmpty() || !overlays.isEmpty())) {
+                    resolvedSubpackages = ChickPkgIndex.resolveSubpackages(manifest.id, declaredSubs, overlays);
+                    for (var subRef : resolvedSubpackages) {
+                        if (!subRef.warning().isEmpty()) warnings.add(subRef.warning());
+                    }
                 }
             } catch (IOException | IllegalArgumentException invalid) {
                 error = Objects.toString(invalid.getMessage(), "");
@@ -244,6 +256,7 @@ public final class PackageService {
             report.put("fileCount", manifest == null ? 0 : manifest.files.size());
             report.put("chartCount", charts.size());
             report.put("charts", charts.stream().limit(200).map(c -> Map.of("path", c.path())).toList());
+            report.put("subpackages", resolvedSubpackages.stream().map(ChickPkgIndex.ResolvedSubpackage::toMap).toList());
             report.put("warnings", warnings);
             return report;
         }
@@ -372,6 +385,22 @@ public final class PackageService {
             }
         }
         if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
+        if (generation != null && generation.meta() != null && !generation.meta().subpackages.isEmpty()) {
+            var resolvedSubs = ChickPkgIndex.resolveSubpackages(
+                    generation.meta().id, generation.meta().subpackages, generation.index().subpackages());
+            for (var subRef : resolvedSubs) {
+                if (!subRef.warning().isEmpty()) {
+                    extraWarnings.add(LocalizedMessage.of("msg.sync.unpinnedDynamicSubpackage",
+                            subRef.warning(), subRef.id()));
+                }
+            }
+            if (DebugLog.isEnabled()) {
+                DebugLog.log("sync", "pkg=" + rec.id + " subpackages=" + resolvedSubs.stream()
+                        .map(s -> s.id() + ":" + s.mode().wireValue()
+                                + (s.targetCid().isEmpty() ? "" : "@" + s.targetCid()))
+                        .toList());
+            }
+        }
         for (String p : manifest.cp932Warnings)
             extraWarnings.add(LocalizedMessage.of("msg.sync.nonCp932",
                     "Non-CP932 path (LR2 compatibility warning): " + p, p));
@@ -537,6 +566,9 @@ public final class PackageService {
             if (candidate.signedAtEpochMs == envelope.signedAtEpochMs()
                     && !envelope.filesDigest().equals(candidate.signedFilesDigest))
                 throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
+            if (index != null && (!index.subpackages().isEmpty() || !envelope.subpackages().isEmpty())) {
+                ChickPkgIndex.resolveSubpackages(envelope.id(), envelope.subpackages(), index.subpackages());
+            }
             candidate.signedFilesDigest = envelope.filesDigest();
             candidate.trustedIpnsId = result.ipnsId();
             candidate.keyScope = result.keyScope().wireValue();
@@ -570,6 +602,9 @@ public final class PackageService {
             if (descriptor != null && (descriptor.fileSize() != toml.getBytes(StandardCharsets.UTF_8).length
                     || !descriptor.sha256().equals(ThreeWayDiff.sha256OfText(toml))))
                 throw new IOException("Indexed TOML digest mismatch");
+            if (!index.subpackages().isEmpty() || !meta.subpackages.isEmpty()) {
+                ChickPkgIndex.resolveSubpackages(meta.id, meta.subpackages, index.subpackages());
+            }
         } else if (descriptor != null) {
             throw new IOException("Missing indexed TOML");
         }
@@ -656,15 +691,22 @@ public final class PackageService {
     public enum OfflineVerifyStatus { PASS, DRIFT, INCOMPLETE, FAIL }
 
     public record OfflineVerifyResult(String id, OfflineVerifyMode mode, OfflineVerifyStatus status,
-            String detail, List<String> driftFiles, List<String> missingFiles, List<String> tamperedFiles) {
+            String detail, List<String> driftFiles, List<String> missingFiles, List<String> tamperedFiles,
+            List<String> warnings) {
         public OfflineVerifyResult {
             driftFiles = List.copyOf(driftFiles);
             missingFiles = List.copyOf(missingFiles);
             tamperedFiles = List.copyOf(tamperedFiles);
+            warnings = List.copyOf(warnings);
+        }
+
+        public OfflineVerifyResult(String id, OfflineVerifyMode mode, OfflineVerifyStatus status,
+                String detail, List<String> driftFiles, List<String> missingFiles, List<String> tamperedFiles) {
+            this(id, mode, status, detail, driftFiles, missingFiles, tamperedFiles, List.of());
         }
 
         private OfflineVerifyResult(String id, OfflineVerifyMode mode, OfflineVerifyStatus status, String detail) {
-            this(id, mode, status, detail, List.of(), List.of(), List.of());
+            this(id, mode, status, detail, List.of(), List.of(), List.of(), List.of());
         }
     }
 
@@ -677,6 +719,7 @@ public final class PackageService {
             var cfg = config();
             var rec = ChickPkgConfig.State.load(dataDir).packages.get(id);
             ChickPkgIndex index;
+            List<String> subWarnings = List.of();
             try {
                 var stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
                 var raw = PackageIndexStore.loadSignature(dataDir, id);
@@ -701,6 +744,14 @@ public final class PackageService {
                         || rec.signedAtEpochMs > signature.signedAtEpochMs()
                         || !rec.signedFilesDigest.isBlank() && !rec.signedFilesDigest.equals(signature.filesDigest()))
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Generation disagrees with trusted state");
+                if (!signature.subpackages().isEmpty() || !index.subpackages().isEmpty()) {
+                    var resolvedSubs = ChickPkgIndex.resolveSubpackages(
+                            index.id(), signature.subpackages(), index.subpackages());
+                    subWarnings = resolvedSubs.stream()
+                            .map(ChickPkgIndex.ResolvedSubpackage::warning)
+                            .filter(w -> !w.isEmpty())
+                            .toList();
+                }
             } catch (IOException | IllegalArgumentException e) {
                 return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.FAIL, "Invalid signed metadata: " + e.getMessage());
             }
@@ -711,12 +762,12 @@ public final class PackageService {
                     || rec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING)
                 return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
             Path dir = PathSafety.validateContainedChildDir(root, PathSafety.validatePackageName(rec.name));
-            return verifyInstalled(id, mode, index, rec, dir);
+            return verifyInstalled(id, mode, index, rec, dir, subWarnings);
         }
     }
 
     private static OfflineVerifyResult verifyInstalled(String id, OfflineVerifyMode mode, ChickPkgIndex index,
-            ChickPkgConfig.State.PackageRecord rec, Path dir) {
+            ChickPkgConfig.State.PackageRecord rec, Path dir, List<String> warnings) {
         var drift = new ArrayList<String>();
         var missing = new ArrayList<String>();
         var tampered = new ArrayList<String>();
@@ -763,7 +814,8 @@ public final class PackageService {
                 : !missing.isEmpty() ? OfflineVerifyStatus.INCOMPLETE
                 : !drift.isEmpty() ? OfflineVerifyStatus.DRIFT
                 : checked == 0 ? OfflineVerifyStatus.INCOMPLETE : OfflineVerifyStatus.PASS;
-        return new OfflineVerifyResult(id, mode, status, "Verified " + checked + " files", drift, missing, tampered);
+        return new OfflineVerifyResult(id, mode, status, "Verified " + checked + " files",
+                drift, missing, tampered, warnings);
     }
 
     public enum UnpinScope { BOTH, SUBSCRIPTION_ONLY, PUBLISHED_ONLY }
