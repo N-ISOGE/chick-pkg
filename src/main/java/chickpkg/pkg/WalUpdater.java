@@ -135,12 +135,14 @@ public final class WalUpdater {
         String stageStr = JsonCodec.asString(j, "stage");
         String safePkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
+        boolean isSubpackage = "SUBPACKAGE".equals(JsonCodec.asString(j, "origin"));
         if (pkgId != null) PackageIndexStore.invalidateStatCache(dataDir, pkgId);
         Stage stage = Stage.valueOf(stageStr);
 
         // Reconstruct and validate roots strictly from trusted ipfsRoot + validated packageName
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
-        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
+        Path baseRoot = isSubpackage ? PathSafety.validateContainedChildDir(ipfsRoot, "_subpackages") : ipfsRoot;
+        Path packageDir = PathSafety.validateContainedChildDir(baseRoot, safePkgName);
+        Path stagingDir = PathSafety.validateContainedChildDir(baseRoot, ".staging-" + safePkgName);
         Path rollbackDir = stagingDir.resolve("rollback");
 
         if (stage == Stage.COMMITTED) {
@@ -222,6 +224,7 @@ public final class WalUpdater {
 
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
         writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
+                isSubpackage ? "SUBPACKAGE" : "",
                 Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null);
         deleteTree(stagingDir);
         ChickPkgConfig.deleteWithBackoff(jf);
@@ -305,11 +308,14 @@ public final class WalUpdater {
         checkCancelled(cancel);
         PackageIndexStore.invalidateStatCache(dataDir, record.id);
 
-        String safePkgName = PathSafety.validatePackageName(record.name);
+        boolean isSubpackage = "SUBPACKAGE".equals(record.origin);
+        String safePkgName = PathSafety.validatePackageName(isSubpackage ? record.id : record.name);
         PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
         Files.createDirectories(ipfsRoot);
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
-        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
+        Path baseRoot = isSubpackage ? PathSafety.validateContainedChildDir(ipfsRoot, "_subpackages") : ipfsRoot;
+        if (isSubpackage) Files.createDirectories(baseRoot);
+        Path packageDir = PathSafety.validateContainedChildDir(baseRoot, safePkgName);
+        Path stagingDir = PathSafety.validateContainedChildDir(baseRoot, ".staging-" + safePkgName);
         Path payloadDir = stagingDir.resolve("payload");
         Path rollbackDir = stagingDir.resolve("rollback");
 
@@ -334,7 +340,8 @@ public final class WalUpdater {
         int origBackups = 0;
 
         // Stage 1: STAGING (fetch into isolated payloadDir; verify size/hash/limits + force)
-        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        String journalOrigin = isSubpackage ? "SUBPACKAGE" : "";
+        writeJournal(Stage.STAGING, record.id, safePkgName, journalOrigin, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
         deleteTree(stagingDir);
         Files.createDirectories(payloadDir);
         Files.createDirectories(rollbackDir);
@@ -435,12 +442,12 @@ public final class WalUpdater {
                 }
             }
         }
-        writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, journalOrigin, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
 
         // Stage 3: MOVED_NEW (move from payloadDir -> packageDir; delete obsolete managed files)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.MOVED_NEW);
-        writeJournal(Stage.MOVED_NEW, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.MOVED_NEW, record.id, safePkgName, journalOrigin, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
 
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
             checkCancelled(cancel);
@@ -574,7 +581,7 @@ public final class WalUpdater {
 
         // Stage 4: COMMITTED
         faultInjector.beforeStageTransition(Stage.COMMITTED);
-        writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        writeJournal(Stage.COMMITTED, record.id, safePkgName, journalOrigin, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
         state.save(dataDir);
         deleteTree(stagingDir);
@@ -592,6 +599,7 @@ public final class WalUpdater {
             Stage stage,
             String pkgId,
             String pkgName,
+            String origin,
             String targetCid,
             List<String> backupRels,
             List<String> createdRels,
@@ -605,6 +613,7 @@ public final class WalUpdater {
         j.put("ipfsRoot", ipfsRoot.toString());
         j.put("packageId", pkgId);
         j.put("packageName", pkgName);
+        if ("SUBPACKAGE".equals(origin)) j.put("origin", origin);
         j.put("targetCid", targetCid);
         j.put("backups", backupRels);
         j.put("createdTargets", createdRels);

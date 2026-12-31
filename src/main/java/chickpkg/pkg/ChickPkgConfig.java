@@ -468,13 +468,42 @@ public final class ChickPkgConfig {
             }
         }
 
+        public record SubpackageLink(String id, String logicalPath, String cid, String ipns, String publicKey) {
+            public SubpackageLink {
+                id = nonNull(id);
+                logicalPath = nonNull(logicalPath);
+                cid = nonNull(cid);
+                ipns = nonNull(ipns);
+                publicKey = nonNull(publicKey);
+            }
+
+            public Map<String, Object> toMap() {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", id);
+                if (!logicalPath.isEmpty()) m.put("logicalPath", logicalPath);
+                if (!cid.isEmpty()) m.put("cid", cid);
+                if (!ipns.isEmpty()) m.put("ipns", ipns);
+                if (!publicKey.isEmpty()) m.put("publicKey", publicKey);
+                return m;
+            }
+
+            public static SubpackageLink fromMap(Map<String, Object> m) {
+                return new SubpackageLink(
+                        JsonCodec.asString(m, "id"),
+                        JsonCodec.asString(m, "logicalPath"),
+                        JsonCodec.asString(m, "cid"),
+                        JsonCodec.asString(m, "ipns"),
+                        JsonCodec.asString(m, "publicKey"));
+            }
+        }
+
         public static final class PackageRecord {
             private static final Set<String> KNOWN_FIELDS = Set.of(
                     "id", "origin", "name", "installRoot", "address", "lifecycle", "trustedIpnsId",
                     "signedAtEpochMs", "authenticatedPackageId", "signedFilesDigest", "keyScope", "lastCid",
                     "installedScope", "resolvedCid", "resolvedAtEpochMs", "stale", "pendingIndexCid",
                     "directPins", "pinnedCid", "includeBga", "tracksExclusions", "lastSyncEpochMs", "files",
-                    "chartHashIndex", "delegatedIpns", "sourceKind");
+                    "chartHashIndex", "delegatedIpns", "sourceKind", "parentIds", "subpackageLinks", "logicalPath");
             private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id;
             public String origin = "SUBSCRIPTION";
@@ -494,6 +523,9 @@ public final class ChickPkgConfig {
             public String keyScope = "";
             public String delegatedIpns = "";
             public String sourceKind = "";
+            public String logicalPath = "";
+            public List<String> parentIds = new ArrayList<>();
+            public List<SubpackageLink> subpackageLinks = new ArrayList<>();
             public PackageLifecycle lifecycle = PackageLifecycle.UNINSTALLED;
 
             public SeedingState seedingState() {
@@ -523,6 +555,11 @@ public final class ChickPkgConfig {
                 m.put("keyScope", keyScope);
                 if (delegatedIpns != null && !delegatedIpns.isBlank()) m.put("delegatedIpns", delegatedIpns);
                 if (sourceKind != null && !sourceKind.isBlank()) m.put("sourceKind", sourceKind);
+                if (logicalPath != null && !logicalPath.isBlank()) m.put("logicalPath", logicalPath);
+                if (parentIds != null && !parentIds.isEmpty()) m.put("parentIds", List.copyOf(parentIds));
+                if (subpackageLinks != null && !subpackageLinks.isEmpty()) {
+                    m.put("subpackageLinks", subpackageLinks.stream().map(SubpackageLink::toMap).toList());
+                }
                 m.put("lastCid", lastCid == null ? "" : lastCid);
                 if (!installedScope.isEmpty()) m.put("installedScope", installedScope);
                 if (!resolvedCid.isEmpty()) m.put("resolvedCid", resolvedCid);
@@ -564,6 +601,22 @@ public final class ChickPkgConfig {
                 r.keyScope = nonNull(JsonCodec.asString(pm, "keyScope"));
                 r.delegatedIpns = nonNull(JsonCodec.asString(pm, "delegatedIpns"));
                 r.sourceKind = nonNull(JsonCodec.asString(pm, "sourceKind"));
+                r.logicalPath = nonNull(JsonCodec.asString(pm, "logicalPath"));
+                if (pm.get("parentIds") instanceof List<?> rawParents) {
+                    for (Object p : rawParents) {
+                        if (p instanceof String s && !s.isBlank() && !r.parentIds.contains(s)) r.parentIds.add(s);
+                    }
+                }
+                if (pm.get("subpackageLinks") instanceof List<?> rawLinks) {
+                    for (Object item : rawLinks) {
+                        if (item instanceof Map<?, ?> linkObj) {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> lm = (Map<String, Object>) linkObj;
+                            SubpackageLink link = SubpackageLink.fromMap(lm);
+                            if (!link.id().isBlank()) r.subpackageLinks.add(link);
+                        }
+                    }
+                }
                 r.lifecycle = PackageLifecycle.valueOf(nonBlank(JsonCodec.asString(pm, "lifecycle"),
                         r.lastCid.isBlank() ? "UNINSTALLED" : "INSTALLED"));
                 r.directPins = readPins(pm);
@@ -810,7 +863,22 @@ public final class ChickPkgConfig {
             }
         }
 
-        public enum OwnerKind { SUBSCRIPTION, ON_DEMAND, PUBLISHED }
+        public enum OwnerKind { SUBSCRIPTION, ON_DEMAND, PUBLISHED, SUBPACKAGE }
+
+        public static OwnerKind ownerKindOf(PackageRecord rec) {
+            if (rec == null) return OwnerKind.SUBSCRIPTION;
+            if ("SUBPACKAGE".equals(rec.origin)) return OwnerKind.SUBPACKAGE;
+            if ("ON_DEMAND".equals(rec.origin)) return OwnerKind.ON_DEMAND;
+            return OwnerKind.SUBSCRIPTION;
+        }
+
+        public static Path resolvePackageDir(Path ipfsRoot, PackageRecord rec) throws IOException {
+            if ("SUBPACKAGE".equals(rec.origin)) {
+                Path subRoot = PathSafety.validateContainedChildDir(ipfsRoot, "_subpackages");
+                return PathSafety.validateContainedChildDir(subRoot, PathSafety.validatePackageName(rec.id));
+            }
+            return PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
+        }
 
         public record OwnerKey(OwnerKind kind, String id) {
             public OwnerKey {

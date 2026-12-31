@@ -26,6 +26,8 @@ import java.util.*;
  */
 public final class PackageService {
     public static final long MAX_CHART_BYTES = 64L << 20; // Matches host DownloadedChartValidator.MAX_CHART_BYTES
+    public static final int MAX_SUBPACKAGE_DEPTH = 4;
+    public static final int MAX_SUBPACKAGES_PER_ROOT = 64;
 
     public record SyncSummary(
             String id,
@@ -354,6 +356,7 @@ public final class PackageService {
         var extraWarnings = new ArrayList<LocalizedMessage>();
         ChickPkgManifest manifest;
         RemoteGeneration generation = null;
+        RemoteGeneration remoteGen = null;
         if (!indexed && !signed && same && (rec.includeBga || rec.tracksExclusions)) {
             Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
             rec.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
@@ -365,6 +368,7 @@ public final class PackageService {
                 var remote = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
                 remote.verify(rec, trust);
                 manifest = remote.manifest();
+                remoteGen = remote;
                 if (indexed) generation = remote;
             } catch (IOException e) {
                 if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
@@ -376,11 +380,31 @@ public final class PackageService {
             extraWarnings.add(LocalizedMessage.of("msg.sync.nonCp932",
                     "Non-CP932 path (LR2 compatibility warning): " + p, p));
         if (cancel != null) cancel.throwIfCancelled();
+
+        // Bottom-up post-order sequential WAL v3 commits for declared [[subpackages]].
+        List<PackageSigner.SubpackageEntry> declaredSubs = declaredSubpackages(remoteGen);
+        List<ChickPkgConfig.State.SubpackageLink> prevSubLinks = List.copyOf(rec.subpackageLinks);
+        List<Path> subAddedCharts = new ArrayList<>();
+        List<ChickPkgConfig.State.SubpackageLink> newSubLinks = List.of();
+        if (!declaredSubs.isEmpty()) {
+            PackageSigner.SignedEnvelope parentEnv = remoteGen != null && remoteGen.signature() != null
+                    ? remoteGen.envelope() : null;
+            Set<String> activeAncestors = new HashSet<>();
+            activeAncestors.add("id:" + rec.id);
+            activeAncestors.add(rec.id + "\0" + resolvedCid);
+            if (!rec.delegatedIpns.isEmpty()) activeAncestors.add(rec.id + "\0" + rec.delegatedIpns);
+            int[] totalSubpackages = { 0 };
+            newSubLinks = syncSubpackagesBottomUp(
+                    rec.id, parentEnv, declaredSubs, sub.mode(), cfg, state, ipfsRoot, kubo, updater,
+                    cancel, progress, 0, activeAncestors, totalSubpackages, subAddedCharts, extraWarnings);
+        }
+
         boolean sameIndex = resolvedCid.equals(rec.resolvedCid);
         String previousCid = rec.resolvedCid;
         rec.resolvedCid = resolvedCid;
         rec.resolvedAtEpochMs = System.currentTimeMillis();
         rec.stale = false;
+        rec.subpackageLinks = new ArrayList<>(newSubLinks);
         if (sub.mode() == SubscriptionMode.index_only) {
             // Metadata-only updates retain installed files and existing pin/MFS ownership.
             if (cfg.seeding == ChickPkgConfig.Seeding.full_pack)
@@ -392,9 +416,11 @@ public final class PackageService {
                     : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
             saveGeneration(rec, generation);
             state.packages.put(rec.id, rec);
+            updateChildParentLinks(state, rec.id, prevSubLinks, newSubLinks);
             state.save(dataDir);
-            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(),
-                    fallbacks(extraWarnings), extraWarnings);
+            cleanupOrphanSubpackages(cfg, state, ipfsRoot, kubo, true, true, extraWarnings);
+            return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex && newSubLinks.equals(prevSubLinks),
+                    0, 0, 0, List.of(), fallbacks(extraWarnings), extraWarnings);
         }
 
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
@@ -424,21 +450,359 @@ public final class PackageService {
         } else if (!previousCid.isEmpty() && !sameIndex) {
             PackageIndexStore.deletePackageArtifacts(dataDir, rec.id);
         }
+        if (!prevSubLinks.isEmpty() || !newSubLinks.isEmpty()) {
+            updateChildParentLinks(state, rec.id, prevSubLinks, newSubLinks);
+            state.save(dataDir);
+        }
+        cleanupOrphanSubpackages(cfg, state, ipfsRoot, kubo, true, true, extraWarnings);
         // Apply-layer warnings arrive structured from their source; nothing is parsed back from English text.
         List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
         allWarnings.addAll(applied.warningMessages());
+        List<Path> allCharts = new ArrayList<>(subAddedCharts);
+        allCharts.addAll(applied.addedOrUpdatedCharts());
         return new SyncSummary(
                 sub.id(),
                 rec.name,
                 resolvedCid,
-                same && applied.downloadedFiles() == 0 && applied.deletedFiles() == 0,
+                same && applied.downloadedFiles() == 0 && applied.deletedFiles() == 0 && subAddedCharts.isEmpty(),
                 applied.downloadedFiles(),
                 applied.deletedFiles(),
                 applied.origBackups(),
-                applied.addedOrUpdatedCharts(),
+                allCharts,
                 fallbacks(allWarnings),
                 allWarnings
         );
+    }
+
+    private static List<PackageSigner.SubpackageEntry> declaredSubpackages(RemoteGeneration remote) throws IOException {
+        if (remote == null) return List.of();
+        if (remote.signature() != null) return remote.envelope().subpackages();
+        if (remote.meta() != null) return remote.meta().subpackages;
+        return List.of();
+    }
+
+    private List<ChickPkgConfig.State.SubpackageLink> syncSubpackagesBottomUp(
+            String parentId,
+            PackageSigner.SignedEnvelope parentEnvOrNull,
+            List<PackageSigner.SubpackageEntry> refs,
+            SubscriptionMode mode,
+            ChickPkgConfig cfg,
+            ChickPkgConfig.State state,
+            Path ipfsRoot,
+            KuboClient kubo,
+            WalUpdater updater,
+            KuboClient.CancellationToken cancel,
+            KuboClient.ProgressCallback progress,
+            int depth,
+            Set<String> activeAncestors,
+            int[] totalSubpackages,
+            List<Path> addedCharts,
+            List<LocalizedMessage> warnings
+    ) throws IOException {
+        List<PackageSigner.SubpackageEntry> sortedRefs = new ArrayList<>(refs);
+        sortedRefs.sort(Comparator.comparing(PackageSigner.SubpackageEntry::id));
+        List<ChickPkgConfig.State.SubpackageLink> links = new ArrayList<>(sortedRefs.size());
+        if (totalSubpackages[0] + sortedRefs.size() > MAX_SUBPACKAGES_PER_ROOT) {
+            throw new IOException("Subpackage count exceeds limit (" + MAX_SUBPACKAGES_PER_ROOT + "): " + parentId);
+        }
+        for (PackageSigner.SubpackageEntry ref : sortedRefs) {
+            if (cancel != null) cancel.throwIfCancelled();
+            if (depth + 1 > MAX_SUBPACKAGE_DEPTH) {
+                throw new IOException("Subpackage recursion depth exceeds limit (" + MAX_SUBPACKAGE_DEPTH + "): " + ref.id());
+            }
+            if (++totalSubpackages[0] > MAX_SUBPACKAGES_PER_ROOT) {
+                throw new IOException("Subpackage count exceeds limit (" + MAX_SUBPACKAGES_PER_ROOT + "): " + ref.id());
+            }
+            ChickPkgConfig.validateNewSubscriptionId(ref.id());
+            String idKey = "id:" + ref.id();
+            String refKey = ref.id() + "\0" + (ref.isPinned() ? ref.cid() : ref.ipns());
+            if (activeAncestors.contains(idKey) || activeAncestors.contains(refKey)) {
+                throw new IOException("Subpackage cycle detected: " + ref.id());
+            }
+            if (cfg.subscriptions.stream().anyMatch(s -> s.id().equals(ref.id()))) {
+                throw new IOException("Subpackage ID conflicts with top-level subscription: " + ref.id());
+            }
+            var existingStateRec = state.packages.get(ref.id());
+            if (existingStateRec != null && !"SUBPACKAGE".equals(existingStateRec.origin)) {
+                throw new IOException("Subpackage ID conflicts with existing package: " + ref.id());
+            }
+            String childCid;
+            if (ref.isPinned()) {
+                childCid = ref.cid();
+            } else if (!ref.ipns().isEmpty()) {
+                childCid = kubo.resolveName(ref.ipns(), cancel);
+            } else {
+                throw new IOException("Unresolved subpackage reference: " + ref.id());
+            }
+            String resolvedKey = ref.id() + "\0" + childCid;
+            if (activeAncestors.contains(resolvedKey)) {
+                throw new IOException("Subpackage cycle detected: " + ref.id());
+            }
+            activeAncestors.add(idKey);
+            activeAncestors.add(refKey);
+            activeAncestors.add(resolvedKey);
+            try {
+                ChickPkgConfig.State.PackageRecord childRec;
+                if (existingStateRec == null) {
+                    childRec = new ChickPkgConfig.State.PackageRecord();
+                    childRec.id = ref.id();
+                    childRec.origin = "SUBPACKAGE";
+                    childRec.name = ref.id();
+                } else {
+                    childRec = ChickPkgConfig.State.PackageRecord.fromMap(ref.id(), existingStateRec.toMap());
+                    childRec.origin = "SUBPACKAGE";
+                    childRec.name = ref.id();
+                }
+                childRec.logicalPath = ref.path();
+                childRec.address = ref.isPinned() ? "ipfs://" + ref.cid() : "ipns://" + ref.ipns();
+                childRec.sourceKind = ref.isPinned() ? "CID" : "IPNS";
+                childRec.delegatedIpns = ref.ipns().isEmpty() ? ""
+                        : PackageSigner.validateDelegatedIpns(ref.ipns(), null);
+
+                Set<String> childMeta = probeRootMetadata(kubo, childCid, cancel).names();
+                boolean childIndexed = childMeta.contains(ChickPkgIndex.FILE_NAME);
+                if (childIndexed) PackageIndexStore.validateGenerationPaths(dataDir, ref.id());
+                if (!childIndexed && mode == SubscriptionMode.index_only) {
+                    throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME
+                            + " for subpackage: " + ref.id());
+                }
+                var childRemote = readGeneration(kubo, childCid, ref.id(), ref.id(), cancel, childMeta);
+                PackageSigner.SignedEnvelope childEnv = childRemote.signature() != null ? childRemote.envelope() : null;
+                String childDigest = childEnv != null
+                        ? LocalPackageSigner.computeFilesDigest(childRemote.manifest().files) : null;
+
+                if (parentEnvOrNull != null) {
+                    var chainRes = PackageSigner.verifySubpackageChain(
+                            parentEnvOrNull, ref.id(), childCid, childEnv, childDigest, childRec.trustedIpnsId);
+                    if (!chainRes.valid()) {
+                        throw new IOException("Subpackage verification failed (" + ref.id() + "): " + chainRes.reason());
+                    }
+                } else if (ref.isDynamic()) {
+                    if (childEnv == null) {
+                        throw new IOException("Dynamic subpackage requires signed child manifest: " + ref.id());
+                    }
+                    String expectedDelegated = ref.ipns().isEmpty() ? null : ref.ipns();
+                    String trustedPub = !ref.publicKey().isEmpty() ? ref.publicKey()
+                            : (childRec.trustedIpnsId.isBlank() ? null : childRec.trustedIpnsId);
+                    var directRes = PackageSigner.verifyEnvelope(childEnv, ref.id(), null, KeyScope.publisher,
+                            childDigest, null, trustedPub, expectedDelegated);
+                    if (!directRes.valid()) {
+                        throw new IOException("Subpackage verification failed (" + ref.id() + "): " + directRes.reason());
+                    }
+                }
+
+                if (childEnv != null) {
+                    if (!childRec.trustedIpnsId.isBlank() && !childRec.trustedIpnsId.equals(childEnv.ipnsId())) {
+                        throw new IOException("Subpackage signer key changed from previously trusted IPNS ID: " + ref.id());
+                    }
+                    if (!childRec.authenticatedPackageId.isBlank()
+                            && !childRec.authenticatedPackageId.equals(childEnv.id())) {
+                        throw new IOException("Subpackage signed ID differs from previously authenticated ID: " + ref.id());
+                    }
+                    if (childRec.signedAtEpochMs > 0 && childEnv.signedAtEpochMs() < childRec.signedAtEpochMs) {
+                        throw new IOException("Subpackage rollback rejected: signed_at older than installed version ("
+                                + ref.id() + ")");
+                    }
+                    if (childRec.signedAtEpochMs == childEnv.signedAtEpochMs()
+                            && !childEnv.filesDigest().equals(childRec.signedFilesDigest)) {
+                        throw new IOException("Subpackage equivocation rejected: different digest at the same signed_at ("
+                                + ref.id() + ")");
+                    }
+                    childRec.trustedIpnsId = childEnv.ipnsId();
+                    childRec.keyScope = childEnv.keyScope().wireValue();
+                    childRec.authenticatedPackageId = childEnv.id();
+                    childRec.signedAtEpochMs = childEnv.signedAtEpochMs();
+                    childRec.signedFilesDigest = childEnv.filesDigest();
+                }
+
+                List<PackageSigner.SubpackageEntry> grandRefs = declaredSubpackages(childRemote);
+                List<ChickPkgConfig.State.SubpackageLink> prevGrandLinks = List.copyOf(childRec.subpackageLinks);
+                List<ChickPkgConfig.State.SubpackageLink> newGrandLinks = grandRefs.isEmpty() ? List.of()
+                        : syncSubpackagesBottomUp(ref.id(), childEnv, grandRefs, mode, cfg, state, ipfsRoot,
+                                kubo, updater, cancel, progress, depth + 1, activeAncestors,
+                                totalSubpackages, addedCharts, warnings);
+
+                childRec.resolvedCid = childCid;
+                childRec.resolvedAtEpochMs = System.currentTimeMillis();
+                childRec.stale = false;
+                childRec.subpackageLinks = new ArrayList<>(newGrandLinks);
+
+                boolean childSame = childCid.equals(childRec.lastCid) && !childRec.files.isEmpty();
+                if (mode == SubscriptionMode.index_only) {
+                    childRec.pendingIndexCid = childCid;
+                    childRec.lifecycle = childRec.lastCid == null || childRec.lastCid.isBlank()
+                            ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
+                            : childSame || "PARTIAL".equals(childRec.installedScope)
+                            ? ChickPkgConfig.PackageLifecycle.INSTALLED
+                            : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
+                    saveGeneration(childRec, childRemote);
+                    state.packages.put(childRec.id, childRec);
+                    if (!prevGrandLinks.isEmpty() || !newGrandLinks.isEmpty()) {
+                        updateChildParentLinks(state, childRec.id, prevGrandLinks, newGrandLinks);
+                    }
+                    state.save(dataDir);
+                } else {
+                    Path childDir = ChickPkgConfig.State.resolvePackageDir(ipfsRoot, childRec);
+                    var childHints = childIndexed && childSame && ipfsRoot.toString().equals(childRec.installRoot)
+                            ? PackageIndexStore.loadStatCache(dataDir, childRec.id, childCid,
+                                    childRec.signedFilesDigest, ipfsRoot.toString())
+                            : Map.<String, PackageIndexStore.CachedStat>of();
+                    var childPlan = ThreeWayDiff.compute(childRec.files, childRemote.manifest().files,
+                            childDir, cfg.includeBga, cfg.preserveOrig, childHints);
+                    childRec.installedScope = cfg.includeBga ? "FULL" : "NON_BGA";
+                    childRec.pendingIndexCid = "";
+                    childRec.lifecycle = ChickPkgConfig.PackageLifecycle.APPLYING;
+                    WalUpdater.ApplyResult childApplied;
+                    try {
+                        childApplied = updater.apply(state, childRec, childCid, childRemote.manifest(),
+                                childPlan, cfg.seeding, cfg.includeBga, cancel, progress,
+                                WalUpdater.StagingVerifier.NONE,
+                                childRemote.index() == null ? null : childRemote.toml());
+                    } catch (IOException | RuntimeException failure) {
+                        try {
+                            updater.recoverIfNeeded();
+                        } catch (IOException | RuntimeException recovery) {
+                            failure.addSuppressed(recovery);
+                        }
+                        throw failure;
+                    }
+                    if (childRemote.index() != null) {
+                        saveGeneration(childRec, childRemote);
+                        saveStats(childRec, childDir);
+                    }
+                    if (!prevGrandLinks.isEmpty() || !newGrandLinks.isEmpty()) {
+                        updateChildParentLinks(state, childRec.id, prevGrandLinks, newGrandLinks);
+                        state.save(dataDir);
+                    }
+                    addedCharts.addAll(childApplied.addedOrUpdatedCharts());
+                    warnings.addAll(childApplied.warningMessages());
+                }
+                links.add(new ChickPkgConfig.State.SubpackageLink(
+                        ref.id(), ref.path(), ref.cid(), ref.ipns(), ref.publicKey()));
+            } finally {
+                activeAncestors.remove(idKey);
+                activeAncestors.remove(refKey);
+                activeAncestors.remove(resolvedKey);
+            }
+        }
+        return links;
+    }
+
+    private static void updateChildParentLinks(
+            ChickPkgConfig.State state,
+            String parentId,
+            List<ChickPkgConfig.State.SubpackageLink> prevLinks,
+            List<ChickPkgConfig.State.SubpackageLink> newLinks
+    ) {
+        Set<String> newIds = new HashSet<>();
+        for (var link : newLinks) newIds.add(link.id());
+        for (var old : prevLinks) {
+            if (!newIds.contains(old.id())) {
+                var child = state.packages.get(old.id());
+                if (child != null) child.parentIds.remove(parentId);
+            }
+        }
+        for (var link : newLinks) {
+            var child = state.packages.get(link.id());
+            if (child != null && !child.parentIds.contains(parentId)) {
+                child.parentIds.add(parentId);
+                child.parentIds.sort(String::compareTo);
+            }
+        }
+    }
+
+    private boolean cleanupOrphanSubpackages(
+            ChickPkgConfig cfg,
+            ChickPkgConfig.State state,
+            Path ipfsRoot,
+            KuboClient kuboOrNull,
+            boolean releasePins,
+            boolean allowOffline,
+            List<LocalizedMessage> warnings
+    ) throws IOException {
+        boolean anyRemoved = false;
+        Set<String> topLevelIds = new HashSet<>();
+        for (var s : cfg.subscriptions) topLevelIds.add(s.id());
+
+        while (true) {
+            List<ChickPkgConfig.State.PackageRecord> orphans = new ArrayList<>();
+            for (var r : state.packages.values()) {
+                if ("SUBPACKAGE".equals(r.origin) && r.parentIds.isEmpty() && !topLevelIds.contains(r.id)) {
+                    orphans.add(r);
+                }
+            }
+            if (orphans.isEmpty()) break;
+            boolean removedInPass = false;
+            for (var orphan : orphans) {
+                if (!PinOwnership.safeOwnerId(orphan)) continue;
+                boolean hasKuboState = !orphan.pinnedCid.isBlank() || !orphan.directPins.isEmpty()
+                        || state.kuboPeers.values().stream().anyMatch(p -> {
+                            var pr = p.packages.get(orphan.id);
+                            return pr != null && !pr.isEmpty();
+                        });
+                if (releasePins && hasKuboState) {
+                    if (kuboOrNull == null) {
+                        if (!allowOffline) {
+                            throw new KuboOfflineOnRemoveException(
+                                    "Kubo unreachable; subpackage pins/MFS could not be released: " + orphan.id, null);
+                        }
+                        continue;
+                    }
+                    try {
+                        String peerId = kuboOrNull.tryPeerId().orElse("");
+                        if (peerId.isBlank()) {
+                            if (!allowOffline) {
+                                throw new KuboOfflineOnRemoveException(
+                                        "Kubo peer unreachable; subpackage pins/MFS retained: " + orphan.id, null);
+                            }
+                            continue;
+                        }
+                        var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.OwnerKind.SUBPACKAGE, orphan.id);
+                        var pins = PinOwnership.packagePins(state, peerId, orphan);
+                        PinOwnership.replacePins(kuboOrNull, state, peerId, owner, pins, "", Set.of(), null, warnings);
+                        if (!pins.mfsPath.isBlank()) {
+                            if (!PinOwnership.removeLink(kuboOrNull, state, peerId, owner, pins)) {
+                                warnings.add(LocalizedMessage.of("msg.pin.mfsRefusedRemove",
+                                        "DRIFT_MFS: overlap or foreign entry, refused to remove " + pins.mfsPath,
+                                        pins.mfsPath));
+                            }
+                        }
+                        if (pins.isEmpty()) state.peerState(peerId).packages.remove(orphan.id);
+                    } catch (IOException e) {
+                        if (!isConnectivityFailure(e)) throw e;
+                        if (!allowOffline) {
+                            throw new KuboOfflineOnRemoveException(
+                                    "Kubo unreachable; subpackage pins/MFS could not be released: " + e.getMessage(), e);
+                        }
+                        continue;
+                    }
+                }
+                // Detach from grandchildren so transitive orphans are cleaned in the next pass.
+                for (var childLink : orphan.subpackageLinks) {
+                    var child = state.packages.get(childLink.id());
+                    if (child != null) child.parentIds.remove(orphan.id);
+                }
+                PackageIndexStore.invalidateStatCache(dataDir, orphan.id);
+                Path subDir = ChickPkgConfig.State.resolvePackageDir(ipfsRoot, orphan);
+                if (Files.exists(subDir, LinkOption.NOFOLLOW_LINKS)) {
+                    PathSafety.rejectSymlinkOrReparsePoint(subDir);
+                    WalUpdater.deleteTree(subDir);
+                }
+                Path subRoot = PathSafety.validateContainedChildDir(ipfsRoot, "_subpackages");
+                Path stagingDir = PathSafety.validateContainedChildDir(subRoot,
+                        ".staging-" + PathSafety.validatePackageName(orphan.id));
+                if (Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
+                    WalUpdater.deleteTree(stagingDir);
+                }
+                PackageIndexStore.deletePackageArtifacts(dataDir, orphan.id);
+                state.packages.remove(orphan.id);
+                removedInPass = true;
+                anyRemoved = true;
+            }
+            if (!removedInPass) break;
+        }
+        if (anyRemoved) state.save(dataDir);
+        return anyRemoved;
     }
 
     private static List<String> fallbacks(List<LocalizedMessage> messages) {
@@ -675,14 +1039,16 @@ public final class PackageService {
             return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing matching package state");
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             var cfg = config();
-            var rec = ChickPkgConfig.State.load(dataDir).packages.get(id);
+            var state = ChickPkgConfig.State.load(dataDir);
+            var rec = state.packages.get(id);
             ChickPkgIndex index;
+            PackageSigner.SignedEnvelope signature;
             try {
                 var stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
                 var raw = PackageIndexStore.loadSignature(dataDir, id);
                 if (stored == null || !stored.signed() || raw.isEmpty())
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing signed generation");
-                var signature = PackageSigner.parseEnvelope(raw.get());
+                signature = PackageSigner.parseEnvelope(raw.get());
                 if (!stored.signedFilesDigest().equals(signature.filesDigest()))
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
                 index = stored.index();
@@ -710,60 +1076,155 @@ public final class PackageService {
             if (rec.lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING
                     || rec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING)
                 return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Pending transaction");
-            Path dir = PathSafety.validateContainedChildDir(root, PathSafety.validatePackageName(rec.name));
-            return verifyInstalled(id, mode, index, rec, dir);
+            Path dir = ChickPkgConfig.State.resolvePackageDir(root, rec);
+            var drift = new ArrayList<String>();
+            var missing = new ArrayList<String>();
+            var tampered = new ArrayList<String>();
+            int checked = verifyInstalledFiles(mode, index, rec, dir, "", drift, missing, tampered);
+            if (!signature.subpackages().isEmpty()) {
+                Set<String> visited = new HashSet<>();
+                visited.add(id);
+                checked += verifyOfflineSubpackages(signature, mode, state, root, 1, visited, "", drift, missing, tampered);
+            }
+            OfflineVerifyStatus status = !tampered.isEmpty() ? OfflineVerifyStatus.FAIL
+                    : !missing.isEmpty() ? OfflineVerifyStatus.INCOMPLETE
+                    : !drift.isEmpty() ? OfflineVerifyStatus.DRIFT
+                    : checked == 0 ? OfflineVerifyStatus.INCOMPLETE : OfflineVerifyStatus.PASS;
+            return new OfflineVerifyResult(id, mode, status, "Verified " + checked + " files", drift, missing, tampered);
         }
     }
 
-    private static OfflineVerifyResult verifyInstalled(String id, OfflineVerifyMode mode, ChickPkgIndex index,
-            ChickPkgConfig.State.PackageRecord rec, Path dir) {
-        var drift = new ArrayList<String>();
-        var missing = new ArrayList<String>();
-        var tampered = new ArrayList<String>();
+    private int verifyOfflineSubpackages(
+            PackageSigner.SignedEnvelope parentEnv,
+            OfflineVerifyMode mode,
+            ChickPkgConfig.State state,
+            Path root,
+            int depth,
+            Set<String> visited,
+            String pathPrefix,
+            List<String> drift,
+            List<String> missing,
+            List<String> tampered
+    ) {
+        int checked = 0;
+        for (PackageSigner.SubpackageEntry ref : parentEnv.subpackages()) {
+            String childLabel = pathPrefix + (ref.path().isEmpty() ? ref.id() : ref.path());
+            if (depth > MAX_SUBPACKAGE_DEPTH || !visited.add(ref.id())) {
+                tampered.add(childLabel);
+                continue;
+            }
+            try {
+                var childRec = state.packages.get(ref.id());
+                var childStored = PackageIndexStore.loadIndex(dataDir, ref.id()).orElse(null);
+                var childRawSig = PackageIndexStore.loadSignature(dataDir, ref.id());
+                if (childRec == null || childStored == null
+                        || (!childRec.resolvedCid.isBlank() && !childStored.rootCid().equals(childRec.resolvedCid))) {
+                    missing.add(childLabel);
+                    continue;
+                }
+                PackageSigner.SignedEnvelope childEnv = null;
+                if (childRawSig.isPresent()) {
+                    childEnv = PackageSigner.parseEnvelope(childRawSig.get());
+                    if (!childStored.signedFilesDigest().equals(childEnv.filesDigest())) {
+                        missing.add(childLabel);
+                        continue;
+                    }
+                }
+                String childDigest = LocalPackageSigner.computeFilesDigest(childStored.index().toManifestFiles());
+                var chainRes = PackageSigner.verifySubpackageChain(
+                        parentEnv, ref.id(), childStored.rootCid(), childEnv, childDigest, childRec.trustedIpnsId);
+                if (!chainRes.valid()) {
+                    tampered.add(childLabel);
+                    continue;
+                }
+                if (childEnv != null) {
+                    if (childStored.signedAtEpochMs() != childEnv.signedAtEpochMs()
+                            || !childStored.signerIpnsId().equals(childEnv.ipnsId())) {
+                        missing.add(childLabel);
+                        continue;
+                    }
+                    if (!childRec.trustedIpnsId.isBlank() && !childRec.trustedIpnsId.equals(childEnv.ipnsId())
+                            || !childRec.authenticatedPackageId.isBlank()
+                                    && !childRec.authenticatedPackageId.equals(childStored.index().id())
+                            || childRec.signedAtEpochMs > childEnv.signedAtEpochMs()
+                            || !childRec.signedFilesDigest.isBlank()
+                                    && !childRec.signedFilesDigest.equals(childEnv.filesDigest())) {
+                        tampered.add(childLabel);
+                        continue;
+                    }
+                }
+                if (!childRec.installRoot.isBlank()
+                        && !root.equals(Path.of(childRec.installRoot).toAbsolutePath().normalize())) {
+                    missing.add(childLabel);
+                    continue;
+                }
+                if (childRec.lifecycle == ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING
+                        || childRec.lifecycle == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING) {
+                    missing.add(childLabel);
+                    continue;
+                }
+                Path childDir = ChickPkgConfig.State.resolvePackageDir(root, childRec);
+                checked += verifyInstalledFiles(mode, childStored.index(), childRec, childDir,
+                        childLabel + "/", drift, missing, tampered);
+                if (childEnv != null && !childEnv.subpackages().isEmpty()) {
+                    checked += verifyOfflineSubpackages(childEnv, mode, state, root, depth + 1, visited,
+                            childLabel + "/", drift, missing, tampered);
+                }
+            } catch (IOException | IllegalArgumentException e) {
+                tampered.add(childLabel);
+            } finally {
+                visited.remove(ref.id());
+            }
+        }
+        return checked;
+    }
+
+    private static int verifyInstalledFiles(OfflineVerifyMode mode, ChickPkgIndex index,
+            ChickPkgConfig.State.PackageRecord rec, Path dir, String pathPrefix,
+            List<String> drift, List<String> missing, List<String> tampered) {
         boolean installedOnly = mode == OfflineVerifyMode.INSTALLED_ONLY;
         int checked = 0;
         var files = index.toManifestFiles();
         for (var file : files.values()) {
             if (mode == OfflineVerifyMode.NON_BGA && file.category() == ChickPkgManifest.Category.BGA) continue;
             String path = file.path();
+            String labeled = pathPrefix + path;
             var local = rec.files.get(path);
             if (local == null || local.state() != ChickPkgConfig.FileState.MANAGED) {
                 if (installedOnly) continue;
                 if (local != null && (local.state() == ChickPkgConfig.FileState.MODIFIED_BY_USER
-                        || local.state() == ChickPkgConfig.FileState.USER_DELETED)) drift.add(path);
-                else missing.add(path);
+                        || local.state() == ChickPkgConfig.FileState.USER_DELETED)) drift.add(labeled);
+                else missing.add(labeled);
                 continue;
             }
             if (local.sha256().isBlank() || local.fileSize() < 0
                     || !rec.pendingIndexCid.isEmpty() && !local.sha256().equalsIgnoreCase(file.sha256())) {
-                missing.add(path);
+                missing.add(labeled);
                 continue;
             }
             try {
                 Path actual = PathSafety.resolveContained(dir, path);
                 if (Files.notExists(actual, LinkOption.NOFOLLOW_LINKS)) {
-                    missing.add(path);
+                    missing.add(labeled);
                 } else if (!Files.isRegularFile(actual, LinkOption.NOFOLLOW_LINKS)
                         || !ThreeWayDiff.sha256OfFile(actual).equalsIgnoreCase(file.sha256())
                         || Files.size(actual) != file.fileSize()) {
-                    tampered.add(path);
+                    tampered.add(labeled);
                 } else {
                     checked++;
                 }
             } catch (IOException e) {
-                tampered.add(path);
+                tampered.add(labeled);
             }
         }
         if (installedOnly) {
             rec.files.forEach((path, local) -> {
-                if (local.state() == ChickPkgConfig.FileState.MANAGED && !files.containsKey(path)) missing.add(path);
+                if (local.state() == ChickPkgConfig.FileState.MANAGED && !files.containsKey(path)) {
+                    missing.add(pathPrefix + path);
+                }
             });
         }
-        OfflineVerifyStatus status = !tampered.isEmpty() ? OfflineVerifyStatus.FAIL
-                : !missing.isEmpty() ? OfflineVerifyStatus.INCOMPLETE
-                : !drift.isEmpty() ? OfflineVerifyStatus.DRIFT
-                : checked == 0 ? OfflineVerifyStatus.INCOMPLETE : OfflineVerifyStatus.PASS;
-        return new OfflineVerifyResult(id, mode, status, "Verified " + checked + " files", drift, missing, tampered);
+        return checked;
     }
 
     public enum UnpinScope { BOTH, SUBSCRIPTION_ONLY, PUBLISHED_ONLY }
@@ -829,11 +1290,7 @@ public final class PackageService {
                 record UnpinTargetEntry(ChickPkgConfig.State.OwnerKey owner, PeerPinRecord pins) {}
                 var targets = new ArrayList<UnpinTargetEntry>();
                 if (rec != null) {
-                    var owner = new ChickPkgConfig.State.OwnerKey(
-                            "ON_DEMAND".equals(rec.origin)
-                                    ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
-                                    : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
-                            id);
+                    var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.ownerKindOf(rec), id);
                     var pins = PinOwnership.packagePins(state, peerId, rec);
                     targets.add(new UnpinTargetEntry(owner, pins));
                     if (!pins.pinnedCid.isBlank() || !pins.directPins.isEmpty()) {
@@ -947,11 +1404,7 @@ public final class PackageService {
                 try (var kubo = openKubo(cfg)) {
                     String peerId = kubo.tryPeerId().orElseThrow(
                             () -> new IOException("Kubo peer unreachable: ID unverified, ownership retained"));
-                    var owner = new ChickPkgConfig.State.OwnerKey(
-                            "ON_DEMAND".equals(rec.origin)
-                                    ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
-                                    : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
-                            id);
+                    var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.ownerKindOf(rec), id);
                     var pins = PinOwnership.packagePins(state, peerId, rec);
                     pinsRemoved = !pins.pinnedCid.isBlank() || !pins.directPins.isEmpty();
                     PinOwnership.replacePins(kubo, state, peerId, owner, pins, "", Set.of(), null,
@@ -1005,9 +1458,38 @@ public final class PackageService {
                 }
             }
 
+            List<ChickPkgConfig.State.SubpackageLink> detachedLinks = rec == null
+                    ? List.of() : List.copyOf(rec.subpackageLinks);
             if (safeId) PackageIndexStore.deletePackageArtifacts(dataDir, id);
             state.packages.remove(id);
             cfg.subscriptions.removeIf(s -> id.equals(s.id()));
+            for (var link : detachedLinks) {
+                var child = state.packages.get(link.id());
+                if (child != null) child.parentIds.remove(id);
+            }
+            if (!detachedLinks.isEmpty()) {
+                boolean hasOrphanKubo = state.packages.values().stream()
+                        .anyMatch(r -> "SUBPACKAGE".equals(r.origin) && r.parentIds.isEmpty());
+                if (hasOrphanKubo) {
+                    if (releasePins) {
+                        try (var kubo = openKubo(cfg)) {
+                            cleanupOrphanSubpackages(cfg, state, ipfsRoot, kubo, true, allowOffline,
+                                    LocalizedMessage.fallbackSink(warnings));
+                        } catch (IOException e) {
+                            if (!isConnectivityFailure(e)) throw e;
+                            if (!allowOffline) {
+                                throw new KuboOfflineOnRemoveException(
+                                        "Kubo unreachable; subpackage pins/MFS could not be released: " + e.getMessage(), e);
+                            }
+                            offlineSkipped = true;
+                            warnings.add("Kubo offline: subpackage pins/MFS on node were not released");
+                        }
+                    } else {
+                        cleanupOrphanSubpackages(cfg, state, ipfsRoot, null, false, true,
+                                LocalizedMessage.fallbackSink(warnings));
+                    }
+                }
+            }
             state.save(dataDir);
             cfg.saveLocked(dataDir);
             return new RemoveResult(id, pkgDir, filesDeleted, pinsRemoved, mfsRemoved, mfsBlocked,
@@ -1432,7 +1914,7 @@ public final class PackageService {
             var file = entry.getValue();
             if (file.state() != ChickPkgConfig.FileState.MANAGED) continue;
             try {
-                Path dir = PathSafety.resolveContained(root, rec.name);
+                Path dir = ChickPkgConfig.State.resolvePackageDir(root, rec);
                 Path path = PathSafety.resolveContained(dir, entry.getKey());
                 if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                         && Files.size(path) == file.fileSize()
@@ -1595,6 +2077,11 @@ public final class PackageService {
                 if (overrideCfg == null) {
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = Math.max(snapshot.lastReconciledEpochMs, checkedAt);
+                    if (!journalPresent && Files.notExists(journal, LinkOption.NOFOLLOW_LINKS)) {
+                        List<LocalizedMessage> orphanWarnings = new ArrayList<>();
+                        cleanupOrphanSubpackages(cfg, snapshot, root, verifiedPeer ? kubo : null,
+                                verifiedPeer, true, orphanWarnings);
+                    }
                     snapshot.save(dataDir);
                 }
             }

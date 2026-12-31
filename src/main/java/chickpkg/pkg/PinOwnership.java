@@ -125,6 +125,7 @@ final class PinOwnership {
     static boolean safeOwnerId(ChickPkgConfig.State.PackageRecord record) {
         try {
             if ("ON_DEMAND".equals(record.origin)) return PathSafety.validatePackageName(record.id).equals(record.id);
+            if ("SUBPACKAGE".equals(record.origin)) return ChickPkgConfig.isSafeSubscriptionId(record.id);
             return ChickPkgConfig.isSafeSubscriptionId(record.id);
         } catch (IOException invalid) {
             return false;
@@ -310,11 +311,7 @@ final class PinOwnership {
             record.directPins = new ArrayList<>(direct);
             return;
         }
-        var owner = new ChickPkgConfig.State.OwnerKey(
-                "ON_DEMAND".equals(record.origin)
-                        ? ChickPkgConfig.State.OwnerKind.ON_DEMAND
-                        : ChickPkgConfig.State.OwnerKind.SUBSCRIPTION,
-                record.id);
+        var owner = new ChickPkgConfig.State.OwnerKey(ChickPkgConfig.State.ownerKindOf(record), record.id);
         var pins = packagePins(state, peerId, record);
         replacePins(kubo, state, peerId, owner, pins, root, direct, cancel, warnings);
         record.pinnedCid = root;
@@ -322,7 +319,9 @@ final class PinOwnership {
         if (state.lastActivePeerId.isBlank()) state.lastActivePeerId = peerId;
         try {
             if (!root.isBlank() && direct.isEmpty()) {
-                String path = ("ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/") + record.id;
+                String prefix = "SUBPACKAGE".equals(record.origin) ? "/chick-pkg/subpkg/"
+                        : "ON_DEMAND".equals(record.origin) ? "/chick-pkg/ondemand/" : "/chick-pkg/sub/";
+                String path = prefix + record.id;
                 String previous = path.equals(pins.mfsPath) ? pins.mfsCid : "";
                 if (!state.isMfsPathUsedByOther(peerId, owner, path)
                         && safeMfsLink(kubo, path, previous, root)) {

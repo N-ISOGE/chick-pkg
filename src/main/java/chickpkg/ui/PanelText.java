@@ -136,6 +136,9 @@ public final class PanelText {
                 "全体インストールは同期時にすべてのファイルを取得します。インデックスのみは署名済みインデックスだけを同期し、譜面は必要時にインストールします。",
                 "전체 설치는 동기화할 때 모든 파일을 받습니다. 인덱스만은 서명된 인덱스만 동기화하고 차트는 필요할 때 설치합니다.");
         put("row.mode", "Install mode", "インストール方式", "설치 방식");
+        put("row.subpackages", "Subpackages", "サブパッケージ", "서브패키지");
+        put("row.subpackageShared", "Shared by %d packs", "%d パックで共有", "%d개 팩에서 공유");
+        put("row.logicalPath", "Logical path", "論理パス", "논리 경로");
         put("hint.legacy", "Pin records from an older state version have no known Kubo PeerID and stay quarantined: they are protected from automatic unpinning and never bound automatically. Re-pin or manage them manually.",
                 "古い状態バージョンのピン記録は Kubo PeerID が不明なため隔離されたままです。自動でピン解除されず、自動で関連付けられることもありません。手動で再ピン留めまたは管理してください。",
                 "이전 상태 버전의 핀 기록은 Kubo PeerID를 알 수 없어 격리된 상태로 유지됩니다. 자동으로 핀 해제되지 않으며 자동으로 연결되지도 않습니다. 수동으로 다시 핀 고정하거나 관리하세요.");
@@ -551,6 +554,19 @@ public final class PanelText {
         else if (!checked) status = t(locale, "badge.unchecked");
         else status = "INSTALLED".equals(lifecycle) ? t(locale, "status.synced") : label(locale, "lifecycle.", lifecycle);
         return name + " [" + status + " · " + seeding + "]";
+    }
+
+    /** Nested subpackage tree label: {@code id (path) [status · Shared by N packs]}; every drift flag is listed. */
+    public static String subpackageSummary(Locale locale, String id, String logicalPath, String lifecycle,
+            boolean checked, Collection<String> drifts, int parentCount) {
+        String status;
+        if (drifts != null && !drifts.isEmpty()) status = String.join(", ", drifts.stream().map(d -> label(locale, "drift.", d)).toList());
+        else if (!checked) status = t(locale, "badge.unchecked");
+        else status = "INSTALLED".equals(lifecycle) ? t(locale, "status.synced") : label(locale, "lifecycle.", lifecycle);
+        String labelName = (logicalPath != null && !logicalPath.isBlank() && !logicalPath.equals(id))
+                ? id + " (" + logicalPath + ")" : id;
+        String suffix = parentCount > 1 ? " · " + t(locale, "row.subpackageShared", parentCount) : "";
+        return labelName + " [" + status + suffix + "]";
     }
 
     /** Localized label for a state token ({@code prefix + token} key); unknown tokens are shown unchanged. */

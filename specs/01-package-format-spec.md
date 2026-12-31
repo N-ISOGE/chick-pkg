@@ -79,7 +79,7 @@ Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}
 
 After trimming, `ipns` and `public_key` MUST contain neither characters below U+0020 nor Java `Character.isWhitespace` characters. The CID check is lexical. TOML parsing checks the IPNS prefix only, deferring key derivation and comparison to chain verification.
 
-A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Both dynamic fields, when supplied, MUST identify the same key at verification.
+A Producer declaring a verifiable child MUST supply either a fixed `cid` or a dynamic `ipns`, `public_key`, or both dynamic fields. The parser MUST reject mixed fixed and dynamic fields. With all three empty the parser retains an **unresolved** boundary. Chain verification MUST fail for that child, and a Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`). Under 2-tier TUF-lite delegation, `ipns` identifies the child's delegated Tier 2 package IPNS pointer (`delegated_ipns`), while `public_key` (when supplied) pins the child's distinct Tier 1 offline `publisher` Ed25519 signer; self-delegation (`envelope.ipns_id == ref.ipns`) MUST be rejected at verification.
 
 ### 2.3 Lossless editing
 

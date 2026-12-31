@@ -105,24 +105,39 @@ public final class ChartDownloadService {
     }
 
     /**
-     * Enabled subscriptions in config.toml order, with signed packs first. Unreadable or invalid generations are skipped,
-     * except that {@code strict} rethrows filesystem errors so the read-only lookup can report staleness.
+     * Enabled subscriptions in config.toml order, with recursive parent -> subpackageLinks traversed in
+     * deterministic depth-first pre-order, and signed packs prioritized. Unreadable or invalid generations are
+     * skipped, except that {@code strict} rethrows filesystem errors so the read-only lookup can report staleness.
      */
-    private List<PackageIndexStore.StoredIndex> orderedIndexes(ChickPkgConfig cfg, boolean strict) throws IOException {
+    private List<PackageIndexStore.StoredIndex> orderedIndexes(ChickPkgConfig cfg, ChickPkgConfig.State state,
+            boolean strict) throws IOException {
         if (!Files.isRegularFile(dataDir.resolve("config.toml"), LinkOption.NOFOLLOW_LINKS)
                 || !Files.isDirectory(dataDir.resolve("indexes"), LinkOption.NOFOLLOW_LINKS)) return List.of();
         var out = new ArrayList<PackageIndexStore.StoredIndex>();
+        var visited = new HashSet<String>();
         for (var sub : cfg.subscriptions) {
             if (!sub.enabled()) continue;
-            try {
-                PackageIndexStore.loadIndex(dataDir, sub.id()).ifPresent(out::add);
-            } catch (IOException | RuntimeException e) {
-                if (strict && isTransient(e)) throw e instanceof IOException io ? io : new IOException(e);
-                // An invalid generation never resolves a chart.
-            }
+            collectIndexesDfs(sub.id(), state, strict, 0, visited, out);
         }
         out.sort(Comparator.comparing(PackageIndexStore.StoredIndex::signed).reversed());
         return out;
+    }
+
+    private void collectIndexesDfs(String id, ChickPkgConfig.State state, boolean strict, int depth,
+            Set<String> visited, List<PackageIndexStore.StoredIndex> out) throws IOException {
+        if (depth > PackageService.MAX_SUBPACKAGE_DEPTH || !visited.add(id)) return;
+        try {
+            PackageIndexStore.loadIndex(dataDir, id).ifPresent(out::add);
+        } catch (IOException | RuntimeException e) {
+            if (strict && isTransient(e)) throw e instanceof IOException io ? io : new IOException(e);
+            // An invalid generation never resolves a chart.
+        }
+        var rec = state == null ? null : state.packages.get(id);
+        if (rec != null && rec.subpackageLinks != null && !rec.subpackageLinks.isEmpty()) {
+            for (var link : rec.subpackageLinks) {
+                collectIndexesDfs(link.id(), state, strict, depth + 1, visited, out);
+            }
+        }
     }
 
     private static boolean isTransient(Throwable e) {
@@ -138,7 +153,7 @@ public final class ChartDownloadService {
         String sha = lower(sha256);
         String m = lower(md5);
         if (sha == null && m == null) return null;
-        for (var stored : orderedIndexes(cfg, false)) {
+        for (var stored : orderedIndexes(cfg, state, false)) {
             var rec = state.packages.get(stored.id());
             if (rec == null || rec.name == null || rec.name.isBlank() || !KuboClient.isValidCid(stored.rootCid())
                     || !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
@@ -217,7 +232,8 @@ public final class ChartDownloadService {
         for (int attempt = 0; snap == null; attempt++) {
             try {
                 var cfg = ChickPkgConfig.load(dataDir);
-                snap = new Snapshot(cfg, ChickPkgConfig.State.loadSnapshot(dataDir), orderedIndexes(cfg, true));
+                var state = ChickPkgConfig.State.loadSnapshot(dataDir);
+                snap = new Snapshot(cfg, state, orderedIndexes(cfg, state, true));
             } catch (IOException e) {
                 // Windows atomic replacement can briefly deny access to a file being renamed.
                 if (!isTransient(e)) throw e;
@@ -271,7 +287,7 @@ public final class ChartDownloadService {
                 : m != null ? rec.chartHashIndex.get("md5:" + m) : null;
         if (rel == null || rec.name == null || rec.name.isBlank()) return null;
         try {
-            Path dir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
+            Path dir = ChickPkgConfig.State.resolvePackageDir(ipfsRoot, rec);
             Path p = PathSafety.resolveContained(dir, rel);
             if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && matchesChartHash(p, sha, m))
                 return p.toAbsolutePath().normalize();
@@ -484,7 +500,7 @@ public final class ChartDownloadService {
         rec.files.forEach((path, f) -> {
             if (songFiles.containsKey(path)) previous.put(path, f);
         });
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
+        Path packageDir = ChickPkgConfig.State.resolvePackageDir(ipfsRoot, rec);
         var plan = ThreeWayDiff.compute(previous, songFiles, packageDir, cfg.includeBga, cfg.preserveOrig);
         var subset = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(), rec.name, index.version(),
                 "", charts, songFiles, List.of());
@@ -528,7 +544,7 @@ public final class ChartDownloadService {
         for (var rec : state.packages.values()) {
             if (rec.name == null || rec.name.isBlank()) continue;
             try {
-                Path candidate = PathSafety.validateContainedChildDir(ipfsRoot, rec.name).toAbsolutePath().normalize();
+                Path candidate = ChickPkgConfig.State.resolvePackageDir(ipfsRoot, rec).toAbsolutePath().normalize();
                 if (normBase.equals(candidate) || normBase.startsWith(candidate)) {
                     owner = rec;
                     ownerDir = candidate;

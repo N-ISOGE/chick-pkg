@@ -931,6 +931,16 @@ public final class ChickPkgGui {
                     + PanelText.time(locale, checkedAt));
             row.accept(t("row.drift") + ": " + (entry == null ? unchecked : PanelText.driftLabels(locale, entry.drifts())));
             if (entry != null) details(entry.details(), entry.detailMessages()).forEach(d -> row.accept("· " + d));
+            if (rec != null && !rec.subpackageLinks.isEmpty()) {
+                var subGroup = new TreeItem<>(new PackageTreeRow(
+                        t("row.subpackages") + " (" + rec.subpackageLinks.size() + ")", sub.id(), null));
+                Set<String> visited = new HashSet<>();
+                visited.add(sub.id());
+                addSubpackageNodes(subGroup, sub.id(), rec.subpackageLinks, state, checked, peer, local,
+                        unchecked, 1, visited);
+                subGroup.setExpanded(expanded.contains(key(subGroup.getValue())));
+                item.getChildren().add(subGroup);
+            }
             item.setExpanded(expanded.contains(key(item.getValue())));
             rootItem.getChildren().add(item);
         }
@@ -972,7 +982,7 @@ public final class ChickPkgGui {
         var row = selected();
         boolean isPublished = row != null && row.publishedId() != null && row.subscriptionId() == null;
         boolean hasTarget = row != null && (row.subscriptionId() != null || row.publishedId() != null);
-        boolean isSub = row != null && row.subscriptionId() != null;
+        boolean isSub = row != null && row.subscriptionId() != null && !row.isSubpackage();
         syncBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, !isPublished));
         unpinBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, hasTarget));
         removeBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, isSub));
@@ -1002,9 +1012,67 @@ public final class ChickPkgGui {
         return messages.stream().map(m -> PanelText.formatMessage(locale, m)).toList();
     }
 
+    private void addSubpackageNodes(
+            TreeItem<PackageTreeRow> parentNode,
+            String rootSubId,
+            List<ChickPkgConfig.State.SubpackageLink> links,
+            ChickPkgConfig.State state,
+            Map<String, PackageService.PackageReconcileEntry> checked,
+            ChickPkgConfig.State.PeerKuboState peer,
+            Local local,
+            String unchecked,
+            int depth,
+            Set<String> visited
+    ) {
+        if (depth > PackageService.MAX_SUBPACKAGE_DEPTH) return;
+        for (var link : links) {
+            if (!visited.add(link.id())) continue;
+            try {
+                var subRec = state.packages.get(link.id());
+                var subEntry = checked.get(link.id());
+                var subPins = peer == null ? null : peer.packages.get(link.id());
+                List<String> drifts = subEntry == null ? List.of() : subEntry.drifts().stream().map(Enum::name).toList();
+                String lifecycle = subRec == null ? "UNINSTALLED" : subRec.lifecycle.name();
+                int parentCount = subRec == null ? 0 : subRec.parentIds.size();
+                var subItem = new TreeItem<>(PackageTreeRow.subpackage(
+                        PanelText.subpackageSummary(locale, link.id(), link.logicalPath(), lifecycle,
+                                subEntry != null, drifts, parentCount),
+                        rootSubId, link.id()));
+                Consumer<String> subRow = text -> subItem.getChildren().add(
+                        new TreeItem<>(PackageTreeRow.subpackage(text, rootSubId, link.id())));
+                if (!link.logicalPath().isBlank()) subRow.accept(t("row.logicalPath") + ": " + link.logicalPath());
+                subRow.accept(t("row.root") + ": " + orNone(subRec == null ? "" : subRec.lastCid));
+                subRow.accept(t("row.pin") + ": " + (subEntry == null ? unchecked
+                        : orNone(subEntry.pinnedCid()) + " (" + PanelText.seedingStateLabel(locale, subEntry.seedingState()) + ")"));
+                String mfsPath = subEntry != null ? subEntry.mfsPath() : subPins == null ? "" : subPins.mfsPath;
+                if (!mfsPath.isBlank()) {
+                    String recorded = subEntry != null ? subEntry.mfsCid() : subPins == null ? "" : subPins.mfsCid;
+                    subRow.accept(t("row.mfs") + ": " + mfsPath + " · " + orNone(recorded) + " → "
+                            + (subEntry == null ? unchecked : orNone(subEntry.actualMfsCid())));
+                }
+                subRow.accept(t("row.local") + ": " + local.ipfsRoot().resolve("_subpackages").resolve(link.id()));
+                subRow.accept(t("row.drift") + ": " + (subEntry == null ? unchecked
+                        : PanelText.driftLabels(locale, subEntry.drifts())));
+                if (subEntry != null) details(subEntry.details(), subEntry.detailMessages()).forEach(d -> subRow.accept("· " + d));
+                if (subRec != null && !subRec.subpackageLinks.isEmpty()) {
+                    addSubpackageNodes(subItem, rootSubId, subRec.subpackageLinks, state, checked, peer, local,
+                            unchecked, depth + 1, visited);
+                }
+                subItem.setExpanded(expanded.contains(key(subItem.getValue())));
+                parentNode.getChildren().add(subItem);
+            } finally {
+                visited.remove(link.id());
+            }
+        }
+    }
+
     /** True only when the last reconcile reported DRIFT_MFS for the selected package or publication. */
     private boolean hasMfsDrift(PackageTreeRow row) {
         if (report == null || row == null) return false;
+        if (row.isSubpackage()) {
+            return report.packages().stream().anyMatch(e -> e.id().equals(row.subpackageId())
+                    && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
+        }
         if (row.subscriptionId() != null) {
             return report.packages().stream().anyMatch(e -> e.id().equals(row.subscriptionId())
                     && e.drifts().contains(PackageService.DriftKind.DRIFT_MFS));
@@ -1023,7 +1091,8 @@ public final class ChickPkgGui {
     }
 
     private static String key(PackageTreeRow row) {
-        return row.subscriptionId() != null ? "s:" + row.subscriptionId()
+        return row.isSubpackage() ? "sub:" + row.subscriptionId() + ":" + row.subpackageId()
+                : row.subscriptionId() != null ? "s:" + row.subscriptionId()
                 : row.publishedId() != null ? "p:" + row.publishedId() : "g:" + row.text();
     }
 

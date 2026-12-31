@@ -380,10 +380,12 @@ public final class PackageSigner {
     }
 
     /**
-     * Chained subpackage verification:
+     * Chained subpackage verification (2-tier TUF-lite):
      * 1. Fixed snapshot (pinned CID): verifies childActualCid matches parent's signed subpackage ref CID.
+     *    When a signed child envelope and digest are also provided, verifies the child envelope as well.
      * 2. Dynamic update tracking (ipns / public_key): requires non-blank childFilesDigest and verifies
-     *    childEnvelope is validly signed by the child public_key/ipns trusted in the parent's signed manifest.
+     *    childEnvelope with ref.ipns() as Tier 2 expectedDelegatedIpns (rejecting self-delegation) and
+     *    ref.publicKey() (or TOFU-pinned publisher when ref.publicKey() is empty) as Tier 1 offline publisher.
      */
     public static VerificationResult verifySubpackageChain(
             SignedEnvelope parentEnvelope,
@@ -391,6 +393,18 @@ public final class PackageSigner {
             String childActualCid,
             SignedEnvelope childEnvelopeOrNull,
             String childFilesDigest
+    ) throws IOException {
+        return verifySubpackageChain(parentEnvelope, subpackageId, childActualCid,
+                childEnvelopeOrNull, childFilesDigest, null);
+    }
+
+    public static VerificationResult verifySubpackageChain(
+            SignedEnvelope parentEnvelope,
+            String subpackageId,
+            String childActualCid,
+            SignedEnvelope childEnvelopeOrNull,
+            String childFilesDigest,
+            String tofuPublisherIpnsOrNull
     ) throws IOException {
         SubpackageEntry ref = parentEnvelope.subpackages().stream()
                 .filter(s -> s.id().equals(subpackageId))
@@ -406,6 +420,12 @@ public final class PackageSigner {
                         "Pinned subpackage CID mismatch: expected " + ref.cid() + ", got " + childActualCid,
                         parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.DIRTY);
             }
+            if (childEnvelopeOrNull != null && childFilesDigest != null && !childFilesDigest.isBlank()) {
+                String trusted = (tofuPublisherIpnsOrNull != null && !tofuPublisherIpnsOrNull.isBlank())
+                        ? tofuPublisherIpnsOrNull : null;
+                VerificationResult childRes = verifyEnvelope(childEnvelopeOrNull, subpackageId, childFilesDigest, null, trusted);
+                if (!childRes.valid()) return childRes;
+            }
             return new VerificationResult(true, "Pinned subpackage CID verified by parent signature",
                     parentEnvelope.ipnsId(), parentEnvelope.publicKeyB64(), parentEnvelope.keyScope(), AuthoringState.SIGNED);
         }
@@ -418,16 +438,26 @@ public final class PackageSigner {
                 return new VerificationResult(false, "Dynamic subpackage verification requires actual child files_digest",
                         "", "", KeyScope.publisher, AuthoringState.DIRTY);
             }
-            if (!ref.publicKey().isEmpty() && !ref.ipns().isEmpty()) {
-                byte[] pk1 = ChickPkgKeyStore.resolveTrustedPublicKey(ref.publicKey());
-                byte[] pk2 = ChickPkgKeyStore.resolveTrustedPublicKey(ref.ipns());
-                if (!Arrays.equals(pk1, pk2)) {
-                    return new VerificationResult(false, "Dynamic subpackage public_key and ipns refer to different keys",
-                            "", "", KeyScope.publisher, AuthoringState.DIRTY);
-                }
+            String expectedDelegatedIpns = ref.ipns().isEmpty() ? null : ref.ipns();
+            if (expectedDelegatedIpns != null && expectedDelegatedIpns.equals(childEnvelopeOrNull.ipnsId())) {
+                return invalid(childEnvelopeOrNull, "Delegated IPNS must not equal publisher signer key");
             }
-            String trusted = !ref.publicKey().isEmpty() ? ref.publicKey() : ref.ipns();
-            return verifyEnvelope(childEnvelopeOrNull, subpackageId, childFilesDigest, null, trusted);
+            String trustedPublisher = null;
+            if (!ref.publicKey().isEmpty()) {
+                trustedPublisher = ref.publicKey();
+                if (tofuPublisherIpnsOrNull != null && !tofuPublisherIpnsOrNull.isBlank()) {
+                    byte[] declaredPub = ChickPkgKeyStore.resolveTrustedPublicKey(ref.publicKey());
+                    byte[] tofuPub = ChickPkgKeyStore.resolveTrustedPublicKey(tofuPublisherIpnsOrNull);
+                    if (!Arrays.equals(declaredPub, tofuPub)) {
+                        return invalid(childEnvelopeOrNull,
+                                "Subpackage public_key conflicts with previously trusted publisher");
+                    }
+                }
+            } else if (tofuPublisherIpnsOrNull != null && !tofuPublisherIpnsOrNull.isBlank()) {
+                trustedPublisher = tofuPublisherIpnsOrNull;
+            }
+            return verifyEnvelope(childEnvelopeOrNull, subpackageId, null, KeyScope.publisher,
+                    childFilesDigest, null, trustedPublisher, expectedDelegatedIpns);
         }
         return new VerificationResult(false, "Subpackage has neither pinned cid nor dynamic ipns/public_key",
                 "", "", KeyScope.publisher, AuthoringState.DRAFT);

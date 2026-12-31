@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Stage 2 shared ref-counted subpackages: 2-tier delegation, limits, WAL, lazy resolve, offline verify (Group 40)",
+                ChickPkgSubpackageTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -2021,7 +2023,8 @@ public final class ChickPkgTestSuite {
                     [[subpackages]]
                     id='child'
                     ipns='%s'
-                    """.formatted(ROOT_CID, childPublisher.ipnsId()));
+                    public_key='%s'
+                    """.formatted(ROOT_CID, key.ipnsId(), childPublisher.publicKeyB64()));
             Path chart = Files.writeString(pack.resolve("song.bms"), "#TITLE original");
             var parent = LocalPackageSigner.signLocalPackage(pack, publisher);
             var signedChild = LocalPackageSigner.signLocalPackage(child, null, childPublisher, 0L, key.ipnsId());
@@ -2044,7 +2047,13 @@ public final class ChickPkgTestSuite {
                     && !PackageSigner.verifySubpackageChain(parent, "fixed", "wrong", null, null).valid(), "pinned CID");
             check(PackageSigner.verifySubpackageChain(parent, "child", null, signedChild, signedChild.filesDigest()).valid(),
                     "trusted child");
-            var wrong = LocalPackageSigner.signLocalPackage(child, publisher);
+            expectIOException("Delegated IPNS must not equal publisher signer key",
+                    () -> LocalPackageSigner.signLocalPackage(child, null, childPublisher, 0L, childPublisher.ipnsId()));
+            var selfMap = JsonCodec.parseObject(Files.readString(child.resolve(PackageSigner.SIG_FILE_NAME)));
+            selfMap.put("delegated_ipns", childPublisher.ipnsId());
+            expectIOException("Delegated IPNS must not equal publisher signer key",
+                    () -> PackageSigner.parseEnvelope(JsonCodec.stringify(selfMap)));
+            var wrong = LocalPackageSigner.signLocalPackage(child, null, publisher, 0L, key.ipnsId());
             check(!PackageSigner.verifySubpackageChain(parent, "child", null, wrong, signedChild.filesDigest()).valid(),
                     "wrong child key");
             Files.writeString(chart, "#TITLE changed");

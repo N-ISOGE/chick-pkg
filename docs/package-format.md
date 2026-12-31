@@ -48,12 +48,13 @@ cid = "bafy..."                   # fixed snapshot (covered by parent signature)
 
 [[subpackages]]
 id = "live-pack"
-ipns = "k51..."                   # dynamic tracking (or public_key = "...")
+ipns = "k51..."                   # delegated Tier 2 package IPNS pointer
+public_key = "..."                # optional Tier 1 offline publisher Ed25519 key (TOFU if omitted)
 ```
 
 Only a `publisher` key can sign a package. The parser recognizes `key_scope = "package"`, but signing rejects it. To delegate an IPNS pointer, use `--ipns-key` with a separate `package` key.
 
-Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused.
+Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or `ipns`/`public_key` (never both). An entry that sets none of the three is *unresolved*. It parses, but publishing a package that contains one is refused. Synced subpackages are stored once under `<ipfsRoot>/_subpackages/<id>` and reference-counted across parent subscriptions (`parentIds`).
 
 ### Glob Rules
 

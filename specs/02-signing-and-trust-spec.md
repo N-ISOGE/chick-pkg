@@ -235,16 +235,24 @@ The explicit conversion (`PackageService.convertSubscriptionSource(id, newSource
 2. For each indexed file in scope, a file that is not recorded as `MANAGED` is skipped in `INSTALLED_ONLY` mode, is a *drift* entry when recorded `MODIFIED_BY_USER` or `USER_DELETED`, and is a *missing* entry otherwise. A `MANAGED` file with a blank recorded hash, or with a recorded hash that differs from the index while an index-only update is pending (`pendingIndexCid`), is *missing*. An absent file is *missing*. A file that is not a regular file, or whose SHA-256 or size differs from the index, is *tampered*.
 3. In `INSTALLED_ONLY` mode, every recorded `MANAGED` path that the index does not list is *missing*.
 4. The status is `FAIL` when any file is tampered, otherwise `INCOMPLETE` when any file is missing, otherwise `DRIFT` when any file drifted, otherwise `INCOMPLETE` when no file was checked, otherwise `PASS`.
+5. **Recursive subpackages.** When the verified package declares `subpackageLinks`, `verifyOffline` recursively verifies each linked child (cycle-safe, max depth `4`) against its stored generation and files under `<ipfsRoot>/_subpackages/<sub-id>`, merging `tamperedFiles`, `missingFiles`, and `driftFiles` with `<sub-id>/` path prefixes and combining statuses in severity order (`FAIL` > `INCOMPLETE` > `DRIFT` > `PASS`).
 
 ### 5.3 Subpackage chain
 
 `verifySubpackageChain` assumes an already verified parent. Find its first signed reference with the requested child ID. An undeclared child MUST fail.
 
 - **Pinned.** Require a non-null actual child CID equal to the signed `cid` string. This check relies on the parent signature and requires no child envelope or digest.
-- **Dynamic.** Require a signed child envelope and a nonblank digest independently computed from the actual child index. If both `public_key` and `ipns` are present, resolve both and require identical raw keys. Use `public_key` when nonempty, otherwise `ipns`. Verify the child envelope with that trusted key, the requested child ID and the actual digest.
+- **Dynamic (2-tier TUF-lite).** Require a signed child envelope (`key_scope = "publisher"`) and a nonblank digest independently computed from the actual child index.
+  - `ref.ipns()` (when nonempty) is validated as `expectedDelegatedIpns` (Tier 2 package pointer). Self-delegation (`envelope.ipns_id == ref.ipns`) MUST be rejected.
+  - `ref.public_key()` (when nonempty) pins the distinct Tier 1 offline `publisher` Ed25519 signer. When `ref.public_key()` is omitted, the Client applies publisher TOFU on first use and pins `rec.trustedIpnsId = envelope.ipns_id` for subsequent updates.
+  - Verify the child envelope against the requested child ID, actual `files_digest`, `KeyScope.publisher`, pinned/TOFU publisher key, and `expectedDelegatedIpns`.
 - **Unresolved.** Fail with `DRAFT`. The declaration establishes no child trust.
 
-The dynamic helper treats the child reference as an explicit signer constraint. It does not implement subscription resolution of a delegated package pointer. The dynamic helper passes no expected child subpackage list. It does not perform a separate version comparison, timestamp continuity check or recursive fetch. Clients MUST NOT infer verification of descendants from one successful link. In v0.1.0 the helper is a library operation. Remote sync checks the parent's declarations and excludes declared child trees without automatically syncing them.
+**Stage 2 recursive sync, graph limits, and rollback floor.** During subscription sync, the Client recursively resolves and verifies declared `[[subpackages]]` bottom-up (post-order, sorted lexicographically by child `id`) before committing the parent:
+
+1. **Graph safety limits:** Cycle detection via an active ancestor set keyed by `(id, cidOrIpns)`, maximum recursion depth **4** (`MAX_SUBPACKAGE_DEPTH = 4`), and maximum **64** subpackages per root subscription (`MAX_SUBPACKAGES_PER_ROOT = 64`). Violations fail closed before any child mutation.
+2. **Per-subpackage rollback and equivocation floor:** Each synced subpackage persists `trustedIpnsId`, `delegatedIpns`, `authenticatedPackageId`, `signedAtEpochMs`, and `signedFilesDigest` on `packages.<sub-id>`. Any signer swap, package-ID mismatch, backward `signed_at_epoch_ms`, or different `files_digest` at the same `signed_at_epoch_ms` is rejected.
+3. **Manifest size limit:** `KuboClient.MAX_MANIFEST_BYTES` remains `16 MiB` for parent and child manifests alike.
 
 ### 5.4 On-demand requests
 
