@@ -4,21 +4,21 @@
 | --- | --- |
 | Spec ID | `CHICKPKG-SPEC-01` |
 | Status | Draft / Implemented in v0.1.0 |
-| Schema Versions | `chick-pkg.toml` `schema = 1` · `chick-pkg.json` `schemaVersion = 1` · `chick-pkg-index.json` `schemaVersion = 1` |
+| Schema Versions | `chick-pkg.toml` `schema = 1` · `chick-pkg-index.json` `schemaVersion = 1` (with optional embedded `signature`, `chick-pkg-sig-v4`) |
 | Reference Implementation | chick-pkg v0.1.0 (Java 17), [package code](../src/main/java/chickpkg/pkg/), [ChickPkgIndex](../src/main/java/chickpkg/pkg/ChickPkgIndex.java), [PathSafety](../src/main/java/chickpkg/ipfs/PathSafety.java), [TomlCodec](../src/main/java/chickpkg/toml/TomlCodec.java), [JsonCodec](../src/main/java/chickpkg/json/JsonCodec.java) |
 
 ## 1. Scope and terminology
 
 The uppercase keywords MUST, MUST NOT, SHOULD, SHOULD NOT and MAY have the RFC 2119 meanings defined in the [suite index](./README.md). A **Producer** supplies a directory tree. A **Client** derives or reads an index of **payload files**, keyed by normalized paths relative to its **package root**. A **song directory** directly contains at least one retained chart. A **subpackage** has a separate identity and a boundary within the parent tree.
 
-When reading a remote root, a Client MUST select the first applicable representation in this order.
+**Official packaging target boundary.** `chick-pkg` officially targets **BMS leaf-chart-based packages** — single songs, multi-song packs, diff/sabun chart packs, and (in Stage 2) composite packs referencing declared subpackages. Automatic classification (`CHART`, `BGA`, `AUDIO`, `OTHER`), leaf-song reverse-tracing, and chart-hash lookup are designed around BMS/BMSON song trees. `chick-pkg` is **not** a general-purpose executable, OS-package, or arbitrary archive distributor.
 
-1. A non-directory `chick-pkg-index.json` supplies the derived package index (section 6). The Client then reads the file list from it instead of traversing the tree.
-2. Otherwise a non-directory `chick-pkg.toml` defines a tree to classify (sections 2, 4–5).
-3. Otherwise a non-directory `chick-pkg.json` supplies the explicit index (section 3).
-4. Otherwise an unsigned, untrusted root MAY be read as a legacy plain tree. Its file set MUST be nonempty. The Client assigns `CHART` by chart extension and `OTHER` otherwise, with `preserve = false`, version `legacy` and locally supplied ID and name.
+**Pure 2-file root metadata contract.** A published package root allows **at most two** metadata files, both under exact lowercase names:
 
-Root metadata names are case-sensitive when selecting a representation. Any other case spelling of `chick-pkg.toml`, `chick-pkg-index.json` or `chick-pkg-sig.json` is a reserved path and is rejected (section 5.1). A failure in the selected representation MUST stop processing. A signature requires a manifest, and a trusted source requires a signature. See [Signing and Trust](./02-signing-and-trust-spec.md). The standard publisher uploads the classified TOML tree plus the derived `chick-pkg-index.json` (section 6) and `chick-pkg-sig.json`. It does not generate the explicit `chick-pkg.json` manifest.
+1. `chick-pkg-index.json` (**required** on every remote package root) — the derived package index (`schemaVersion = 1`, section 6), carrying an optional top-level embedded `signature` object (`chick-pkg-sig-v4`, [Signing and Trust](./02-signing-and-trust-spec.md)).
+2. `chick-pkg.toml` (**required** on local authoring roots; optional on remote roots only when `chick-pkg-index.json` omits its `toml` descriptor) — author metadata (section 2).
+
+Legacy single-file manifests (`chick-pkg.json`, `chick-pkg.manifest.json`), separate signature files (`chick-pkg-sig.json`, `chick-pkg.sig.json`), manifestless plain-directory traversal, and remote TOML-only traversal without `chick-pkg-index.json` are **removed**. A remote root lacking a canonical regular `chick-pkg-index.json` MUST be rejected (`Package root is missing required chick-pkg-index.json`). Any case variant of `chick-pkg.toml` or `chick-pkg-index.json` other than exact lowercase, and **all** case variants of `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`, and `chick-pkg.manifest.json`, are reserved/forbidden metadata paths and MUST be rejected (section 5.1). A failure in the index, TOML, or embedded signature MUST stop processing. A trusted source requires a valid embedded signature. See [Signing and Trust](./02-signing-and-trust-spec.md). The standard publisher uploads the classified TOML tree plus the derived (and optionally signed) `chick-pkg-index.json` — pure 2-file metadata only.
 
 Throughout this specification, regexes match the entire input unless stated otherwise. Trimming means Java `String.trim()`, blank testing means `String.isBlank()`, and lowercasing uses `Locale.ROOT`. Lengths of Java strings count UTF-16 code units.
 
@@ -30,7 +30,9 @@ Producers MUST emit TOML v1.0 in valid UTF-8. In the reference implementation, l
 
 Readers MUST reject null input and any syntax error, including duplicate definitions. The reference uses TomlJ and rejects the whole result when `hasErrors()` is true. It never uses a partial parse.
 
-Typed reads are **fail-closed**. A key that is present with the wrong TOML type MUST be rejected with an error and MUST NOT be treated as absent or replaced by its default. Only an absent key selects its default. A string list is an array whose elements are all strings. A present value that is not an array, or an array containing any non-string element, is an error. A table-valued key (`[bga]`, `[preserve]`, `[sabun]`, `[ignore]`) whose value is not a table is an error. Unknown root keys, and unknown keys inside `[bga]`, `[preserve]` and `[sabun]`, do not affect classification. Unknown keys inside `[ignore]` are rejected (below).
+Typed reads are **fail-closed**. A key that is present with the wrong TOML type MUST be rejected with an error and MUST NOT be treated as absent or replaced by its default. Only an absent key selects its default. A string list is an array whose elements are all strings. A present value that is not an array, or an array containing any non-string element, is an error. A table-valued key (`[bga]`, `[preserve]`, `[sabun]`, `[ignore]`, `[x]`) whose value is not a table is an error.
+
+**Strict top-level schema and `[x.<namespace>]` extension tables.** Every top-level key in `chick-pkg.toml` MUST be one of the defined root keys (`schema`, `id`, `name`, `version`, `authors`, `event`, `preserve_stagefile`, `absorb_nested`, `key_scope`), defined tables (`bga`, `preserve`, `sabun`, `ignore`, `subpackages`), or the reserved extension namespace table `x`. Any other top-level key or table (including a legacy `[meta]` table) MUST be rejected fail-closed (`Unsupported top-level key in chick-pkg.toml: <key>`). Inside `[x]`, every direct member MUST be a namespaced table `[x.<namespace>]` (for example `[x.event]`, `[x.my_tool]`); scalar keys directly under `[x]` MUST be rejected (`Only [x.<namespace>] tables are allowed under [x]`). Contents of `[x.<namespace>]` tables are passed through unvalidated by the parser and preserved verbatim by lossless metadata edits (section 2.3). Unknown keys inside `[bga]`, `[preserve]` and `[sabun]` do not affect classification; unknown keys inside `[ignore]` are rejected (below).
 
 | Root key | Type | Requirement or default |
 | --- | --- | --- |
@@ -44,7 +46,7 @@ Typed reads are **fail-closed**. A key that is present with the wrong TOML type 
 | `absorb_nested` | boolean | Default `false`. Controls undeclared nested roots (section 5.1). |
 | `key_scope` | string | Absent inherits the selected signing key's scope. When present it MUST be exactly the string `publisher` or `package`, with no trimming or case folding. A blank or differently spelled value is rejected, not inherited. |
 
-The legacy `[meta]` table is no longer read. A root document that supplies `authors` or `event` only under `[meta]` yields `[]` and `""`. The metadata editor removes those legacy entries when it rewrites the file (section 2.3).
+The legacy `[meta]` table is rejected as an unsupported top-level key. Authors migrating from legacy files must move `authors` and `event` to the root level.
 
 There is a single version grammar. The legacy compact `YYYYMMDD` form is not accepted. The exact pattern is
 
@@ -60,6 +62,7 @@ Digits are ASCII. Producers SHOULD use `<year>-<month>-<day>-<tag>` or omit the 
 | `[preserve]` | `paths` | Set the per-file `preserve` flag on matching paths. Each element is a glob. |
 | `[sabun]` | `org_md5` | Descriptive base-chart references. The TOML reader neither validates their hashes nor triggers an overlay merge. |
 | `[ignore]` | `patterns` | Additional exclusions. Each element is a glob. `patterns` is the only supported key. Any other key in `[ignore]`, including the former `paths`, MUST be rejected with `Only [ignore].patterns is supported`. There is no fallback between keys. |
+| `[x.<namespace>]` | *(any)* | User/tool extension tables. Passed through unvalidated and preserved across lossless edits. Direct scalar keys under `[x]` are rejected. |
 
 ### 2.2 Composition — `[[subpackages]]`
 
@@ -89,62 +92,24 @@ A metadata reader (`meta-get`, `PackagePublisher.readMetadata`) reports `id`, `n
 
 Editors MUST preserve unrelated keys, tables, ordering, comments and blank lines. TomlJ uses `Keep.LAYOUT`, skips unchanged values and emits CRLF if the original contains CRLF, otherwise LF. This permits changes to the spelling of edited values and normalization of mixed line endings. Before replacement, the editor MUST reparse the serialization and compare the requested metadata with the parsed values. It MUST refuse a mismatch, write atomically on success and reparse the saved file. Any byte change to the indexed TOML affects its hash.
 
-## 3. Explicit manifest — `chick-pkg.json`
+## 3. Metadata caps and Kubo streaming limits
 
-### 3.1 JSON profile and root
+### 3.1 Strict JSON profile
 
-Producers MUST emit a single JSON object in valid UTF-8. As in section 2.1, local reads fail on invalid UTF-8, while `KuboClient.catString` replaces malformed byte sequences with U+FFFD on remote reads.
+Producers MUST emit a single JSON object in valid UTF-8 for `chick-pkg-index.json`. Local reads fail on invalid UTF-8, while `KuboClient.catString` replaces malformed byte sequences with U+FFFD on remote reads.
 
-Readers MUST apply the [strict JSON profile](./README.md) to the decoded text and require a single object. Reject duplicate member names at every level, trailing content, non-finite numeric conversions and nesting beyond the configured limit of 64. Integer fields require a token matching `-?(?:0|[1-9][0-9]*)` within signed 64-bit range. Compare the full value before any narrowing. Readers MUST reject `1.0`, `1e0`, `"1"` and `4294967297` as schema values. Optional typed fields use their fallback on type mismatch unless specified below.
+Readers MUST apply the [strict JSON profile](./README.md) to the decoded text and require a single object. Reject duplicate member names at every level, trailing content, non-finite numeric conversions and nesting beyond the configured limit of 64. Integer fields require a token matching `-?(?:0|[1-9][0-9]*)` within signed 64-bit range. Compare the full value before any narrowing. Readers MUST reject `1.0`, `1e0`, `"1"` and `4294967297` as schema values.
 
-| Member | Type | Rule |
-| --- | --- | --- |
-| `schemaVersion` | integer | Required, exactly `1`. |
-| `id`, `name` | strings | At least one MUST be nonblank. Missing or blank `name` uses `id`. Missing or blank `id` uses the resolved name. Validate both as package names (section 4). The TOML slug regex does not apply. |
-| `version` | string | Default `"0.0.0"`. No TOML version check or trimming. |
-| `subscription` | string | Default `""`. |
-| `files` | array of objects | Required, MAY be empty. Keys in the resulting index are normalized file paths. |
-| `charts` | array of objects | Optional, defaults to no entries. |
+### 3.2 Metadata caps vs. payload streaming
 
-### 3.2 Files and charts
+`chick-pkg` enforces hard byte caps **only** on in-memory metadata documents and single-file chart hash checks. Bulk payload file counts, single payload file sizes, and cumulative package download/extract sizes are **not** capped by artificial `chick-pkg` constants (the former `Limits.DEFAULT` 100,000-entry / 4 GiB / 8 GiB / 16 GiB limits are removed); instead, payload transfers stream directly through Kubo bounded by Kubo's streaming idle watchdog and available disk space. One MiB is 2²⁰ bytes.
 
-For every hash string, trim and lowercase first. Empty strings count as absent. A nonempty MD5 MUST match `[0-9a-f]{32}` and a nonempty SHA-256 MUST match `[0-9a-f]{64}`. Reject malformed supplied hashes even if another valid hash is present.
-
-Each `files` member MUST be an object with these fields.
-
-| Member | Type | Rule |
-| --- | --- | --- |
-| `path` | string | Required normalized relative path (section 4). Reject duplicates and case collisions. Reject a reserved metadata path (section 5.1) with `Reserved metadata path in payload`. |
-| `fileSize` | integer | Required byte count, at least zero and subject to section 3.3. |
-| `sha256` | string | Required SHA-256 of the file bytes. |
-| `category` | string | Emit `chart`, `audio`, `bga` or `other`. Trim and lowercase on input. Map the first three to `CHART`, `AUDIO`, `BGA`. All other or absent values yield `OTHER`. |
-| `preserve` | boolean | Only literal `true` enables preservation. Default `false`. |
-
-On an incoming file conflict, `preserve = true` keeps a differing untracked file or user edit in place. An unchanged managed copy can still be updated. This flag is independent of BGA selection and `preserve_stagefile`. See [Sync, WAL and State](./04-sync-wal-and-state-spec.md).
-
-Each `charts` member MUST be an object with a safe `path` and at least one of the strings `md5` and `sha256`. Optional `org_sha256` is a SHA-256 string. Optional `org_md5` has the following normalization.
-
-- Missing or null yields `[]`. A single string yields a singleton list after normalization, or `[]` if empty.
-- For an array, normalize string elements in order, dropping empty strings and non-string elements. Retain duplicates.
-- Reject any other outer type.
-
-A chart is a diff chart if its normalized `org_md5` is nonempty or `org_sha256` is present after normalization. A diff-only manifest MUST contain at least one chart and every chart MUST be a diff chart. The parser does not enforce chart-path uniqueness, an extension check or membership in `files`. The explicit file index controls installation.
-
-### 3.3 Limits
-
-The reference defaults below are inclusive. A Client MUST reject an excess at the indicated stage. Configurable limits apply independently. One GiB is 2³⁰ bytes and one MiB is 2²⁰ bytes.
-
-| Default | Scope |
+| Limit | Scope |
 | --- | --- |
-| 100,000 entries | `files` length or files collected by remote tree traversal. No separate `charts` count check. |
-| 4 GiB | Single indexed file, signed remote file hash or staged file download. |
-| 16 GiB | Sum of declared `fileSize` values, using checked addition. |
-| 8 GiB | Planned and cumulative package downloads. The manifest parser alone does not enforce this budget. |
-| 16 MiB | Each remote TOML, JSON manifest or signature read via Kubo. |
-| 64 MiB | Each chart read for remote TOML classification, also bounded by the single-file limit and remaining chart-read budget. |
-| 16 MiB | On-demand chart hash matching and single-file legacy append downloads. A larger chart cannot satisfy an on-demand hash request. |
+| 16 MiB (`MAX_MANIFEST_BYTES`) | Each remote or published `chick-pkg.toml` or `chick-pkg-index.json` (including its embedded `signature`) read or written. |
+| 16 MiB (`MAX_CHART_BYTES`) | On-demand chart hash matching and single-file legacy `append_ipfs` downloads. A larger chart cannot satisfy an on-demand hash request. |
 
-Remote chart reads share one download budget. Signed TOML verification separately hashes all classified files under the smaller of the extraction and download budgets. Staged transfers have their own download budget. These limits do not impose a local scan size cap.
+*(Legacy `chick-pkg.json` explicit manifests are removed and rejected as reserved/forbidden metadata paths; see section 5.1.)*
 
 ## 4. Path safety and portability
 
@@ -164,9 +129,14 @@ A filesystem operation MUST resolve paths strictly below its trusted base. Inspe
 
 ### 5.1 Boundaries and two-tier ignores
 
-**Package inclusion boundary.** A local Producer MUST start at a directory containing a regular `chick-pkg.toml`. The package contains every regular file below that root, at any depth, regardless of whether a chart file exists beside it. That includes charts, audio, static images, video, a root `README` and other author-bundled extras. The root `chick-pkg.toml` is also an indexed file. The only exclusions are the built-in and author ignores below, nested package roots and declared subpackage directories (below), and the derived index and signature files at the root. Empty directories hold no files and are not preserved. The song directories of section 5.2 decide only which directory *owns* a file for automatic BGA classification. They are not an inclusion filter.
+**Package inclusion boundary.** A local Producer MUST start at a directory containing a regular `chick-pkg.toml`. The package contains every regular file below that root, at any depth, regardless of whether a chart file exists beside it. That includes charts, audio, static images, video, a root `README` and other author-bundled extras. The root `chick-pkg.toml` is also an indexed file. The only exclusions are the built-in and author ignores below, nested package roots and declared subpackage directories (below), and the derived `chick-pkg-index.json` file at the root. Empty directories hold no files and are not preserved. The song directories of section 5.2 decide only which directory *owns* a file for automatic BGA classification. They are not an inclusion filter.
 
-**Reserved root metadata names.** A path whose first normalized segment equals `chick-pkg.toml`, `chick-pkg-index.json` or `chick-pkg-sig.json` ignoring case is a *reserved metadata path* (`PathSafety.isReservedMetadataPath`). The predicate rejects every case variant of these three root names as payload. The same predicate applies to the TOML scan, to a JSON manifest, to the derived index and to remote trees. At the package root only the exact lowercase regular files `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` are legitimate. A local root entry that matches a reserved name case-insensitively but is a directory, a non-regular file or any other spelling (for example `CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json` or `Chick-Pkg.toml`) MUST fail the scan with `Non-canonical reserved metadata path`. A remote root listing that contains such an entry MUST be rejected with `Reserved metadata path`. A remote tree walk or a JSON `files[].path` that yields a reserved path as ordinary payload MUST be rejected with `Reserved metadata path in payload`. A derived-index `files[].path` whose first segment is a reserved name MUST be rejected with `Reserved or non-normalized index path` (section 6.2). The exact lowercase `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` files at the root of a TOML tree are handled as metadata, never as payload. A subscribing Client MUST NOT write `chick-pkg-index.json` or `chick-pkg-sig.json` into the installed package directory; it keeps them in its own data directory ([Sync, WAL and State](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)).
+**Reserved and forbidden root metadata names.** A path whose first normalized segment equals any of the following ignoring case is a *reserved metadata path* (`PathSafety.isReservedMetadataPath`):
+
+- **Canonical root metadata (exact lowercase regular files only):** `chick-pkg.toml`, `chick-pkg-index.json`.
+- **Forbidden legacy/detached metadata (rejected in ALL case variants):** `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`, `chick-pkg.manifest.json`.
+
+The predicate rejects every case variant of all six names as payload. At the package root **only** the exact lowercase regular files `chick-pkg.toml` and `chick-pkg-index.json` are legitimate. A local root entry that matches a reserved name case-insensitively but is forbidden, a directory, a non-regular file or a non-lowercase spelling (for example `chick-pkg-sig.json`, `chick-pkg.json`, `Chick-Pkg-Index.json` or `Chick-Pkg.toml`) MUST fail the scan with `Non-canonical reserved metadata path`. A remote root listing that contains such an entry MUST be rejected with `Reserved metadata path`. A derived-index `files[]` path whose first segment is a reserved name MUST be rejected with `Reserved or non-normalized index path` (section 6.2). The exact lowercase `chick-pkg.toml` and `chick-pkg-index.json` files at the root are handled as metadata, never as payload. A subscribing Client MUST NOT write `chick-pkg-index.json` into the installed package directory; it keeps its single consolidated copy in `<dataDir>/indexes/<id>.json` ([Sync, WAL and State](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)).
 
 **Data directory isolation.** A local scan that is given the plugin data directory MUST fail with `Package and data directories must not overlap` when either directory lies inside the other. The check compares both the lexical absolute paths and the real paths (the nearest existing ancestor of a not-yet-created data directory is resolved first). It is therefore bidirectional: the data directory MUST NOT be a descendant of the package directory, and the package directory MUST NOT be a descendant of the data directory. Signing, publishing and `scan-local` supply the data directory. A scan without one skips only this check.
 
@@ -174,12 +144,10 @@ The local walk checks each encountered entry for links before skipping it. Both 
 
 Apply the following exclusions before song discovery.
 
-1. **Built-in.** Skip dot-directories and files named `.DS_Store`, `Thumbs.db` or `desktop.ini`, or starting with `._` or `.beatoraja-`, ignoring case. Both walks omit the exact root files `chick-pkg-index.json` and `chick-pkg-sig.json`. Files with those names below the root are ordinary payload, and a root spelling that differs only by case fails the scan (above). Other dot-files are eligible.
+1. **Built-in.** Skip dot-directories and files named `.DS_Store`, `Thumbs.db` or `desktop.ini`, or starting with `._` or `.beatoraja-`, ignoring case. The local scan omits the exact root file `chick-pkg-index.json`. Forbidden root names (`chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`, `chick-pkg.manifest.json`) and non-lowercase spellings of `chick-pkg.toml` or `chick-pkg-index.json` fail the scan (above). Other dot-files are eligible.
 2. **Author.** Exclude paths matching any `[ignore].patterns` glob, except the exact root path `chick-pkg.toml`. A later inclusion or preservation rule MUST NOT restore an ignored path.
 
-Remote TOML walks skip dot-directories and declared subpackages before descending. An absorbed child’s signature and index are ordinary payload. Only its TOML is omitted. For each retained entry, normalize the relative path before checking reserved names and duplicates. Reject repeated normalized paths before insertion and reject link names containing path separators.
-
-After built-in exclusions, remote traversal normalizes paths, limits entries and checks case collisions before the classifier filters ignored paths. The classifier checks collisions again after filtering. Producers SHOULD publish only the retained files and the canonical root index and signature.
+Producers MUST publish only the retained payload files, the root `chick-pkg.toml`, and the canonical root `chick-pkg-index.json` (with embedded `signature` when signed).
 
 #### 5.1.1 Glob dialect
 
@@ -226,9 +194,9 @@ The automatic classifier MUST consider only `.mp4`, `.m4v`, `.wmv`, `.webm`, `.m
 
 Producers sort normalized scan paths and both index arrays (`charts` and `files`) by Java `String.compareTo` on the path, in UTF-16 code unit order. The JSON encoding is UTF-8. Directory iteration order, locale and platform case rules do not determine the order.
 
-The derived index is a machine-generated, JSON-encoded copy of the file index of section 5 plus a chart lookup table. A Producer emits it at the package root next to the signature. It lets a Client learn every path, size, SHA-256, category, `preserve` flag and chart hash of a generation by reading the index, the TOML and the signature only, without traversing or hashing the remote tree. It is metadata, never payload (section 5.1), and it MUST NOT appear in the index that it describes or in `files_digest` ([Signing and Trust](./02-signing-and-trust-spec.md#41-files_digest)). Its authenticity is indirect. A Client rebuilds the signed file index from the `toml` and `files` members (section 6.3), so any change to a `path`, `fileSize`, `sha256`, `category` or `preserve` value invalidates the signature. The `md5` and `org_md5` chart members are lookup hints and are not independently signed.
+The derived index is a machine-generated, JSON-encoded copy of the file index of section 5 plus a chart lookup table and an optional embedded `signature` object (`chick-pkg-sig-v4`, [Signing and Trust](./02-signing-and-trust-spec.md)). A Producer emits it at the package root as `chick-pkg-index.json`. It lets a Client learn every path, size, SHA-256, category, `preserve` flag, chart hash, and cryptographic signature of a generation by reading only `chick-pkg-index.json` (and `chick-pkg.toml` when indexed), without traversing or hashing the remote tree. It is metadata, never payload (section 5.1), and it MUST NOT appear in the index that it describes or in `files_digest` ([Signing and Trust](./02-signing-and-trust-spec.md#41-files_digest)). Its authenticity is indirect. A Client rebuilds the signed file index from the `toml` and `files` members (section 6.3), so any change to a `path`, `fileSize`, `sha256`, `category` or `preserve` value invalidates the embedded signature. The `md5` and `org_md5` chart members are lookup hints and are not independently signed.
 
-Producers MUST emit UTF-8 JSON and Readers MUST apply the [strict JSON profile](./README.md#5-external-dependency--codec-isolation) and the [exact-integer gate](./README.md#42-fail-closed-version-gates) to `schemaVersion`. Remote reads are capped at 16 MiB (section 3.3). The reference serializes the index pretty-printed and `ChickPkgIndex` is the reference implementation.
+Producers MUST emit UTF-8 JSON and Readers MUST apply the [strict JSON profile](./README.md#5-external-dependency--codec-isolation) and the [exact-integer gate](./README.md#42-fail-closed-version-gates) to `schemaVersion`. Remote and published index reads/writes are capped at 16 MiB (section 3.2). The reference serializes the index pretty-printed and `ChickPkgIndex` is the reference implementation.
 
 ### 6.2 Schema
 
@@ -240,6 +208,7 @@ Producers MUST emit UTF-8 JSON and Readers MUST apply the [strict JSON profile](
 | `charts` | array of objects | Optional, default empty. Each chart is defined below. |
 | `files` | array of objects | Required, MAY be empty. Lists every retained payload file **except** the root `chick-pkg.toml`. |
 | `toml` | object | Optional file descriptor of the root `chick-pkg.toml`. When present it participates in `files_digest`. |
+| `signature` | object | Optional embedded `chick-pkg-sig-v4` signature envelope ([Signing and Trust section 3](./02-signing-and-trust-spec.md#3-embedded-signature-envelope--chick-pkg-indexjson-signature)). Omitted on unsigned packages; if present and not an object, reject fail-closed. |
 
 Each `files[]` member and the `toml` member is an object with all five members below. None has a default.
 
@@ -267,8 +236,8 @@ Malformed hash text anywhere in the document fails with `Invalid index hash`.
 1. **Charts against files.** For every `charts[]` entry the Reader MUST find a `files[]` entry with the same `path`, require its category to be `chart` and require its `sha256` to equal the chart's `sha256`. Otherwise it MUST reject the whole index with `Chart disagrees with indexed file: <path>`. The `charts[]` list is a derived lookup. It adds no file and MUST NOT change the signed digest.
 2. **Signed digest reconstruction.** A Client builds the file index for `files_digest` from the `toml` descriptor (when present) and every `files[]` member, in the sorted order and encoding of [section 4.1 of Signing and Trust](./02-signing-and-trust-spec.md#41-files_digest). The index file itself is not a member of that set.
 3. **TOML binding.** When the root contains `chick-pkg.toml`, the Client MUST read it (16 MiB cap), parse it per section 2 and require its `id` and `version` to equal the index values (`Index and TOML id or version mismatch`). When `toml` is present the TOML bytes MUST match the descriptor's size and SHA-256 (`Indexed TOML digest mismatch`). A `toml` descriptor without a root TOML is rejected (`Missing indexed TOML`). A generation whose signature covers the TOML therefore MUST carry the `toml` descriptor.
-4. **Limits.** The `files` plus `toml` count MUST NOT exceed the entry limit (100,000), each `fileSize` MUST NOT exceed the single-file limit and the sum MUST NOT exceed the extraction limit (section 3.3), checked with the remaining-budget arithmetic of the reference (`Index exceeds entry limit`, `Indexed file exceeds extraction limits`). A Client MAY warn about paths that cannot be encoded as CP932 (section 4).
-5. **Producer derivation.** The Producer derives the index from the same scan that it signs. `charts[]` contains one entry per retained `CHART` file with `md5` computed from the file bytes, `sha256` from the scan and `org_md5` set to the normalized `[sabun].org_md5` list when nonempty. The `toml` member holds the root `chick-pkg.toml` descriptor and `files[]` holds every other retained file, including policy-excluded BGA. A Producer MUST write the index text before signing and MUST upload exactly those bytes (Signing and Trust, section 6.3). The index limits the generation to 16 MiB of JSON (`Package index exceeds size limit`).
+4. **Size validation.** Each `fileSize` MUST be a non-negative integer; there is no artificial entry-count, per-file, or cumulative extraction byte cap on payload files (section 3.2). A Client MAY warn about paths that cannot be encoded as CP932 (section 4).
+5. **Producer derivation.** The Producer derives the index from the same scan that it signs. `charts[]` contains one entry per retained `CHART` file with `md5` computed from the file bytes, `sha256` from the scan and `org_md5` set to the normalized `[sabun].org_md5` list when nonempty. The `toml` member holds the root `chick-pkg.toml` descriptor and `files[]` holds every other retained file, including policy-excluded BGA. When signing, the Producer embeds the resulting `chick-pkg-sig-v4` `signature` object directly into `chick-pkg-index.json` (Signing and Trust, section 6.3) and MUST upload those exact bytes. The serialized index (including any embedded `signature`) is capped at 16 MiB of UTF-8 JSON (`Package index exceeds size limit`).
 6. **Hints are not proofs.** A Client MUST verify any requested chart hash against bytes that it has staged or installed ([Host Protocol](./03-host-protocol-spec.md#25-download-songdownload-v1)). A match in `charts[].md5` or `org_md5` alone MUST NOT satisfy a request.
 
 ## 7. Conformance and test vectors
@@ -280,6 +249,8 @@ schema = 1
 id = "demo"
 version = "2026-1-5-r1"
 authors = ["Team"]
+[x.event]
+code = "BMS2026"
 [[subpackages]]
 id = "extra"
 ```
@@ -288,31 +259,35 @@ id = "extra"
 {
   "schemaVersion": 1,
   "id": "demo",
+  "version": "2026-1-5-r1",
   "files": [
-    {"path":"s/a.bms","fileSize":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","category":"chart"}
+    {"path":"s/a.bms","fileSize":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","category":"chart","preserve":false}
   ],
   "charts": [
-    {"path":"s/a.bms","md5":"900150983cd24fb0d6963f7d28e17f72","org_md5":" D41D8CD98F00B204E9800998ECF8427E "}
+    {"path":"s/a.bms","md5":"900150983cd24fb0d6963f7d28e17f72","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","org_md5":["d41d8cd98f00b204e9800998ecf8427e"]}
   ]
 }
 ```
 
-For the JSON vector, the file bytes are ASCII `abc` without a newline. Expect `name = "demo"`, `preserve = false` and `org_md5` equal to `["d41d8cd98f00b204e9800998ecf8427e"]`. The manifest is diff-only.
+For the `chick-pkg-index.json` vector, the file bytes are ASCII `abc` without a newline, and `org_md5` is `["d41d8cd98f00b204e9800998ecf8427e"]`.
 
 | Independent input or change | Expected result |
 | --- | --- |
 | TOML version `"2026-1-5"`, `"2026-01-05-r1"` or `"2026-12-28-r1"` | Accept each. |
 | TOML version `"20260105"`, `"20260105-r1"`, `"2026-13-1"`, `"2026-1-0"` or `" 2026-1-5"` | Reject each. |
 | TOML ID `"Demo"`, version `"1.0.0"` or duplicate `schema` | Reject each. |
+| TOML undefined top-level key (`foo = 1`, `[custom]`, `[meta]`) or scalar under `[x]` (`[x]` `flag = true`) | Reject each fail-closed. |
+| TOML `[x.my_tool]` with arbitrary keys/values | Accept and preserve verbatim across lossless edits. |
 | `[ignore]` with `patterns = "private/**"` (string, not array), `patterns = ["a", 1]`, or a key other than `patterns` such as `paths` | Reject each. |
 | `key_scope = ""`, `"Package"`, `" package"` or `1` | Reject each. Only the exact strings `publisher` and `package` are accepted. |
 | Glob `**/X` against `x` and `a/b/x`; `Extras/` against `EXTRAS/sub/notes`; `**/\[sp\]/*.TMP` against `a/[SP]/z.tmp`; `**/[!b]1.pNg` against `a/[SP]/A1.PNG` | Match each. |
 | Glob `*.psd` against `art/a.psd`; `[` or `a\` as a pattern | The first does not match. The other two fail the scan with `Invalid glob`. |
-| A root entry named `CHICK-PKG-SIG.JSON`, `Chick-Pkg-Index.json` or `Chick-Pkg.toml`, or a JSON `files[].path` of `chick-pkg.toml`, `chick-pkg-index.json` or `chick-pkg-sig.json` in any case | Reject each. |
+| A root entry named `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json`, `chick-pkg.manifest.json` (any case), or `Chick-Pkg-Index.json` / `Chick-Pkg.toml`, or a `files[].path` matching any reserved name in any case | Reject each. |
+| A remote root without `chick-pkg-index.json` (plain directory or TOML-only directory) | Reject with missing required `chick-pkg-index.json`. |
 | A derived index whose `charts[0].sha256` differs from the `sha256` of the `files[]` entry with the same `path`, or whose chart `path` is absent from `files[]` or not `chart` category | Reject with `Chart disagrees with indexed file`. |
 | Child with both nonempty `cid` and `ipns` | Reject before checking either identifier. |
 | JSON `{"schemaVersion":1,"id":"x","files":[],"files":[]}` | Reject duplicate key. |
-| JSON `fileSize` set to `4294967297` with default limits | Reject a file over 4 GiB. |
+| `chick-pkg-index.json` or `chick-pkg.toml` exceeding 16 MiB | Reject metadata size limit. |
 | `a\clip.mp4` and `A/CLIP.mp4` in one file index | Reject collision after normalization. |
 | `../x`, `a//x`, `x:stream`, `aux.txt` or `a/b.` | Reject each. |
 | The tree contains `s/a.bms`, `s/fx/v.avi`, `s/fx/v.bmp`, `s/free.mp4` and `s/title.mp4`. The chart contains `#BMP01 fx/v.bmp`, a CR and `#BANNER title.mp4` in that order. | With defaults, `s/fx/v.avi` and `s/free.mp4` are BGA. `s/fx/v.bmp` and `s/title.mp4` are OTHER. |

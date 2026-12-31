@@ -6,7 +6,7 @@
 
 | 계층 | 역할 | 저장 위치 | Kubo 전송 |
 |---|---|---|---|
-| **1단계: 발행자 키 (`publisher`)** *(필수)* | `chick-pkg-sig.json` Ed25519 서명 (여러 팩 공용 가능) | `tools/chick-pkg/data/keys/` (로컬 전용) | **절대 불가 (원천 차단)** |
+| **1단계: 발행자 키 (`publisher`)** *(필수)* | `chick-pkg-index.json` 내장 `signature` Ed25519 서명 (여러 팩 공용 가능) | `tools/chick-pkg/data/keys/` (로컬 전용) | **절대 불가 (원천 차단)** |
 | **2단계: 팩 IPNS 키 (`package`)** *(선택)* | 팩별 `ipns://k51...` 주소 전용, 패키지 서명 불가 (`bound_package_id` 1:1 귀속) | 로컬 + 승인 시 Kubo 가져오기 | IPNS 게시 또는 명시적 가져오기 |
 
 - 키 표시명은 공백·한글 포함 자유 입력이 가능합니다(예: `My Event Team`, `내 이벤트 팩`). 다른 키의 ID나 표시명과 대소문자만 다른 이름은 사용할 수 없습니다.
@@ -22,7 +22,7 @@
      ```
 2. **2단계 — 서명 및 게시**:
    - **발행자 키 (로컬 서명)** 선택(없으면 `[+ 새 발행자 키]`로 생성).
-   - **CID 전용 게시(권장 기본)**: `IPNS에도 게시`를 끈 채 **[게시]** 클릭 → `chick-pkg-index.json` + `chick-pkg-sig.json` 생성 후 업로드·CID 확정.
+   - **CID 전용 게시(권장 기본)**: `IPNS에도 게시`를 끈 채 **[게시]** 클릭 → 서명이 내장된 `chick-pkg-index.json` 생성 후 업로드·CID 확정 (루트 메타데이터는 `chick-pkg.toml` + `chick-pkg-index.json` 2파일만 사용).
    - **IPNS 함께 게시(선택)**: `IPNS에도 게시` 체크 → 아래에 나타나는 **팩 IPNS 키** 선택/생성 → 필요 시 **[Kubo로 가져오기]**(원격 노드는 HTTPS+Bearer 및 PeerID 확인 필수) → **[게시]**.
 3. **3단계 — 결과 확인 및 복구**:
    - 상단 진행 배너에서 실시간 파일/바이트 진행과 취소 지원.
@@ -46,4 +46,4 @@ java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish --data-dir "tools/c
 java -cp "tools/chick-pkg/lib/*" chickpkg.Main --cli publish-ipns-only --data-dir "tools/chick-pkg/data" --id my-pack --cid "<CID>" --ipns-key "my-pack-ipns"
 ```
 
-> 상세 서명 형식(`chick-pkg-sig-v3`)·서브패키지·원격 보안 게이트는 [게시·서명 상세 가이드](../publishing.md)와 [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md)를 참고하세요.
+> 상세 서명 형식(`chick-pkg-sig-v4`)·서브패키지·원격 보안 게이트는 [게시·서명 상세 가이드](../publishing.md)와 [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md)를 참고하세요.

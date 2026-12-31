@@ -63,24 +63,21 @@ public final class WalUpdater {
     private final Path dataDir;
     private final Path ipfsRoot;
     private final KuboClient kubo;
-    private final ChickPkgManifest.Limits limits;
     private final FaultInjector faultInjector;
 
     public WalUpdater(Path dataDir, Path ipfsRoot, KuboClient kubo) {
-        this(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, FaultInjector.NONE);
+        this(dataDir, ipfsRoot, kubo, FaultInjector.NONE);
     }
 
     public WalUpdater(
             Path dataDir,
             Path ipfsRoot,
             KuboClient kubo,
-            ChickPkgManifest.Limits limits,
             FaultInjector faultInjector
     ) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.ipfsRoot = ipfsRoot.toAbsolutePath().normalize();
         this.kubo = kubo;
-        this.limits = limits;
         this.faultInjector = faultInjector == null ? FaultInjector.NONE : faultInjector;
     }
 
@@ -313,12 +310,6 @@ public final class WalUpdater {
         Path payloadDir = stagingDir.resolve("payload");
         Path rollbackDir = stagingDir.resolve("rollback");
 
-        if (plan.estimatedDownloadBytes() > limits.maxPackageDownloadBytes()) {
-            throw new IOException("Planned download exceeds limit (" + limits.maxPackageDownloadBytes()
-                    + " bytes): " + plan.estimatedDownloadBytes());
-        }
-
-
         // Snapshot previous PackageRecord for exact state rollback on crash
         ChickPkgConfig.State.PackageRecord existingInState = state.packages.get(record.id);
         Map<String, Object> prevRecordSnapshot = existingInState == null ? null : existingInState.toMap();
@@ -345,8 +336,6 @@ public final class WalUpdater {
             ChickPkgManifest.FileEntry f = act.targetFile();
             Path stagedPath = PathSafety.resolveContained(payloadDir, f.path());
             String cidPath = targetCid + "/" + f.path();
-            long remaining = limits.maxPackageDownloadBytes() - cumulative;
-            long singleCap = Math.min(limits.maxSingleFileBytes(), remaining);
             Long expectedSize = f.fileSize() >= 0 ? f.fileSize() : null;
             if (expectedSize == null && (f.sha256() == null || f.sha256().isBlank())) {
                 long statSize = kubo.statFileSize(cidPath);
@@ -358,12 +347,12 @@ public final class WalUpdater {
             if (prefetchedToml != null && ChickPkgToml.FILE_NAME.equals(f.path())) {
                 long size = prefetchedToml.getBytes(StandardCharsets.UTF_8).length;
                 String hash = ThreeWayDiff.sha256OfText(prefetchedToml);
-                if (size > singleCap || expectedSize == null || size != expectedSize || !hash.equals(f.sha256()))
+                if (size > KuboClient.MAX_MANIFEST_BYTES || expectedSize == null || size != expectedSize || !hash.equals(f.sha256()))
                     throw new IOException("Prefetched TOML does not match index");
                 ChickPkgConfig.writeAtomicDurable(stagedPath, prefetchedToml);
                 res = new KuboClient.CatResult(size, hash);
             } else {
-                res = kubo.catToFile(cidPath, stagedPath, singleCap, expectedSize, f.sha256(), cancel, fileProgress);
+                res = kubo.catToFile(cidPath, stagedPath, Long.MAX_VALUE, expectedSize, f.sha256(), cancel, fileProgress);
             }
             downloadedResults.put(f.path(), res);
             cumulative += res.bytes();

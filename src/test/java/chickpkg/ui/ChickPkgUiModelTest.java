@@ -318,7 +318,7 @@ public final class ChickPkgUiModelTest {
         throw new AssertionError("PinOwnership." + name);
     }
 
-    /** The crypto core works on pure value records; the canonical v3 bytes and files digest are unchanged. */
+    /** The crypto core works on pure value records; the canonical v4 bytes and files digest are verified. */
     private static void signingBytesUnchanged() throws Exception {
         String pub = "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         String digest = "0".repeat(64);
@@ -327,10 +327,10 @@ public final class ChickPkgUiModelTest {
         byte[] withSub = PackageSigner.canonicalSigningPayload("pack", "2026-1-1", "ed25519", "raw32-base64",
                 KeyScope.publisher, pub, IPNS, IPNS, digest,
                 List.of(new PackageSigner.SubpackageEntry("child", "c", "", IPNS, "")), 1700000000000L);
-        check(plain.length == 466 && sha256(plain).equals("c69ac64c49279594bfffb4ab2cb43e4d8b7360748e18d98370989e15147db4ca"),
-                "v3 payload bytes without subpackages");
-        check(withSub.length == 598 && sha256(withSub).equals("8ea0a895a14a3edb077a414f00aa15b755d6b156a4e0d7b88ad417fa794236dd"),
-                "v3 payload bytes with a subpackage");
+        check(plain.length == 466 && sha256(plain).equals("dd19adb2cb7db0fbfabba67e58975f345c781da46399367fbb117d3f27151ec1"),
+                "v4 payload bytes without subpackages");
+        check(withSub.length == 598 && sha256(withSub).equals("6e4ee5d2dabd630dba2e868a4b7718d2be95fe3431686cfdc38f4f9c8403fd00"),
+                "v4 payload bytes with a subpackage");
 
         var files = new LinkedHashMap<String, ChickPkgManifest.FileEntry>();
         files.put("song/b.ogg", new ChickPkgManifest.FileEntry("song/b.ogg", 7, "AB".repeat(32),

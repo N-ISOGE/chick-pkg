@@ -11,15 +11,26 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 /**
- * Human-authored package metadata (./chick-pkg.toml, schema = 1).
- * Minimal ~7-line package root definition with optional [bga], [preserve], [sabun],
- * [ignore], and [[subpackages]] compositional extensions.
+ * Human-authored package metadata ({@code ./chick-pkg.toml}, {@code schema = 1}).
+ *
+ * <p><b>Official packaging target boundary:</b> {@code chick-pkg} packages BMS leaf-chart-based
+ * content only (single songs, multi-song packs, and future Stage 2 composite packs / sabun diffs).
+ * It is NOT a general-purpose distribution format for executables or arbitrary archives.
+ *
+ * <p><b>Extension policy:</b> Only the reserved user/tool extension namespace {@code [x.<namespace>]}
+ * is permitted for custom tables (passed through unvalidated and preserved across lossless edits).
+ * All other undefined top-level keys and tables are rejected fail-closed.
  */
 public final class ChickPkgToml {
     public static final int SCHEMA_VERSION = 1;
     public static final String FILE_NAME = "chick-pkg.toml";
     private static final Pattern ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
     private static final Pattern VERSION_PATTERN = Pattern.compile("\\d+-(\\d{1,2})-(\\d{1,2})(?:-[A-Za-z0-9._-]+)?");
+    private static final Set<String> ALLOWED_TOP_LEVEL_KEYS = Set.of(
+            "schema", "id", "name", "version", "authors", "event",
+            "preserve_stagefile", "absorb_nested", "key_scope",
+            "bga", "preserve", "sabun", "ignore", "subpackages", "x"
+    );
 
     public final int schema;
     public final String id;
@@ -37,6 +48,8 @@ public final class ChickPkgToml {
     public final List<String> sabunTargetOrgMd5;
     public final List<String> ignorePatterns;
     public final List<SubpackageEntry> subpackages;
+    /** Unvalidated user/tool extension tables under {@code [x.<namespace>]}. */
+    public final Map<String, Map<String, Object>> extensions;
 
     public ChickPkgToml(
             int schema,
@@ -52,7 +65,7 @@ public final class ChickPkgToml {
             List<String> sabunTargetOrgMd5
     ) {
         this(schema, id, name, version, authors, event, preserveStagefile, false, null,
-                bgaIncludeGlobs, bgaExcludeGlobs, preserveGlobs, sabunTargetOrgMd5, List.of(), List.of());
+                bgaIncludeGlobs, bgaExcludeGlobs, preserveGlobs, sabunTargetOrgMd5, List.of(), List.of(), Map.of());
     }
 
     public ChickPkgToml(
@@ -72,6 +85,28 @@ public final class ChickPkgToml {
             List<String> ignorePatterns,
             List<SubpackageEntry> subpackages
     ) {
+        this(schema, id, name, version, authors, event, preserveStagefile, absorbNested, keyScope,
+                bgaIncludeGlobs, bgaExcludeGlobs, preserveGlobs, sabunTargetOrgMd5, ignorePatterns, subpackages, Map.of());
+    }
+
+    public ChickPkgToml(
+            int schema,
+            String id,
+            String name,
+            String version,
+            List<String> authors,
+            String event,
+            boolean preserveStagefile,
+            boolean absorbNested,
+            KeyScope keyScope,
+            List<String> bgaIncludeGlobs,
+            List<String> bgaExcludeGlobs,
+            List<String> preserveGlobs,
+            List<String> sabunTargetOrgMd5,
+            List<String> ignorePatterns,
+            List<SubpackageEntry> subpackages,
+            Map<String, Map<String, Object>> extensions
+    ) {
         this.schema = schema;
         this.id = id;
         this.name = name;
@@ -87,6 +122,11 @@ public final class ChickPkgToml {
         this.sabunTargetOrgMd5 = List.copyOf(sabunTargetOrgMd5);
         this.ignorePatterns = List.copyOf(ignorePatterns);
         this.subpackages = List.copyOf(subpackages);
+        Map<String, Map<String, Object>> extCopy = new LinkedHashMap<>();
+        if (extensions != null) {
+            extensions.forEach((k, v) -> extCopy.put(k, Collections.unmodifiableMap(new LinkedHashMap<>(v))));
+        }
+        this.extensions = Collections.unmodifiableMap(extCopy);
     }
 
     public static ChickPkgToml parse(String tomlText) throws IOException {
@@ -95,6 +135,12 @@ public final class ChickPkgToml {
         if (!Long.valueOf(SCHEMA_VERSION).equals(schema)) {
             throw new IOException("Unsupported chick-pkg.toml schema: " + schema);
         }
+        for (String key : root.keySet()) {
+            if (!ALLOWED_TOP_LEVEL_KEYS.contains(key)) {
+                throw new IOException("Unknown top-level key in chick-pkg.toml: " + key);
+            }
+        }
+        Map<String, Map<String, Object>> extensions = parseExtensions(root);
         String id = field(root, "id", String.class, null);
         if (id == null || !ID_PATTERN.matcher(id).matches()) {
             throw new IOException("Invalid chick-pkg.toml id (expected lowercase [a-z0-9-]): " + id);
@@ -181,8 +227,26 @@ public final class ChickPkgToml {
         return new ChickPkgToml(
                 SCHEMA_VERSION, id, name, version, authors, event,
                 preserveStagefile, absorbNested, keyScope,
-                bgaInclude, bgaExclude, preservePaths, orgMd5, ignorePatterns, subpackages
+                bgaInclude, bgaExclude, preservePaths, orgMd5, ignorePatterns, subpackages, extensions
         );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Map<String, Object>> parseExtensions(Map<String, Object> root) throws IOException {
+        if (!root.containsKey("x")) return Map.of();
+        Object rawX = root.get("x");
+        if (!(rawX instanceof Map<?, ?> xMap)) {
+            throw new IOException("Extension namespace [x] must be a table");
+        }
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>();
+        for (var entry : xMap.entrySet()) {
+            String ns = String.valueOf(entry.getKey());
+            if (!(entry.getValue() instanceof Map<?, ?> nsTable)) {
+                throw new IOException("Extension entries under [x] must be namespaced tables ([x.<namespace>]): " + ns);
+            }
+            result.put(ns, (Map<String, Object>) nsTable);
+        }
+        return result;
     }
 
     public boolean hasUnresolvedSubpackages() {

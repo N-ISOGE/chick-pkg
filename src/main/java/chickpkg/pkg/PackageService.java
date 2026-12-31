@@ -69,16 +69,10 @@ public final class PackageService {
 
     private final Path dataDir;
     private final Path gameBaseDir;
-    private final ChickPkgManifest.Limits limits;
 
     public PackageService(Path dataDir, Path gameBaseDir) {
-        this(dataDir, gameBaseDir, ChickPkgManifest.Limits.DEFAULT);
-    }
-
-    public PackageService(Path dataDir, Path gameBaseDir, ChickPkgManifest.Limits limits) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.gameBaseDir = gameBaseDir.toAbsolutePath().normalize();
-        this.limits = limits;
     }
 
     private record ConfigStamp(Path file, java.nio.file.attribute.FileTime modified, long size, Object key) {}
@@ -200,21 +194,23 @@ public final class PackageService {
         try (var kubo = openKubo()) {
             String cid = "cid".equals(parsed.kind()) ? parsed.target() : kubo.resolveName(parsed.target(), true, null);
             var metadata = probeRootMetadata(kubo, cid).names();
-            boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
+            boolean signed = false;
             var warnings = new ArrayList<String>();
             var report = new LinkedHashMap<String, Object>();
             report.put("address", address);
             report.put("sourceKind", trust.sourceKind());
             report.put("resolvedCid", cid);
-            report.put("signed", signed);
+            report.put("signed", false);
             String error = "";
             String publisher = "", delegated = "";
             ChickPkgManifest manifest = null;
             try {
                 var remote = readGeneration(kubo, cid, "unidentified", "unidentified", null, metadata);
                 manifest = remote.manifest();
+                signed = remote.signature() != null;
+                report.put("signed", signed);
                 if (signed) {
-                    var envelope = remote.envelope();
+                    var envelope = remote.signature();
                     publisher = envelope.ipnsId();
                     delegated = envelope.delegatedIpns();
                     remote.verifySigned(envelope, candidate, trust);
@@ -222,7 +218,7 @@ public final class PackageService {
                         warnings.add("Compare the publisher ID with an independent source before trusting it.");
                 } else {
                     warnings.add("Unsigned package");
-                    if (trust.requiresSignature() || remote.index() != null && !"CID".equals(trust.sourceKind()))
+                    if (trust.requiresSignature() || !"CID".equals(trust.sourceKind()))
                         error = "Missing signature for trusted package";
                 }
             } catch (IOException | IllegalArgumentException invalid) {
@@ -263,7 +259,7 @@ public final class PackageService {
             List<Path> allAddedCharts = new ArrayList<>();
             Throwable syncFailure = null;
             try (KuboClient kubo = openKubo(cfg)) {
-                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE);
                 updater.recoverIfNeeded();
                 ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
                 cfg.updateSubscriptions(state, dataDir);
@@ -341,43 +337,34 @@ public final class PackageService {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
             return offlineFallback(state, rec, e);
         }
-        boolean indexed = metadata.contains(ChickPkgIndex.FILE_NAME);
-        boolean signed = metadata.contains(PackageSigner.SIG_FILE_NAME);
-        if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
+        if (!metadata.contains(ChickPkgIndex.FILE_NAME)) {
+            throw new IOException("Missing required " + ChickPkgIndex.FILE_NAME + " in remote package root: " + resolvedCid);
+        }
+        PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
         boolean same = resolvedCid.equals(rec.lastCid) && !rec.files.isEmpty();
         rec.address = sub.source();
-        if (!signed && (trust.requiresSignature() || (indexed && !snapshot)))
-            throw new IOException("Missing signature for trusted package");
-        if (!indexed && sub.mode() == SubscriptionMode.index_only)
-            throw new IOException("Index-only sync requires " + ChickPkgIndex.FILE_NAME);
 
         var extraWarnings = new ArrayList<LocalizedMessage>();
         ChickPkgManifest manifest;
-        RemoteGeneration generation = null;
-        if (!indexed && !signed && same && (rec.includeBga || rec.tracksExclusions)) {
-            Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
-            rec.files.forEach((path, f) -> files.put(path, new ChickPkgManifest.FileEntry(
-                    path, f.fileSize(), f.sha256(), f.category(), f.preserve())));
-            manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, rec.id, rec.name, "",
-                    "", List.of(), files, List.of());
-        } else {
-            try {
-                var remote = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
-                remote.verify(rec, trust);
-                manifest = remote.manifest();
-                if (indexed) generation = remote;
-            } catch (IOException e) {
-                if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
-                return offlineFallback(state, rec, e);
-            }
+        RemoteGeneration generation;
+        try {
+            generation = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
+        } catch (IOException e) {
+            if (kindChanged || !isConnectivityFailure(e)) throw e;
+            return offlineFallback(state, rec, e);
         }
+        boolean signed = generation.signature() != null;
+        if (!signed && (trust.requiresSignature() || !snapshot)) {
+            throw new IOException("Missing signature for trusted package");
+        }
+        generation.verify(rec, trust);
+        manifest = generation.manifest();
         if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
         for (String p : manifest.cp932Warnings)
             extraWarnings.add(LocalizedMessage.of("msg.sync.nonCp932",
                     "Non-CP932 path (LR2 compatibility warning): " + p, p));
         if (cancel != null) cancel.throwIfCancelled();
         boolean sameIndex = resolvedCid.equals(rec.resolvedCid);
-        String previousCid = rec.resolvedCid;
         rec.resolvedCid = resolvedCid;
         rec.resolvedAtEpochMs = System.currentTimeMillis();
         rec.stale = false;
@@ -398,7 +385,7 @@ public final class PackageService {
         }
 
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, PathSafety.validatePackageName(rec.name));
-        var hints = indexed && same && ipfsRoot.toString().equals(rec.installRoot)
+        var hints = same && ipfsRoot.toString().equals(rec.installRoot)
                 ? PackageIndexStore.loadStatCache(dataDir, rec.id, resolvedCid, rec.signedFilesDigest, ipfsRoot.toString())
                 : Map.<String, PackageIndexStore.CachedStat>of();
         var plan = ThreeWayDiff.compute(rec.files, manifest.files, packageDir, cfg.includeBga, cfg.preserveOrig, hints);
@@ -408,7 +395,7 @@ public final class PackageService {
         WalUpdater.ApplyResult applied;
         try {
             applied = updater.apply(state, rec, resolvedCid, manifest, plan, cfg.seeding, cfg.includeBga, cancel,
-                    progress, WalUpdater.StagingVerifier.NONE, generation == null ? null : generation.toml());
+                    progress, WalUpdater.StagingVerifier.NONE, generation.toml());
         } catch (IOException | RuntimeException failure) {
             // Roll back incomplete moves before the failed job becomes visible to the caller.
             try {
@@ -418,12 +405,8 @@ public final class PackageService {
             }
             throw failure;
         }
-        if (generation != null) {
-            saveGeneration(rec, generation);
-            saveStats(rec, packageDir);
-        } else if (!previousCid.isEmpty() && !sameIndex) {
-            PackageIndexStore.deletePackageArtifacts(dataDir, rec.id);
-        }
+        saveGeneration(rec, generation);
+        saveStats(rec, packageDir);
         // Apply-layer warnings arrive structured from their source; nothing is parsed back from English text.
         List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
         allWarnings.addAll(applied.warningMessages());
@@ -471,11 +454,7 @@ public final class PackageService {
         rec.keyScope = "";
     }
 
-    record RootMetadata(List<KuboClient.LsLink> links, Set<String> names) {
-        boolean hasSignature() {
-            return names.contains(PackageSigner.SIG_FILE_NAME);
-        }
-    }
+    record RootMetadata(List<KuboClient.LsLink> links, Set<String> names) {}
 
     static RootMetadata probeRootMetadata(KuboClient kubo, String cid) throws IOException {
         return probeRootMetadata(kubo, cid, null);
@@ -485,39 +464,23 @@ public final class PackageService {
             throws IOException {
         var links = kubo.listDir(cid, false, cancel);
         Set<String> names = new HashSet<>();
-        KuboClient.LsLink manifest = null;
         for (var link : links) {
             String name = link.name();
             String normalized = name.indexOf('\\') >= 0 || name.indexOf('/') >= 0
                     ? PathSafety.normalizeRelativePath(name) : name;
-            if ("chick-pkg.json".equals(name)) {
-                if (manifest != null) throw new IOException("Duplicate manifest");
-                manifest = link;
-                continue;
-            }
             if (!PathSafety.isReservedMetadataPath(normalized)) continue;
-            if (!(ChickPkgToml.FILE_NAME.equals(name) || ChickPkgIndex.FILE_NAME.equals(name)
-                    || PackageSigner.SIG_FILE_NAME.equals(name)) || !names.add(name) || kubo.isDirectory(link))
+            if (!(ChickPkgToml.FILE_NAME.equals(name) || ChickPkgIndex.FILE_NAME.equals(name))
+                    || !names.add(name) || kubo.isDirectory(link)) {
                 throw new IOException("Reserved metadata path: " + name);
+            }
         }
-        if (manifest != null && !names.contains(ChickPkgIndex.FILE_NAME)
-                && !names.contains(ChickPkgToml.FILE_NAME) && !kubo.isDirectory(manifest))
-            names.add(manifest.name());
         return new RootMetadata(links, names);
     }
 
-    record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, String signature,
+    record RemoteGeneration(ChickPkgIndex index, ChickPkgManifest manifest, PackageSigner.SignedEnvelope signature,
             String toml, ChickPkgToml meta) {
-        PackageSigner.SignedEnvelope envelope() throws IOException {
-            try {
-                return PackageSigner.parseEnvelope(signature);
-            } catch (IllegalArgumentException invalid) {
-                throw new IOException("Malformed signature", invalid);
-            }
-        }
-
         void verify(ChickPkgConfig.State.PackageRecord candidate, SourceTrust trust) throws IOException {
-            if (signature != null) verifySigned(envelope(), candidate, trust);
+            if (signature != null) verifySigned(signature, candidate, trust);
             else if (trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
         }
 
@@ -546,16 +509,11 @@ public final class PackageService {
     }
 
     private RemoteGeneration readIndexed(KuboClient kubo, String cid, Set<String> metadata,
-            String signature, KuboClient.CancellationToken cancel) throws IOException {
+            KuboClient.CancellationToken cancel) throws IOException {
         var index = ChickPkgIndex.parse(kubo.catString(cid + "/" + ChickPkgIndex.FILE_NAME,
                 KuboClient.MAX_MANIFEST_BYTES, cancel));
-        if (index.files().size() > limits.maxEntries()) throw new IOException("Index exceeds entry limit");
-        long remaining = limits.maxTotalExtractBytes();
         var warnings = new ArrayList<String>();
         for (var file : index.files()) {
-            if (file.fileSize() > limits.maxSingleFileBytes() || file.fileSize() > remaining)
-                throw new IOException("Indexed file exceeds extraction limits: " + file.path());
-            remaining -= file.fileSize();
             if (!PathSafety.isCp932Encodable(file.path())) warnings.add(file.path());
         }
         var files = index.toManifestFiles();
@@ -577,14 +535,14 @@ public final class PackageService {
                 c.path(), c.md5(), c.sha256(), c.orgMd5(), null)).toList();
         var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, index.id(),
                 meta == null ? index.id() : meta.name, index.version(), "", charts, files, warnings);
-        return new RemoteGeneration(index, manifest, signature, toml, meta);
+        return new RemoteGeneration(index, manifest, index.signature(), toml, meta);
     }
 
     void saveGeneration(ChickPkgConfig.State.PackageRecord rec, RemoteGeneration generation) throws IOException {
         var stored = new PackageIndexStore.StoredIndex(rec.id, rec.resolvedCid, rec.resolvedAtEpochMs,
                 generation.signature() != null, false, rec.trustedIpnsId, rec.signedAtEpochMs,
                 rec.signedFilesDigest, generation.index());
-        PackageIndexStore.saveVerifiedGeneration(dataDir, stored, generation.signature());
+        PackageIndexStore.saveVerifiedGeneration(dataDir, stored);
     }
 
     private void saveStats(ChickPkgConfig.State.PackageRecord rec, Path packageDir) {
@@ -679,10 +637,9 @@ public final class PackageService {
             ChickPkgIndex index;
             try {
                 var stored = PackageIndexStore.loadIndex(dataDir, id).orElse(null);
-                var raw = PackageIndexStore.loadSignature(dataDir, id);
-                if (stored == null || !stored.signed() || raw.isEmpty())
+                if (stored == null || !stored.signed() || stored.index().signature() == null)
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Missing signed generation");
-                var signature = PackageSigner.parseEnvelope(raw.get());
+                var signature = stored.index().signature();
                 if (!stored.signedFilesDigest().equals(signature.filesDigest()))
                     return new OfflineVerifyResult(id, mode, OfflineVerifyStatus.INCOMPLETE, "Index/signature generation mismatch");
                 index = stored.index();
@@ -1031,7 +988,7 @@ public final class PackageService {
             }
             String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
             if (msg.contains("connect") || msg.contains("connection refused") || msg.contains("timed out")
-                    || msg.contains("unreachable") || msg.contains("stalled")) {
+                    || msg.contains("unreachable") || msg.contains("stream stalled")) {
                 return true;
             }
         }
@@ -1626,7 +1583,7 @@ public final class PackageService {
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        return new ChartDownloadService(this, dataDir, gameBaseDir, limits)
+        return new ChartDownloadService(this, dataDir, gameBaseDir)
                 .downloadByRequest(sha256, md5, ipfsHint, appendIpfsHint, parentMd5, cancel, progress);
     }
 
@@ -1651,120 +1608,10 @@ public final class PackageService {
 
     private RemoteGeneration readGeneration(KuboClient kubo, String rootCid, String fallbackId,
             String fallbackName, KuboClient.CancellationToken cancel, Set<String> metadata) throws IOException {
-        String signature = metadata.contains(PackageSigner.SIG_FILE_NAME)
-                ? kubo.catString(rootCid + "/" + PackageSigner.SIG_FILE_NAME, KuboClient.MAX_MANIFEST_BYTES, cancel)
-                : null;
-        if (metadata.contains(ChickPkgIndex.FILE_NAME))
-            return readIndexed(kubo, rootCid, metadata, signature, cancel);
-        if (metadata.contains(ChickPkgToml.FILE_NAME)) {
-            var meta = ChickPkgToml.parse(kubo.catString(rootCid + "/" + ChickPkgToml.FILE_NAME,
-                    KuboClient.MAX_MANIFEST_BYTES, cancel));
-            Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-            walkLsTree(kubo, rootCid, "", tree, new ArrayList<>(), meta, cancel);
-            PathSafety.checkCaseCollisions(tree.keySet());
-            long[] remaining = { limits.maxPackageDownloadBytes() };
-            var result = BgaClassifier.classify(meta, List.copyOf(tree.keySet()), List.of(), null, rel -> {
-                byte[] bytes = kubo.catBytes(rootCid + "/" + rel,
-                        Math.min(remaining[0], Math.min(MAX_CHART_BYTES, limits.maxSingleFileBytes())), cancel);
-                remaining[0] -= bytes.length;
-                return bytes;
-            });
-            var files = new LinkedHashMap<>(result.files());
-            if (signature != null) {
-                // Remote classification has no local file sizes or hashes. Stream even policy-excluded files.
-                long budget = Math.min(limits.maxTotalExtractBytes(), limits.maxPackageDownloadBytes());
-                for (var entry : files.entrySet()) {
-                    var f = entry.getValue();
-                    var hash = kubo.hashFile(rootCid + "/" + f.path(), Math.min(budget, limits.maxSingleFileBytes()), cancel);
-                    budget -= hash.bytes();
-                    entry.setValue(new ChickPkgManifest.FileEntry(f.path(), hash.bytes(), hash.sha256(), f.category(), f.preserve()));
-                }
-            }
-            var manifest = new ChickPkgManifest(ChickPkgManifest.SCHEMA_VERSION, meta.id, meta.name, meta.version,
-                    "", List.of(), files, result.cp932Warnings());
-            return new RemoteGeneration(null, manifest, signature, null, meta);
+        if (!metadata.contains(ChickPkgIndex.FILE_NAME)) {
+            throw new IOException("Missing required " + ChickPkgIndex.FILE_NAME + " in remote package root: " + rootCid);
         }
-        if (metadata.contains("chick-pkg.json")) {
-            String raw = kubo.catString(rootCid + "/chick-pkg.json", KuboClient.MAX_MANIFEST_BYTES, cancel);
-            var manifest = ChickPkgManifest.parse(raw, limits);
-            return new RemoteGeneration(null, manifest, signature, null, null);
-        }
-
-        if (signature != null) throw new IOException("Signed package requires a manifest");
-        // Legacy CID without chick-pkg.json: traverse with resolve-type=true
-        Map<String, ChickPkgManifest.FileEntry> files = new LinkedHashMap<>();
-        List<String> cp932Warnings = new ArrayList<>();
-        walkLsTree(kubo, rootCid, "", files, cp932Warnings, null, cancel);
-        if (files.isEmpty()) {
-            throw new IOException("No files found in IPFS CID: " + rootCid);
-        }
-        PathSafety.checkCaseCollisions(files.keySet());
-        var manifest = new ChickPkgManifest(
-                ChickPkgManifest.SCHEMA_VERSION,
-                PathSafety.validatePackageName(fallbackId),
-                PathSafety.validatePackageName(fallbackName),
-                "legacy",
-                "",
-                List.of(),
-                files,
-                cp932Warnings
-        );
-        return new RemoteGeneration(null, manifest, null, null, null);
-    }
-
-    void walkLsTree(
-            KuboClient kubo,
-            String cid,
-            String prefix,
-            Map<String, ChickPkgManifest.FileEntry> out,
-            List<String> cp932Warnings
-    ) throws IOException {
-        walkLsTree(kubo, cid, prefix, out, cp932Warnings, null, Set.of(), null);
-    }
-
-    private void walkLsTree(KuboClient kubo, String cid, String prefix,
-            Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings, ChickPkgToml meta,
-            KuboClient.CancellationToken cancel) throws IOException {
-        walkLsTree(kubo, cid, prefix, out, cp932Warnings, meta,
-                BgaClassifier.declaredSubpackagePathsLower(meta), cancel);
-    }
-
-    private void walkLsTree(KuboClient kubo, String cid, String prefix,
-            Map<String, ChickPkgManifest.FileEntry> out, List<String> cp932Warnings,
-            ChickPkgToml meta, Set<String> declared, KuboClient.CancellationToken cancel) throws IOException {
-        var links = kubo.listDir(cid, true, cancel);
-        boolean root = prefix.isEmpty();
-        if (!root && meta != null && !meta.absorbNested) {
-            for (var link : links) {
-                if (ChickPkgToml.FILE_NAME.equalsIgnoreCase(link.name()) && !kubo.isDirectory(link)) return;
-            }
-        }
-        Set<String> seen = new HashSet<>();
-        for (var link : links) {
-            String name = link.name();
-            String raw = root ? name : prefix + "/" + name;
-            boolean directory = kubo.isDirectory(link);
-            if (meta != null && directory && BgaClassifier.classifyDirectoryExclusion(
-                    name, raw, meta.absorbNested, declared, null) != BgaClassifier.DirExclusion.NONE) continue;
-            String rel = PathSafety.normalizeRelativePath(raw);
-            if (PathSafety.isReservedMetadataPath(rel) && (meta == null || !root || directory
-                    || !(ChickPkgToml.FILE_NAME.equals(name) || PackageSigner.SIG_FILE_NAME.equals(name)
-                        || ChickPkgIndex.FILE_NAME.equals(name))))
-                throw new IOException("Reserved metadata path in payload: " + rel);
-            if (!seen.add(rel) || out.containsKey(rel)) throw new IOException("Duplicate payload path: " + rel);
-            if (name.contains("/") || name.contains("\\")) throw new IOException("Invalid link name: " + name);
-            if (directory) {
-                walkLsTree(kubo, link.hash(), rel, out, cp932Warnings, meta, declared, cancel);
-                continue;
-            }
-            if (meta != null && BgaClassifier.isExcludedTraversalFile(name, rel, root, meta.absorbNested)) continue;
-            if (out.size() >= limits.maxEntries())
-                throw new IOException("Entry count exceeds limit (" + limits.maxEntries() + ")");
-            var category = PathSafety.isChartPath(rel)
-                    ? ChickPkgManifest.Category.CHART : ChickPkgManifest.Category.OTHER;
-            out.put(rel, new ChickPkgManifest.FileEntry(rel, -1L, "", category, false));
-            if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
-        }
+        return readIndexed(kubo, rootCid, metadata, cancel);
     }
 
     /** MD5 is strictly a legacy non-cryptographic BMS chart-table lookup key, never used for package integrity or signing. */

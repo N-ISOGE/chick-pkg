@@ -45,11 +45,9 @@ public final class PackageIndexStore {
     }
 
     static void validateGenerationPaths(Path dataDir, String id) throws IOException {
-        for (String folder : List.of("indexes", "signatures")) {
-            Path path = artifact(dataDir, folder, id);
-            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                throw new IOException("Invalid generation path: " + path);
-        }
+        Path path = artifact(dataDir, "indexes", id);
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Invalid generation path: " + path);
     }
 
     private static Optional<String> read(Path file) throws IOException {
@@ -58,32 +56,14 @@ public final class PackageIndexStore {
         return Optional.of(Files.readString(file));
     }
 
-    public static void saveVerifiedGeneration(Path dataDir, StoredIndex stored, String rawSignatureJson)
-            throws IOException {
+    public static void saveVerifiedGeneration(Path dataDir, StoredIndex stored) throws IOException {
         String id = stored.id();
         Path index = artifact(dataDir, "indexes", id);
-        Path signature = artifact(dataDir, "signatures", id);
-        if (stored.signed() != (rawSignatureJson != null)) throw new IOException("Incomplete generation");
+        boolean hasSignature = stored.index().signature() != null;
+        if (stored.signed() != hasSignature) throw new IOException("Incomplete generation");
         String json = JsonCodec.stringifyPretty(stored.toMap());
-        var previous = read(signature);
         invalidateStatCache(dataDir, id);
-        // Publish the index last. A crash between replacements leaves a detectable incomplete pair.
-        writeSignature(signature, rawSignatureJson);
-        try {
-            AtomicFiles.writeAtomicDurable(index, json);
-        } catch (IOException failure) {
-            try {
-                writeSignature(signature, previous.orElse(null));
-            } catch (IOException restore) {
-                failure.addSuppressed(restore);
-            }
-            throw failure;
-        }
-    }
-
-    private static void writeSignature(Path path, String text) throws IOException {
-        if (text == null) AtomicFiles.deleteWithBackoff(path);
-        else AtomicFiles.writeAtomicDurable(path, text);
+        AtomicFiles.writeAtomicDurable(index, json);
     }
 
     public static Optional<StoredIndex> loadIndex(Path dataDir, String id) throws IOException {
@@ -105,10 +85,6 @@ public final class PackageIndexStore {
         }
     }
 
-    public static Optional<String> loadSignature(Path dataDir, String id) throws IOException {
-        return read(artifact(dataDir, "signatures", id));
-    }
-
     public static void markStale(Path dataDir, String id) throws IOException {
         var current = loadIndex(dataDir, id);
         if (current.isEmpty() || current.get().stale()) return;
@@ -120,7 +96,6 @@ public final class PackageIndexStore {
     public static void deletePackageArtifacts(Path dataDir, String id) throws IOException {
         invalidateStatCache(dataDir, id);
         AtomicFiles.deleteWithBackoff(artifact(dataDir, "indexes", id));
-        AtomicFiles.deleteWithBackoff(artifact(dataDir, "signatures", id));
     }
 
     public static Map<String, CachedStat> loadStatCache(Path dataDir, String id, String expectedRootCid,

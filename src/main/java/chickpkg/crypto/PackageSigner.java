@@ -10,14 +10,14 @@ import java.util.*;
 
 /**
  * Offline cryptographic core of self-describing package signatures (2-tier TUF-lite delegation,
- * {@code chick-pkg-sig-v3}): length-prefixed canonical payload and files digest, crypto-agility metadata
+ * {@code chick-pkg-sig-v4}, embedded under top-level {@code signature} in {@code chick-pkg-index.json}):
+ * length-prefixed canonical payload and files digest, crypto-agility metadata
  * (key_algo / key_format), Ed25519 sign / verify, and chained subpackage verification.
  * Works only on the pure value records below; scanning package folders lives in {@code chickpkg.pkg}.
  */
 public final class PackageSigner {
-    public static final String SIG_FILE_NAME = "chick-pkg-sig.json";
     public static final int SIG_SCHEMA = 1;
-    public static final String PAYLOAD_HEADER = "chick-pkg-sig-v3";
+    public static final String PAYLOAD_HEADER = "chick-pkg-sig-v4";
 
     public enum AuthoringState { DRAFT, INDEXED, SIGNED, DIRTY, INVALID }
 
@@ -141,7 +141,7 @@ public final class PackageSigner {
         return HexFormat.of().formatHex(md.digest());
     }
 
-    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 ({@code chick-pkg-sig-v3}). */
+    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 ({@code chick-pkg-sig-v4}). */
     public static byte[] canonicalSigningPayload(
             String id,
             String version,
@@ -214,7 +214,7 @@ public final class PackageSigner {
         return validateDelegatedIpns(delegatedIpns, key.ipnsId());
     }
 
-    /** Signs the canonical v3 payload for already-digested package contents; no file system access. */
+    /** Signs the canonical v4 payload for already-digested package contents; no file system access. */
     public static SignedEnvelope sign(ChickPkgKeyStore.KeyRecord key, String id, String version, String filesDigest,
             List<SubpackageEntry> subpackages, String delegatedIpns, long signedAtEpochMs) throws IOException {
         String cleanDelegated = checkSigningKey(key, delegatedIpns);
@@ -248,6 +248,11 @@ public final class PackageSigner {
         } catch (IllegalArgumentException e) {
             throw new IOException("Malformed signature JSON", e);
         }
+        return parseEnvelope(m);
+    }
+
+    public static SignedEnvelope parseEnvelope(Map<String, Object> m) throws IOException {
+        if (m == null) throw new IOException("Malformed signature JSON");
         Long schema = JsonCodec.asLong(m, "schema");
         if (schema == null || schema != (long) SIG_SCHEMA) {
             throw new IOException("Unsupported signature schema: " + schema);

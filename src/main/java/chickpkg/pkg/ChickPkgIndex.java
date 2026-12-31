@@ -1,5 +1,6 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 
@@ -8,9 +9,9 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** Derived chart lookup and the file descriptors used to reconstruct the signed digest. */
+/** Derived chart lookup, file descriptors, and optional embedded signature ({@code chick-pkg-sig-v4}). */
 public record ChickPkgIndex(int schemaVersion, String id, String version,
-        List<ChartEntry> charts, List<FileEntry> files) {
+        List<ChartEntry> charts, List<FileEntry> files, PackageSigner.SignedEnvelope signature) {
     public static final String FILE_NAME = "chick-pkg-index.json";
     public static final int SCHEMA_VERSION = 1;
     private static final Pattern VERSION = Pattern.compile(
@@ -30,6 +31,15 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
     public ChickPkgIndex {
         charts = List.copyOf(charts);
         files = List.copyOf(files);
+    }
+
+    public ChickPkgIndex(int schemaVersion, String id, String version,
+            List<ChartEntry> charts, List<FileEntry> files) {
+        this(schemaVersion, id, version, charts, files, null);
+    }
+
+    public ChickPkgIndex withSignature(PackageSigner.SignedEnvelope sig) {
+        return new ChickPkgIndex(schemaVersion, id, version, charts, files, sig);
     }
 
     public static ChickPkgIndex parse(String jsonText) throws IOException {
@@ -69,7 +79,13 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             }
             charts.add(new ChartEntry(path, hex(chart.get("md5"), MD5), sha, org));
         }
-        return new ChickPkgIndex(SCHEMA_VERSION, id, version, charts, List.copyOf(files.values()));
+        PackageSigner.SignedEnvelope signature = null;
+        if (root.containsKey("signature")) {
+            Map<String, Object> sigMap = JsonCodec.asObject(root, "signature");
+            if (sigMap == null) throw new IOException("Invalid package index signature");
+            signature = PackageSigner.parseEnvelope(sigMap);
+        }
+        return new ChickPkgIndex(SCHEMA_VERSION, id, version, charts, List.copyOf(files.values()), signature);
     }
 
     private static List<?> list(Object value, String field) throws IOException {
@@ -155,6 +171,7 @@ public record ChickPkgIndex(int schemaVersion, String id, String version,
             else payload.add(item);
         }
         root.put("files", payload);
+        if (signature != null) root.put("signature", signature.toMap());
         return root;
     }
 
