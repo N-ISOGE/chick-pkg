@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Pure 2-file package contract enforcement, reserved path blocking & legacyUnattributed preservation (Group 40)",
+                ChickPkgTestSuite::testTwoFileContractEnforcement);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -106,11 +108,14 @@ public final class ChickPkgTestSuite {
             expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(base + bad));
         for (String bad : List.of("schema=1.0\nid='epic'", "schema=1\nid=1"))
             expectThrows(IOException.class, bad, () -> ChickPkgToml.parse(bad));
-        for (String name : List.of("CHICK-PKG-SIG.JSON", "Chick-pkg.Toml", "chick-pkg-sig.json", "chick-pkg.toml")) {
+        for (String name : List.of("CHICK-PKG-SIG.JSON", "Chick-pkg.Toml", "chick-pkg-sig.json",
+                "chick-pkg.toml", "chick-pkg.json", "CHICK-PKG.JSON")) {
             check(PathSafety.isReservedMetadataPath(name) && !PathSafety.isReservedMetadataPath("nested/" + name),
                     "root metadata only");
-            expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
-                    "schemaVersion", 1, "id", "epic", "files", List.of(Map.of("path", name, "fileSize", 0))))));
+            expectIOException("Reserved or non-normalized index path", () -> ChickPkgIndex.parse(JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1, "id", "epic", "version", "2026-1-1",
+                    "files", List.of(Map.of("path", name, "fileSize", 0, "sha256", sha256(""),
+                            "category", "other", "preserve", false))))));
         }
 
         Path root = Files.createTempDirectory("author-publisher");
@@ -118,7 +123,7 @@ public final class ChickPkgTestSuite {
             Path data = Files.createDirectory(root.resolve("data"));
             Path pack = Files.createDirectory(root.resolve("source"));
             Path toml = pack.resolve(ChickPkgToml.FILE_NAME);
-            Path sig = pack.resolve(PackageSigner.SIG_FILE_NAME);
+            Path idx = pack.resolve(ChickPkgIndex.FILE_NAME);
             check(LocalPackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DRAFT, "draft");
             String rules = base + """
                     [ignore]
@@ -195,9 +200,10 @@ public final class ChickPkgTestSuite {
             Files.writeString(toml, rules + "[[subpackages]]\nid='child'\n");
             check(LocalPackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY, "changed subpackages");
             Files.writeString(toml, rules);
-            for (String invalid : List.of("{", JsonCodec.stringify(second.toMap()).replace("ed25519", "unknown"),
-                    JsonCodec.stringify(second.toMap()).replace(second.signatureB64(), "%%%%"))) {
-                Files.writeString(sig, invalid);
+            String signedIndexJson = Files.readString(idx);
+            for (String invalid : List.of("{", signedIndexJson.replace("ed25519", "unknown"),
+                    signedIndexJson.replace(second.signatureB64(), "%%%%"))) {
+                Files.writeString(idx, invalid);
                 check(LocalPackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID, "corrupt signature");
             }
             check(cli(data, 1, "verify-sig", "--dir", pack.toString()).contains("INVALID"), "CLI invalid");
@@ -275,9 +281,9 @@ public final class ChickPkgTestSuite {
             expectThrows(IOException.class, "MFS link failure", seeded);
             check(pins.get() == 0 && ChickPkgConfig.State.load(data).published.isEmpty(), "undo new pin on commit failure");
             failure.set("");
-            Path sig = pack.resolve(PackageSigner.SIG_FILE_NAME);
+            Path idx = pack.resolve(ChickPkgIndex.FILE_NAME);
             Path payload = pack.resolve("README");
-            for (Path target : List.of(payload, sig)) {
+            for (Path target : List.of(payload, idx)) {
                 String original = Files.readString(target);
                 var changed = new AtomicBoolean();
                 PackagePublisher.PublishProgress mutate = (stage, done, total, bytes, length, detail) -> {
@@ -295,12 +301,12 @@ public final class ChickPkgTestSuite {
                         "detect temporary streamed changes even after restoration");
             }
             var result = PackagePublisher.publish(data, root, pack, pubKey.keyId(), false, false, null, null, null);
-            String original = Files.readString(sig);
-            var env = PackageSigner.parseEnvelope(original);
+            String original = Files.readString(idx);
+            var env = ChickPkgIndex.parse(original).signature();
             Files.writeString(pack.resolve("x"), "ignored");
             var again = PackagePublisher.publish(data, root, pack.resolve("."), pubKey.keyId(), false, false, null, null, null);
             var record = ChickPkgConfig.State.load(data).published.get("epic");
-            check(result.cid().equals(again.cid()) && original.equals(Files.readString(sig))
+            check(result.cid().equals(again.cid()) && original.equals(Files.readString(idx))
                     && record.signedAtEpochMs == env.signedAtEpochMs() && record.publishedFilesDigest.equals(env.filesDigest())
                     && record.cidProfile.equals("kubo-v0-rawleaves-cidv1-1m"), "unchanged publication and stored signature");
             expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, altPubKey.keyId(),
@@ -342,7 +348,7 @@ public final class ChickPkgTestSuite {
             Files.writeString(payload, "changed");
             check(LocalPackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.DIRTY
                     && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "independent local and IPNS state");
-            Files.writeString(sig, "{");
+            Files.writeString(idx, "{");
             check(LocalPackageSigner.evaluateAuthoringState(pack) == PackageSigner.AuthoringState.INVALID
                     && ChickPkgConfig.State.load(data).published.get("epic").ipnsPublished, "invalid local and published IPNS");
             cli(data, 0, "publish", "--dir", copy.toString(), "--key", altPubKey.keyId(), "--allow-republish-change", "--no-mfs");
@@ -369,8 +375,12 @@ public final class ChickPkgTestSuite {
             Files.writeString(p, e.getValue());
         }
         var index = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(dir, keyHome), dir);
-        Files.writeString(dir.resolve(ChickPkgIndex.FILE_NAME), index.toJson());
         var envelope = key == null ? null : LocalPackageSigner.signLocalPackage(dir, keyHome, key, 0L);
+        if (envelope == null) {
+            Files.writeString(dir.resolve(ChickPkgIndex.FILE_NAME), index.toJson());
+        } else {
+            index = index.withSignature(envelope);
+        }
         var links = new ArrayList<Map<String, Object>>();
         try (var list = Files.list(dir)) {
             for (Path p : list.sorted().toList())
@@ -527,16 +537,18 @@ public final class ChickPkgTestSuite {
     private static void testConsumerEpic() throws Exception {
         check(PackageSigner.SIG_FILE_NAME.equals("chick-pkg-sig.json")
                 && ChickPkgIndex.FILE_NAME.equals("chick-pkg-index.json"), "single-extension metadata names");
-        for (String name : List.of(ChickPkgToml.FILE_NAME, PackageSigner.SIG_FILE_NAME, ChickPkgIndex.FILE_NAME)) {
+        for (String name : List.of(ChickPkgToml.FILE_NAME, PackageSigner.SIG_FILE_NAME,
+                ChickPkgIndex.FILE_NAME, "chick-pkg.json")) {
             for (String variant : List.of(name, name.toUpperCase(Locale.ROOT),
                     Character.toUpperCase(name.charAt(0)) + name.substring(1, 6) + name.substring(6).toUpperCase(Locale.ROOT)))
                 check(PathSafety.isReservedMetadataPath(variant) && PathSafety.isReservedMetadataPath(variant + "/song.bms")
                         && !PathSafety.isReservedMetadataPath("song/" + variant),
                         "reserved root metadata: " + variant);
         }
-        expectIOException("Reserved metadata", () -> ChickPkgManifest.parse(JsonCodec.stringify(Map.of(
-                "schemaVersion", 1, "id", "pack", "files", List.of(Map.of("path", "CHICK-PKG-INDEX.JSON/song.bms",
-                        "fileSize", 0, "sha256", sha256(""), "category", "chart"))))));
+        expectIOException("Reserved or non-normalized index path", () -> ChickPkgIndex.parse(JsonCodec.stringify(Map.of(
+                "schemaVersion", 1, "id", "pack", "version", "2026-1-1",
+                "files", List.of(Map.of("path", "CHICK-PKG-INDEX.JSON/song.bms",
+                        "fileSize", 0, "sha256", sha256(""), "category", "chart", "preserve", false))))));
         check(PathSafety.isObsoleteSignaturePath("Chick-Pkg.Sig.Json") && PathSafety.isObsoleteSignaturePath("chick-pkg.sig.json/x")
                 && !PathSafety.isObsoleteSignaturePath("nested/chick-pkg.sig.json")
                 && PathSafety.isReservedMetadataPath("CHICK-PKG.SIG.JSON"), "obsolete root signature path is reserved");
@@ -624,9 +636,10 @@ public final class ChickPkgTestSuite {
                         && catsOf(cats, e.getValue() + "/" + ChickPkgIndex.FILE_NAME) == 1,
                         "index_only resolves metadata only: " + e.getKey());
             }
-            check(Files.isRegularFile(data.resolve("signatures/alpha.json"))
-                    && Files.isRegularFile(data.resolve("signatures/gamma.json"))
-                    && Files.notExists(data.resolve("signatures/beta.json")), "signatures stored by package id");
+            check(PackageIndexStore.loadIndex(data, "alpha").orElseThrow().signed()
+                    && PackageIndexStore.loadIndex(data, "gamma").orElseThrow().signed()
+                    && !PackageIndexStore.loadIndex(data, "beta").orElseThrow().signed()
+                    && Files.notExists(data.resolve("signatures")), "signatures embedded in stored indexes");
             check(ChickPkgConfig.State.load(data).packages.get("alpha").files.isEmpty(), "no installed files");
 
             // A syntactically valid cache and leftover state do not constitute a subscription.
@@ -789,14 +802,13 @@ public final class ChickPkgTestSuite {
             expectThrows(PackageService.NotFoundException.class, "tampered index",
                     () -> svc.downloadByRequest(shaA, null, null, null, List.of(), null, null));
             Files.writeString(indexFile, indexText);
-            Path sigFile = data.resolve("signatures/alpha.json");
-            String sigText = Files.readString(sigFile);
-            var invalidSignature = JsonCodec.parseObject(sigText);
-            invalidSignature.put("signature", Base64.getEncoder().encodeToString(new byte[64]));
-            Files.writeString(sigFile, JsonCodec.stringify(invalidSignature));
+            var invalidIdx = JsonCodec.parseObject(indexText);
+            JsonCodec.asObject(JsonCodec.asObject(invalidIdx, "index"), "signature")
+                    .put("signature", Base64.getEncoder().encodeToString(new byte[64]));
+            Files.writeString(indexFile, JsonCodec.stringify(invalidIdx));
             expectThrows(PackageService.NotFoundException.class, "tampered signature",
                     () -> svc.downloadByRequest(shaA, null, null, null, List.of(), null, null));
-            Files.writeString(sigFile, sigText);
+            Files.writeString(indexFile, indexText);
             var state = ChickPkgConfig.State.load(data);
             state.packages.get("alpha").installRoot = root.resolve("different-root").toString();
             state.save(data);
@@ -850,7 +862,8 @@ public final class ChickPkgTestSuite {
             check("NON_BGA".equals(alphaRec.installedScope) && Files.isRegularFile(alphaDir.resolve("songB/b.wav"))
                     && catsOf(cats, cidA + "/songB/b.wav") == 1 && catsOf(cats, cidA + "/songA/a.bms") == 1
                     && catsOf(cats, cidA + "/songA/movie.mp4") == 0
-                    && Files.isRegularFile(data.resolve("signatures/alpha.json"))
+                    && PackageIndexStore.loadIndex(data, "alpha").orElseThrow().signed()
+                    && Files.notExists(data.resolve("signatures/alpha.json"))
                     && Files.notExists(alphaDir.resolve(PackageSigner.SIG_FILE_NAME))
                     && Files.notExists(alphaDir.resolve(ChickPkgIndex.FILE_NAME)), "full_install promotion");
             check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.INCOMPLETE
@@ -878,20 +891,23 @@ public final class ChickPkgTestSuite {
             Files.writeString(wav, "wav-b");
             Files.setLastModifiedTime(wav, mtime);
 
-            sigText = Files.readString(sigFile);
-            var env = alpha.envelope();
-            Files.writeString(sigFile, JsonCodec.stringify(new PackageSigner.SignedEnvelope(env.schema(), env.id(),
-                    env.version(), env.keyAlgo(), env.keyFormat(), env.keyScope(), env.publicKeyB64(), env.ipnsId(),
-                    env.filesDigest(), env.subpackages(), env.signedAtEpochMs(),
-                    Base64.getEncoder().encodeToString(new byte[64])).toMap()));
-            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.FAIL, "signature tamper");
-            Files.writeString(sigFile, sigText);
             indexText = Files.readString(indexFile);
+            var env = alpha.envelope();
+            var tamperedSigIdx = JsonCodec.parseObject(indexText);
+            JsonCodec.asObject(tamperedSigIdx, "index").put("signature", new PackageSigner.SignedEnvelope(
+                    env.schema(), env.id(), env.version(), env.keyAlgo(), env.keyFormat(), env.keyScope(),
+                    env.publicKeyB64(), env.ipnsId(), env.filesDigest(), env.subpackages(), env.signedAtEpochMs(),
+                    Base64.getEncoder().encodeToString(new byte[64])).toMap());
+            Files.writeString(indexFile, JsonCodec.stringify(tamperedSigIdx));
+            check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.FAIL, "signature tamper");
+            Files.writeString(indexFile, indexText);
             String wavSha = sha256("wav-b");
             check(indexText.contains(wavSha) && indexText.contains(env.filesDigest()), "stored generation fields");
             Files.writeString(indexFile, indexText.replace(wavSha, sha256("other")));
             check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.FAIL, "digest tamper");
-            Files.writeString(indexFile, indexText.replace(env.filesDigest(), sha256("other")));
+            var mismatchIdx = JsonCodec.parseObject(indexText);
+            mismatchIdx.put("signedFilesDigest", sha256("other"));
+            Files.writeString(indexFile, JsonCodec.stringify(mismatchIdx));
             check(svc.verifyOffline("alpha", full).status() == PackageService.OfflineVerifyStatus.INCOMPLETE,
                     "generation pair mismatch");
             Files.writeString(indexFile, indexText);
@@ -950,7 +966,7 @@ public final class ChickPkgTestSuite {
             var converted = ChickPkgConfig.load(data).subscriptions.stream().filter(s -> s.id().equals("alpha"))
                     .findFirst().orElseThrow();
             check(alphaRec.trustedIpnsId.isEmpty() && alphaRec.resolvedCid.isEmpty() && Files.notExists(indexFile)
-                    && Files.notExists(sigFile) && Files.isRegularFile(alphaDir.resolve("songA/a.bms"))
+                    && Files.isRegularFile(alphaDir.resolve("songA/a.bms"))
                     && converted.sourceKind() == ChickPkgConfig.SourceKind.subscription
                     && signer.ipnsId().equals(converted.source()), "confirmed conversion resets trust, keeps files");
 
@@ -2025,7 +2041,8 @@ public final class ChickPkgTestSuite {
             Path chart = Files.writeString(pack.resolve("song.bms"), "#TITLE original");
             var parent = LocalPackageSigner.signLocalPackage(pack, publisher);
             var signedChild = LocalPackageSigner.signLocalPackage(child, null, childPublisher, 0L, key.ipnsId());
-            var signature = JsonCodec.parseObject(Files.readString(child.resolve(PackageSigner.SIG_FILE_NAME)));
+            var signature = JsonCodec.asObject(
+                    JsonCodec.parseObject(Files.readString(child.resolve(ChickPkgIndex.FILE_NAME))), "signature");
             for (var fields : List.of(stored, signature)) {
                 check("ed25519".equals(fields.get("key_algo"))
                         && "pem-pkcs8-cleartext".equals(fields.get("key_format")), "key metadata");
@@ -2166,7 +2183,7 @@ public final class ChickPkgTestSuite {
                                 || !"true".equals(first(q, "raw-leaves")) || !"false".equals(first(q, "pin"))
                                 || !"size-1048576".equals(first(q, "chunker"))
                                 || !body.contains("filename=\"%5Bartist%5D%20%E2%98%85Song%E2%98%85/chart.bms\"")
-                                || !body.contains("#TITLE Test") || !body.contains("filename=\"chick-pkg-sig.json\"")
+                                || !body.contains("#TITLE Test") || body.contains("filename=\"chick-pkg-sig.json\"")
                                 || !body.contains("filename=\"chick-pkg-index.json\"")
                                 || !body.contains("filename=\"chick-pkg.toml\"") || body.contains(".DS_Store")
                                 || body.contains("hidden.tmp") || body.contains("excluded")) {
@@ -2212,10 +2229,9 @@ public final class ChickPkgTestSuite {
             check(result.cid().equals(ROOT_CID) && result.ipnsPublished() && result.ipnsId().equals(key.ipnsId())
                     && result.signerIpnsId().equals(pubKey.ipnsId())
                     && "/chick-pkg/pub/test-pack".equals(result.mfsPath())
-                    && messages.contains("1 chart.bms") && result.fileCount() == 4
+                    && messages.contains("1 chart.bms") && result.fileCount() == 3
                     && result.totalBytes() == Files.size(chart) + Files.size(toml)
-                    + Files.size(pack.resolve(ChickPkgIndex.FILE_NAME))
-                    + Files.size(pack.resolve(PackageSigner.SIG_FILE_NAME)), "published package");
+                    + Files.size(pack.resolve(ChickPkgIndex.FILE_NAME)), "published package");
             calls.clear();
             var output = JsonCodec.parseObject(cli(data, 0, "publish", "--dir", pack.toString(), "--key", "author"));
             check(Boolean.TRUE.equals(output.get("ok")) && ROOT_CID.equals(output.get("cid"))
@@ -2328,7 +2344,7 @@ public final class ChickPkgTestSuite {
             Files.writeString(source.resolve("chick-pkg.toml"), META);
             Files.writeString(source.resolve("song.bms"), "#TITLE original");
             var envelope = LocalPackageSigner.signLocalPackage(source, null, signer, 0L, pkgIpns.ipnsId());
-            for (String name : List.of("chick-pkg.toml", "song.bms", PackageSigner.SIG_FILE_NAME)) {
+            for (String name : List.of("chick-pkg.toml", "song.bms", ChickPkgIndex.FILE_NAME)) {
                 bodies.put(ROOT_CID + "/" + name, Files.readString(source.resolve(name)));
                 links.add(Map.of("Name", name, "Type", 2, "Hash", ROOT_CID));
             }
@@ -2366,19 +2382,20 @@ public final class ChickPkgTestSuite {
             var changed = new ChickPkgConfig.Subscription("sub", "Pack", ROOT_CID.replace("gdyr", "gdyq"), true);
             check(ChickPkgConfig.lifecycleOf(changed, rec) == ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE, "changed CID");
             String before = Files.readString(root.resolve("state.json"));
-            String sig = ROOT_CID + "/" + PackageSigner.SIG_FILE_NAME;
-            bodies.put(sig, JsonCodec.stringify(LocalPackageSigner.signLocalPackage(source, other).toMap()));
+            String idxKey = ROOT_CID + "/" + ChickPkgIndex.FILE_NAME;
+            String origIndex = bodies.get(idxKey);
+            LocalPackageSigner.signLocalPackage(source, other);
+            bodies.put(idxKey, Files.readString(source.resolve(ChickPkgIndex.FILE_NAME)));
             expectThrows(IOException.class, "changed signer", () -> svc.syncSubscriptions("sub", null, null));
             var original = cfg.subscriptions.set(0, new ChickPkgConfig.Subscription("sub", "Pack", other.ipnsId(), true));
             cfg.save(root);
             expectIOException("Signer key changed from previously trusted IPNS ID", () -> svc.syncSubscriptions("sub", null, null));
             cfg.subscriptions.set(0, original);
             cfg.save(root);
-            bodies.put(sig, JsonCodec.stringify(envelope.toMap()));
-            bodies.put(ROOT_CID + "/song.bms", "#TITLE tampered");
+            bodies.put(idxKey, origIndex.replace(sha256("#TITLE original"), sha256("#TITLE tampered")));
             expectThrows(IOException.class, "changed payload", () -> svc.syncSubscriptions("sub", null, null));
-            bodies.put(ROOT_CID + "/song.bms", "#TITLE original");
-            bodies.put(sig, bodies.get(sig).replace(envelope.signatureB64(), Base64.getEncoder().encodeToString(new byte[64])));
+            bodies.put(idxKey, origIndex);
+            bodies.put(idxKey, origIndex.replace(envelope.signatureB64(), Base64.getEncoder().encodeToString(new byte[64])));
             String input = """
                     {"id":1,"method":"pack.syncNow","params":{"id":"sub"}}
                     {"id":2,"method":"shutdown"}
@@ -2386,7 +2403,9 @@ public final class ChickPkgTestSuite {
             var out = new ByteArrayOutputStream();
             new StdioDaemon(root, root, new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)), out, System.err).run();
             check(out.toString(StandardCharsets.UTF_8).contains("\"jobState\":\"FAILED\""), "bad signature fails job");
-            links.removeIf(link -> PackageSigner.SIG_FILE_NAME.equals(link.get("Name")));
+            var unsignedIdx = JsonCodec.parseObject(origIndex);
+            unsignedIdx.remove("signature");
+            bodies.put(idxKey, JsonCodec.stringify(unsignedIdx));
             expectThrows(IOException.class, "missing signature", () -> svc.syncSubscriptions("sub", null, null));
             check(Files.readString(root.resolve("state.json")).equals(before) && Files.notExists(root.resolve("tx.journal"))
                     && Files.readString(root.resolve("ipfs/Pack/song.bms")).equals("#TITLE original"), "no WAL mutation");
@@ -2400,7 +2419,19 @@ public final class ChickPkgTestSuite {
         Path root = Files.createTempDirectory("reconcile");
         Path data = Files.createDirectories(root.resolve("data"));
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        var content = Map.of("chick-pkg.toml", META, "song.bms", "#TITLE Song");
+        var parsedMeta = ChickPkgToml.parse(META);
+        String songText = "#TITLE Song";
+        String reconcileIndex = """
+                {
+                  "schemaVersion": 1,
+                  "id": "%s",
+                  "version": "%s",
+                  "toml": {"path": "chick-pkg.toml", "fileSize": %d, "sha256": "%s", "category": "other", "preserve": false},
+                  "charts": [{"path": "song.bms", "md5": "%s", "sha256": "%s"}],
+                  "files": [{"path": "song.bms", "fileSize": %d, "sha256": "%s", "category": "chart", "preserve": false}]
+                }
+                """.formatted(parsedMeta.id, parsedMeta.version, META.length(), sha256(META), md5(songText), sha256(songText), songText.length(), sha256(songText));
+        var content = Map.of("chick-pkg.toml", META, ChickPkgIndex.FILE_NAME, reconcileIndex, "song.bms", songText);
         var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", ROOT_CID)).toList();
         var pins = new ConcurrentHashMap<String, String>();
         var pinAliases = new ConcurrentHashMap<String, String>();
@@ -2575,8 +2606,13 @@ public final class ChickPkgTestSuite {
 
     private static void testPolicies() throws Exception {
         String cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-        var content = Map.of("chick-pkg.toml", META, "song.bms", "#BMP01 frame.mpg", "frame.mpg", "frame",
+        Path root = Files.createTempDirectory("policies");
+        Path src = Files.createDirectory(root.resolve("src"));
+        var baseContent = Map.of("chick-pkg.toml", META, "song.bms", "#BMP01 frame.mpg", "frame.mpg", "frame",
                 "edit.mp4", "original", "removed.mp4", "removed", "keep.mp4", "keep");
+        for (var e : baseContent.entrySet()) Files.writeString(src.resolve(e.getKey()), e.getValue());
+        var content = new LinkedHashMap<>(baseContent);
+        content.put(ChickPkgIndex.FILE_NAME, ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(src), src).toJson());
         var links = content.keySet().stream().map(n -> Map.of("Name", n, "Type", 2, "Hash", cid)).toList();
         List<String> pins = new CopyOnWriteArrayList<>();
         AtomicInteger diagnostics = new AtomicInteger();
@@ -2603,7 +2639,6 @@ public final class ChickPkgTestSuite {
             }
         });
         server.start();
-        Path root = Files.createTempDirectory("policies");
         try {
             var cfg = new ChickPkgConfig();
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
@@ -2612,7 +2647,7 @@ public final class ChickPkgTestSuite {
             cfg.save(root);
             var service = new PackageService(root, root);
             var installed = service.syncSubscriptions(null, null, null);
-            check(installed.size() == 1 && installed.get(0).downloadedFiles() == content.size() && pins.isEmpty(), "none");
+            check(installed.size() == 1 && installed.get(0).downloadedFiles() == baseContent.size() && pins.isEmpty(), "none");
             Path pack = root.resolve("ipfs/Pack");
             Files.writeString(pack.resolve("edit.mp4"), "mine");
             Files.delete(pack.resolve("removed.mp4"));
@@ -2949,24 +2984,25 @@ public final class ChickPkgTestSuite {
                 {
                   "schemaVersion": 1,
                   "id": "pack-1",
-                  "name": "Pack One",
-                  "version": "1.0.0",
+                  "version": "2026-1-1",
                   "charts": [
-                    {"path": "a/diff.bms", "md5": "%s", "org_md5": "%s"},
-                    {"path": "a/diff2.bms", "sha256": "%s", "org_md5": ["%s"]}
+                    {"path": "a/diff.bms", "md5": "%s", "sha256": "%s", "org_md5": ["%s"]},
+                    {"path": "a/diff2.bms", "md5": "%s", "sha256": "%s", "org_md5": ["%s"]}
                   ],
                   "files": [
                     {"path": "a/diff.bms", "fileSize": 7, "sha256": "%s", "category": "chart", "preserve": false},
                     {"path": "a/diff2.bms", "fileSize": 7, "sha256": "%s", "category": "chart", "preserve": true}
                   ]
                 }
-                """.formatted(m1, org, h1, org, h1, h1);
-        ChickPkgManifest manifest = ChickPkgManifest.parse(json);
-        check(manifest.charts.size() == 2 && manifest.isDiffOnlyPackage(), "org_md5 string & array accepted");
+                """.formatted(m1, h1, org, m1, h1, org, h1, h1);
+        ChickPkgIndex parsedIndex = ChickPkgIndex.parse(json);
+        ChickPkgToml parsedToml = ChickPkgToml.parse("schema=1\nid='pack-1'\nname='Pack One'\nversion='2026-1-1'\n[sabun]\norg_md5=['" + org + "']\n");
+        ChickPkgManifest manifest = parsedIndex.toManifest(parsedToml);
+        check(manifest.charts.size() == 2 && manifest.isDiffOnlyPackage(), "org_md5 array accepted");
         check(manifest.files.get("a/diff2.bms").preserve(), "preserve flag");
 
         ChickPkgManifest.Limits tiny = new ChickPkgManifest.Limits(10, 10, 10, 1);
-        expectThrows(IOException.class, "entry limit", () -> ChickPkgManifest.parse(json, tiny));
+        expectThrows(IOException.class, "entry limit", () -> ChickPkgIndex.parse(json, tiny));
     }
 
     private static void testThreeWayDiff() throws Exception {
@@ -3336,23 +3372,28 @@ public final class ChickPkgTestSuite {
         String chartMd5 = md5(chartText);
         String bmsonDiff = "\uFEFF{\"version\":\"1.0.0\",\"info\":{\"title\":\"Diff\"}}"; // BOM-prefixed bmson
         String bmsonSha = sha256(bmsonDiff);
-        String manifestJson = """
+        String packToml = "schema = 1\nid = 'demo-pack'\nname = 'DemoPack'\nversion = '2026-1-1'\n";
+        String indexJson = """
                 {
                   "schemaVersion": 1,
                   "id": "demo-pack",
-                  "name": "DemoPack",
-                  "version": "1.0.0",
+                  "version": "2026-1-1",
+                  "toml": {"path": "chick-pkg.toml", "fileSize": %d, "sha256": "%s", "category": "other", "preserve": false},
                   "charts": [{"path": "song/main.bms", "md5": "%s", "sha256": "%s"}],
                   "files": [{"path": "song/main.bms", "fileSize": %d, "sha256": "%s", "category": "chart", "preserve": false}]
                 }
-                """.formatted(chartMd5, chartSha, chartText.length(), chartSha);
+                """.formatted(packToml.length(), sha256(packToml), chartMd5, chartSha, chartText.length(), chartSha);
 
         Map<String, String> files = new LinkedHashMap<>();
-        files.put(cidPack + "/chick-pkg.json", manifestJson);
+        files.put(cidPack + "/chick-pkg.toml", packToml);
+        files.put(cidPack + "/" + ChickPkgIndex.FILE_NAME, indexJson);
         files.put(cidPack + "/song/main.bms", chartText);
         files.put(cidDiff, bmsonDiff);
         HttpServer server = startContentServer(files, Map.of(
-                cidPack, List.of(Map.of("Name", "chick-pkg.json", "Hash", cidDiff, "Type", 2)),
+                cidPack, List.of(
+                        Map.of("Name", "chick-pkg.toml", "Hash", cidDiff, "Type", 2),
+                        Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidDiff, "Type", 2)
+                ),
                 cidDiff, List.of()
         ));
 
@@ -3448,17 +3489,18 @@ public final class ChickPkgTestSuite {
     private static void testPackageServiceSync() throws Exception {
         String cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
         String chartText = "#TITLE SubPack\n";
-        String chartSha = sha256(chartText);
-        String manifestJson = """
-                {
-                  "schemaVersion": 1,
-                  "id": "sub1",
-                  "name": "SubPack",
-                  "version": "1.0.0",
-                  "charts": [{"path": "a/c.bms", "sha256": "%s"}],
-                  "files": [{"path": "a/c.bms", "fileSize": %d, "sha256": "%s", "category": "chart", "preserve": false}]
-                }
-                """.formatted(chartSha, chartText.length(), chartSha);
+        Path root = Files.createTempDirectory("chickpkg-sync-");
+        Path dataDir = root.resolve("data");
+        Path gameDir = root.resolve("game");
+        Path srcDir = Files.createDirectories(root.resolve("src"));
+        Path keysDir = Files.createDirectories(root.resolve("keys"));
+        String subToml = "schema = 1\nid = 'sub1'\nname = 'SubPack'\nversion = '2026-1-1'\n";
+        Files.writeString(srcDir.resolve(ChickPkgToml.FILE_NAME), subToml);
+        Files.createDirectories(srcDir.resolve("a"));
+        Files.writeString(srcDir.resolve("a/c.bms"), chartText);
+        var signer = ChickPkgKeyStore.generateKey(keysDir, "sub-pub", KeyScope.publisher);
+        LocalPackageSigner.signLocalPackage(srcDir, keysDir, signer, 0L);
+        String indexJson = Files.readString(srcDir.resolve(ChickPkgIndex.FILE_NAME));
 
         AtomicBoolean failResolve = new AtomicBoolean(false);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -3470,10 +3512,14 @@ public final class ChickPkgTestSuite {
                     if (failResolve.get()) sendText(ex, 500, "offline");
                     else sendText(ex, 200, "{\"Path\":\"/ipfs/" + cidV1 + "\"}");
                 }
-                case "/api/v0/ls" -> sendText(ex, 200, "{\"Objects\":[{\"Links\":[{\"Name\":\"chick-pkg.json\",\"Hash\":\"" + cidV1 + "\",\"Type\":2}]}]}");
+                case "/api/v0/ls" -> sendText(ex, 200, "{\"Objects\":[{\"Links\":["
+                        + "{\"Name\":\"chick-pkg.toml\",\"Hash\":\"" + cidV1 + "\",\"Type\":2},"
+                        + "{\"Name\":\"" + ChickPkgIndex.FILE_NAME + "\",\"Hash\":\"" + cidV1 + "\",\"Type\":2}"
+                        + "]}]}");
                 case "/api/v0/cat" -> {
                     String arg = first(q, "arg");
-                    if (arg != null && arg.endsWith("chick-pkg.json")) sendText(ex, 200, manifestJson);
+                    if (arg != null && arg.endsWith("chick-pkg.toml")) sendText(ex, 200, subToml);
+                    else if (arg != null && arg.endsWith(ChickPkgIndex.FILE_NAME)) sendText(ex, 200, indexJson);
                     else sendText(ex, 200, chartText);
                 }
                 case "/api/v0/pin/ls" -> sendText(ex, 500, "not pinned");
@@ -3483,9 +3529,6 @@ public final class ChickPkgTestSuite {
         });
         server.start();
 
-        Path root = Files.createTempDirectory("chickpkg-sync-");
-        Path dataDir = root.resolve("data");
-        Path gameDir = root.resolve("game");
         try {
             ChickPkgConfig cfg = new ChickPkgConfig();
             cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
@@ -3495,7 +3538,7 @@ public final class ChickPkgTestSuite {
 
             PackageService svc = new PackageService(dataDir, gameDir);
             List<PackageService.SyncSummary> s1 = svc.syncSubscriptions("sub1", null, null);
-            check(s1.size() == 1 && !s1.get(0).upToDate() && s1.get(0).downloadedFiles() == 1, "initial sync downloaded 1");
+            check(s1.size() == 1 && !s1.get(0).upToDate() && s1.get(0).downloadedFiles() == 2, "initial sync downloaded 2 (chart + chick-pkg.toml)");
             check(ChickPkgConfig.drainPendingAddedCharts(dataDir).equals(s1.get(0).addedCharts())
                     && !s1.get(0).addedCharts().isEmpty(), "sync appends under its existing lock");
 
@@ -3852,6 +3895,22 @@ public final class ChickPkgTestSuite {
             String onDemandCid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7llz";
             String chartText = "#TITLE Test\n";
             String onDemandChart = "#TITLE OnDemandUnique\n";
+            String sameToml = "schema = 1\nid = 'same-id'\nname = 'SamePack'\nversion = '2026-1-1'\n";
+            String sameIdx = """
+                    {"schemaVersion":1,"id":"same-id","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"a.bms","md5":"%s","sha256":"%s"}],
+                     "files":[{"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}]}
+                    """.formatted(sameToml.length(), sha256(sameToml), md5(chartText), sha256(chartText),
+                    chartText.length(), sha256(chartText));
+            String onDemandToml = "schema = 1\nid = 'ondemand'\nname = 'OnDemand'\nversion = '2026-1-1'\n";
+            String onDemandIdx = """
+                    {"schemaVersion":1,"id":"ondemand","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"a.bms","md5":"%s","sha256":"%s"}],
+                     "files":[{"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}]}
+                    """.formatted(onDemandToml.length(), sha256(onDemandToml), md5(onDemandChart), sha256(onDemandChart),
+                    onDemandChart.length(), sha256(onDemandChart));
             var peerRef = new java.util.concurrent.atomic.AtomicReference<>("PeerA");
             var pinMap = new ConcurrentHashMap<String, String>(); // target -> "recursive" | "direct"
             var mfsMap = new ConcurrentHashMap<String, String>();
@@ -3901,8 +3960,16 @@ public final class ChickPkgTestSuite {
                     case "files/rm" -> { mfsMap.remove(arg); sendText(ex, 200, ""); }
                     case "files/cp" -> { mfsMap.put(q.get("arg").get(1), arg.substring("/ipfs/".length())); sendText(ex, 200, ""); }
                     case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links",
-                            List.of(Map.of("Name", "a.bms", "Hash", foreignCid, "Type", 2)))))));
-                    case "cat" -> sendText(ex, 200, arg != null && arg.startsWith(onDemandCid) ? onDemandChart : chartText);
+                            List.of(
+                                    Map.of("Name", "chick-pkg.toml", "Hash", foreignCid, "Type", 2),
+                                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", foreignCid, "Type", 2),
+                                    Map.of("Name", "a.bms", "Hash", foreignCid, "Type", 2)))))));
+                    case "cat" -> {
+                        boolean od = arg != null && arg.startsWith(onDemandCid);
+                        if (arg != null && arg.endsWith("/chick-pkg.toml")) sendText(ex, 200, od ? onDemandToml : sameToml);
+                        else if (arg != null && arg.endsWith("/" + ChickPkgIndex.FILE_NAME)) sendText(ex, 200, od ? onDemandIdx : sameIdx);
+                        else sendText(ex, 200, od ? onDemandChart : chartText);
+                    }
                     default -> sendText(ex, 404, "");
                 }
             });
@@ -4069,6 +4136,14 @@ public final class ChickPkgTestSuite {
             AtomicInteger kuboCalls = new AtomicInteger();
             AtomicInteger pinCalls = new AtomicInteger();
             AtomicInteger mfsCalls = new AtomicInteger();
+            String wrongToml = "schema = 1\nid = 'wrong-pack'\nname = 'WrongPack'\nversion = '2026-1-1'\n";
+            String wrongIdx = """
+                    {"schemaVersion":1,"id":"wrong-pack","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"wrong.bms","md5":"%s","sha256":"%s"}],
+                     "files":[{"path":"wrong.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}]}
+                    """.formatted(wrongToml.length(), sha256(wrongToml), md5(wrongChart), sha256(wrongChart),
+                    wrongChart.length(), sha256(wrongChart));
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/api/v0/", ex -> {
                 kuboCalls.incrementAndGet();
@@ -4083,12 +4158,19 @@ public final class ChickPkgTestSuite {
                     case "/api/v0/ls" -> {
                         if (cidWrong.equals(arg)) {
                             sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links",
-                                    List.of(Map.of("Name", "wrong.bms", "Hash", cidWrong, "Type", 2)))))));
+                                    List.of(
+                                            Map.of("Name", "chick-pkg.toml", "Hash", cidWrong, "Type", 2),
+                                            Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidWrong, "Type", 2),
+                                            Map.of("Name", "wrong.bms", "Hash", cidWrong, "Type", 2)))))));
                         } else {
                             sendText(ex, 200, "{\"Objects\":[{\"Links\":[]}]}");
                         }
                     }
-                    case "/api/v0/cat" -> sendText(ex, 200, cidDiff.equals(arg) ? diffChart : wrongChart);
+                    case "/api/v0/cat" -> {
+                        if (arg != null && arg.endsWith("/chick-pkg.toml")) sendText(ex, 200, wrongToml);
+                        else if (arg != null && arg.endsWith("/" + ChickPkgIndex.FILE_NAME)) sendText(ex, 200, wrongIdx);
+                        else sendText(ex, 200, cidDiff.equals(arg) ? diffChart : wrongChart);
+                    }
                     case "/api/v0/pin/add" -> { pinCalls.incrementAndGet(); sendText(ex, 200, "{}"); }
                     case "/api/v0/files/cp" -> { mfsCalls.incrementAndGet(); sendText(ex, 200, "{}"); }
                     default -> sendText(ex, 404, "");
@@ -4352,6 +4434,20 @@ public final class ChickPkgTestSuite {
             String chart2 = "#TITLE R4Chart2\n";
             String sha1 = sha256(chart1);
             String sha2 = sha256(chart2);
+            String r4Toml = "schema = 1\nid = 'r4-pack'\nname = 'R4Pack'\nversion = '2026-1-1'\n";
+            String r4Idx = """
+                    {"schemaVersion":1,"id":"r4-pack","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[
+                       {"path":"a.bms","md5":"%s","sha256":"%s"},
+                       {"path":"b.bms","md5":"%s","sha256":"%s"}
+                     ],
+                     "files":[
+                       {"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false},
+                       {"path":"b.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}
+                     ]}
+                    """.formatted(r4Toml.length(), sha256(r4Toml), md5(chart1), sha1, md5(chart2), sha2,
+                    chart1.length(), sha1, chart2.length(), sha2);
 
             var pinned = ConcurrentHashMap.<String>newKeySet();
             var mfs = new ConcurrentHashMap<String, String>();
@@ -4405,10 +4501,14 @@ public final class ChickPkgTestSuite {
                     case "files/rm" -> { if (arg != null) mfs.remove(arg); sendText(ex, 200, ""); }
                     case "files/cp" -> { mfs.put(args.get(1), args.get(0).substring("/ipfs/".length())); sendText(ex, 200, ""); }
                     case "ls" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                            Map.of("Name", "chick-pkg.toml", "Hash", cidForeign, "Type", 2),
+                            Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidForeign, "Type", 2),
                             Map.of("Name", "a.bms", "Hash", cidForeign, "Type", 2, "Size", chart1.length()),
                             Map.of("Name", "b.bms", "Hash", cidForeign, "Type", 2, "Size", chart2.length())))))));
                     case "cat" -> {
-                        if (arg != null && arg.endsWith("/a.bms")) sendText(ex, 200, chart1);
+                        if (arg != null && arg.endsWith("/chick-pkg.toml")) sendText(ex, 200, r4Toml);
+                        else if (arg != null && arg.endsWith("/" + ChickPkgIndex.FILE_NAME)) sendText(ex, 200, r4Idx);
+                        else if (arg != null && arg.endsWith("/a.bms")) sendText(ex, 200, chart1);
                         else if (arg != null && arg.endsWith("/b.bms")) sendText(ex, 200, chart2);
                         else sendText(ex, 404, "not found");
                     }
@@ -4474,7 +4574,10 @@ public final class ChickPkgTestSuite {
                     @Override public void onFile(int c, int t, long tb) { fileProgressCalls.add(c + "/" + t + ":" + tb); }
                 };
                 svc.syncSubscriptions("pack-r4", null, progress);
-                check(fileProgressCalls.equals(List.of("1/2:" + chart1.length(), "2/2:" + (chart1.length() + chart2.length()))),
+                check(fileProgressCalls.equals(List.of(
+                                "1/3:" + chart1.length(),
+                                "2/3:" + (chart1.length() + chart2.length()),
+                                "3/3:" + (chart1.length() + chart2.length() + r4Toml.length()))),
                         "R4: ProgressCallback.onFile tracks cumulative files & bytes: " + fileProgressCalls);
 
                 // Trigger MFS drift_blocked on unpin + reconcile summary
@@ -4497,7 +4600,8 @@ public final class ChickPkgTestSuite {
                 String logAll = Files.readString(dbgFile, StandardCharsets.UTF_8);
                 check(!logAll.contains("path=/api/v0/cat status=200") && !logAll.contains("path=/api/v0/pin/add status=200"),
                         "R4: fast 200 cat/pin/add suppressed");
-                check(logAll.contains("sync.apply pkg=pack-r4 files=2 bytes=" + (chart1.length() + chart2.length()) + " pins=1"),
+                check(logAll.contains("sync.apply pkg=pack-r4 files=3 bytes="
+                                + (chart1.length() + chart2.length() + r4Toml.length()) + " pins=1"),
                         "R4: sync.apply summary logged");
                 check(logAll.contains("reconcile endpoint=" + endpoint + " node=ONLINE peerId=PeerR4"),
                         "R4: reconcile summary logged");
@@ -4707,6 +4811,39 @@ public final class ChickPkgTestSuite {
             String cidMfsOther = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lmf";
             String chartBody = "#TITLE SharedLeaf\n";
             String bgmBody = "IDENTICAL-BGM-BYTES";
+            String chartSha = sha256(chartBody);
+            String chartMd5 = md5(chartBody);
+            String bgmSha = sha256(bgmBody);
+            String tomlSigned = "schema = 1\nid = \"signed-od\"\nname = \"signed-od\"\nversion = \"2026-12-28-r1\"\n";
+            String tomlA = "schema = 1\nid = \"pack-a\"\nname = \"pack-a\"\nversion = \"2026-12-28-r1\"\n";
+            String tomlB = "schema = 1\nid = \"pack-b\"\nname = \"pack-b\"\nversion = \"2026-12-28-r1\"\n";
+            String idxSigned = """
+                    {"schemaVersion":1,"id":"signed-od","version":"2026-12-28-r1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"a.bms","md5":"%s","sha256":"%s"}],
+                     "files":[{"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}],
+                     "signature":{"schema":1,"key_algo":"Ed25519","signature":"AAAA"}}
+                    """.formatted(tomlSigned.length(), sha256(tomlSigned), chartMd5, chartSha, chartBody.length(), chartSha);
+            String idxA = """
+                    {"schemaVersion":1,"id":"pack-a","version":"2026-12-28-r1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"a.bms","md5":"%s","sha256":"%s"}],
+                     "files":[
+                       {"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false},
+                       {"path":"bgm.ogg","fileSize":%d,"sha256":"%s","category":"other","preserve":false}
+                     ]}
+                    """.formatted(tomlA.length(), sha256(tomlA), chartMd5, chartSha,
+                    chartBody.length(), chartSha, bgmBody.length(), bgmSha);
+            String idxB = """
+                    {"schemaVersion":1,"id":"pack-b","version":"2026-12-28-r1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"a.bms","md5":"%s","sha256":"%s"}],
+                     "files":[
+                       {"path":"a.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false},
+                       {"path":"bgm.ogg","fileSize":%d,"sha256":"%s","category":"other","preserve":false}
+                     ]}
+                    """.formatted(tomlB.length(), sha256(tomlB), chartMd5, chartSha,
+                    chartBody.length(), chartSha, bgmBody.length(), bgmSha);
 
             var peerRef = new java.util.concurrent.atomic.AtomicReference<>("PeerOld");
             var pinRmTargets = Collections.synchronizedList(new ArrayList<String>());
@@ -4744,19 +4881,21 @@ public final class ChickPkgTestSuite {
                         if (cidSigned.equals(arg)) {
                             sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
                                     Map.of("Name", "chick-pkg.toml", "Hash", cidLeafShared, "Type", 2),
-                                    Map.of("Name", PackageSigner.SIG_FILE_NAME, "Hash", cidLeafShared, "Type", 2),
+                                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidLeafShared, "Type", 2),
                                     Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2)))))));
                         } else {
                             sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "chick-pkg.toml", "Hash", cidLeafShared, "Type", 2),
+                                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidLeafShared, "Type", 2),
                                     Map.of("Name", "a.bms", "Hash", cidLeafShared, "Type", 2, "Size", chartBody.length()),
                                     Map.of("Name", "bgm.ogg", "Hash", cidLeafShared, "Type", 2, "Size", bgmBody.length())))))));
                         }
                     }
                     case "cat" -> {
                         if (arg != null && arg.endsWith("/chick-pkg.toml")) {
-                            sendText(ex, 200, "schema = 1\nid = \"signed-od\"\nname = \"SignedOD\"\nversion = \"2026-12-28-r1\"\n");
-                        } else if (arg != null && arg.endsWith("/" + PackageSigner.SIG_FILE_NAME)) {
-                            sendText(ex, 200, "{\"schema\":1,\"key_algo\":\"Ed25519\",\"signature\":\"AAAA\"}");
+                            sendText(ex, 200, arg.startsWith(cidSigned) ? tomlSigned : (arg.startsWith(cidA) ? tomlA : tomlB));
+                        } else if (arg != null && arg.endsWith("/" + ChickPkgIndex.FILE_NAME)) {
+                            sendText(ex, 200, arg.startsWith(cidSigned) ? idxSigned : (arg.startsWith(cidA) ? idxA : idxB));
                         } else if (arg != null && arg.endsWith("/a.bms")) {
                             sendText(ex, 200, chartBody);
                         } else if (arg != null && arg.endsWith("/bgm.ogg")) {
@@ -4856,6 +4995,25 @@ public final class ChickPkgTestSuite {
             String subChart = "#TITLE SubChart\n#WAV01 a.ogg\n";
             String onDemandChart = "#TITLE OnDemandChart\n#WAV01 first.ogg\n";
             String firstOgg = "OGG-FIRST-PAYLOAD";
+            String subToml = "schema = 1\nid = 'sub-rb'\nname = 'SubRb'\nversion = '2026-1-1'\n";
+            String subIdx = """
+                    {"schemaVersion":1,"id":"sub-rb","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"sub.bms","md5":"%s","sha256":"%s"}],
+                     "files":[{"path":"sub.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}]}
+                    """.formatted(subToml.length(), sha256(subToml), md5(subChart), sha256(subChart),
+                    subChart.length(), sha256(subChart));
+            String odToml = "schema = 1\nid = 'od-rb'\nname = 'OdRb'\nversion = '2026-1-1'\n";
+            String odIdx = """
+                    {"schemaVersion":1,"id":"od-rb","version":"2026-1-1",
+                     "toml":{"path":"chick-pkg.toml","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                     "charts":[{"path":"song.bms","md5":"%s","sha256":"%s"}],
+                     "files":[
+                       {"path":"first.ogg","fileSize":%d,"sha256":"%s","category":"other","preserve":false},
+                       {"path":"song.bms","fileSize":%d,"sha256":"%s","category":"chart","preserve":false}
+                     ]}
+                    """.formatted(odToml.length(), sha256(odToml), md5(onDemandChart), sha256(onDemandChart),
+                    firstOgg.length(), sha256(firstOgg), onDemandChart.length(), sha256(onDemandChart));
 
             AtomicBoolean failOnDemandChartCat = new AtomicBoolean(true);
             AtomicBoolean sawJournalDuringCatFault = new AtomicBoolean(false);
@@ -4879,9 +5037,13 @@ public final class ChickPkgTestSuite {
                     case "/api/v0/ls" -> {
                         if (cidSub1.equals(arg) || cidSub2.equals(arg)) {
                             sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "chick-pkg.toml", "Hash", arg, "Type", 2),
+                                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", arg, "Type", 2),
                                     Map.of("Name", "sub.bms", "Hash", arg, "Type", 2)))))));
                         } else if (cidOnDemand.equals(arg)) {
                             sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Links", List.of(
+                                    Map.of("Name", "chick-pkg.toml", "Hash", cidOnDemand, "Type", 2),
+                                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", cidOnDemand, "Type", 2),
                                     Map.of("Name", "first.ogg", "Hash", cidOnDemand, "Type", 2),
                                     Map.of("Name", "song.bms", "Hash", cidOnDemand, "Type", 2)))))));
                         } else {
@@ -4889,7 +5051,16 @@ public final class ChickPkgTestSuite {
                         }
                     }
                     case "/api/v0/cat" -> {
-                        if ((cidSub1 + "/sub.bms").equals(arg) || (cidSub2 + "/sub.bms").equals(arg)) {
+                        if ((cidSub1 + "/chick-pkg.toml").equals(arg) || (cidSub2 + "/chick-pkg.toml").equals(arg)) {
+                            sendText(ex, 200, subToml);
+                        } else if ((cidSub1 + "/" + ChickPkgIndex.FILE_NAME).equals(arg)
+                                || (cidSub2 + "/" + ChickPkgIndex.FILE_NAME).equals(arg)) {
+                            sendText(ex, 200, subIdx);
+                        } else if ((cidOnDemand + "/chick-pkg.toml").equals(arg)) {
+                            sendText(ex, 200, odToml);
+                        } else if ((cidOnDemand + "/" + ChickPkgIndex.FILE_NAME).equals(arg)) {
+                            sendText(ex, 200, odIdx);
+                        } else if ((cidSub1 + "/sub.bms").equals(arg) || (cidSub2 + "/sub.bms").equals(arg)) {
                             sendText(ex, 200, subChart);
                         } else if ((cidOnDemand + "/first.ogg").equals(arg)) {
                             sendText(ex, 200, firstOgg);
@@ -5217,7 +5388,7 @@ public final class ChickPkgTestSuite {
             for (String schema : List.of("1.9", "4294967297")) {
                 String badSchema = "schema = " + schema + "\nid = 'my-pack'\n";
                 expectIOException("Unsupported chick-pkg.toml schema", () -> ChickPkgToml.parse(badSchema));
-                expectIOException("Unsupported chick-pkg.json schemaVersion", () -> ChickPkgManifest.parse(
+                expectIOException("Unsupported package index schema", () -> ChickPkgIndex.parse(
                         "{\"schemaVersion\":" + schema + "}", ChickPkgManifest.Limits.DEFAULT));
                 expectIOException("Unsupported signature schema",
                         () -> PackageSigner.parseEnvelope("{\"schema\":" + schema + "}"));
@@ -5404,15 +5575,18 @@ public final class ChickPkgTestSuite {
 
             // 3. chick-pkg-sig-v3 & delegated_ipns invariants
             var cidOnlyEnv = LocalPackageSigner.signLocalPackage(pack, data, reloadedAfterRename, 0L, "");
-            String cidOnlyJson = Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
-            check(!JsonCodec.parseObject(cidOnlyJson).containsKey("delegated_ipns")
+            var cidOnlySigMap = JsonCodec.asObject(
+                    JsonCodec.parseObject(Files.readString(pack.resolve(ChickPkgIndex.FILE_NAME), StandardCharsets.UTF_8)), "signature");
+            check(!cidOnlySigMap.containsKey("delegated_ipns")
                     && cidOnlyEnv.delegatedIpns().isEmpty()
+                    && Files.notExists(pack.resolve(PackageSigner.SIG_FILE_NAME))
                     && LocalPackageSigner.verifyLocalPackage(pack, pubKey.ipnsId()).valid(),
                     "G34: CID-only omits delegated_ipns and verifies OK");
 
             var delegatedEnv = LocalPackageSigner.signLocalPackage(pack, data, reloadedAfterRename, 0L, pkgKey.ipnsId());
-            String delegatedJson = Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME), StandardCharsets.UTF_8);
-            check(pkgKey.ipnsId().equals(JsonCodec.parseObject(delegatedJson).get("delegated_ipns"))
+            var delegatedSigMap = JsonCodec.asObject(
+                    JsonCodec.parseObject(Files.readString(pack.resolve(ChickPkgIndex.FILE_NAME), StandardCharsets.UTF_8)), "signature");
+            check(pkgKey.ipnsId().equals(delegatedSigMap.get("delegated_ipns"))
                     && LocalPackageSigner.verifyLocalPackage(pack, pubKey.ipnsId(), pkgKey.ipnsId()).valid(),
                     "G34: delegated_ipns embedded and verifies OK");
 
@@ -5575,15 +5749,15 @@ public final class ChickPkgTestSuite {
                         && kuboKeys.containsKey(pkgKey.kuboKeyName())
                         && !kuboKeys.containsKey(pubKey.kuboKeyName()),
                         "G34: CID-only promoted to IPNS without --allow-republish-change; only package key imported");
-                var promotedEnv = PackageSigner.parseEnvelope(Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME)));
-                check(pkgKey.ipnsId().equals(promotedEnv.delegatedIpns()), "G34: promoted signature embeds delegated_ipns");
+                var promotedEnv = ChickPkgIndex.parse(Files.readString(pack.resolve(ChickPkgIndex.FILE_NAME))).signature();
+                check(promotedEnv != null && pkgKey.ipnsId().equals(promotedEnv.delegatedIpns()), "G34: promoted signature embeds delegated_ipns");
 
                 // 5c. Re-publish with same publisher + same package key + unchanged files -> reuses signature
                 long signedAtBefore = promotedEnv.signedAtEpochMs();
                 var reused = PackagePublisher.publish(data, game, pack, pubKey.keyId(), pkgKey.keyId(),
                         true, true, null, null, null, null, null, false);
-                var reusedEnv = PackageSigner.parseEnvelope(Files.readString(pack.resolve(PackageSigner.SIG_FILE_NAME)));
-                check(reusedEnv.signedAtEpochMs() == signedAtBefore && reused.ipnsPublished(),
+                var reusedEnv = ChickPkgIndex.parse(Files.readString(pack.resolve(ChickPkgIndex.FILE_NAME))).signature();
+                check(reusedEnv != null && reusedEnv.signedAtEpochMs() == signedAtBefore && reused.ipnsPublished(),
                         "G34: unchanged republish reuses existing signature");
 
                 // 5d. Switching to a different package key without --allow-republish-change -> rejected
@@ -5631,7 +5805,7 @@ public final class ChickPkgTestSuite {
                 LocalPackageSigner.signLocalPackage(hijackADir, data, attackerPub, cRec.signedAtEpochMs + 10, pkgKey.ipnsId());
                 String hijackACid = "b" + "x".repeat(58);
                 Map<String, byte[]> hijackAFiles = new LinkedHashMap<>();
-                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME)) {
                     hijackAFiles.put(f, Files.readAllBytes(hijackADir.resolve(f)));
                 }
                 cidFiles.put(hijackACid, hijackAFiles);
@@ -5649,7 +5823,7 @@ public final class ChickPkgTestSuite {
                 LocalPackageSigner.signLocalPackage(hijackBDir, data, reloadedAfterRename, cRec.signedAtEpochMs + 20, pkgKey2.ipnsId());
                 String hijackBCid = "b" + "y".repeat(58);
                 Map<String, byte[]> hijackBFiles = new LinkedHashMap<>();
-                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME)) {
                     hijackBFiles.put(f, Files.readAllBytes(hijackBDir.resolve(f)));
                 }
                 cidFiles.put(hijackBCid, hijackBFiles);
@@ -5661,7 +5835,7 @@ public final class ChickPkgTestSuite {
                 LocalPackageSigner.signLocalPackage(hijackBDir, data, reloadedAfterRename, cRec.signedAtEpochMs + 30, "");
                 String hijackB2Cid = "b" + "z".repeat(58);
                 Map<String, byte[]> hijackB2Files = new LinkedHashMap<>();
-                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME, PackageSigner.SIG_FILE_NAME)) {
+                for (String f : List.of(ChickPkgToml.FILE_NAME, "song.bms", ChickPkgIndex.FILE_NAME)) {
                     hijackB2Files.put(f, Files.readAllBytes(hijackBDir.resolve(f)));
                 }
                 cidFiles.put(hijackB2Cid, hijackB2Files);
@@ -5730,6 +5904,144 @@ public final class ChickPkgTestSuite {
             }
         } finally {
             WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testTwoFileContractEnforcement() throws Exception {
+        // 1. PathSafety.isReservedMetadataPath blocks chick-pkg.json, chick-pkg-sig.json, chick-pkg.sig.json (and case variants) at root only.
+        for (String reserved : List.of("chick-pkg.toml", "CHICK-PKG.TOML", "chick-pkg-index.json", "CHICK-PKG-INDEX.JSON",
+                "chick-pkg.json", "CHICK-PKG.JSON", "chick-pkg-sig.json", "CHICK-PKG-SIG.JSON",
+                "chick-pkg.sig.json", "CHICK-PKG.SIG.JSON")) {
+            check(PathSafety.isReservedMetadataPath(reserved), "reserved root metadata blocked: " + reserved);
+            check(!PathSafety.isReservedMetadataPath("sub/" + reserved), "nested metadata path allowed: " + reserved);
+        }
+
+        // 2. ChickPkgIndex.parse enforces schemaVersion=1, Limits, reserved paths, and malformed embedded signature rejection.
+        String zeroHash = sha256("");
+        for (Object badSchema : List.of(0, 2, 1.5, "1")) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("schemaVersion", badSchema);
+            m.put("id", "two-file-test");
+            m.put("version", "2026-1-1");
+            m.put("files", List.of());
+            expectIOException("Unsupported package index schema", () -> ChickPkgIndex.parse(JsonCodec.stringify(m)));
+        }
+        Map<String, Object> badSigIndex = new LinkedHashMap<>();
+        badSigIndex.put("schemaVersion", 1);
+        badSigIndex.put("id", "two-file-test");
+        badSigIndex.put("version", "2026-1-1");
+        badSigIndex.put("files", List.of());
+        badSigIndex.put("signature", "not-an-object");
+        expectIOException("Invalid embedded signature", () -> ChickPkgIndex.parse(JsonCodec.stringify(badSigIndex)));
+
+        ChickPkgManifest.Limits tinyLimits = new ChickPkgManifest.Limits(10, 10, 10, 1);
+        String twoFilesJson = JsonCodec.stringify(Map.of(
+                "schemaVersion", 1, "id", "two-file-test", "version", "2026-1-1",
+                "files", List.of(
+                        Map.of("path", "a.bms", "fileSize", 4, "sha256", zeroHash, "category", "chart", "preserve", false),
+                        Map.of("path", "b.bms", "fileSize", 4, "sha256", zeroHash, "category", "chart", "preserve", false))));
+        expectIOException("Index exceeds entry limit", () -> ChickPkgIndex.parse(twoFilesJson, tinyLimits));
+        String bigFileJson = JsonCodec.stringify(Map.of(
+                "schemaVersion", 1, "id", "two-file-test", "version", "2026-1-1",
+                "files", List.of(Map.of("path", "a.bms", "fileSize", 11, "sha256", zeroHash, "category", "chart", "preserve", false))));
+        expectIOException("Indexed file exceeds extraction limits", () -> ChickPkgIndex.parse(bigFileJson, tinyLimits));
+
+        // 3. PackageService rejects legacy chick-pkg.json, 3-file chick-pkg-sig.json, TOML-only, and index-only roots.
+        Path tmp = Files.createTempDirectory("two-file-contract");
+        try {
+            Path dataDir = Files.createDirectory(tmp.resolve("data"));
+            Path gameDir = Files.createDirectory(tmp.resolve("game"));
+            String cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String tomlBody = "schema = 1\nid = \"two-file\"\nname = \"Two File\"\nversion = \"2026-1-1\"\n";
+            String indexBody = new ChickPkgIndex(
+                    1, "two-file", "2026-1-1",
+                    List.of(new ChickPkgIndex.ChartEntry("song.bms", md5("chart"), sha256("chart"), List.of())),
+                    List.of(
+                            new ChickPkgManifest.FileEntry("chick-pkg.toml", tomlBody.getBytes(StandardCharsets.UTF_8).length,
+                                    sha256(tomlBody), ChickPkgManifest.Category.OTHER, false),
+                            new ChickPkgManifest.FileEntry("song.bms", 5,
+                                    sha256("chart"), ChickPkgManifest.Category.CHART, false)))
+                    .toJson();
+            List<Map<String, Object>> currentLinks = new ArrayList<>();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/ls", ex -> {
+                byte[] resp = JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Hash", cid, "Links", currentLinks))))
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, resp.length);
+                ex.getResponseBody().write(resp);
+                ex.close();
+            });
+            server.createContext("/api/v0/cat", ex -> {
+                String arg = ex.getRequestURI().getQuery();
+                String body = arg != null && arg.contains("chick-pkg-index.json") ? indexBody
+                        : arg != null && arg.contains("chick-pkg.toml") ? tomlBody : "chart";
+                byte[] resp = body.getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, resp.length);
+                ex.getResponseBody().write(resp);
+                ex.close();
+            });
+            server.start();
+            try {
+                ChickPkgConfig cfg = ChickPkgConfig.load(dataDir);
+                cfg.kuboEndpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+                cfg.save(dataDir);
+                PackageService svc = new PackageService(dataDir, gameDir);
+
+                // Legacy chick-pkg.json only -> rejected at probeRootMetadata
+                currentLinks.clear();
+                currentLinks.add(Map.of("Name", "chick-pkg.json", "Hash", "QmLegacy", "Size", 10, "Type", 2));
+                expectIOException("Reserved metadata path", () -> svc.inspectRemote(cid));
+
+                // Legacy 3-file chick-pkg.toml + chick-pkg-sig.json -> rejected at probeRootMetadata
+                currentLinks.clear();
+                currentLinks.add(Map.of("Name", "chick-pkg.toml", "Hash", "QmToml", "Size", tomlBody.length(), "Type", 2));
+                currentLinks.add(Map.of("Name", "chick-pkg-sig.json", "Hash", "QmSig", "Size", 10, "Type", 2));
+                expectIOException("Reserved metadata path", () -> svc.inspectRemote(cid));
+
+                // Hybrid 3-file chick-pkg.toml + chick-pkg-index.json + chick-pkg-sig.json -> rejected
+                currentLinks.add(Map.of("Name", "chick-pkg-index.json", "Hash", "QmIdx", "Size", indexBody.length(), "Type", 2));
+                expectIOException("Reserved metadata path", () -> svc.inspectRemote(cid));
+
+                // TOML-only (missing index) -> rejected by readGeneration (inspectRemote reports ok=false)
+                currentLinks.clear();
+                currentLinks.add(Map.of("Name", "chick-pkg.toml", "Hash", "QmToml", "Size", tomlBody.length(), "Type", 2));
+                Map<String, Object> tomlOnly = svc.inspectRemote(cid);
+                check(Boolean.FALSE.equals(tomlOnly.get("ok"))
+                        && String.valueOf(tomlOnly.get("signatureError")).contains("chick-pkg-index.json"),
+                        "TOML-only rejected: " + tomlOnly);
+
+                // Index-only (missing TOML) -> rejected by readGeneration (inspectRemote reports ok=false)
+                currentLinks.clear();
+                currentLinks.add(Map.of("Name", "chick-pkg-index.json", "Hash", "QmIdx", "Size", indexBody.length(), "Type", 2));
+                Map<String, Object> indexOnly = svc.inspectRemote(cid);
+                check(Boolean.FALSE.equals(indexOnly.get("ok"))
+                        && String.valueOf(indexOnly.get("signatureError")).contains("chick-pkg.toml"),
+                        "Index-only rejected: " + indexOnly);
+
+                // Valid 2-file root (chick-pkg.toml + chick-pkg-index.json) -> accepted
+                currentLinks.clear();
+                currentLinks.add(Map.of("Name", "chick-pkg.toml", "Hash", "QmToml", "Size", tomlBody.length(), "Type", 2));
+                currentLinks.add(Map.of("Name", "chick-pkg-index.json", "Hash", "QmIdx", "Size", indexBody.length(), "Type", 2));
+                Map<String, Object> valid = svc.inspectRemote(cid);
+                check(Boolean.TRUE.equals(valid.get("ok")) && "two-file".equals(valid.get("packageId")),
+                        "Valid 2-file root accepted: " + valid);
+            } finally {
+                server.stop(0);
+            }
+
+            // 4. Local pin ownership invariant legacyUnattributed v1 pin quarantine remains intact.
+            Path stateDir = Files.createDirectory(tmp.resolve("state-v1"));
+            String v1StateJson = JsonCodec.stringify(Map.of(
+                    "schemaVersion", 1,
+                    "packages", Map.of("legacy-pkg", Map.of(
+                            "id", "legacy-pkg", "pinnedCid", cid, "directPins", List.of("QmDirect1")))));
+            Files.writeString(stateDir.resolve("state.json"), v1StateJson);
+            ChickPkgConfig.State migrated = ChickPkgConfig.State.load(stateDir);
+            check(migrated.legacyUnattributed.containsKey("legacy-pkg")
+                    && cid.equals(migrated.legacyUnattributed.get("legacy-pkg").pinnedCid),
+                    "legacyUnattributed v1 pin quarantine preserved");
+        } finally {
+            WalUpdater.deleteTree(tmp);
         }
     }
 }

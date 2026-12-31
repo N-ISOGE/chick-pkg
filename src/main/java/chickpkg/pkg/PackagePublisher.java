@@ -271,26 +271,31 @@ public final class PackagePublisher {
             if (!ipnsKey.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
             ipnsKey = bound;
         }
-        String indexText = ChickPkgIndex.fromScan(scan, packageDir).toJson();
-        int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
-        if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
-        AtomicFiles.writeAtomicDurable(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME), indexText);
         long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
         var signature = LocalPackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
+        Path indexPath = PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
             signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
+        } else {
+            String reusedText = ChickPkgIndex.fromScan(scan, packageDir).withSignature(signature).toJson();
+            if (reusedText.getBytes(StandardCharsets.UTF_8).length > KuboClient.MAX_MANIFEST_BYTES)
+                throw new IOException("Package index exceeds size limit");
+            AtomicFiles.writeAtomicDurable(indexPath, reusedText);
         }
         token.throwIfCancelled();
-        String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
-        if (!signature.equals(PackageSigner.parseEnvelope(signatureText))
-                || !signature.filesDigest().equals(LocalPackageSigner.computeFilesDigest(scan.files())))
+        String indexText = Files.readString(indexPath);
+        int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
+        if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
+        var writtenIndex = ChickPkgIndex.parse(indexText);
+        if (!signature.equals(writtenIndex.signature())
+                || !signature.filesDigest().equals(LocalPackageSigner.computeFilesDigest(scan.files()))
+                || !signature.filesDigest().equals(LocalPackageSigner.computeFilesDigest(writtenIndex.toManifestFiles())))
             throw new IOException("Package changed while signing");
         var paths = new ArrayList<>(scan.files().keySet());
         paths.add(ChickPkgIndex.FILE_NAME);
-        paths.add(PackageSigner.SIG_FILE_NAME);
         Collections.sort(paths);
-        long totalBytes = (long) indexBytes + signatureText.getBytes(StandardCharsets.UTF_8).length;
+        long totalBytes = indexBytes;
         for (var entry : scan.files().values()) {
             totalBytes += entry.fileSize();
         }
@@ -314,8 +319,6 @@ public final class PackagePublisher {
                         || !Objects.equals(file.fileSize(), upload.streamedSizes().get(file.path())))
                     throw new IOException("Package changed while uploading: " + file.path());
             }
-            if (!ThreeWayDiff.sha256OfText(signatureText).equals(upload.streamedDigests().get(PackageSigner.SIG_FILE_NAME)))
-                throw new IOException("Signature changed while uploading");
             if (!ThreeWayDiff.sha256OfText(indexText).equals(upload.streamedDigests().get(ChickPkgIndex.FILE_NAME))
                     || !Objects.equals((long) indexBytes, upload.streamedSizes().get(ChickPkgIndex.FILE_NAME)))
                 throw new IOException("Index changed while uploading");

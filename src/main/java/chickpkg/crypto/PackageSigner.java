@@ -248,6 +248,11 @@ public final class PackageSigner {
         } catch (IllegalArgumentException e) {
             throw new IOException("Malformed signature JSON", e);
         }
+        return parseEnvelope(m);
+    }
+
+    public static SignedEnvelope parseEnvelope(Map<String, Object> m) throws IOException {
+        if (m == null) throw new IOException("Malformed signature JSON");
         Long schema = JsonCodec.asLong(m, "schema");
         if (schema == null || schema != (long) SIG_SCHEMA) {
             throw new IOException("Unsupported signature schema: " + schema);

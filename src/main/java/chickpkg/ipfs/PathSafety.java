@@ -20,8 +20,9 @@ public final class PathSafety {
         int slash = normalizedRelPath.indexOf('/');
         String first = slash < 0 ? normalizedRelPath : normalizedRelPath.substring(0, slash);
         return "chick-pkg.toml".equalsIgnoreCase(first)
-                || "chick-pkg-sig.json".equalsIgnoreCase(first)
                 || "chick-pkg-index.json".equalsIgnoreCase(first)
+                || "chick-pkg.json".equalsIgnoreCase(first)
+                || "chick-pkg-sig.json".equalsIgnoreCase(first)
                 || isObsoleteSignaturePath(normalizedRelPath);
     }
 

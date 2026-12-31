@@ -309,7 +309,14 @@ public final class ChickPkgCorePackTest {
             refused(() -> svc.unpinRawCid(SUB));
             check(!node.called("pin/rm") && !node.called("files/rm")
                     && ROOT.equals(State.load(data).peerState("peer").packages.get("pack").pinnedCid), "peer retained");
-            node.links.put(ROOT, List.of(link("song.bms", SONG, 2)));
+            Path peerSrc = Files.createDirectories(root.resolve("peer-src"));
+            Files.writeString(peerSrc.resolve("chick-pkg.toml"), META);
+            Files.writeString(peerSrc.resolve("song.bms"), CHART);
+            var peerIndex = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(peerSrc, data), peerSrc);
+            node.links.put(ROOT, List.of(link("chick-pkg.toml", SUB, 2),
+                    link(ChickPkgIndex.FILE_NAME, DIR, 2), link("song.bms", SONG, 2)));
+            node.bodies.put(ROOT + "/chick-pkg.toml", META);
+            node.bodies.put(ROOT + "/" + ChickPkgIndex.FILE_NAME, peerIndex.toJson());
             node.bodies.put(ROOT + "/song.bms", CHART);
             ChickPkgConfig.update(data, cfg -> cfg.seeding = ChickPkgConfig.Seeding.none);
             svc.syncSubscriptions("pack", null, null);
@@ -420,7 +427,8 @@ public final class ChickPkgCorePackTest {
             var toml = link("chick-pkg.toml", DIR, 2);
             node.links.put(ROOT, List.of(toml, link("chick-pkg-sig.json\\payload.bms", SONG, 2)));
             refused(() -> svc.inspectRemote(ROOT));
-            for (String invalid : List.of("CHICK-PKG.TOML", "chick-pkg.sig.json", "CHICK-PKG-SIG.JSON")) {
+            for (String invalid : List.of("CHICK-PKG.TOML", "chick-pkg.json", "CHICK-PKG.JSON",
+                    "chick-pkg-sig.json", "chick-pkg.sig.json", "CHICK-PKG-SIG.JSON")) {
                 node.links.put(ROOT, List.of(link(invalid, DIR, 2)));
                 refused(() -> svc.inspectRemote(ROOT));
             }
@@ -431,10 +439,16 @@ public final class ChickPkgCorePackTest {
             refused(() -> svc.inspectRemote(ROOT));
             node.type = "file";
             node.bodies.put(ROOT + "/chick-pkg.toml", META);
+            // Missing chick-pkg-index.json is rejected under the 2-file contract.
+            var missingIndex = svc.inspectRemote(ROOT);
+            check(Boolean.FALSE.equals(missingIndex.get("ok"))
+                    && String.valueOf(missingIndex.get("signatureError")).contains(ChickPkgIndex.FILE_NAME),
+                    "missing index rejected: " + missingIndex);
             var song = link("song.bms", SONG, 2);
-            node.links.put(ROOT, List.of(toml, song, song));
-            check(svc.inspectRemote(ROOT).get("signatureError").toString().contains("Duplicate"), "duplicate paths");
-            node.links.put(ROOT, List.of(toml, song, link(".hidden", SONG, 1), link("child", DIR, 1),
+            var indexLink = link(ChickPkgIndex.FILE_NAME, DIR, 2);
+            node.links.put(ROOT, List.of(toml, toml, indexLink));
+            refused(() -> svc.inspectRemote(ROOT));
+            node.links.put(ROOT, List.of(toml, indexLink, song, link(".hidden", SONG, 1), link("child", DIR, 1),
                     link("skip.txt", SUB, 2)));
             node.links.put(DIR, List.of(link("CHICK-PKG.TOML", SUB, 2), link("chick-pkg-sig.json", SUB, 2)));
             node.bodies.put(ROOT + "/song.bms", CHART);
@@ -449,6 +463,7 @@ public final class ChickPkgCorePackTest {
                 Files.writeString(source.resolve("chick-pkg.toml"), meta);
                 node.bodies.put(ROOT + "/chick-pkg.toml", meta);
                 var local = BgaClassifier.scanLocalPackage(source, data);
+                node.bodies.put(ROOT + "/" + ChickPkgIndex.FILE_NAME, ChickPkgIndex.fromScan(local, source).toJson());
                 var remote = svc.inspectRemote(ROOT);
                 check(local.files().size() == (absorb ? 3 : 2)
                         && local.files().containsKey("child/chick-pkg-sig.json") == absorb
@@ -458,7 +473,8 @@ public final class ChickPkgCorePackTest {
                 kubo.resolveName("example.org");
                 check(node.calls.stream().noneMatch(s -> s.contains("nocache=true")), "default cached resolution");
             }
-            cli(data, 0, "", "inspect", "--address", "example.org");
+            // Unsigned DNSLink package fails signature check (exit 1) after bypassing name/resolve cache.
+            cli(data, 1, "", "inspect", "--address", "example.org");
             check(node.calls.stream().anyMatch(s -> s.startsWith("name/resolve?") && s.contains("nocache=true")),
                     "manual inspect bypasses cache");
         }
@@ -501,7 +517,9 @@ public final class ChickPkgCorePackTest {
                     null, null, null, null, null, false);
             throw new AssertionError("binding conflict");
         } catch (IOException conflict) {
-            check(conflict.getMessage().contains("already bound") && !Files.exists(source.resolve("chick-pkg-sig.json")),
+            check(conflict.getMessage().contains("already bound")
+                    && !Files.exists(source.resolve(ChickPkgIndex.FILE_NAME))
+                    && !Files.exists(source.resolve("chick-pkg-sig.json")),
                     "binding precedes signing: " + conflict);
         }
     }

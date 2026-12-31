@@ -21,12 +21,12 @@ import java.util.Objects;
 
 /**
  * Signs and verifies a package folder: scans it with {@link BgaClassifier}, feeds the pure value records to the
- * offline {@link PackageSigner} core, and reads / writes {@code chick-pkg-sig.json} next to the package.
+ * offline {@link PackageSigner} core, and reads / writes {@code chick-pkg-index.json} with embedded {@code signature}.
  */
 public final class LocalPackageSigner {
     private LocalPackageSigner() {}
 
-    /** Covers the TOML and payload, excluding derived index and signature metadata. */
+    /** Covers the TOML and payload, excluding derived index and legacy signature metadata. */
     public static String computeFilesDigest(Map<String, ChickPkgManifest.FileEntry> files) {
         List<PackageSigner.DigestEntry> entries = new ArrayList<>(files.size());
         for (var e : files.entrySet()) {
@@ -42,7 +42,7 @@ public final class LocalPackageSigner {
     /**
      * Scans a local package directory, enforces offline {@code publisher} key scope, optionally embeds
      * {@code delegated_ipns} (2nd-tier package IPNS key {@code k51...}), signs canonical v3 payload,
-     * and writes {@code chick-pkg-sig.json}.
+     * and writes {@code chick-pkg-index.json} with embedded {@code signature}.
      */
     public static SignedEnvelope signLocalPackage(Path packageDir, ChickPkgKeyStore.KeyRecord key) throws IOException {
         return signLocalPackage(packageDir, null, key, 0L, "");
@@ -62,24 +62,27 @@ public final class LocalPackageSigner {
             throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
         }
         String filesDigest = computeFilesDigest(scanned.files());
-        Path sigPath = packageDir.toAbsolutePath().normalize().resolve(PackageSigner.SIG_FILE_NAME);
+        ChickPkgIndex unsignedIndex = ChickPkgIndex.fromScan(scanned, packageDir);
+        Path indexPath = packageDir.toAbsolutePath().normalize().resolve(ChickPkgIndex.FILE_NAME);
         long previous = minPreviousSignedAt;
-        if (Files.isRegularFile(sigPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (Files.isRegularFile(indexPath, LinkOption.NOFOLLOW_LINKS)) {
             try {
-                var json = JsonCodec.parseObject(Files.readString(sigPath));
-                Long timestamp = JsonCodec.asLong(json, "signed_at_epoch_ms");
+                var json = JsonCodec.parseObject(Files.readString(indexPath));
+                var sigObj = JsonCodec.asObject(json, "signature");
+                Long timestamp = sigObj == null ? null : JsonCodec.asLong(sigObj, "signed_at_epoch_ms");
                 if (timestamp != null) previous = Math.max(previous, timestamp);
             } catch (IOException | IllegalArgumentException ignored) {
-                // A corrupt signature can be repaired by signing again.
+                // A corrupt index/signature can be repaired by signing again.
             }
         }
         if (previous == Long.MAX_VALUE) throw new IOException("Signature timestamp overflow");
         long now = Math.max(System.currentTimeMillis(), previous + 1);
         SignedEnvelope env = PackageSigner.sign(key, meta.id, meta.version, filesDigest, meta.subpackages,
                 cleanDelegated, now);
-        AtomicFiles.writeAtomicDurable(sigPath, JsonCodec.stringifyPretty(env.toMap()));
+        AtomicFiles.writeAtomicDurable(indexPath, unsignedIndex.withSignature(env).toJson());
         var verification = verifyLocalPackage(packageDir, key.ipnsId(), cleanDelegated.isBlank() ? null : cleanDelegated);
-        if (!verification.valid() || !env.equals(PackageSigner.parseEnvelope(Files.readString(sigPath))))
+        var written = ChickPkgIndex.parse(Files.readString(indexPath));
+        if (!verification.valid() || !env.equals(written.signature()))
             throw new IOException("Signature self-verification failed: " + verification.reason());
         if (dataDir != null) {
             try {
@@ -100,14 +103,17 @@ public final class LocalPackageSigner {
             ChickPkgKeyStore.KeyRecord key, String requestedDelegatedIpns) throws IOException {
         if (key.keyScope() != KeyScope.publisher) return null;
         String wantedDelegated = requestedDelegatedIpns == null ? "" : requestedDelegatedIpns;
-        Path path = packageDir.resolve(PackageSigner.SIG_FILE_NAME);
+        Path path = packageDir.resolve(ChickPkgIndex.FILE_NAME);
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
         try {
-            var env = PackageSigner.parseEnvelope(Files.readString(path));
+            var existing = ChickPkgIndex.parse(Files.readString(path));
+            var env = existing.signature();
+            if (env == null) return null;
             if (!env.publicKeyB64().equals(key.publicKeyB64()) || !env.ipnsId().equals(key.ipnsId())
                     || !env.keyAlgo().equals(key.keyAlgo()) || !env.keyFormat().equals(key.keyFormat())
                     || env.keyScope() != KeyScope.publisher
                     || !env.delegatedIpns().equals(wantedDelegated)) return null;
+            if (!computeFilesDigest(existing.toManifestFiles()).equalsIgnoreCase(env.filesDigest())) return null;
             return verifyScan(env, scan, key.ipnsId(), wantedDelegated.isBlank() ? null : wantedDelegated).valid()
                     ? env : null;
         } catch (IOException | IllegalArgumentException invalid) {
@@ -115,7 +121,7 @@ public final class LocalPackageSigner {
         }
     }
 
-    /** Verifies a local package directory against its chick-pkg-sig.json and optional trusted key/IPNS ID. */
+    /** Verifies a local package directory against its chick-pkg-index.json embedded signature and optional trusted key/IPNS ID. */
     public static VerificationResult verifyLocalPackage(Path packageDir, String trustedKeyOrIpns) throws IOException {
         return verifyLocalPackage(packageDir, trustedKeyOrIpns, null);
     }
@@ -124,15 +130,25 @@ public final class LocalPackageSigner {
             String expectedDelegatedIpns) throws IOException {
         Path root = packageDir.toAbsolutePath().normalize();
         BgaClassifier.ClassifiedPackage scanned = BgaClassifier.scanLocalPackage(root);
-        Path sigFile = root.resolve(PackageSigner.SIG_FILE_NAME);
+        Path indexFile = root.resolve(ChickPkgIndex.FILE_NAME);
         KeyScope declared = Objects.requireNonNullElse(scanned.metadata().keyScope, KeyScope.publisher);
-        if (!Files.isRegularFile(sigFile, LinkOption.NOFOLLOW_LINKS)) {
-            return new VerificationResult(false, "Unsigned package (no " + PackageSigner.SIG_FILE_NAME + ")",
+        if (!Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) {
+            return new VerificationResult(false, "Unsigned package (no " + ChickPkgIndex.FILE_NAME + ")",
                     "", "", declared, AuthoringState.INDEXED);
         }
         try {
-            return verifyScan(PackageSigner.parseEnvelope(Files.readString(sigFile)), scanned, trustedKeyOrIpns,
-                    expectedDelegatedIpns);
+            var index = ChickPkgIndex.parse(Files.readString(indexFile));
+            var env = index.signature();
+            if (env == null) {
+                return new VerificationResult(false, "Unsigned package (no embedded signature in " + ChickPkgIndex.FILE_NAME + ")",
+                        "", "", declared, AuthoringState.INDEXED);
+            }
+            var result = verifyScan(env, scanned, trustedKeyOrIpns, expectedDelegatedIpns);
+            if (result.valid() && !computeFilesDigest(index.toManifestFiles()).equalsIgnoreCase(env.filesDigest())) {
+                return new VerificationResult(false, "Package index modified after signing (DIRTY)",
+                        env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
+            }
+            return result;
         } catch (IOException | IllegalArgumentException e) {
             return new VerificationResult(false, Objects.toString(e.getMessage(), "Invalid signature"), "", "",
                     declared, AuthoringState.INVALID);
@@ -145,7 +161,7 @@ public final class LocalPackageSigner {
         if (!Files.isRegularFile(root.resolve(ChickPkgToml.FILE_NAME), LinkOption.NOFOLLOW_LINKS)) {
             return AuthoringState.DRAFT;
         }
-        if (!Files.isRegularFile(root.resolve(PackageSigner.SIG_FILE_NAME), LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isRegularFile(root.resolve(ChickPkgIndex.FILE_NAME), LinkOption.NOFOLLOW_LINKS)) {
             return AuthoringState.INDEXED;
         }
         return verifyLocalPackage(root, null).authoringState();
