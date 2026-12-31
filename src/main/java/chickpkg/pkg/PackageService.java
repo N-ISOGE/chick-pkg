@@ -67,6 +67,20 @@ public final class PackageService {
 
     public record DownloadOutcome(List<Path> matchedCharts, List<Path> allCharts) {}
 
+    /** Thrown when a live IPNS/DNSLink subscription signature has passed its {@code expires_at_epoch_ms}. */
+    public static final class ExpiredSubscriptionSignatureException extends IOException {
+        private final long expiresAtEpochMs;
+
+        public ExpiredSubscriptionSignatureException(long expiresAtEpochMs) {
+            super("Signed subscription expired at " + expiresAtEpochMs);
+            this.expiresAtEpochMs = expiresAtEpochMs;
+        }
+
+        public long expiresAtEpochMs() {
+            return expiresAtEpochMs;
+        }
+    }
+
     private final Path dataDir;
     private final Path gameBaseDir;
     private final ChickPkgManifest.Limits limits;
@@ -208,7 +222,9 @@ public final class PackageService {
             report.put("resolvedCid", cid);
             report.put("signed", signed);
             String error = "";
-            String publisher = "", delegated = "";
+            String publisher = "", delegated = "", rotatedFrom = "";
+            long expiresAtEpochMs = 0L;
+            boolean expired = false;
             ChickPkgManifest manifest = null;
             try {
                 var remote = readGeneration(kubo, cid, "unidentified", "unidentified", null, metadata);
@@ -217,6 +233,9 @@ public final class PackageService {
                     var envelope = remote.envelope();
                     publisher = envelope.ipnsId();
                     delegated = envelope.delegatedIpns();
+                    expiresAtEpochMs = envelope.expiresAtEpochMs();
+                    expired = expiresAtEpochMs > 0 && expiresAtEpochMs <= System.currentTimeMillis();
+                    if (envelope.keyRotation() != null) rotatedFrom = envelope.keyRotation().previousIpnsId();
                     remote.verifySigned(envelope, candidate, trust);
                     if (trust.trustedSigner().isBlank())
                         warnings.add("Compare the publisher ID with an independent source before trusting it.");
@@ -238,6 +257,9 @@ public final class PackageService {
             report.put("signatureError", error);
             report.put("publisherIpnsId", publisher);
             report.put("delegatedIpns", delegated);
+            report.put("expiresAtEpochMs", expiresAtEpochMs);
+            report.put("expired", expired);
+            if (!rotatedFrom.isEmpty()) report.put("rotatedFromIpnsId", rotatedFrom);
             report.put("packageId", manifest == null ? "" : manifest.id);
             report.put("packageName", manifest == null ? "" : manifest.name);
             report.put("version", manifest == null ? "" : manifest.version);
@@ -366,6 +388,9 @@ public final class PackageService {
                 remote.verify(rec, trust);
                 manifest = remote.manifest();
                 if (indexed) generation = remote;
+            } catch (ExpiredSubscriptionSignatureException expired) {
+                if (kindChanged) throw expired;
+                return expiredFallback(state, rec, expired);
             } catch (IOException e) {
                 if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
                 return offlineFallback(state, rec, e);
@@ -463,10 +488,29 @@ public final class PackageService {
                 List.of(warning.fallback()), List.of(warning));
     }
 
+    private SyncSummary expiredFallback(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
+            ExpiredSubscriptionSignatureException failure) throws IOException {
+        var prior = state.packages.get(rec.id);
+        if (prior == null) throw failure;
+        String cid = prior.resolvedCid;
+        if (cid == null || cid.isBlank()) cid = prior.lastCid;
+        if (cid == null || cid.isBlank()) throw failure;
+        PackageIndexStore.markStale(dataDir, prior.id);
+        prior.stale = true;
+        state.save(dataDir);
+        var warning = LocalizedMessage.of("msg.sync.expiredFallback",
+                "Live IPNS signature expired; keeping verified archive CID " + cid
+                        + " (freeze to snapshot with --cli freeze-to-cid --id " + prior.id + ")",
+                cid, prior.id);
+        return new SyncSummary(prior.id, prior.name, cid, true, 0, 0, 0, List.of(),
+                List.of(warning.fallback()), List.of(warning));
+    }
+
     private static void clearTrust(ChickPkgConfig.State.PackageRecord rec) {
         rec.trustedIpnsId = "";
         rec.authenticatedPackageId = "";
         rec.signedAtEpochMs = 0;
+        rec.signedExpiresAtEpochMs = 0;
         rec.signedFilesDigest = "";
         rec.keyScope = "";
     }
@@ -523,8 +567,12 @@ public final class PackageService {
 
         void verifySigned(PackageSigner.SignedEnvelope envelope, ChickPkgConfig.State.PackageRecord candidate,
                 SourceTrust trust) throws IOException {
-            if (!trust.trustedSigner().isBlank() && !trust.trustedSigner().equals(envelope.ipnsId()))
-                throw new IOException("Signer key changed from previously trusted IPNS ID");
+            if (!trust.trustedSigner().isBlank() && !trust.trustedSigner().equals(envelope.ipnsId())) {
+                var rot = envelope.keyRotation();
+                if (rot == null || !trust.trustedSigner().equals(rot.previousIpnsId())) {
+                    throw new IOException("Signer key changed from previously trusted IPNS ID");
+                }
+            }
             var result = PackageSigner.verifyEnvelope(envelope, manifest.id, manifest.version,
                     meta == null ? null : meta.keyScope, LocalPackageSigner.computeFilesDigest(manifest.files),
                     meta == null ? (index == null ? List.of() : null) : meta.subpackages,
@@ -537,10 +585,19 @@ public final class PackageService {
             if (candidate.signedAtEpochMs == envelope.signedAtEpochMs()
                     && !envelope.filesDigest().equals(candidate.signedFilesDigest))
                 throw new IOException("Signed package equivocation rejected: different digest at the same signed_at");
+            if (!"CID".equals(trust.sourceKind())) {
+                if (envelope.expiresAtEpochMs() <= 0) {
+                    throw new IOException("Signed subscription requires expires_at_epoch_ms");
+                }
+                if (envelope.expiresAtEpochMs() <= System.currentTimeMillis()) {
+                    throw new ExpiredSubscriptionSignatureException(envelope.expiresAtEpochMs());
+                }
+            }
             candidate.signedFilesDigest = envelope.filesDigest();
             candidate.trustedIpnsId = result.ipnsId();
             candidate.keyScope = result.keyScope().wireValue();
             candidate.signedAtEpochMs = envelope.signedAtEpochMs();
+            candidate.signedExpiresAtEpochMs = envelope.expiresAtEpochMs();
             candidate.authenticatedPackageId = envelope.id();
         }
     }
@@ -649,6 +706,44 @@ public final class PackageService {
             }
             // A mutable pointer change never authorizes a new publisher.
             cfg.saveLocked(dataDir);
+        }
+    }
+
+    /**
+     * Explicitly freezes a live subscription into an immutable {@code snapshot} pinned to its last
+     * verified local archive CID ({@code resolvedCid}, falling back to {@code lastCid}).
+     * Preserves installed files, Kubo pins, stored generation artifacts, and verified publisher trust.
+     */
+    public String freezeSubscriptionToArchiveCid(String id) throws IOException {
+        if (id == null || id.isBlank()) throw new IOException("Subscription ID is required");
+        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+            if (Files.exists(dataDir.resolve("tx.journal"), LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Recover the pending transaction before converting a subscription");
+            var cfg = ChickPkgConfig.load(dataDir);
+            var old = cfg.subscriptions.stream().filter(s -> s.id().equals(id)).findFirst()
+                    .orElseThrow(() -> new IOException("Unknown subscription: " + id));
+            if (old.sourceKind() == SourceKind.snapshot) {
+                throw new IOException("Subscription is already a snapshot: " + id);
+            }
+            var state = ChickPkgConfig.State.load(dataDir);
+            var rec = state.packages.get(id);
+            String archiveCid = rec == null ? "" : (!rec.resolvedCid.isBlank() ? rec.resolvedCid : rec.lastCid);
+            if (archiveCid == null || archiveCid.isBlank() || !KuboClient.isValidCid(archiveCid)) {
+                throw new IOException("No verified archive CID available for " + id);
+            }
+            var replacement = new ChickPkgConfig.Subscription(
+                    id, old.name(), archiveCid, old.enabled(), SourceKind.snapshot, old.mode());
+            cfg.subscriptions.set(cfg.subscriptions.indexOf(old), replacement);
+            rec.address = archiveCid;
+            rec.sourceKind = "CID";
+            rec.delegatedIpns = "";
+            rec.resolvedCid = archiveCid;
+            rec.stale = false;
+            rec.lifecycle = ChickPkgConfig.lifecycleOf(replacement, rec);
+            PackageIndexStore.clearStale(dataDir, id);
+            state.save(dataDir);
+            cfg.saveLocked(dataDir);
+            return archiveCid;
         }
     }
 

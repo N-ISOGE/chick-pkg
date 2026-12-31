@@ -55,6 +55,17 @@ public final class LocalPackageSigner {
 
     public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord key,
             long minPreviousSignedAt, String delegatedIpns) throws IOException {
+        return signLocalPackage(packageDir, dataDir, key, minPreviousSignedAt, delegatedIpns, null, null);
+    }
+
+    /**
+     * Signs a local package directory with explicit optional expiry ({@code expiresAtEpochMsOrNull}:
+     * {@code null} defaults to {@code now + DEFAULT_SUBSCRIPTION_EXPIRY_MS} when {@code delegatedIpns}
+     * is non-empty, or {@code 0} for CID-only archive snapshots) and optional publisher {@code keyRotation}.
+     */
+    public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord key,
+            long minPreviousSignedAt, String delegatedIpns, Long expiresAtEpochMsOrNull,
+            PackageSigner.KeyRotation keyRotation) throws IOException {
         String cleanDelegated = PackageSigner.checkSigningKey(key, delegatedIpns);
         var scanned = BgaClassifier.scanLocalPackage(packageDir, dataDir);
         ChickPkgToml meta = scanned.metadata();
@@ -75,8 +86,19 @@ public final class LocalPackageSigner {
         }
         if (previous == Long.MAX_VALUE) throw new IOException("Signature timestamp overflow");
         long now = Math.max(System.currentTimeMillis(), previous + 1);
+        long expiresAt;
+        if (expiresAtEpochMsOrNull != null) {
+            expiresAt = expiresAtEpochMsOrNull;
+        } else if (!cleanDelegated.isEmpty()) {
+            if (Long.MAX_VALUE - now < PackageSigner.DEFAULT_SUBSCRIPTION_EXPIRY_MS) {
+                throw new IOException("Signature expiry overflow");
+            }
+            expiresAt = now + PackageSigner.DEFAULT_SUBSCRIPTION_EXPIRY_MS;
+        } else {
+            expiresAt = 0L;
+        }
         SignedEnvelope env = PackageSigner.sign(key, meta.id, meta.version, filesDigest, meta.subpackages,
-                cleanDelegated, now);
+                cleanDelegated, now, expiresAt, keyRotation);
         AtomicFiles.writeAtomicDurable(sigPath, JsonCodec.stringifyPretty(env.toMap()));
         var verification = verifyLocalPackage(packageDir, key.ipnsId(), cleanDelegated.isBlank() ? null : cleanDelegated);
         if (!verification.valid() || !env.equals(PackageSigner.parseEnvelope(Files.readString(sigPath))))
@@ -93,11 +115,17 @@ public final class LocalPackageSigner {
 
     public static SignedEnvelope canReuseExistingSignature(Path packageDir, BgaClassifier.ClassifiedPackage scan,
             ChickPkgKeyStore.KeyRecord key) throws IOException {
-        return canReuseExistingSignature(packageDir, scan, key, "");
+        return canReuseExistingSignature(packageDir, scan, key, "", null, null);
     }
 
     public static SignedEnvelope canReuseExistingSignature(Path packageDir, BgaClassifier.ClassifiedPackage scan,
             ChickPkgKeyStore.KeyRecord key, String requestedDelegatedIpns) throws IOException {
+        return canReuseExistingSignature(packageDir, scan, key, requestedDelegatedIpns, null, null);
+    }
+
+    public static SignedEnvelope canReuseExistingSignature(Path packageDir, BgaClassifier.ClassifiedPackage scan,
+            ChickPkgKeyStore.KeyRecord key, String requestedDelegatedIpns,
+            Long requestedExpiresInMs, PackageSigner.KeyRotation requestedRotation) throws IOException {
         if (key.keyScope() != KeyScope.publisher) return null;
         String wantedDelegated = requestedDelegatedIpns == null ? "" : requestedDelegatedIpns;
         Path path = packageDir.resolve(PackageSigner.SIG_FILE_NAME);
@@ -108,6 +136,12 @@ public final class LocalPackageSigner {
                     || !env.keyAlgo().equals(key.keyAlgo()) || !env.keyFormat().equals(key.keyFormat())
                     || env.keyScope() != KeyScope.publisher
                     || !env.delegatedIpns().equals(wantedDelegated)) return null;
+            if (requestedRotation != null && !Objects.equals(env.keyRotation(), requestedRotation)) return null;
+            if (requestedExpiresInMs != null) return null;
+            if (!wantedDelegated.isEmpty()
+                    && (env.expiresAtEpochMs() <= 0 || env.expiresAtEpochMs() <= System.currentTimeMillis())) {
+                return null;
+            }
             return verifyScan(env, scan, key.ipnsId(), wantedDelegated.isBlank() ? null : wantedDelegated).valid()
                     ? env : null;
         } catch (IOException | IllegalArgumentException invalid) {

@@ -92,6 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
+        run("Key rotation, live IPNS expires_at_epoch_ms freeze defense and Archive CID dual-use (Group 40)",
+                ChickPkgRotationExpiryTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 

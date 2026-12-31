@@ -471,10 +471,10 @@ public final class ChickPkgConfig {
         public static final class PackageRecord {
             private static final Set<String> KNOWN_FIELDS = Set.of(
                     "id", "origin", "name", "installRoot", "address", "lifecycle", "trustedIpnsId",
-                    "signedAtEpochMs", "authenticatedPackageId", "signedFilesDigest", "keyScope", "lastCid",
-                    "installedScope", "resolvedCid", "resolvedAtEpochMs", "stale", "pendingIndexCid",
-                    "directPins", "pinnedCid", "includeBga", "tracksExclusions", "lastSyncEpochMs", "files",
-                    "chartHashIndex", "delegatedIpns", "sourceKind");
+                    "signedAtEpochMs", "signedExpiresAtEpochMs", "authenticatedPackageId", "signedFilesDigest",
+                    "keyScope", "lastCid", "installedScope", "resolvedCid", "resolvedAtEpochMs", "stale",
+                    "pendingIndexCid", "directPins", "pinnedCid", "includeBga", "tracksExclusions",
+                    "lastSyncEpochMs", "files", "chartHashIndex", "delegatedIpns", "sourceKind");
             private final Map<String, Object> extraFields = new LinkedHashMap<>();
             public String id;
             public String origin = "SUBSCRIPTION";
@@ -489,6 +489,7 @@ public final class ChickPkgConfig {
             public String pendingIndexCid = "";
             public String trustedIpnsId = "";
             public long signedAtEpochMs;
+            public long signedExpiresAtEpochMs;
             public String authenticatedPackageId = "";
             public String signedFilesDigest = "";
             public String keyScope = "";
@@ -518,6 +519,7 @@ public final class ChickPkgConfig {
                 m.put("lifecycle", lifecycle.name());
                 m.put("trustedIpnsId", trustedIpnsId);
                 m.put("signedAtEpochMs", signedAtEpochMs);
+                if (signedExpiresAtEpochMs > 0) m.put("signedExpiresAtEpochMs", signedExpiresAtEpochMs);
                 m.put("authenticatedPackageId", authenticatedPackageId);
                 if (!signedFilesDigest.isBlank()) m.put("signedFilesDigest", signedFilesDigest);
                 m.put("keyScope", keyScope);
@@ -553,6 +555,7 @@ public final class ChickPkgConfig {
                 r.trustedIpnsId = nonNull(JsonCodec.asString(pm, "trustedIpnsId"));
                 Long signedAt = JsonCodec.asLong(pm, "signedAtEpochMs");
                 r.signedAtEpochMs = signedAt == null ? 0L : signedAt;
+                r.signedExpiresAtEpochMs = Math.max(0L, number(pm, "signedExpiresAtEpochMs"));
                 r.authenticatedPackageId = nonNull(JsonCodec.asString(pm, "authenticatedPackageId"));
                 r.signedFilesDigest = nonNull(JsonCodec.asString(pm, "signedFilesDigest"));
                 String scope = nonNull(JsonCodec.asString(pm, "installedScope"));

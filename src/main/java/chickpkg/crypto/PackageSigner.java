@@ -10,16 +10,45 @@ import java.util.*;
 
 /**
  * Offline cryptographic core of self-describing package signatures (2-tier TUF-lite delegation,
- * {@code chick-pkg-sig-v3}): length-prefixed canonical payload and files digest, crypto-agility metadata
- * (key_algo / key_format), Ed25519 sign / verify, and chained subpackage verification.
+ * {@code chick-pkg-sig-v4}): length-prefixed canonical payload and files digest, crypto-agility metadata
+ * (key_algo / key_format), live-subscription expiry ({@code expires_at_epoch_ms}), signed publisher key
+ * rotation ({@code key_rotation}), Ed25519 sign / verify, and chained subpackage verification.
  * Works only on the pure value records below; scanning package folders lives in {@code chickpkg.pkg}.
  */
 public final class PackageSigner {
     public static final String SIG_FILE_NAME = "chick-pkg-sig.json";
     public static final int SIG_SCHEMA = 1;
-    public static final String PAYLOAD_HEADER = "chick-pkg-sig-v3";
+    public static final String PAYLOAD_HEADER = "chick-pkg-sig-v4";
+    public static final String ROTATION_PAYLOAD_HEADER = "chick-pkg-key-rotation-v1";
+    /** Default live-subscription signature TTL (30 days) when signing an IPNS-delegated release. */
+    public static final long DEFAULT_SUBSCRIPTION_EXPIRY_MS = 30L * 24L * 60L * 60L * 1000L;
 
     public enum AuthoringState { DRAFT, INDEXED, SIGNED, DIRTY, INVALID }
+
+    /**
+     * Signed publisher key rotation statement: the previous offline {@code publisher} key signs
+     * the new offline {@code publisher} public key so existing subscribers can automatically
+     * succeed their TOFU trust anchor without manual re-pinning.
+     */
+    public record KeyRotation(
+            String previousPublicKeyB64,
+            String previousIpnsId,
+            String newPublicKeyB64,
+            String newIpnsId,
+            long rotatedAtEpochMs,
+            String signatureB64
+    ) {
+        public Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("previous_public_key", previousPublicKeyB64);
+            m.put("previous_ipns_id", previousIpnsId);
+            m.put("new_public_key", newPublicKeyB64);
+            m.put("new_ipns_id", newIpnsId);
+            m.put("rotated_at_epoch_ms", rotatedAtEpochMs);
+            m.put("signature", signatureB64);
+            return m;
+        }
+    }
 
     /**
      * Compositional subpackage reference covered by the parent signature:
@@ -47,10 +76,31 @@ public final class PackageSigner {
             String filesDigest,
             List<SubpackageEntry> subpackages,
             long signedAtEpochMs,
+            long expiresAtEpochMs,
+            KeyRotation keyRotation,
             String signatureB64
     ) {
         public SignedEnvelope {
             delegatedIpns = delegatedIpns == null ? "" : delegatedIpns;
+        }
+
+        public SignedEnvelope(
+                int schema,
+                String id,
+                String version,
+                String keyAlgo,
+                String keyFormat,
+                KeyScope keyScope,
+                String publicKeyB64,
+                String ipnsId,
+                String delegatedIpns,
+                String filesDigest,
+                List<SubpackageEntry> subpackages,
+                long signedAtEpochMs,
+                String signatureB64
+        ) {
+            this(schema, id, version, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, delegatedIpns,
+                    filesDigest, subpackages, signedAtEpochMs, 0L, null, signatureB64);
         }
 
         public SignedEnvelope(
@@ -68,7 +118,7 @@ public final class PackageSigner {
                 String signatureB64
         ) {
             this(schema, id, version, keyAlgo, keyFormat, keyScope, publicKeyB64, ipnsId, "",
-                    filesDigest, subpackages, signedAtEpochMs, signatureB64);
+                    filesDigest, subpackages, signedAtEpochMs, 0L, null, signatureB64);
         }
 
         public SignedEnvelope(
@@ -84,7 +134,7 @@ public final class PackageSigner {
                 String signatureB64
         ) {
             this(schema, id, version, ChickPkgKeyStore.DEFAULT_KEY_ALGO, ChickPkgKeyStore.DEFAULT_KEY_FORMAT,
-                    keyScope, publicKeyB64, ipnsId, "", filesDigest, subpackages, signedAtEpochMs, signatureB64);
+                    keyScope, publicKeyB64, ipnsId, "", filesDigest, subpackages, signedAtEpochMs, 0L, null, signatureB64);
         }
 
         public Map<String, Object> toMap() {
@@ -112,6 +162,8 @@ public final class PackageSigner {
             }
             m.put("subpackages", subs);
             m.put("signed_at_epoch_ms", signedAtEpochMs);
+            m.put("expires_at_epoch_ms", expiresAtEpochMs);
+            if (keyRotation != null) m.put("key_rotation", keyRotation.toMap());
             m.put("signature", signatureB64);
             return m;
         }
@@ -141,7 +193,58 @@ public final class PackageSigner {
         return HexFormat.of().formatHex(md.digest());
     }
 
-    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 ({@code chick-pkg-sig-v3}). */
+    /** Length-prefixed unambiguous canonical payload bytes for a publisher key rotation statement. */
+    public static byte[] canonicalRotationPayload(
+            String previousPublicKeyB64,
+            String previousIpnsId,
+            String newPublicKeyB64,
+            String newIpnsId,
+            long rotatedAtEpochMs
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(ROTATION_PAYLOAD_HEADER).append('\n');
+        appendField(sb, "previous_public_key", previousPublicKeyB64);
+        appendField(sb, "previous_ipns_id", previousIpnsId);
+        appendField(sb, "new_public_key", newPublicKeyB64);
+        appendField(sb, "new_ipns_id", newIpnsId);
+        appendField(sb, "rotated_at", Long.toString(rotatedAtEpochMs));
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Signs a publisher key rotation statement using {@code previousPublisherKey} to authorize
+     * {@code newPublisherKey}. Both keys MUST be offline {@code publisher} keys with distinct identities.
+     */
+    public static KeyRotation createKeyRotation(
+            ChickPkgKeyStore.KeyRecord previousPublisherKey,
+            ChickPkgKeyStore.KeyRecord newPublisherKey,
+            long rotatedAtEpochMs
+    ) throws IOException {
+        if (previousPublisherKey == null || newPublisherKey == null) {
+            throw new IOException("Both previous and new publisher keys are required for key rotation");
+        }
+        if (previousPublisherKey.keyScope() != KeyScope.publisher || newPublisherKey.keyScope() != KeyScope.publisher) {
+            throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+        }
+        ChickPkgKeyStore.verifyKeyPair(previousPublisherKey);
+        ChickPkgKeyStore.verifyKeyPair(newPublisherKey);
+        if (previousPublisherKey.ipnsId().equals(newPublisherKey.ipnsId())) {
+            throw new IOException("Rotation must target a different publisher key");
+        }
+        if (rotatedAtEpochMs <= 0) {
+            throw new IOException("Invalid key rotation timestamp");
+        }
+        byte[] payload = canonicalRotationPayload(
+                previousPublisherKey.publicKeyB64(), previousPublisherKey.ipnsId(),
+                newPublisherKey.publicKeyB64(), newPublisherKey.ipnsId(), rotatedAtEpochMs);
+        byte[] sig = ChickPkgKeyStore.sign(previousPublisherKey, payload);
+        return new KeyRotation(
+                previousPublisherKey.publicKeyB64(), previousPublisherKey.ipnsId(),
+                newPublisherKey.publicKeyB64(), newPublisherKey.ipnsId(),
+                rotatedAtEpochMs, Base64.getEncoder().encodeToString(sig));
+    }
+
+    /** Length-prefixed unambiguous canonical payload bytes signed by Ed25519 ({@code chick-pkg-sig-v4}). */
     public static byte[] canonicalSigningPayload(
             String id,
             String version,
@@ -155,7 +258,7 @@ public final class PackageSigner {
             long signedAtEpochMs
     ) {
         return canonicalSigningPayload(id, version, keyAlgo, keyFormat, keyScope, publicKeyB64,
-                ipnsId, "", filesDigest, subpackages, signedAtEpochMs);
+                ipnsId, "", filesDigest, subpackages, signedAtEpochMs, 0L, null);
     }
 
     public static byte[] canonicalSigningPayload(
@@ -171,6 +274,25 @@ public final class PackageSigner {
             List<SubpackageEntry> subpackages,
             long signedAtEpochMs
     ) {
+        return canonicalSigningPayload(id, version, keyAlgo, keyFormat, keyScope, publicKeyB64,
+                ipnsId, delegatedIpns, filesDigest, subpackages, signedAtEpochMs, 0L, null);
+    }
+
+    public static byte[] canonicalSigningPayload(
+            String id,
+            String version,
+            String keyAlgo,
+            String keyFormat,
+            KeyScope keyScope,
+            String publicKeyB64,
+            String ipnsId,
+            String delegatedIpns,
+            String filesDigest,
+            List<SubpackageEntry> subpackages,
+            long signedAtEpochMs,
+            long expiresAtEpochMs,
+            KeyRotation keyRotation
+    ) {
         StringBuilder sb = new StringBuilder();
         sb.append(PAYLOAD_HEADER).append('\n');
         appendField(sb, "id", id);
@@ -183,6 +305,10 @@ public final class PackageSigner {
         appendField(sb, "delegated_ipns", delegatedIpns == null ? "" : delegatedIpns);
         appendField(sb, "files_digest", filesDigest);
         appendField(sb, "signed_at", Long.toString(signedAtEpochMs));
+        appendField(sb, "expires_at", Long.toString(expiresAtEpochMs));
+        appendField(sb, "rotation_prev_ipns_id", keyRotation == null ? "" : keyRotation.previousIpnsId());
+        appendField(sb, "rotation_rotated_at", keyRotation == null ? "0" : Long.toString(keyRotation.rotatedAtEpochMs()));
+        appendField(sb, "rotation_signature", keyRotation == null ? "" : keyRotation.signatureB64());
         List<SubpackageEntry> sorted = new ArrayList<>(subpackages);
         sorted.sort(Comparator.comparing(SubpackageEntry::id));
         appendField(sb, "sub_count", Integer.toString(sorted.size()));
@@ -214,18 +340,34 @@ public final class PackageSigner {
         return validateDelegatedIpns(delegatedIpns, key.ipnsId());
     }
 
-    /** Signs the canonical v3 payload for already-digested package contents; no file system access. */
+    /** Signs the canonical v4 payload for already-digested package contents; no file system access. */
     public static SignedEnvelope sign(ChickPkgKeyStore.KeyRecord key, String id, String version, String filesDigest,
             List<SubpackageEntry> subpackages, String delegatedIpns, long signedAtEpochMs) throws IOException {
+        return sign(key, id, version, filesDigest, subpackages, delegatedIpns, signedAtEpochMs, 0L, null);
+    }
+
+    /** Signs the canonical v4 payload with optional expiry and publisher key rotation statement. */
+    public static SignedEnvelope sign(ChickPkgKeyStore.KeyRecord key, String id, String version, String filesDigest,
+            List<SubpackageEntry> subpackages, String delegatedIpns, long signedAtEpochMs,
+            long expiresAtEpochMs, KeyRotation keyRotation) throws IOException {
         String cleanDelegated = checkSigningKey(key, delegatedIpns);
+        if (signedAtEpochMs <= 0) throw new IOException("Invalid signature timestamp");
+        if (expiresAtEpochMs < 0 || (expiresAtEpochMs > 0 && expiresAtEpochMs <= signedAtEpochMs)) {
+            throw new IOException("Invalid signature expiry");
+        }
+        if (keyRotation != null) {
+            String rotErr = validateKeyRotation(keyRotation, key.publicKeyB64(), key.ipnsId(), cleanDelegated);
+            if (rotErr != null) throw new IOException(rotErr);
+        }
         byte[] payload = canonicalSigningPayload(
                 id, version, key.keyAlgo(), key.keyFormat(), KeyScope.publisher,
-                key.publicKeyB64(), key.ipnsId(), cleanDelegated, filesDigest, subpackages, signedAtEpochMs);
+                key.publicKeyB64(), key.ipnsId(), cleanDelegated, filesDigest, subpackages,
+                signedAtEpochMs, expiresAtEpochMs, keyRotation);
         byte[] sigBytes = ChickPkgKeyStore.sign(key, payload);
         return new SignedEnvelope(
                 SIG_SCHEMA, id, version, key.keyAlgo(), key.keyFormat(), KeyScope.publisher,
                 key.publicKeyB64(), key.ipnsId(), cleanDelegated, filesDigest, subpackages,
-                signedAtEpochMs, Base64.getEncoder().encodeToString(sigBytes));
+                signedAtEpochMs, expiresAtEpochMs, keyRotation, Base64.getEncoder().encodeToString(sigBytes));
     }
 
     public static String validateDelegatedIpns(String delegatedIpns, String signerIpnsId) throws IOException {
@@ -272,6 +414,28 @@ public final class PackageSigner {
         String filesDigest = requireText(m, "files_digest");
         Long signedAt = JsonCodec.asLong(m, "signed_at_epoch_ms");
         if (signedAt == null || signedAt <= 0) throw new IOException("Invalid signature timestamp");
+        long expiresAt = 0L;
+        if (m.containsKey("expires_at_epoch_ms")) {
+            Long rawExpires = JsonCodec.asLong(m, "expires_at_epoch_ms");
+            if (rawExpires == null || rawExpires < 0 || (rawExpires > 0 && rawExpires <= signedAt)) {
+                throw new IOException("Invalid signature expiry");
+            }
+            expiresAt = rawExpires;
+        }
+        KeyRotation keyRotation = null;
+        if (m.containsKey("key_rotation")) {
+            Map<String, Object> rm = JsonCodec.asObject(m, "key_rotation");
+            if (rm == null) throw new IOException("Invalid key_rotation");
+            Long rotatedAt = JsonCodec.asLong(rm, "rotated_at_epoch_ms");
+            if (rotatedAt == null || rotatedAt <= 0) throw new IOException("Invalid key rotation timestamp");
+            keyRotation = new KeyRotation(
+                    requireText(rm, "previous_public_key"),
+                    requireText(rm, "previous_ipns_id"),
+                    requireText(rm, "new_public_key"),
+                    requireText(rm, "new_ipns_id"),
+                    rotatedAt,
+                    requireText(rm, "signature"));
+        }
         String sigB64 = requireText(m, "signature");
         List<SubpackageEntry> subs = new ArrayList<>();
         List<Object> rawSubs = JsonCodec.asList(m, "subpackages");
@@ -288,7 +452,7 @@ public final class PackageSigner {
                     (String) sm.getOrDefault("public_key", "")));
         }
         return new SignedEnvelope(SIG_SCHEMA, id, version, keyAlgo, keyFormat, scope, pubB64, ipnsId,
-                delegatedIpns, filesDigest, subs, signedAt, sigB64);
+                delegatedIpns, filesDigest, subs, signedAt, expiresAt, keyRotation, sigB64);
     }
 
     /** Verifies a parsed signature envelope against expected id, files digest, subpackages, and optional trusted key. */
@@ -324,6 +488,9 @@ public final class PackageSigner {
         if (!ChickPkgKeyStore.DEFAULT_KEY_ALGO.equals(env.keyAlgo())) {
             return invalid(env, "Unsupported key_algo: " + env.keyAlgo());
         }
+        if (env.expiresAtEpochMs() < 0 || (env.expiresAtEpochMs() > 0 && env.expiresAtEpochMs() <= env.signedAtEpochMs())) {
+            return invalid(env, "Invalid signature expiry");
+        }
         byte[] rawPub;
         byte[] sigBytes;
         try {
@@ -352,16 +519,26 @@ public final class PackageSigner {
                 return invalid(env, "Delegated IPNS mismatch");
             }
         }
+        byte[] rotatedFromPub = null;
+        if (env.keyRotation() != null) {
+            String rotErr = validateKeyRotation(env.keyRotation(), env.publicKeyB64(), env.ipnsId(), env.delegatedIpns());
+            if (rotErr != null) {
+                return invalid(env, rotErr);
+            }
+            rotatedFromPub = Base64.getDecoder().decode(env.keyRotation().previousPublicKeyB64());
+        }
         if (trustedKeyOrIpns != null && !trustedKeyOrIpns.isBlank()) {
             byte[] trusted = ChickPkgKeyStore.resolveTrustedPublicKey(trustedKeyOrIpns);
-            if (!Arrays.equals(rawPub, trusted)) {
+            boolean directMatch = Arrays.equals(rawPub, trusted);
+            boolean rotatedMatch = rotatedFromPub != null && Arrays.equals(rotatedFromPub, trusted);
+            if (!directMatch && !rotatedMatch) {
                 return invalid(env, "Signer public key does not match trusted key/IPNS");
             }
         }
         byte[] payload = canonicalSigningPayload(
                 env.id(), env.version(), env.keyAlgo(), env.keyFormat(), env.keyScope(),
                 env.publicKeyB64(), env.ipnsId(), env.delegatedIpns(), env.filesDigest(),
-                env.subpackages(), env.signedAtEpochMs());
+                env.subpackages(), env.signedAtEpochMs(), env.expiresAtEpochMs(), env.keyRotation());
         if (!ChickPkgKeyStore.verify(rawPub, payload, sigBytes)) {
             return invalid(env, "Invalid Ed25519 signature");
         }
@@ -377,6 +554,48 @@ public final class PackageSigner {
                     env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.DIRTY);
         }
         return new VerificationResult(true, "OK", env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.SIGNED);
+    }
+
+    public static String validateKeyRotation(KeyRotation rot, String envelopePubB64,
+            String envelopeIpnsId, String delegatedIpns) throws IOException {
+        if (rot.rotatedAtEpochMs() <= 0) return "Invalid key rotation timestamp";
+        byte[] prevPub;
+        byte[] newPub;
+        byte[] rotSig;
+        try {
+            prevPub = Base64.getDecoder().decode(rot.previousPublicKeyB64());
+            newPub = Base64.getDecoder().decode(rot.newPublicKeyB64());
+            rotSig = Base64.getDecoder().decode(rot.signatureB64());
+        } catch (IllegalArgumentException e) {
+            return "Malformed base64 in key_rotation";
+        }
+        if (prevPub.length != 32 || newPub.length != 32) {
+            return "Invalid public key length in key_rotation";
+        }
+        String derivedPrev = ChickPkgKeyStore.ipnsIdFromRawPublicKey(prevPub);
+        String derivedNew = ChickPkgKeyStore.ipnsIdFromRawPublicKey(newPub);
+        if (!derivedPrev.equals(rot.previousIpnsId())) {
+            return "Rotation previous_ipns_id does not match previous_public_key";
+        }
+        if (!derivedNew.equals(rot.newIpnsId())) {
+            return "Rotation new_ipns_id does not match new_public_key";
+        }
+        if (rot.previousIpnsId().equals(rot.newIpnsId())) {
+            return "Rotation must target a different publisher key";
+        }
+        if (!rot.newIpnsId().equals(envelopeIpnsId) || !rot.newPublicKeyB64().equals(envelopePubB64)) {
+            return "Rotation target does not match envelope signer";
+        }
+        if (delegatedIpns != null && !delegatedIpns.isEmpty() && delegatedIpns.equals(rot.previousIpnsId())) {
+            return "Delegated IPNS must not equal publisher signer key";
+        }
+        byte[] rotPayload = canonicalRotationPayload(
+                rot.previousPublicKeyB64(), rot.previousIpnsId(),
+                rot.newPublicKeyB64(), rot.newIpnsId(), rot.rotatedAtEpochMs());
+        if (!ChickPkgKeyStore.verify(prevPub, rotPayload, rotSig)) {
+            return "Invalid key rotation signature";
+        }
+        return null;
     }
 
     /**

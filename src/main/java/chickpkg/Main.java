@@ -49,9 +49,10 @@ public final class Main {
                 case "--allow-republish-change", "--ipns", "--no-mfs", "--no-seeding", "--verify-hashes",
                         "--include-parent", "--keep-pins", "--allow-offline", "--published" ->
                         options.put(option, "true");
-                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
-                        "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
-                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address", "--locale" -> {
+                case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--rotate-from",
+                        "--expires-in", "--scope", "--bind-package", "--passphrase-env", "--code", "--trusted",
+                        "--dir", "--id", "--lifetime", "--confirm-peer", "--sha256", "--md5", "--mode",
+                        "--address", "--locale" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
                         writeJson(errors, Map.of("ok", false, "error", "Missing option value: " + option));
                         System.exit(2);
@@ -134,15 +135,15 @@ public final class Main {
         Set<String> allowed = switch (cmd) {
             case "key-gen" -> Set.of("--name", "--scope", "--bind-package");
             case "key-rename" -> Set.of("--id", "--name");
-            case "key-delete", "sync" -> Set.of("--id");
+            case "key-delete", "sync", "freeze-to-cid" -> Set.of("--id");
             case "key-export-recovery" -> Set.of("--id", "--passphrase-env");
             case "key-import-recovery" -> Set.of("--code", "--passphrase-env");
             case "key-import-kubo" -> Set.of("--name", "--id", "--confirm-peer");
             case "meta-get", "meta-save", "scan-local" -> Set.of("--dir");
-            case "sign" -> Set.of("--dir", "--key", "--ipns-key");
+            case "sign" -> Set.of("--dir", "--key", "--ipns-key", "--rotate-from", "--expires-in");
             case "verify-sig" -> Set.of("--dir", "--trusted");
-            case "publish" -> Set.of("--dir", "--key", "--ipns", "--ipns-key", "--lifetime", "--confirm-peer",
-                    "--allow-republish-change", "--no-seeding", "--no-mfs");
+            case "publish" -> Set.of("--dir", "--key", "--rotate-from", "--ipns", "--ipns-key", "--lifetime",
+                    "--expires-in", "--confirm-peer", "--allow-republish-change", "--no-seeding", "--no-mfs");
             case "publish-ipns-only" -> Set.of("--id", "--cid", "--key", "--ipns-key", "--lifetime", "--confirm-peer");
             case "reconcile" -> Set.of("--id", "--verify-hashes");
             case "peer-ack" -> Set.of("--confirm-peer");
@@ -283,9 +284,10 @@ public final class Main {
                 PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
                         ? null : new PackageService.KeyExportApproval(null, confirmPeer.trim(), false);
                 boolean keepSeedingAndMfs = !options.containsKey("--no-mfs") && !options.containsKey("--no-seeding");
+                Long expiresInMs = parseDurationMsOptional(options.get("--expires-in"));
                 var result = PackagePublisher.publish(dataDir, gameBaseDir, scanDir,
-                        options.get("--key"), options.get("--ipns-key"),
-                        keepSeedingAndMfs, options.containsKey("--ipns"), options.get("--lifetime"),
+                        options.get("--key"), options.get("--rotate-from"), options.get("--ipns-key"),
+                        keepSeedingAndMfs, options.containsKey("--ipns"), options.get("--lifetime"), expiresInMs,
                         approval, new KuboClient.CancellationToken(), System.err::println, null,
                         options.containsKey("--allow-republish-change"));
                 resp.put("ok", true);
@@ -327,7 +329,19 @@ public final class Main {
                     if (!bound.ipnsId().equals(ipnsKey.ipnsId())) throw new IOException("Keystore key changed");
                     delegatedIpns = bound.ipnsId();
                 }
-                var envelope = LocalPackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
+                PackageSigner.KeyRotation keyRotation = null;
+                String rotateFrom = options.get("--rotate-from");
+                if (rotateFrom != null && !rotateFrom.isBlank()) {
+                    var prevKey = ChickPkgKeyStore.loadKey(dataDir, rotateFrom);
+                    keyRotation = PackageSigner.createKeyRotation(prevKey, publisherKey, System.currentTimeMillis());
+                }
+                Long expiresInMs = parseDurationMsOptional(options.get("--expires-in"));
+                Long explicitExpiresAt = null;
+                if (expiresInMs != null) {
+                    explicitExpiresAt = expiresInMs == 0L ? 0L : Math.addExact(System.currentTimeMillis(), expiresInMs);
+                }
+                var envelope = LocalPackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L,
+                        delegatedIpns, explicitExpiresAt, keyRotation);
                 resp.put("ok", true);
                 resp.putAll(envelope.toMap());
                 resp.put("authoring_state", PackageSigner.AuthoringState.SIGNED.name());
@@ -386,11 +400,15 @@ public final class Main {
                     item.put("id", sub.id());
                     item.put("name", sub.name());
                     item.put("address", sub.source());
+                    item.put("sourceKind", sub.sourceKind().name());
                     item.put("lifecycle", ChickPkgConfig.lifecycleOf(sub, rec).name());
                     item.put("seedingState", pinView.seedingState().name());
                     item.put("trustedIpnsId", rec == null ? "" : rec.trustedIpnsId);
                     item.put("keyScope", rec == null ? "" : rec.keyScope);
                     item.put("lastCid", rec == null ? "" : rec.lastCid);
+                    item.put("resolvedCid", rec == null ? "" : rec.resolvedCid);
+                    item.put("signedExpiresAtEpochMs", rec == null ? 0L : rec.signedExpiresAtEpochMs);
+                    item.put("stale", rec != null && rec.stale);
                     item.put("pinnedCid", pinView.pinnedCid());
                     item.put("lastSyncEpochMs", rec == null ? 0L : rec.lastSyncEpochMs);
                     items.add(item);
@@ -404,6 +422,14 @@ public final class Main {
                         targetId, new KuboClient.CancellationToken(), null);
                 resp.put("ok", true);
                 resp.put("results", summaries.stream().map(PackageService.SyncSummary::toMap).toList());
+            }
+            case "freeze-to-cid" -> {
+                if (targetId == null || targetId.isBlank()) throw new IOException("--id is required for freeze-to-cid");
+                String archiveCid = svc.freezeSubscriptionToArchiveCid(targetId);
+                resp.put("ok", true);
+                resp.put("id", targetId);
+                resp.put("archiveCid", archiveCid);
+                resp.put("sourceKind", ChickPkgConfig.SourceKind.snapshot.name());
             }
             case "reconcile" -> {
                 resp.put("ok", true);
@@ -522,6 +548,33 @@ public final class Main {
             System.exit(1);
     }
 
+    private static Long parseDurationMsOptional(String raw) throws IOException {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if ("0".equals(s)) return 0L;
+        if (s.length() < 2) throw new IOException("Invalid duration: " + raw);
+        char unit = s.charAt(s.length() - 1);
+        long multiplier = switch (unit) {
+            case 's' -> 1_000L;
+            case 'm' -> 60_000L;
+            case 'h' -> 3_600_000L;
+            case 'd' -> 86_400_000L;
+            default -> throw new IOException("Invalid duration unit (expected s, m, h, d, or 0): " + raw);
+        };
+        long amount;
+        try {
+            amount = Long.parseLong(s.substring(0, s.length() - 1));
+        } catch (NumberFormatException e) {
+            throw new IOException("Invalid duration: " + raw, e);
+        }
+        if (amount < 0) throw new IOException("Invalid duration: " + raw);
+        try {
+            return Math.multiplyExact(amount, multiplier);
+        } catch (ArithmeticException e) {
+            throw new IOException("Duration overflow: " + raw, e);
+        }
+    }
+
     private static char[] readPassphraseEnv(String envName) throws IOException {
         if (envName == null || envName.isBlank()) {
             throw new IOException("--passphrase-env is required");
@@ -538,9 +591,10 @@ public final class Main {
     }
 
     private static void printUsage() {
-        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|recover|inspect|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
+        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|freeze-to-cid|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|recover|inspect|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
         System.err.println("  --gui [--locale ko|ja|en]  (else CHICK_PKG_LOCALE / -Dchickpkg.locale, config.toml [ui] locale, host config, JVM default)");
         System.err.println("  --cli inspect --address <ipns://k51...|example.org|bafy...>  (or --id <subscription>)");
+        System.err.println("  --cli freeze-to-cid --id <id>  (freeze subscription to its last verified archive CID snapshot)");
         System.err.println("  --cli recover  (offline journal recovery)");
         System.err.println("  --cli key-gen --name <displayName> [--scope publisher|package] [--bind-package <id>]");
         System.err.println("  --cli key-rename --id <keyIdOrName> --name <newDisplayName>");
@@ -548,8 +602,8 @@ public final class Main {
         System.err.println("  --cli key-export-recovery --id <keyIdOrName> --passphrase-env <ENV>");
         System.err.println("  --cli key-import-recovery --code <code> --passphrase-env <ENV>");
         System.err.println("  --cli key-import-kubo --name <packageKeyOrId> [--confirm-peer <peerId>]");
-        System.err.println("  --cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>]");
-        System.err.println("  --cli publish --dir <path> --key <publisherKey> [--ipns --ipns-key <packageKey>] [--no-seeding|--no-mfs] [--lifetime 8760h] [--allow-republish-change] [--confirm-peer <peerId>]");
+        System.err.println("  --cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>] [--rotate-from <oldPublisherKey>] [--expires-in <30d|720h|0>]");
+        System.err.println("  --cli publish --dir <path> --key <publisherKey> [--rotate-from <oldPublisherKey>] [--ipns --ipns-key <packageKey>] [--expires-in <30d|720h|0>] [--no-seeding|--no-mfs] [--lifetime 8760h] [--allow-republish-change] [--confirm-peer <peerId>]");
         System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --ipns-key <packageKey> [--lifetime 8760h] [--confirm-peer <peerId>]");
         System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
         System.err.println("  --cli remove --id <id> [--keep-pins] [--allow-offline]");

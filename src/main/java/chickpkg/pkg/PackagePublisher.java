@@ -234,6 +234,16 @@ public final class PackagePublisher {
             boolean keepSeedingAndMfs, boolean publishIpns, String ipnsLifetime,
             PackageService.KeyExportApproval approval, KuboClient.CancellationToken cancel,
             Consumer<String> log, PublishProgress progress, boolean allowRepublishOverwrite) throws IOException {
+        return publish(dataDir, gameDir, packageDir, publisherKeyRef, null, ipnsKeyRef,
+                keepSeedingAndMfs, publishIpns, ipnsLifetime, null,
+                approval, cancel, log, progress, allowRepublishOverwrite);
+    }
+
+    public static PublishResult publish(Path dataDir, Path gameDir, Path packageDir,
+            String publisherKeyRef, String previousPublisherKeyRef, String ipnsKeyRef,
+            boolean keepSeedingAndMfs, boolean publishIpns, String ipnsLifetime, Long expiresInMs,
+            PackageService.KeyExportApproval approval, KuboClient.CancellationToken cancel,
+            Consumer<String> log, PublishProgress progress, boolean allowRepublishOverwrite) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
         Consumer<String> report = log == null ? ignored -> {} : log;
@@ -242,6 +252,18 @@ public final class PackagePublisher {
         var publisherKey = ChickPkgKeyStore.loadKey(dataDir, publisherKeyRef);
         if (publisherKey.keyScope() != KeyScope.publisher) {
             throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
+        }
+        if (expiresInMs != null && expiresInMs < 0) {
+            throw new IOException("Invalid signature expiry");
+        }
+        if (publishIpns && expiresInMs != null && expiresInMs == 0L) {
+            throw new IOException("Live IPNS publishing requires a positive signature expiry");
+        }
+        ChickPkgKeyStore.KeyRecord previousPublisherKey = null;
+        PackageSigner.KeyRotation keyRotation = null;
+        if (previousPublisherKeyRef != null && !previousPublisherKeyRef.isBlank()) {
+            previousPublisherKey = ChickPkgKeyStore.loadKey(dataDir, previousPublisherKeyRef);
+            keyRotation = PackageSigner.createKeyRotation(previousPublisherKey, publisherKey, System.currentTimeMillis());
         }
         ChickPkgKeyStore.KeyRecord ipnsKey = null;
         String requestedDelegatedIpns = "";
@@ -265,7 +287,7 @@ public final class PackagePublisher {
             throw new IOException("Key already bound to " + ipnsKey.boundPackageId());
         }
         var previous = initial.published.get(meta.id);
-        checkRepublish(previous, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
+        checkRepublish(previous, publisherKey, previousPublisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
         if (ipnsKey != null && ipnsKey.boundPackageId().isBlank()) {
             var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
             if (!ipnsKey.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
@@ -276,10 +298,17 @@ public final class PackagePublisher {
         if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
         AtomicFiles.writeAtomicDurable(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME), indexText);
         long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
-        var signature = LocalPackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
+        var signature = LocalPackageSigner.canReuseExistingSignature(
+                packageDir, scan, publisherKey, requestedDelegatedIpns, expiresInMs, keyRotation);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
-            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned, requestedDelegatedIpns);
+            Long explicitExpiresAt = null;
+            if (expiresInMs != null) {
+                long baseNow = Math.max(System.currentTimeMillis(), lastSigned + 1);
+                explicitExpiresAt = expiresInMs == 0L ? 0L : Math.addExact(baseNow, expiresInMs);
+            }
+            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, publisherKey, lastSigned,
+                    requestedDelegatedIpns, explicitExpiresAt, keyRotation);
         }
         token.throwIfCancelled();
         String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
@@ -332,7 +361,7 @@ public final class PackagePublisher {
                 WalUpdater.validatePendingJournal(dataDir);
                 var state = ChickPkgConfig.State.loadSnapshot(dataDir);
                 var latest = state.published.get(meta.id);
-                checkRepublish(latest, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
+                checkRepublish(latest, publisherKey, previousPublisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
                 if (latest != null && (latest.signedAtEpochMs > signature.signedAtEpochMs()
                         || (latest.signedAtEpochMs == signature.signedAtEpochMs()
                             && !latest.publishedFilesDigest.equals(signature.filesDigest()))))
@@ -409,15 +438,20 @@ public final class PackagePublisher {
     }
 
     private static void checkRepublish(ChickPkgConfig.State.PublishedRecord old,
-            ChickPkgKeyStore.KeyRecord publisherKey, ChickPkgKeyStore.KeyRecord ipnsKey,
-            Path dir, boolean allowChange) throws IOException {
+            ChickPkgKeyStore.KeyRecord publisherKey, ChickPkgKeyStore.KeyRecord previousPublisherKey,
+            ChickPkgKeyStore.KeyRecord ipnsKey, Path dir, boolean allowChange) throws IOException {
         if (old == null || allowChange) return;
         boolean dirChanged = !dir.toAbsolutePath().normalize()
                 .equals(Path.of(old.localDir).toAbsolutePath().normalize());
         String previousKey = old.keyId.isBlank() ? old.keyName : old.keyId;
-        boolean publisherChanged = !previousKey.isBlank() && !publisherKey.keyId().equals(previousKey)
-                || !old.signerIpnsId.isBlank() && !publisherKey.ipnsId().equals(old.signerIpnsId)
-                || !old.lastSignerIpnsId.isBlank() && !publisherKey.ipnsId().equals(old.lastSignerIpnsId);
+        boolean publisherMatchesOld = (previousKey.isBlank() || publisherKey.keyId().equals(previousKey))
+                && (old.signerIpnsId.isBlank() || publisherKey.ipnsId().equals(old.signerIpnsId))
+                && (old.lastSignerIpnsId.isBlank() || publisherKey.ipnsId().equals(old.lastSignerIpnsId));
+        boolean authorizedRotation = previousPublisherKey != null
+                && (previousKey.isBlank() || previousPublisherKey.keyId().equals(previousKey))
+                && (old.signerIpnsId.isBlank() || previousPublisherKey.ipnsId().equals(old.signerIpnsId))
+                && (old.lastSignerIpnsId.isBlank() || previousPublisherKey.ipnsId().equals(old.lastSignerIpnsId));
+        boolean publisherChanged = !publisherMatchesOld && !authorizedRotation;
         // A pending pointer also needs protection before the first successful name/publish.
         String previousPointerKey = old.ipnsKeyId.isBlank() ? old.ipnsKeyName : old.ipnsKeyId;
         boolean ipnsKeyChanged = ipnsKey != null && (

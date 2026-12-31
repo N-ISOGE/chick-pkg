@@ -239,6 +239,24 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     // ── Static keystore operations ──────────────────────────────────────────
 
+    /**
+     * Creates a signed publisher key rotation statement authorizing {@code newPublisherKeyRef}
+     * using the previous offline {@code publisher} key {@code previousPublisherKeyRef}.
+     */
+    public static PackageSigner.KeyRotation createPublisherRotation(
+            Path dataDir, String previousPublisherKeyRef, String newPublisherKeyRef) throws IOException {
+        KeyRecord previousKey = loadKey(dataDir, previousPublisherKeyRef);
+        KeyRecord newKey = loadKey(dataDir, newPublisherKeyRef);
+        PackageSigner.KeyRotation rotation = PackageSigner.createKeyRotation(
+                previousKey, newKey, System.currentTimeMillis());
+        try {
+            touchProfileUsage(dataDir, previousKey.keyId(), PublisherProfileMeta.SyncState.LOCAL_ONLY);
+        } catch (IOException ignored) {
+            // Usage timestamp is non-critical metadata.
+        }
+        return rotation;
+    }
+
     /** Generates a new Ed25519 keypair under L0 data lock without overwriting an existing key. */
     public static KeyRecord generateKey(Path dataDir, String displayName, KeyScope scope) throws IOException {
         return generateKey(dataDir, displayName, scope, "");

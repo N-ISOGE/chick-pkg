@@ -110,10 +110,18 @@ public final class PackageIndexStore {
     }
 
     public static void markStale(Path dataDir, String id) throws IOException {
+        setStale(dataDir, id, true);
+    }
+
+    public static void clearStale(Path dataDir, String id) throws IOException {
+        setStale(dataDir, id, false);
+    }
+
+    private static void setStale(Path dataDir, String id, boolean stale) throws IOException {
         var current = loadIndex(dataDir, id);
-        if (current.isEmpty() || current.get().stale()) return;
+        if (current.isEmpty() || current.get().stale() == stale) return;
         var map = current.get().toMap();
-        map.put("stale", true);
+        map.put("stale", stale);
         AtomicFiles.writeAtomicDurable(artifact(dataDir, "indexes", id), JsonCodec.stringifyPretty(map));
     }
 
