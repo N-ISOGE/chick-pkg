@@ -500,24 +500,25 @@ public final class ChartDownloadService {
         return new PackageService.DownloadOutcome(List.of(installed), List.copyOf(all));
     }
 
-    private void indexAppendedCharts(ChickPkgConfig.State state, Path ipfsRoot, Path baseDir, List<Path> diffCharts)
-            throws IOException {
-        if (diffCharts == null || diffCharts.isEmpty()) return;
+    private static ChickPkgConfig.State.PackageRecord findOwnerRecord(ChickPkgConfig.State state, Path ipfsRoot,
+            Path baseDir) {
         Path normBase = baseDir.toAbsolutePath().normalize();
-        ChickPkgConfig.State.PackageRecord owner = null;
-        Path ownerDir = null;
         for (var rec : state.packages.values()) {
             if (rec.name == null || rec.name.isBlank()) continue;
             try {
                 Path candidate = PathSafety.validateContainedChildDir(ipfsRoot, rec.name).toAbsolutePath().normalize();
                 if (normBase.equals(candidate) || normBase.startsWith(candidate)) {
-                    owner = rec;
-                    ownerDir = candidate;
-                    break;
+                    return rec;
                 }
             } catch (IOException ignored) {}
         }
-        if (owner == null || ownerDir == null) return;
+        return null;
+    }
+
+    private static boolean indexAppendedCharts(ChickPkgConfig.State.PackageRecord owner, Path ipfsRoot,
+            List<Path> diffCharts) throws IOException {
+        if (owner == null || diffCharts == null || diffCharts.isEmpty()) return false;
+        Path ownerDir = PathSafety.validateContainedChildDir(ipfsRoot, owner.name).toAbsolutePath().normalize();
         boolean updated = false;
         for (Path chart : diffCharts) {
             Path normChart = chart.toAbsolutePath().normalize();
@@ -527,13 +528,13 @@ public final class ChartDownloadService {
             owner.chartHashIndex.put("md5:" + PackageService.md5OfFile(normChart), rel);
             updated = true;
         }
-        if (updated) state.save(dataDir);
+        return updated;
     }
 
     /**
      * Stages an entire appendIpfs diff (single file or nested directory) in an isolated staging dir,
      * verifies the requested chart hash BEFORE touching baseDir, backs up colliding files to .orig if enabled,
-     * and rolls back earlier moves if the commit fails.
+     * and commits files and chartHashIndex through the 4-stage append WAL.
      */
     private List<Path> stageAndCommitAppendIpfs(
             KuboClient kubo,
@@ -554,6 +555,8 @@ public final class ChartDownloadService {
         var trust = PackageService.sourceTrust(diffAddr, state, candidate);
         String diffCid = "cid".equals(diffAddr.kind()) ? diffAddr.target() : kubo.resolveName(diffAddr.target());
         Path stagingDir = Files.createTempDirectory(ipfsRoot, ".staging-diff-");
+        Path payloadRoot = stagingDir.resolve("payload");
+        Path payloadBase = PathSafety.resolveContained(payloadRoot, baseRel);
 
         Map<String, Path> stagedRelToFile = new LinkedHashMap<>();
         try {
@@ -566,7 +569,8 @@ public final class ChartDownloadService {
                 kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
                 String ext = looksLikeJson(tmp) ? ".bmson" : ".bms";
                 String rel = PathSafety.normalizeRelativePath(diffCid.substring(0, Math.min(20, diffCid.length())) + ext);
-                Path finalStaged = PathSafety.resolveContained(stagingDir, rel);
+                Path finalStaged = PathSafety.resolveContained(payloadBase, rel);
+                Files.createDirectories(finalStaged.getParent());
                 ChickPkgConfig.moveWithBackoff(tmp, finalStaged);
                 stagedRelToFile.put(rel, finalStaged);
             } else {
@@ -587,7 +591,7 @@ public final class ChartDownloadService {
                     String rel = entry.getKey();
                     var descriptor = entry.getValue();
                     if (cancel != null) cancel.throwIfCancelled();
-                    Path staged = PathSafety.resolveContained(stagingDir, rel);
+                    Path staged = PathSafety.resolveContained(payloadBase, rel);
                     long statSize = indexed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
                     kubo.catToFile(diffCid + "/" + rel, staged, Long.MAX_VALUE,
                             statSize >= 0 ? statSize : null, indexed ? descriptor.sha256() : null, cancel, progress);
@@ -617,10 +621,9 @@ public final class ChartDownloadService {
                 if (!Files.isDirectory(checkedBase, LinkOption.NOFOLLOW_LINKS))
                     throw new IOException("Append base directory disappeared during staging");
                 if (cancel != null) cancel.throwIfCancelled();
-                var charts = commitAppend(dataDir, ipfsRoot, checkedBase, stagingDir, stagedRelToFile, cfg.preserveOrig,
-                        managedPaths(current, ipfsRoot, checkedBase));
-                indexAppendedCharts(current, ipfsRoot, checkedBase, charts);
-                return charts;
+                return commitAppend(dataDir, ipfsRoot, checkedBase, stagingDir, diffCid, stagedRelToFile,
+                        cfg.preserveOrig, current, managedPaths(current, ipfsRoot, checkedBase),
+                        WalUpdater.FaultInjector.NONE, true);
             }
         } finally {
             if (!ChickPkgConfig.hasPendingJournal(dataDir)) {
@@ -662,22 +665,49 @@ public final class ChartDownloadService {
             throw new PackageService.PolicyRefusedException("Refusing to overwrite managed file: " + name);
     }
 
-    private static List<Path> commitAppend(Path dataDir, Path ipfsRoot, Path baseDir, Path stagingDir,
-            Map<String, Path> staged, boolean preserveOrig, Set<String> managed) throws IOException {
+    static List<Path> commitAppend(Path dataDir, Path ipfsRoot, Path baseDir, Path stagingDir,
+            String targetCid, Map<String, Path> staged, boolean preserveOrig, ChickPkgConfig.State state,
+            Set<String> managed, WalUpdater.FaultInjector faultInjector, boolean recoverOnFailure) throws IOException {
+        WalUpdater.FaultInjector injector = faultInjector == null ? WalUpdater.FaultInjector.NONE : faultInjector;
+        Path normRoot = ipfsRoot.toAbsolutePath().normalize();
+        Path normBase = baseDir.toAbsolutePath().normalize();
+        String baseRel = relativeToRoot(normRoot, normBase);
+        String packageName = PathSafety.validatePackageName(baseRel.split("/", 2)[0]);
+        String stagingDirName = stagingDir.getFileName().toString();
+        ChickPkgConfig.State.PackageRecord owner = state == null ? null : findOwnerRecord(state, normRoot, normBase);
+        String packageId = owner == null ? "" : owner.id;
+        Map<String, Object> prevRecordSnapshot = owner == null ? null : owner.toMap();
+
+        // Pre-validate targets and collect missing directories before writing any journal or reserving .orig names.
+        Map<String, Path> targetByKey = new LinkedHashMap<>();
+        Set<Path> directories = new LinkedHashSet<>();
+        Set<String> reservedRelLower = new HashSet<>();
+        for (var entry : staged.entrySet()) {
+            Path target = PathSafety.resolveContained(normBase, entry.getKey());
+            for (Path p = target; !p.equals(normBase); p = p.getParent()) checkAppendTarget(p, managed);
+            collectMissingParents(target.getParent(), directories);
+            targetByKey.put(entry.getKey(), target);
+            reservedRelLower.add(relativeToRoot(normRoot, target).toLowerCase(Locale.ROOT));
+        }
+        List<String> createdDirRels = new ArrayList<>();
+        for (Path dir : directories) {
+            String dirRel = relativeToRoot(normRoot, dir);
+            createdDirRels.add(dirRel);
+            reservedRelLower.add(dirRel.toLowerCase(Locale.ROOT));
+        }
+
         List<AppendMove> moves = new ArrayList<>();
         List<Path> charts = new ArrayList<>();
         Set<Path> backups = new HashSet<>();
-        Set<Path> directories = new LinkedHashSet<>();
         for (var entry : staged.entrySet()) {
-            Path target = PathSafety.resolveContained(baseDir, entry.getKey());
-            for (Path p = target; !p.equals(baseDir); p = p.getParent()) checkAppendTarget(p, managed);
-            collectMissingParents(target.getParent(), directories);
+            Path target = targetByKey.get(entry.getKey());
             Path backup = null;
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 if (!preserveOrig || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new PackageService.PolicyRefusedException("Refusing to overwrite existing file in base folder: " + entry.getKey());
+                    throw new PackageService.PolicyRefusedException(
+                            "Refusing to overwrite existing file in base folder: " + entry.getKey());
                 }
-                backup = WalUpdater.nextOrigPath(target);
+                backup = WalUpdater.nextOrigPath(normRoot, target, reservedRelLower);
                 checkAppendTarget(backup, managed);
                 backups.add(backup);
             }
@@ -691,9 +721,6 @@ public final class ChartDownloadService {
             }
         }
 
-        Path normRoot = ipfsRoot.toAbsolutePath().normalize();
-        String packageName = PathSafety.validatePackageName(relativeToRoot(normRoot, baseDir).split("/", 2)[0]);
-        String stagingDirName = stagingDir.getFileName().toString();
         List<String> createdTargetRels = new ArrayList<>();
         List<Map<String, Object>> origBackupEntries = new ArrayList<>();
         for (AppendMove move : moves) {
@@ -707,34 +734,80 @@ public final class ChartDownloadService {
                 origBackupEntries.add(pair);
             }
         }
-        List<String> createdDirRels = new ArrayList<>();
-        for (Path dir : directories) {
-            createdDirRels.add(relativeToRoot(normRoot, dir));
-        }
 
         Path journalFile = dataDir.toAbsolutePath().normalize().resolve("tx.journal");
-        WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.MOVED_NEW, packageName, stagingDirName,
-                createdTargetRels, createdDirRels, origBackupEntries);
         try {
-            applyAppend(moves, directories);
+            // Stage 1: STAGING
+            injector.beforeStageTransition(WalUpdater.Stage.STAGING);
+            WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.STAGING, packageId, packageName,
+                    targetCid, stagingDirName, List.of(), List.of(), List.of(), prevRecordSnapshot);
+
+            // Stage 2: BACKUP_OLD (journal BEFORE copying any .orig backup; keep targets intact until MOVED_NEW)
+            injector.beforeStageTransition(WalUpdater.Stage.BACKUP_OLD);
+            WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.BACKUP_OLD, packageId, packageName,
+                    targetCid, stagingDirName, createdTargetRels, createdDirRels, origBackupEntries, prevRecordSnapshot);
+            for (AppendMove move : moves) {
+                if (move.backup() != null) {
+                    copyDurableExclusive(move.target(), move.backup());
+                }
+            }
+
+            // Stage 3: MOVED_NEW (journal BEFORE first mutation; persist state.json BEFORE COMMITTED)
+            injector.beforeStageTransition(WalUpdater.Stage.MOVED_NEW);
+            WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.MOVED_NEW, packageId, packageName,
+                    targetCid, stagingDirName, createdTargetRels, createdDirRels, origBackupEntries, prevRecordSnapshot);
+            for (Path dir : directories) {
+                Files.createDirectory(dir);
+            }
+            for (AppendMove move : moves) {
+                Path target = move.target();
+                if (move.backup() == null) {
+                    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IOException("Target appeared during staging: " + relativeToRoot(normRoot, target));
+                    }
+                } else if (!WalUpdater.sameContent(target, move.backup())) {
+                    throw new IOException("Local file changed during staging: " + relativeToRoot(normRoot, target));
+                }
+                ChickPkgConfig.moveWithBackoff(move.staged(), target);
+            }
+            if (state != null && indexAppendedCharts(owner, normRoot, charts)) {
+                state.save(dataDir);
+            }
+
+            // Stage 4: COMMITTED
+            injector.beforeStageTransition(WalUpdater.Stage.COMMITTED);
+            WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.COMMITTED, packageId, packageName,
+                    targetCid, stagingDirName, List.of(), List.of(), List.of(), null);
+            WalUpdater.deleteTree(stagingDir);
+            ChickPkgConfig.deleteWithBackoff(journalFile);
+            return charts;
         } catch (IOException | RuntimeException failure) {
-            if (failure.getSuppressed().length == 0) {
+            if (recoverOnFailure && ChickPkgConfig.hasPendingJournal(dataDir)) {
                 try {
-                    WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.ROLLED_BACK, packageName, stagingDirName,
-                            List.of(), List.of(), List.of());
-                    WalUpdater.deleteTree(stagingDir);
-                    ChickPkgConfig.deleteWithBackoff(journalFile);
-                } catch (IOException | RuntimeException cleanup) {
-                    failure.addSuppressed(cleanup);
+                    new WalUpdater(dataDir, normRoot, null).recoverLocked();
+                } catch (IOException | RuntimeException recovery) {
+                    failure.addSuppressed(recovery);
                 }
             }
             throw failure;
         }
-        WalUpdater.writeAppendJournal(dataDir, normRoot, WalUpdater.Stage.COMMITTED, packageName, stagingDirName,
-                List.of(), List.of(), List.of());
-        WalUpdater.deleteTree(stagingDir);
-        ChickPkgConfig.deleteWithBackoff(journalFile);
-        return charts;
+    }
+
+    private static void copyDurableExclusive(Path source, Path destination) throws IOException {
+        if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Backup path already exists: " + destination);
+        }
+        try (var in = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
+             var out = java.nio.channels.FileChannel.open(destination,
+                     StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, n);
+                while (bb.hasRemaining()) out.write(bb);
+            }
+            out.force(true);
+        }
     }
 
     private static String relativeToRoot(Path normRoot, Path path) throws IOException {
@@ -755,10 +828,6 @@ public final class ChartDownloadService {
             throw new NotDirectoryException(parent.toString());
         }
         directories.addAll(missing);
-    }
-
-    private static void applyAppend(List<AppendMove> moves, Set<Path> directories) throws IOException {
-        applyAppend(moves, directories, ChickPkgConfig::moveWithBackoff);
     }
 
     static void applyAppend(List<AppendMove> moves, Set<Path> directories, MoveOp mover) throws IOException {
