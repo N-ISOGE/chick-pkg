@@ -14,6 +14,7 @@ import chickpkg.pkg.PackageService;
 import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.WalUpdater;
 import chickpkg.rpc.StdioDaemon;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -38,12 +39,14 @@ public final class Main {
         boolean stdio = Arrays.asList(args).contains("--stdio");
         PrintStream errors = stdio ? System.err : rawOut;
         boolean gui = false;
+        boolean help = false;
         String cliCommand = null;
         Map<String, String> options = new HashMap<>();
 
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             switch (option) {
+                case "--help", "-h" -> help = true;
                 case "--stdio" -> { }
                 case "--gui" -> gui = true;
                 case "--allow-republish-change", "--ipns", "--no-mfs", "--no-seeding", "--verify-hashes",
@@ -52,7 +55,7 @@ public final class Main {
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
                         "--confirm-peer", "--sha256", "--md5", "--mode", "--address", "--locale" -> {
-                    if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+                    if (i + 1 >= args.length || args[i + 1].startsWith("--") || "-h".equals(args[i + 1])) {
                         writeJson(errors, Map.of("ok", false, "error", "Missing option value: " + option));
                         System.exit(2);
                     }
@@ -67,6 +70,17 @@ public final class Main {
             }
         }
 
+        if (help) {
+            if (cliCommand == null) {
+                writeJson(rawOut, Map.of("ok", true, "usage", usage()));
+            } else if (CLI_USAGE.containsKey(cliCommand)) {
+                writeJson(rawOut, Map.of("ok", true, "command", cliCommand, "usage", commandUsage(cliCommand)));
+            } else {
+                writeJson(errors, Map.of("ok", false, "error", "Unknown --cli command: " + cliCommand));
+                System.exit(2);
+            }
+            return;
+        }
         try {
             String dataPath = options.remove("--data-dir");
             String gamePath = options.remove("--game-dir");
@@ -170,14 +184,15 @@ public final class Main {
         Map<String, Object> resp = new LinkedHashMap<>();
         switch (cmd) {
             case "config-get" -> {
+                var cfg = ChickPkgConfig.load(dataDir);
                 resp.put("ok", true);
-                resp.putAll(ChickPkgConfig.load(dataDir).toMap(ChickPkgConfig.State.load(dataDir)));
+                resp.putAll(cfg.toMap(ChickPkgConfig.State.load(dataDir)));
+                resp.put("ui", Map.of("locale", cfg.uiLocale));
             }
             case "config-set" -> {
                 var json = JsonCodec.parseObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
                 if (!json.keySet().containsAll(List.of("kubo", "policy", "subscriptions")))
                     throw new IOException("Missing configuration sections");
-                // config-get omits [ui]; a round trip must not reset the stored locale.
                 ChickPkgConfig.replace(dataDir, json);
                 resp.put("ok", true);
             }
@@ -239,6 +254,8 @@ public final class Main {
             case "key-import-kubo" -> {
                 String keyRef = options.get("--name");
                 if (keyRef == null || keyRef.isBlank()) keyRef = targetId;
+                if (keyRef == null || keyRef.isBlank())
+                    throw new IOException("--name or --id is required for key-import-kubo");
                 var key = ChickPkgKeyStore.loadKey(dataDir, keyRef);
                 String confirmPeer = options.get("--confirm-peer");
                 PackageService.KeyExportApproval approval = confirmPeer == null || confirmPeer.isBlank()
@@ -295,7 +312,7 @@ public final class Main {
                 String ipnsKeyRef = options.getOrDefault("--ipns-key", options.getOrDefault("--key", ""));
                 if (targetId == null || targetId.isBlank() || ipnsKeyRef.isBlank()
                         || options.getOrDefault("--cid", "").isBlank())
-                    throw new IOException("--id, --cid and --ipns-key are required for publish-ipns-only");
+                    throw new IOException("--id, --cid and --ipns-key (or --key) are required for publish-ipns-only");
                 String peer = options.get("--confirm-peer");
                 var approval = peer == null || peer.isBlank() ? null
                         : new PackageService.KeyExportApproval(null, peer.trim(), false);
@@ -309,8 +326,10 @@ public final class Main {
                 resp.put("ipnsPublished", true);
             }
             case "sign" -> {
-                if (scanDir == null) throw new IOException("--dir is required");
-                var publisherKey = ChickPkgKeyStore.loadKey(dataDir, options.get("--key"));
+                String keyRef = options.get("--key");
+                if (scanDir == null || keyRef == null || keyRef.isBlank())
+                    throw new IOException("--dir and --key are required for sign");
+                var publisherKey = ChickPkgKeyStore.loadKey(dataDir, keyRef);
                 String delegatedIpns = "";
                 String ipnsKeyRef = options.get("--ipns-key");
                 if (ipnsKeyRef != null && !ipnsKeyRef.isBlank()) {
@@ -386,6 +405,9 @@ public final class Main {
                     item.put("id", sub.id());
                     item.put("name", sub.name());
                     item.put("address", sub.source());
+                    item.put("mode", sub.mode().name());
+                    item.put("sourceKind", sub.sourceKind().name());
+                    item.put("resolvedCid", rec == null || rec.resolvedCid == null ? "" : rec.resolvedCid);
                     item.put("lifecycle", ChickPkgConfig.lifecycleOf(sub, rec).name());
                     item.put("seedingState", pinView.seedingState().name());
                     item.put("trustedIpnsId", rec == null ? "" : rec.trustedIpnsId);
@@ -471,7 +493,7 @@ public final class Main {
                 resp.put("quarantinedPath", moved.toString());
             }
             case "recover" -> {
-                try (var lock = ChickPkgConfig.acquireDataLock(dataDir)) {
+                try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
                     var cfg = ChickPkgConfig.load(dataDir);
                     var updater = new WalUpdater(dataDir, cfg.resolveIpfsRoot(gameBaseDir), null);
                     resp.put("recovered", updater.recoverIfNeeded());
@@ -537,26 +559,58 @@ public final class Main {
         return raw.toCharArray();
     }
 
+    private static final Map<String, String> CLI_USAGE = new LinkedHashMap<>();
+    static {
+        CLI_USAGE.put("version-check", "");
+        CLI_USAGE.put("status", "");
+        CLI_USAGE.put("sync", "[--id <id>]");
+        CLI_USAGE.put("reconcile", "[--id <id>] [--verify-hashes]");
+        CLI_USAGE.put("peer-ack", "[--confirm-peer <peerId>]");
+        CLI_USAGE.put("unpin", "--id <id> [--scope both|subscription_only|published_only]");
+        CLI_USAGE.put("remove", "--id <id> [--keep-pins] [--allow-offline]");
+        CLI_USAGE.put("mfs-detach", "--id <id> [--published]");
+        CLI_USAGE.put("journal-quarantine", "");
+        CLI_USAGE.put("config-get", "");
+        CLI_USAGE.put("config-set", "(reads JSON from stdin)");
+        CLI_USAGE.put("scan-local", "--dir <path>");
+        CLI_USAGE.put("meta-get", "--dir <path>");
+        CLI_USAGE.put("meta-save", "--dir <path> (reads JSON from stdin)");
+        CLI_USAGE.put("key-gen", "--name <displayName> [--scope publisher|package] [--bind-package <id>]");
+        CLI_USAGE.put("key-list", "");
+        CLI_USAGE.put("key-rename", "--id <keyIdOrName> --name <newDisplayName>");
+        CLI_USAGE.put("key-delete", "--id <keyIdOrName>");
+        CLI_USAGE.put("key-export-recovery", "--id <keyIdOrName> --passphrase-env <ENV>");
+        CLI_USAGE.put("key-import-recovery", "--code <code> --passphrase-env <ENV>");
+        CLI_USAGE.put("key-import-kubo", "(--name <packageKey> | --id <keyId>) [--confirm-peer <peerId>]");
+        CLI_USAGE.put("sign", "--dir <path> --key <publisherKey> [--ipns-key <packageKey>]");
+        CLI_USAGE.put("verify-sig", "--dir <path> [--trusted <key|k51...>]");
+        CLI_USAGE.put("publish", "--dir <path> --key <publisherKey> [--ipns --ipns-key <packageKey>]"
+                + " [--no-seeding] [--no-mfs] [--lifetime 8760h] [--allow-republish-change] [--confirm-peer <peerId>]");
+        CLI_USAGE.put("publish-ipns-only", "--id <id> --cid <cid> (--ipns-key <packageKey> | --key <packageKey>)"
+                + " [--lifetime 8760h] [--confirm-peer <peerId>]");
+        CLI_USAGE.put("recover", "(offline journal recovery)");
+        CLI_USAGE.put("inspect", "(--address <ipns://k51...|example.org|bafy...> | --id <subscription>)");
+        CLI_USAGE.put("lookup", "[--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
+        CLI_USAGE.put("verify-offline", "--id <id> [--mode full|non_bga|installed_only]");
+    }
+
+    private static String commandUsage(String cmd) {
+        return ("--cli " + cmd + " " + CLI_USAGE.get(cmd)).stripTrailing();
+    }
+
+    private static String usage() {
+        var lines = new StringJoiner("\n  ");
+        lines.add("Usage: chickpkg.Main --help | -h | --stdio | --gui | --cli <command>"
+                + " [--data-dir <dir>] [--game-dir <dir>]");
+        lines.add("--gui [--locale ko|ja|en]  (else CHICK_PKG_LOCALE / -Dchickpkg.locale, config.toml [ui] locale,"
+                + " host config, JVM default)");
+        lines.add("--cli <command> [--help | -h]");
+        CLI_USAGE.keySet().forEach(cmd -> lines.add(commandUsage(cmd)));
+        return lines.toString();
+    }
+
     private static void printUsage() {
-        System.err.println("Usage: chickpkg.Main --stdio | --gui | --cli <version-check|status|sync|reconcile|peer-ack|unpin|remove|mfs-detach|journal-quarantine|config-get|config-set|scan-local|meta-get|meta-save|key-gen|key-list|key-rename|key-delete|key-export-recovery|key-import-recovery|key-import-kubo|sign|verify-sig|publish|publish-ipns-only|recover|inspect|lookup|verify-offline> [--id <id>] [--data-dir <dir>] [--game-dir <dir>]");
-        System.err.println("  --gui [--locale ko|ja|en]  (else CHICK_PKG_LOCALE / -Dchickpkg.locale, config.toml [ui] locale, host config, JVM default)");
-        System.err.println("  --cli inspect --address <ipns://k51...|example.org|bafy...>  (or --id <subscription>)");
-        System.err.println("  --cli recover  (offline journal recovery)");
-        System.err.println("  --cli key-gen --name <displayName> [--scope publisher|package] [--bind-package <id>]");
-        System.err.println("  --cli key-rename --id <keyIdOrName> --name <newDisplayName>");
-        System.err.println("  --cli key-delete --id <keyIdOrName>");
-        System.err.println("  --cli key-export-recovery --id <keyIdOrName> --passphrase-env <ENV>");
-        System.err.println("  --cli key-import-recovery --code <code> --passphrase-env <ENV>");
-        System.err.println("  --cli key-import-kubo --name <packageKeyOrId> [--confirm-peer <peerId>]");
-        System.err.println("  --cli sign --dir <path> --key <publisherKey> [--ipns-key <packageKey>]");
-        System.err.println("  --cli publish --dir <path> --key <publisherKey> [--ipns --ipns-key <packageKey>] [--no-seeding|--no-mfs] [--lifetime 8760h] [--allow-republish-change] [--confirm-peer <peerId>]");
-        System.err.println("  --cli publish-ipns-only --id <id> --cid <cid> --ipns-key <packageKey> [--lifetime 8760h] [--confirm-peer <peerId>]");
-        System.err.println("  --cli reconcile [--id <id>] [--verify-hashes]");
-        System.err.println("  --cli remove --id <id> [--keep-pins] [--allow-offline]");
-        System.err.println("  --cli mfs-detach --id <id> [--published]");
-        System.err.println("  --cli journal-quarantine");
-        System.err.println("  --cli lookup [--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
-        System.err.println("  --cli verify-offline --id <id> [--mode full|non_bga|installed_only]");
+        System.err.println(usage());
     }
 
     /**

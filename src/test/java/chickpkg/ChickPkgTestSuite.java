@@ -94,6 +94,7 @@ public final class ChickPkgTestSuite {
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
+        run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
         run("Publish scan-reuse, 2-pass hashing, upload tamper detection, oversized chart streaming",
                 ChickPkgTestSuite::testPublishScanReuseAndSinglePassClassification);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");

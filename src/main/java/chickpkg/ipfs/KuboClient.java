@@ -412,7 +412,7 @@ public final class KuboClient implements AutoCloseable {
         Duration timeout = Duration.ofHours(24);
         var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
                 + "&chunker=size-1048576&hash=sha2-256&trickle=false"
-                + "&max-file-links=174&max-directory-links=0&max-hamt-fanout=256&pin=" + pin, timeout);
+                + "&max-file-links=1024&max-directory-links=0&max-hamt-fanout=256&pin=" + pin, timeout);
         var activeStream = new java.util.concurrent.atomic.AtomicReference<MultipartDirectoryStream>();
         AutoCloseable cancelStream = token.onCancel(() -> {
             MultipartDirectoryStream s = activeStream.getAndSet(null);
