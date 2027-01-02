@@ -13,5 +13,5 @@
 ## 문서 계층 구조
 
 1. **압축 가이드 (`docs/guides/`)** — 지금 보고 계신 폴더. 일상 조작과 문제 해결을 1페이지 단위로 요약.
-2. **상세 기술 레퍼런스 (`docs/*.md`)** — [개요](../README.md), [아키텍처·UML](../architecture-uml.md), [프로토콜·설정·CLI](../protocol.md), [패키지 포맷](../package-format.md), [게시·서명 상세](../publishing.md), [레거시 난이도표 IPFS](../legacy-table-ipfs.md).
+2. **상세 기술 레퍼런스 (`docs/*.md`)** — [개요](../README.md), [아키텍처·UML](../architecture-uml.md), [프로토콜·설정·CLI](../protocol.md), [패키지 포맷](../package-format.md), [게시·서명 상세](../publishing.md), [레거시 난이도표 IPFS](../legacy-table-ipfs.md), [릴리스 컷라인](../release-cutline.ko.md).
 3. **공식 구현 명세 (`specs/*.md`)** — 제3자 구현체·감사용 RFC-2119 정본 ([GitHub `specs/`](https://github.com/N-ISOGE/chick-pkg/tree/main/specs)).

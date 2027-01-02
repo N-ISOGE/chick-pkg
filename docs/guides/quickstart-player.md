@@ -10,18 +10,21 @@
 
 > 창을 열 때는 Kubo에 자동 접속하지 않습니다(`UNCHECKED`). 연결 상태를 보려면 **Kubo 확인**을 누르세요.
 
-## 2. 구독 추가: `full_install` vs `index_only`
+## 2. 구독 추가: `index_only` vs `full_install`
 
-GUI **추가**의 기본값은 `full_install`입니다. 인덱스만 보려면 추가 후 **동기화하기 전에** 설정 창을 닫고 `tools/chick-pkg/data/config.toml`에서 해당 주소의 `[[subscriptions]]` 항목을 찾으세요. 그 항목의 `mode`를 `mode = "index_only"`로 바꾸고 설정 창을 다시 열어 동기화하세요. 전체 설치로 전환하려면 같은 항목을 `mode = "full_install"`로 되돌린 뒤 동기화하세요.
+GUI **추가** 막대의 모드 기본값은 **`index_only`** 입니다. 구독해도 핀은 0개이고 곡 파일을 디스크에 내려받지 않습니다. 모든 파일을 미리 설치하려면 추가하기 전에 모드를 `full_install`로 바꾸세요. 패키지 메타데이터가 없는 레거시 곡 디렉터리는 `index_only`로 동기화할 수 없으므로 `full_install`을 선택하세요.
+
+이미 추가한 구독의 모드를 바꾸려면 설정 창을 닫고 `tools/chick-pkg/data/config.toml`에서 해당 `[[subscriptions]]` 항목의 `mode`를 `"index_only"` 또는 `"full_install"`로 고친 뒤, 창을 다시 열어 동기화하세요. 이 파일에서 `mode`를 생략한 예전 항목은 호환성을 위해 `full_install`로 읽습니다. GUI 기본값과는 별개입니다.
 
 | 모드 | 동작 | 추천 상황 |
 |---|---|---|
+| **`index_only`** (GUI 기본) | 서명이 내장된 인덱스를 확인하고 저장. 이 동기화 단계에서는 핀·MFS 추가 없음 | 디스크를 아끼고 플레이할 곡만 인게임에서 필요할 때 내려받고 싶을 때 |
 | **`full_install`** | 패키지 전체를 `ipfs/<팩이름>/`에 동기화할 때 설치 | 이벤트 팩을 통째로 소장·플레이할 때 |
-| **`index_only`** | 인덱스와 서명을 확인하고 저장. 이 동기화 단계에서는 핀·MFS 추가 없음 | 디스크를 아끼고 플레이할 곡만 인게임에서 필요할 때 내려받고 싶을 때 |
 
 - **주소 종류**:
   - `bafy...` (`snapshot`, 고정 CID): 해당 버전 고정.
   - `ipns://k51...` / `example.org` (`subscription`, IPNS/DNSLink): 제작자 서명 + 최초 서명자(TOFU) 자동 고정, 롤백 차단.
+- **`stale` 표시**: IPNS/DNSLink 주소 조회에 실패했을 때만 나타나며, 마지막으로 확인한 버전을 계속 사용합니다. 고정 CID 구독이나 단순 오프라인 상태에는 표시되지 않습니다. 구독 트리에서 마지막으로 동기화에 성공한 시각(`resolvedAtEpochMs`)을 함께 확인하세요. 다음 동기화에 성공하면 사라집니다.
 
 ### 설치 전 확인
 
@@ -35,6 +38,8 @@ GUI **추가**의 기본값은 `full_install`입니다. 인덱스만 보려면 �
    ```
 
    IPNS라면 `signatureValid`가 참인지, `publisherIpnsId`가 공식 발행자 k51과, `delegatedIpns`가 주소의 k51과 일치하는지 확인하세요. 불일치하면 동기화를 중단하세요. `index_only` 동기화도 발행자를 고정할 수 있습니다.
+
+> **"지원하지 않는 서명 형식 v3" 안내(`v3 unsupported; republish with v4`)가 나오면** 제작자가 서명 형식 v4(`v0.1.0` 이상)로 다시 게시해야 합니다. `inspect`, `sync`, GUI 모두 같은 안내를 표시합니다. 이미 설치한 파일과 구독은 그대로 유지되며, 같은 발행자 키로 다시 게시되면 다음 동기화에서 이어서 업데이트됩니다.
 
 ## 3. 시딩 & BGA 정책 선택
 

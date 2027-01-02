@@ -143,6 +143,7 @@ final class ChickPkgJournalCliTest {
         }
         target.directPins.add("old/path");
         target.resolvedPins.put("old/path", "b" + "f".repeat(58));
+        state.legacyUnattributed.get("old").resolvedPins.put("old/path", target.resolvedPins.get("old/path"));
         state.save(data);
         node.calls.clear();
         node.pins.put(unique, "recursive");
