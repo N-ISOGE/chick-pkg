@@ -2,7 +2,6 @@ package chickpkg.pkg;
 
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.KeyScope;
-import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
@@ -181,9 +180,9 @@ public final class PackagePublisher {
         updates.put("schema", ChickPkgToml.SCHEMA_VERSION);
         updates.put("id", id);
         updates.put("name", name.trim());
-        updates.put("version", version.trim());
+        updates.put("version", version);
         updates.put("authors", authors == null ? List.of() : authors);
-        var removals = new ArrayList<>(List.of(List.of("meta", "authors"), List.of("meta", "event")));
+        var removals = new ArrayList<List<String>>();
         if (event == null || event.isBlank()) removals.add(List.of("event"));
         else updates.put("event", event);
         updates.put("preserve_stagefile", preserveStagefile);
@@ -272,38 +271,30 @@ public final class PackagePublisher {
         var scan = BgaClassifier.scanLocalPackage(packageDir, dataDir);
         var meta = scan.metadata();
         if (meta.hasUnresolvedSubpackages()) throw new IOException("Cannot publish unresolved subpackages");
-        if (ipnsKey != null && !ipnsKey.boundPackageId().isBlank() && !meta.id.equals(ipnsKey.boundPackageId())) {
-            throw new IOException("Key already bound to " + ipnsKey.boundPackageId());
-        }
+        if (meta.hasUnresolvedBase()) throw new IOException("Cannot publish unresolved sabun base");
         var previous = initial.published.get(meta.id);
         checkRepublish(previous, publisherKey, ipnsKey, packageDir, allowRepublishOverwrite);
-        if (ipnsKey != null && ipnsKey.boundPackageId().isBlank()) {
-            var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
-            if (!ipnsKey.ipnsId().equals(bound.ipnsId())) throw new IOException("Keystore key changed");
-            ipnsKey = bound;
-        }
-        String indexText = ChickPkgIndex.fromScan(scan, packageDir).toJson();
-        int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
-        if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
-        AtomicFiles.writeAtomicDurable(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME), indexText);
+        if (ipnsKey != null) ChickPkgKeyStore.checkBinding(dataDir, ipnsKey, meta.id);
         long lastSigned = previous == null ? 0L : previous.signedAtEpochMs;
         var signature = LocalPackageSigner.canReuseExistingSignature(packageDir, scan, publisherKey, requestedDelegatedIpns);
         if (signature == null || signature.signedAtEpochMs() < lastSigned
                 || (signature.signedAtEpochMs() == lastSigned && !signature.filesDigest().equals(previous.publishedFilesDigest))) {
-            signature = LocalPackageSigner.signLocalPackage(packageDir, dataDir, scan, publisherKey, lastSigned, requestedDelegatedIpns);
+            signature = LocalPackageSigner.signScan(packageDir, dataDir, scan, publisherKey, lastSigned, requestedDelegatedIpns);
         }
         token.throwIfCancelled();
-        String signatureText = Files.readString(PathSafety.resolveContained(packageDir, PackageSigner.SIG_FILE_NAME));
-        if (!signature.equals(PackageSigner.parseEnvelope(signatureText))
-                || !signature.filesDigest().equals(LocalPackageSigner.computeFilesDigest(scan.files())))
-            throw new IOException("Package changed while signing");
+        String indexText = Files.readString(PathSafety.resolveContained(packageDir, ChickPkgIndex.FILE_NAME));
+        int indexBytes = indexText.getBytes(StandardCharsets.UTF_8).length;
+        if (indexBytes > KuboClient.MAX_MANIFEST_BYTES) throw new IOException("Package index exceeds size limit");
+        var verifiedIndex = ChickPkgIndex.parse(indexText);
+        if (!signature.equals(verifiedIndex.signature()) || !verifiedIndex.verify(publisherKey.ipnsId(), requestedDelegatedIpns).valid())
+            throw new IOException("Signature self-verification failed");
+        if (ipnsKey != null) ipnsKey = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey, meta.id);
         var paths = new ArrayList<>(scan.files().keySet());
         paths.add(ChickPkgIndex.FILE_NAME);
-        paths.add(PackageSigner.SIG_FILE_NAME);
         Collections.sort(paths);
-        long totalBytes = (long) indexBytes + signatureText.getBytes(StandardCharsets.UTF_8).length;
+        long totalBytes = indexBytes;
         for (var entry : scan.files().values()) {
-            totalBytes += entry.fileSize();
+            totalBytes = Math.addExact(totalBytes, entry.fileSize());
         }
         final long finalTotalBytes = totalBytes;
         var cfg = ChickPkgConfig.load(dataDir);
@@ -325,8 +316,6 @@ public final class PackagePublisher {
                         || !Objects.equals(file.fileSize(), upload.streamedSizes().get(file.path())))
                     throw new IOException("Package changed while uploading: " + file.path());
             }
-            if (!ThreeWayDiff.sha256OfText(signatureText).equals(upload.streamedDigests().get(PackageSigner.SIG_FILE_NAME)))
-                throw new IOException("Signature changed while uploading");
             if (!ThreeWayDiff.sha256OfText(indexText).equals(upload.streamedDigests().get(ChickPkgIndex.FILE_NAME))
                     || !Objects.equals((long) indexBytes, upload.streamedSizes().get(ChickPkgIndex.FILE_NAME)))
                 throw new IOException("Index changed while uploading");

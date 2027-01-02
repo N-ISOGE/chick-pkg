@@ -1,6 +1,7 @@
 package chickpkg.pkg;
 
 import chickpkg.crypto.PackageSigner;
+import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 
@@ -136,6 +137,8 @@ public final class BgaClassifier {
         if (!Files.isRegularFile(tomlPath, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Missing " + ChickPkgToml.FILE_NAME + " in " + root);
         }
+        if (Files.size(tomlPath) > KuboClient.MAX_MANIFEST_BYTES)
+            throw new IOException("chick-pkg.toml exceeds size limit");
         String source = Files.readString(tomlPath, StandardCharsets.UTF_8);
         ChickPkgToml meta = ChickPkgToml.parse(source);
 
@@ -225,16 +228,18 @@ public final class BgaClassifier {
             boolean isBga = bgaPaths.contains(rel);
             if (matchesAny(rel, incMatchers)) isBga = true;
             if (matchesAny(rel, excMatchers)) isBga = false;
-            boolean preserve = matchesAny(rel, presMatchers);
+            boolean toml = rel.equals(ChickPkgToml.FILE_NAME);
+            boolean preserve = !toml && matchesAny(rel, presMatchers);
 
             ChickPkgManifest.Category cat;
             if (PathSafety.isChartPath(rel)) cat = ChickPkgManifest.Category.CHART;
-            else if (isBga) cat = ChickPkgManifest.Category.BGA;
+            else if (!toml && isBga) cat = ChickPkgManifest.Category.BGA;
             else if (isAudioExt(rel)) cat = ChickPkgManifest.Category.AUDIO;
             else cat = ChickPkgManifest.Category.OTHER;
 
             long size;
             String sha;
+            String md5 = "";
             if (root == null) {
                 size = -1;
                 sha = "";
@@ -243,13 +248,15 @@ public final class BgaClassifier {
                 if (cachedChart != null) {
                     size = cachedChart.size();
                     sha = cachedChart.sha256();
-                    chartMd5s.put(rel, cachedChart.md5());
+                    md5 = cachedChart.md5();
+                    chartMd5s.put(rel, md5);
                 } else if (cat == ChickPkgManifest.Category.CHART) {
                     Path full = PathSafety.resolveContained(root, rel);
                     StreamedChart streamed = streamChartFile(full, MAX_CHART_HEADER_BYTES);
                     size = streamed.size();
                     sha = streamed.sha256();
-                    chartMd5s.put(rel, streamed.md5());
+                    md5 = streamed.md5();
+                    chartMd5s.put(rel, md5);
                 } else {
                     Path full = PathSafety.resolveContained(root, rel);
                     HashedFile hashed = streamHashFile(full);
@@ -257,7 +264,7 @@ public final class BgaClassifier {
                     sha = hashed.sha256();
                 }
             }
-            entries.put(rel, new ChickPkgManifest.FileEntry(rel, size, sha, cat, preserve));
+            entries.put(rel, new ChickPkgManifest.FileEntry(rel, size, sha, cat, preserve, md5));
             if (!PathSafety.isCp932Encodable(rel)) cp932Warnings.add(rel);
         }
 
@@ -323,12 +330,12 @@ public final class BgaClassifier {
 
     /**
      * Evaluates file exclusions before path normalization and entry counting:
-     * exact lowercase root {@code chick-pkg-sig.json} / {@code chick-pkg-index.json},
+     * exact lowercase root {@code chick-pkg-index.json},
      * built-in default ignored paths, and absorbed nested {@code chick-pkg.toml} (case-insensitive).
      */
     static boolean isExcludedTraversalFile(String fileName, String rawRelPath, boolean isRoot, boolean absorbNested) {
         String unified = rawRelPath.replace('\\', '/');
-        if (isRoot && (unified.equals(PackageSigner.SIG_FILE_NAME) || unified.equals(ChickPkgIndex.FILE_NAME))) {
+        if (isRoot && unified.equals(ChickPkgIndex.FILE_NAME)) {
             return true;
         }
         if (isDefaultIgnoredPath(unified)) {
@@ -439,13 +446,11 @@ public final class BgaClassifier {
             PathSafety.rejectSymlinkOrReparsePoint(child);
             String leaf = child.getFileName().toString();
             if (leaf.indexOf('\\') >= 0) throw new IOException("Invalid path separator in filename: " + leaf);
-            if (isRoot && PathSafety.isObsoleteSignaturePath(leaf))
-                throw new IOException("Obsolete root signature file 'chick-pkg.sig.json' found; delete it and re-sign to generate '"
-                        + PackageSigner.SIG_FILE_NAME + "'");
+            if (isRoot && PathSafety.isRetiredMetadata(leaf))
+                throw new IOException("Retired package metadata: " + leaf);
             if (isRoot && PathSafety.isReservedMetadataPath(leaf)
                     && (!Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)
-                        || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals(PackageSigner.SIG_FILE_NAME)
-                            || leaf.equals(ChickPkgIndex.FILE_NAME))))
+                        || !(leaf.equals(ChickPkgToml.FILE_NAME) || leaf.equals(ChickPkgIndex.FILE_NAME))))
                 throw new IOException("Non-canonical reserved metadata path: " + leaf);
             if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                 String dirName = child.getFileName().toString();

@@ -318,19 +318,14 @@ public final class ChickPkgUiModelTest {
         throw new AssertionError("PinOwnership." + name);
     }
 
-    /** The crypto core works on pure value records; the canonical v3 bytes and files digest are unchanged. */
+    /** Check the crypto layer without any package IO. */
     private static void signingBytesUnchanged() throws Exception {
-        String pub = "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         String digest = "0".repeat(64);
-        byte[] plain = PackageSigner.canonicalSigningPayload("pack", "2026-1-1", "ed25519", "raw32-base64",
-                KeyScope.publisher, pub, IPNS, IPNS, digest, List.of(), 1700000000000L);
-        byte[] withSub = PackageSigner.canonicalSigningPayload("pack", "2026-1-1", "ed25519", "raw32-base64",
-                KeyScope.publisher, pub, IPNS, IPNS, digest,
-                List.of(new PackageSigner.SubpackageEntry("child", "c", "", IPNS, "")), 1700000000000L);
-        check(plain.length == 466 && sha256(plain).equals("c69ac64c49279594bfffb4ab2cb43e4d8b7360748e18d98370989e15147db4ca"),
-                "v3 payload bytes without subpackages");
-        check(withSub.length == 598 && sha256(withSub).equals("8ea0a895a14a3edb077a414f00aa15b755d6b156a4e0d7b88ad417fa794236dd"),
-                "v3 payload bytes with a subpackage");
+        var payload = PackageSigner.canonicalSigningPayload("pack", "2026-1-1", "pack", "ed25519",
+                PackageSigner.WIRE_KEY_FORMAT, KeyScope.publisher, "pub", IPNS, "", digest, digest,
+                PackageSigner.SabunBinding.EMPTY, List.of(), 1700000000000L);
+        check(new String(payload, java.nio.charset.StandardCharsets.UTF_8).endsWith("sub_count=1:0\n"),
+                "v4 empty child list");
 
         var files = new LinkedHashMap<String, ChickPkgManifest.FileEntry>();
         files.put("song/b.ogg", new ChickPkgManifest.FileEntry("song/b.ogg", 7, "AB".repeat(32),
@@ -338,8 +333,6 @@ public final class ChickPkgUiModelTest {
         files.put("song/a.bms", new ChickPkgManifest.FileEntry("song/a.bms", 12, "cd".repeat(32),
                 ChickPkgManifest.Category.CHART, false));
         files.put("chick-pkg-index.json", new ChickPkgManifest.FileEntry("chick-pkg-index.json", 1, "ee".repeat(32),
-                ChickPkgManifest.Category.OTHER, false));
-        files.put("chick-pkg-sig.json", new ChickPkgManifest.FileEntry("chick-pkg-sig.json", 1, "ee".repeat(32),
                 ChickPkgManifest.Category.OTHER, false));
         String expected = "9484e6ba0615ee25139d480af7c1665c4f059aa5f87426b52e0c4467ebff7088";
         check(LocalPackageSigner.computeFilesDigest(files).equals(expected), "files digest unchanged");

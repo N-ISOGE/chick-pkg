@@ -766,7 +766,7 @@ public final class StdioDaemon {
             }
             String msg = t.getMessage() == null ? "" : t.getMessage().toLowerCase(Locale.ROOT);
             if (msg.contains("kubo") || msg.contains("connect") || msg.contains("timed out")
-                    || msg.contains("http ") || msg.contains("stalled") || msg.contains("connection refused")) {
+                    || msg.contains("http ") || msg.contains("stream stalled") || msg.contains("connection refused")) {
                 return true;
             }
         }
