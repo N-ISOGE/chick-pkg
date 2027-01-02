@@ -288,14 +288,14 @@ final class ChickPkgGuiCliPolishTest {
     private static void help(Path data) throws Exception {
         String usage = JsonCodec.asString(cli(data, 0, "", "--help"), "usage");
         check(usage != null && !usage.isBlank() && usage.equals(cli(data, 0, "", "-h").get("usage")), "global help");
-        check(usage.lines().map(String::strip).filter(s -> s.matches("--cli [a-z-]+( .*|$)")).distinct().count() == 29,
+        check(usage.lines().map(String::strip).filter(s -> s.matches("--cli [a-z-]+( .*|$)")).distinct().count() == 30,
                 "all command usage lines");
         var bare = runCli(data, 2, "");
         check(bare.stdout().isEmpty() && bare.stderr().lines().toList().equals(usage.lines().toList()),
                 "bare invocation shows the same usage and exits 2");
         check(usage.equals(cli(data, 0, "", "--data-dir", data.toString(), "--help").get("usage")), "data-dir help");
-        for (String cmd : List.of("status", "unpin")) {
-            var result = cli(data, 0, "", "--cli", cmd, cmd.equals("status") ? "--help" : "-h");
+        for (String cmd : List.of("status", "unpin", "diag-export")) {
+            var result = cli(data, 0, "", "--cli", cmd, cmd.equals("unpin") ? "-h" : "--help");
             String line = JsonCodec.asString(result, "usage");
             check(cmd.equals(result.get("command")) && line.startsWith("--cli " + cmd)
                     && line.lines().count() == 1 && usage.contains(line), "specific help for " + cmd);

@@ -186,7 +186,7 @@ public final class StdioDaemon {
     }
 
     /**
-     * pack.syncNow runs as a job on the download worker (it holds L0 across transfer/pin, like download);
+     * pack.syncNow runs as a job on the download worker (it holds the WAL lock across transfers, like download);
      * reconcile and pin/unpin run on the maintenance worker; list and health stay bounded controls.
      */
     private void handleControl(Object id, String method, Map<String, Object> params) {
