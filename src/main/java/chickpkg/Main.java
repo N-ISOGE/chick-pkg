@@ -7,6 +7,7 @@ import chickpkg.crypto.KeyScope;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.BgaClassifier;
 import chickpkg.pkg.ChartDownloadService;
+import chickpkg.pkg.DiagnosticExporter;
 import chickpkg.pkg.LocalPackageSigner;
 import chickpkg.json.JsonCodec;
 import chickpkg.pkg.ChickPkgConfig;
@@ -54,7 +55,7 @@ public final class Main {
                         options.put(option, "true");
                 case "--cid", "--data-dir", "--game-dir", "--cli", "--name", "--key", "--ipns-key", "--scope",
                         "--bind-package", "--passphrase-env", "--code", "--trusted", "--dir", "--id", "--lifetime",
-                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address", "--locale" -> {
+                        "--confirm-peer", "--sha256", "--md5", "--mode", "--address", "--locale", "--out" -> {
                     if (i + 1 >= args.length || args[i + 1].startsWith("--") || "-h".equals(args[i + 1])) {
                         writeJson(errors, Map.of("ok", false, "error", "Missing option value: " + option));
                         System.exit(2);
@@ -93,7 +94,8 @@ public final class Main {
             boolean debugEnabled = false;
             try {
                 boolean readOnly = "cli".equals(runMode) && cliCommand != null && switch (cliCommand) {
-                    case "status", "lookup", "verify-offline", "config-get", "key-list", "inspect" -> true;
+                    case "status", "lookup", "verify-offline", "config-get", "key-list", "inspect",
+                            "diag-export" -> true;
                     default -> false;
                 };
                 debugEnabled = !readOnly && ChickPkgConfig.load(dataDir).debugLog;
@@ -166,6 +168,7 @@ public final class Main {
             case "inspect" -> Set.of("--id", "--address");
             case "lookup" -> Set.of("--sha256", "--md5", "--include-parent");
             case "verify-offline" -> Set.of("--id", "--mode");
+            case "diag-export" -> Set.of("--out");
             default -> Set.of();
         };
         for (String option : options.keySet()) {
@@ -493,7 +496,8 @@ public final class Main {
                 resp.put("quarantinedPath", moved.toString());
             }
             case "recover" -> {
-                try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+                try (var wal = AtomicFiles.acquireWalLock(dataDir);
+                     var lock = AtomicFiles.acquireDataLock(dataDir)) {
                     var cfg = ChickPkgConfig.load(dataDir);
                     var updater = new WalUpdater(dataDir, cfg.resolveIpfsRoot(gameBaseDir), null);
                     resp.put("recovered", updater.recoverIfNeeded());
@@ -535,6 +539,17 @@ public final class Main {
                 resp.put("driftFiles", result.driftFiles());
                 resp.put("missingFiles", result.missingFiles());
                 resp.put("tamperedFiles", result.tamperedFiles());
+            }
+            case "diag-export" -> {
+                String target = options.get("--out");
+                if (target == null) {
+                    resp.putAll(DiagnosticExporter.export(dataDir, gameBaseDir));
+                } else {
+                    Path file = DiagnosticExporter.checkTarget(dataDir, target);
+                    DiagnosticExporter.write(file, DiagnosticExporter.export(dataDir, gameBaseDir));
+                    resp.put("ok", true);
+                    resp.put("path", DebugLog.sanitize(target));
+                }
             }
             default -> throw new IOException("Unknown --cli command: " + cmd);
         }
@@ -592,6 +607,8 @@ public final class Main {
         CLI_USAGE.put("inspect", "(--address <ipns://k51...|example.org|bafy...> | --id <subscription>)");
         CLI_USAGE.put("lookup", "[--sha256 <64hex>] [--md5 <32hex>] [--include-parent]");
         CLI_USAGE.put("verify-offline", "--id <id> [--mode full|non_bga|installed_only]");
+        CLI_USAGE.put("diag-export", "[--out <path>]  (read-only, redacted JSON to stdout or a new file outside dataDir."
+                + " With --out, stdout contains ok and path.)");
     }
 
     private static String commandUsage(String cmd) {

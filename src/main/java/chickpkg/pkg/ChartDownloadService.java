@@ -176,20 +176,6 @@ public final class ChartDownloadService {
         }
     }
 
-    private static java.io.Closeable acquireDownloadLock(Path dataDir, KuboClient.CancellationToken cancel)
-            throws IOException {
-        try {
-            return AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
-                    cancel == null ? null : cancel::isCancelled);
-        } catch (AtomicFiles.LockBusyException e) {
-            throw new DataLockBusyException("Data lock busy: another chick-pkg write still holds it after "
-                    + AtomicFiles.DEFAULT_LOCK_WAIT_MS + " ms", e);
-        } catch (java.io.InterruptedIOException e) {
-            if (cancel != null) cancel.throwIfCancelled();
-            throw e;
-        }
-    }
-
     private static void sleep(long ms) throws IOException {
         try {
             Thread.sleep(ms);
@@ -292,7 +278,7 @@ public final class ChartDownloadService {
 
     /**
      * Handles an on-demand protocol v1 download request safely:
-     * - Waits up to 2 s for the data lock, then fails with {@link DataLockBusyException}
+     * - Transfers under the WAL lock only; waits up to 2 s for it or for the data lock, then fails with {@link DataLockBusyException}
      * - Order: local chart index (0 RPC), stored subscription indexes (lazy song-unit PARTIAL_APPLY install),
      *   legacy hints, then NotFoundException (0 Kubo RPCs) when no source exists
      * - Verifies signed packages when chick-pkg-sig.json is present
@@ -310,14 +296,20 @@ public final class ChartDownloadService {
             KuboClient.ProgressCallback progress
     ) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        try (AutoCloseable ignored = acquireDownloadLock(dataDir, cancel)) {
-            ChickPkgConfig cfg = service.config();
-            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+        try (var wal = AtomicFiles.acquireWalLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                cancel == null ? null : cancel::isCancelled)) {
+            ChickPkgConfig cfg;
+            Path ipfsRoot;
+            ChickPkgConfig.State state;
+            try (var data = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled)) {
+                cfg = service.config();
+                ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+                new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
+                state = ChickPkgConfig.State.loadSnapshot(dataDir);
+            }
             PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
             Files.createDirectories(ipfsRoot);
-
-            new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
-            ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
             Path existing = findExistingChart(state, ipfsRoot, sha256, md5);
             if (existing != null) {
                 DebugLog.logElapsed("download.route", t0, "branch=local_hit sha256=" + shortHash(sha256)
@@ -347,7 +339,6 @@ public final class ChartDownloadService {
 
             try (KuboClient kubo = service.openKubo(cfg)) {
                 WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
-                updater.recoverIfNeeded();
 
                 Path baseDir = null;
                 List<Path> allCharts = new ArrayList<>();
@@ -416,19 +407,10 @@ public final class ChartDownloadService {
                         }
                         throw new PackageService.NotFoundException("Downloaded IPFS content did not contain requested chart hash");
                     };
-                    WalUpdater.ApplyResult applied;
-                    try {
-                        applied = updater.apply(state, rec, cid, manifest, plan, cfg.seeding,
-                                cfg.includeBga, cancel, progress, verifier, generation.toml());
-                    } catch (IOException | RuntimeException failure) {
-                        try {
-                            updater.recoverIfNeeded();
-                        } catch (IOException | RuntimeException recovery) {
-                            failure.addSuppressed(recovery);
-                        }
-                        throw failure;
-                    }
-                    if (generation.index() != null) service.saveGeneration(rec, generation);
+                    var applied = updater.applyLocked(cfg, state, rec, cid, manifest, plan, cfg.seeding,
+                            cfg.includeBga, cancel, progress, verifier, generation.toml(), false, result -> {
+                                if (generation.index() != null) service.saveGeneration(rec, generation);
+                            });
                     allCharts.addAll(applied.addedOrUpdatedCharts());
                     collectChartsUnder(baseDir, allCharts);
                 }
@@ -441,8 +423,7 @@ public final class ChartDownloadService {
                         throw new PackageService.PolicyRefusedException("Diff package requires base song folder (org_md5 not found locally)");
                     }
                     List<Path> diffCharts = stageAndCommitAppendIpfs(
-                            kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg.preserveOrig, cancel, progress);
-                    indexAppendedCharts(state, ipfsRoot, baseDir, diffCharts);
+                            kubo, state, ipfsRoot, baseDir, resolvedAppend, sha256, md5, cfg, cancel, progress);
                     allCharts.addAll(diffCharts);
                 }
 
@@ -458,10 +439,12 @@ public final class ChartDownloadService {
                 }
                 return new PackageService.DownloadOutcome(List.copyOf(matched), new ArrayList<>(uniqueAll));
             }
-        } catch (IOException e) {
+        } catch (AtomicFiles.LockBusyException e) {
+            throw new DataLockBusyException("Data lock busy: another chick-pkg write still holds it after "
+                    + AtomicFiles.DEFAULT_LOCK_WAIT_MS + " ms", e);
+        } catch (java.io.InterruptedIOException e) {
+            if (cancel != null) cancel.throwIfCancelled();
             throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
         }
     }
 
@@ -508,17 +491,8 @@ public final class ChartDownloadService {
         WalUpdater.ApplyResult applied;
         try (KuboClient kubo = service.openKubo(cfg)) {
             var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
-            try {
-                applied = updater.applyPartial(state, rec, stored.rootCid(), subset, plan, cfg.seeding, cfg.includeBga,
-                        cancel, progress, verifier);
-            } catch (IOException | RuntimeException failure) {
-                try {
-                    updater.recoverIfNeeded();
-                } catch (IOException | RuntimeException recovery) {
-                    failure.addSuppressed(recovery);
-                }
-                throw failure;
-            }
+            applied = updater.applyLocked(cfg, state, rec, stored.rootCid(), subset, plan, cfg.seeding,
+                    cfg.includeBga, cancel, progress, verifier, null, true, null);
         }
         Path installed = PathSafety.resolveContained(packageDir, chartPath).toAbsolutePath().normalize();
         if (!matchesChartHash(installed, sha256, md5))
@@ -572,11 +546,12 @@ public final class ChartDownloadService {
             String appendIpfsHint,
             String sha256,
             String md5,
-            boolean preserveOrig,
+            ChickPkgConfig cfg,
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        PathSafety.rejectSymlinkOrReparsePoint(baseDir);
+        String baseRel = relativeToRoot(ipfsRoot.toAbsolutePath().normalize(), baseDir);
+        PathSafety.resolveContained(ipfsRoot, baseRel);
         KuboClient.ParsedAddress diffAddr = KuboClient.parseAddress(appendIpfsHint);
         var candidate = new ChickPkgConfig.State.PackageRecord();
         var trust = PackageService.sourceTrust(diffAddr, state, candidate);
@@ -642,8 +617,18 @@ public final class ChartDownloadService {
             }
             DebugLog.log("staging.verify", "kind=append cid=" + diffCid + " outcome=pass");
 
-            return commitAppend(dataDir, ipfsRoot, baseDir, stagingDir, stagedRelToFile, preserveOrig,
-                    managedPaths(state, ipfsRoot, baseDir));
+            try (var data = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled)) {
+                var current = WalUpdater.recheck(dataDir, cfg, state);
+                Path checkedBase = PathSafety.resolveContained(ipfsRoot, baseRel);
+                if (!Files.isDirectory(checkedBase, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("Append base directory disappeared during staging");
+                if (cancel != null) cancel.throwIfCancelled();
+                var charts = commitAppend(dataDir, ipfsRoot, checkedBase, stagingDir, stagedRelToFile, cfg.preserveOrig,
+                        managedPaths(current, ipfsRoot, checkedBase));
+                indexAppendedCharts(current, ipfsRoot, checkedBase, charts);
+                return charts;
+            }
         } finally {
             if (!ChickPkgConfig.hasPendingJournal(dataDir)) {
                 WalUpdater.deleteTree(stagingDir);

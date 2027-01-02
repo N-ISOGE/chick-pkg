@@ -18,6 +18,7 @@ public final class DebugLog {
     private static final long PID = ProcessHandle.current().pid();
     private static final Object LOCK = new Object();
     private static final ThreadLocal<String> CORRELATION = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> SUPPRESSED = new ThreadLocal<>();
     private static final Pattern CONTROLS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}\\u202A-\\u202E\\u2066-\\u2069\\u200E\\u200F\\u061C]");
     private static final Pattern QUERY_TOKEN = Pattern.compile("(?i)([?&](?:token|access_token|api_key|auth)=)[^&\\s]+");
     // Header (X-API-Key: v), form (X-API-Key=v) and JSON ("X-API-Key":"v") spellings.
@@ -53,7 +54,14 @@ public final class DebugLog {
     }
 
     public static boolean isEnabled() {
-        return enabled;
+        return enabled && SUPPRESSED.get() == null;
+    }
+
+    /** Keep a read-only audit, including its Kubo requests, silent without changing other threads. */
+    public static java.io.Closeable suppressForCurrentThread() {
+        if (SUPPRESSED.get() != null) return () -> {};
+        SUPPRESSED.set(true);
+        return SUPPRESSED::remove;
     }
 
     public static Path currentLogFile() {
@@ -86,6 +94,7 @@ public final class DebugLog {
     }
 
     private static void write(String event, String detail) {
+        if (!isEnabled()) return;
         synchronized (LOCK) {
             if (!enabled || logFile == null) return;
             Path target = logFile;
