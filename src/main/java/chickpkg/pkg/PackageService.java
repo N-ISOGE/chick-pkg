@@ -339,7 +339,7 @@ public final class PackageService {
             resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
         } catch (IOException e) {
             if (kindChanged) throw e;
-            return offlineFallback(cfg, state, rec, e);
+            return offlineFallback(cfg, state, rec, e, !snapshot);
         }
 
         RootMetadata metadata;
@@ -347,7 +347,7 @@ public final class PackageService {
             metadata = probeRootMetadata(kubo, resolvedCid, cancel);
         } catch (IOException e) {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
-            return offlineFallback(cfg, state, rec, e);
+            return offlineFallback(cfg, state, rec, e, false);
         }
         boolean indexed = metadata.hasIndex();
         if (indexed) PackageIndexStore.validateGenerationPaths(dataDir, sub.id());
@@ -375,7 +375,7 @@ public final class PackageService {
                 if (indexed) generation = remote;
             } catch (IOException e) {
                 if (kindChanged || !indexed || !isConnectivityFailure(e)) throw e;
-                return offlineFallback(cfg, state, rec, e);
+                return offlineFallback(cfg, state, rec, e, false);
             }
         }
         if (kindChanged) throw new IOException("Source kind changed; use explicit source conversion");
@@ -451,19 +451,21 @@ public final class PackageService {
     }
 
     private SyncSummary offlineFallback(ChickPkgConfig cfg, ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
-            IOException failure) throws IOException {
+            IOException failure, boolean markStale) throws IOException {
         if (failure instanceof KuboClient.CancelledException) throw failure;
         var prior = state.packages.get(rec.id);
         if (prior == null) throw failure;
         String cid = prior.resolvedCid;
         if (cid.isBlank() && prior.installedScope.isBlank()) cid = prior.lastCid;
         if (cid == null || cid.isBlank()) throw failure;
-        try (var data = AtomicFiles.acquireDataLock(dataDir)) {
-            var current = WalUpdater.recheck(dataDir, cfg, state);
-            PackageIndexStore.markStale(dataDir, prior.id);
-            prior.stale = true;
-            current.packages.put(prior.id, prior);
-            current.save(dataDir);
+        if (markStale) {
+            try (var data = AtomicFiles.acquireDataLock(dataDir)) {
+                var current = WalUpdater.recheck(dataDir, cfg, state);
+                PackageIndexStore.markStale(dataDir, prior.id);
+                prior.stale = true;
+                current.packages.put(prior.id, prior);
+                current.save(dataDir);
+            }
         }
         String reason = String.valueOf(failure.getMessage());
         var warning = LocalizedMessage.of("msg.sync.offlineFallback",
@@ -1078,8 +1080,16 @@ public final class PackageService {
 
     private static boolean isConnectivityFailure(IOException e) {
         if (PackageSigner.V3_UNSUPPORTED.equals(e.getMessage())) return false;
+        // Schema/JSON parse errors (e.g. truncated JSON causing Gson EOFException wrapped in IAE)
+        // must propagate and never be misclassified as connectivity failures.
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof IllegalArgumentException) {
+                return false;
+            }
+        }
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof java.net.SocketException || t instanceof java.net.UnknownHostException
+                    || t instanceof java.io.EOFException
                     || KuboClient.isHttpTimeout(t) || t instanceof javax.net.ssl.SSLException) {
                 return true;
             }

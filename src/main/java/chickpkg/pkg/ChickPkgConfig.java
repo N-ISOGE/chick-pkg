@@ -187,10 +187,21 @@ public final class ChickPkgConfig {
         ChickPkgConfig cfg = new ChickPkgConfig();
         if (!(root.getOrDefault("kubo", Map.of()) instanceof Map<?, ?> k)
                 || !(root.getOrDefault("policy", Map.of()) instanceof Map<?, ?> p)
-                || !(root.getOrDefault("subscriptions", List.of()) instanceof List<?> subs)
-                || !(root.getOrDefault("ui", Map.of()) instanceof Map<?, ?> ui))
+                || !(root.getOrDefault("subscriptions", List.of()) instanceof List<?> subs))
             throw new IOException("Invalid configuration tables");
-        cfg.uiLocale = nonBlank(field(ui, "locale", UI_LOCALE_AUTO).trim(), UI_LOCALE_AUTO);
+        Object rawUi = root.get("ui");
+        if (rawUi instanceof Map<?, ?> ui) {
+            Object rawLocale = ui.get("locale");
+            if (rawLocale instanceof String s) {
+                cfg.uiLocale = nonBlank(s.trim(), UI_LOCALE_AUTO);
+            } else if (rawLocale != null) {
+                DebugLog.log("config.ui", "warning=invalid_ui_locale_type fallback=" + UI_LOCALE_AUTO);
+                cfg.uiLocale = UI_LOCALE_AUTO;
+            }
+        } else if (rawUi != null) {
+            DebugLog.log("config.ui", "warning=invalid_ui_table_type fallback=" + UI_LOCALE_AUTO);
+            cfg.uiLocale = UI_LOCALE_AUTO;
+        }
         cfg.setEndpoint(field(k, "rpc_url", ""));
         if (!cfg.automatic) {
             try {
@@ -358,7 +369,7 @@ public final class ChickPkgConfig {
      */
     public static void replace(Path dataDir, Map<String, Object> root) throws IOException {
         ChickPkgConfig cfg = fromMap(root);
-        boolean hasLocale = root.get("ui") instanceof Map<?, ?> ui && ui.containsKey("locale");
+        boolean hasLocale = root.get("ui") instanceof Map<?, ?> ui && ui.get("locale") instanceof String;
         try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
             if (!hasLocale) cfg.uiLocale = load(dataDir).uiLocale;
             cfg.saveLocked(dataDir);
@@ -388,7 +399,7 @@ public final class ChickPkgConfig {
         String out = TomlCodec.updateConfigDocument(existing, TomlCodec.asTable(expected, "kubo"),
                 TomlCodec.asTable(expected, "policy"), TomlCodec.asTableArray(expected, "subscriptions"),
                 locale.equals(previous.uiLocale) ? null : Map.of("locale", locale));
-        ChickPkgConfig written = fromMap(TomlCodec.parse(out));
+        ChickPkgConfig written = fromMap(TomlCodec.parse(out), true);
         if (!written.toMap(null).equals(expected) || !written.uiLocale.equals(locale)) {
             throw new IOException("Generated config.toml does not match requested configuration");
         }
@@ -629,7 +640,19 @@ public final class ChickPkgConfig {
                         Long sz = JsonCodec.asLong(fMap, "fileSize");
                         ChickPkgManifest.Category cat = ChickPkgManifest.Category.parse(JsonCodec.asString(fMap, "category"));
                         boolean pres = Boolean.TRUE.equals(JsonCodec.asBoolean(fMap, "preserve"));
-                        String sourceCid = nonNull(JsonCodec.asString(fMap, "sourceCid"));
+                        Object rawSourceCid = fMap.get("sourceCid");
+                        String sourceCid = "";
+                        if (rawSourceCid != null) {
+                            if (!(rawSourceCid instanceof String s)) {
+                                throw new IOException("Corrupt state.json: ManagedFile.sourceCid must be a string for " + rel);
+                            }
+                            if (!s.isEmpty()) {
+                                if (!KuboClient.isValidCid(s)) {
+                                    throw new IOException("Corrupt state.json: invalid ManagedFile.sourceCid for " + rel);
+                                }
+                                sourceCid = s;
+                            }
+                        }
                         r.files.put(rel, new ManagedFile(sha, sz == null ? -1L : sz, cat, pres,
                                 FileState.parse(JsonCodec.asString(fMap, "state")), sourceCid));
                     }
