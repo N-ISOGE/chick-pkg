@@ -417,7 +417,7 @@ public final class ChickPkgGui {
         HBox.setHgrow(addSource, Priority.ALWAYS);
         addMode = new ComboBox<>();
         addMode.getItems().setAll(ChickPkgConfig.SubscriptionMode.values());
-        addMode.setValue(ChickPkgConfig.SubscriptionMode.full_install);
+        addMode.setValue(GuiHelpers.defaultAddSubscriptionMode());
         addMode.setConverter(new StringConverter<>() {
             @Override public String toString(ChickPkgConfig.SubscriptionMode m) { return PanelText.modeLabel(locale, m); }
             @Override public ChickPkgConfig.SubscriptionMode fromString(String s) { return null; }
@@ -765,13 +765,7 @@ public final class ChickPkgGui {
     private void autoSavePolicy(Seeding previousSeeding, Seeding nextSeeding, boolean invalidatesCheck) {
         if (populating || !initialLoaded) return;
         updatePolicyHint();
-        if (invalidatesCheck) {
-            checkGeneration++;
-            if (report != null) {
-                report = null;
-                updateBadge();
-            }
-        }
+        if (invalidatesCheck) invalidateCheck();
         Seeding seeding = seedingBox.getValue() == null ? Seeding.none : seedingBox.getValue();
         boolean bga = bgaBox.isSelected();
         boolean preserve = preserveBox.isSelected();
@@ -792,6 +786,12 @@ public final class ChickPkgGui {
         });
     }
 
+    private void invalidateCheck() {
+        checkGeneration++;
+        report = null;
+        updateBadge();
+    }
+
     private void autoSaveSaveFolder() {
         if (populating || !initialLoaded || (local != null && local.recoveryPending())) return;
         String raw = saveField.getText().trim();
@@ -806,6 +806,7 @@ public final class ChickPkgGui {
         }, loaded -> {
             lastSubmittedSaveFolder = target;
             local = loaded;
+            invalidateCheck();
             rebuildTree();
             status(t("st.saved"));
         }, err -> {
@@ -933,8 +934,11 @@ public final class ChickPkgGui {
             row.accept(t("row.source") + ": " + sub.source(), sub.source());
             if (sub.mode() != ChickPkgConfig.SubscriptionMode.full_install)
                 row.accept(t("row.mode") + ": " + PanelText.modeLabel(locale, sub.mode()), null);
-            String rootCid = rec == null ? "" : rec.lastCid;
-            row.accept(t("row.root") + ": " + orNone(rootCid), rootCid);
+            String rootCid = rec == null ? ""
+                    : (rec.lastCid != null && !rec.lastCid.isBlank() ? rec.lastCid : rec.resolvedCid);
+            row.accept(t("row.root") + ": " + (rec == null ? t("none")
+                    : PanelText.rootCidLabel(locale, rec.lastCid, rec.resolvedCid, rec.stale,
+                            rec.lastSyncEpochMs, rec.resolvedAtEpochMs)), rootCid);
             row.accept(t("row.pin") + ": " + (entry == null ? unchecked
                     : orNone(entry.pinnedCid()) + " (" + PanelText.seedingStateLabel(locale, entry.seedingState()) + ")"),
                     entry == null ? null : entry.pinnedCid());
@@ -1242,9 +1246,18 @@ public final class ChickPkgGui {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         submit(t("st.checking"), token -> {
             // Token-only and reverted edits still require banner approval for a changed peer.
-            Runnable onSaved = edit == null ? null : () -> fx(() -> {
-                if (editGeneration == edit.generation()) connectionDirty = false;
-            });
+            Runnable onSaved = edit == null ? null : () -> {
+                // Refresh Revert's baseline before peer acknowledgement can fail. Keep this check's generation.
+                var fresh = GuiHelpers.refreshAfterSync(this::readLocal);
+                if (fresh.error() != null) DebugLog.logError("gui.connection_reload", fresh.error());
+                fx(() -> {
+                    if (fresh.error() == null) local = fresh.value();
+                    report = null;
+                    if (editGeneration == edit.generation()) connectionDirty = false;
+                    updateConnectionDirtyUi();
+                    rebuildTree();
+                });
+            };
             var outcome = GuiHelpers.checkKubo(dataDir, gameRoot, edit == null ? null : edit.edit(), onSaved, token);
             var rep = outcome.report();
             boolean applied = outcome.applied();
@@ -1607,7 +1620,7 @@ public final class ChickPkgGui {
             status(t("st.error", t("err.source")));
             return;
         }
-        var mode = addMode.getValue() == null ? ChickPkgConfig.SubscriptionMode.full_install : addMode.getValue();
+        var mode = addMode.getValue() == null ? GuiHelpers.defaultAddSubscriptionMode() : addMode.getValue();
         submit(null, token -> {
             KuboClient.parseAddress(source);
             ChickPkgConfig.update(dataDir, cfg -> {
@@ -1622,7 +1635,7 @@ public final class ChickPkgGui {
         }, loaded -> {
             addName.clear();
             addSource.clear();
-            addMode.setValue(ChickPkgConfig.SubscriptionMode.full_install);
+            addMode.setValue(GuiHelpers.defaultAddSubscriptionMode());
             applyLocal(loaded, false);
             status(t("st.saved"));
         });

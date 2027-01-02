@@ -527,7 +527,6 @@ public final class StdioDaemon {
                         Map<String, Object> p = new LinkedHashMap<>();
                         p.put("id", id);
                         p.put("receivedBytes", bytes);
-                        p.put("message", "Downloading from IPFS");
                         sendNotification("download/progress", p);
                     }
                 };
