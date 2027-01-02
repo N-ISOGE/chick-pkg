@@ -3,6 +3,7 @@ package chickpkg;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.LocalizedMessage;
+import chickpkg.pkg.PackagePublisher;
 import chickpkg.pkg.PackageService;
 import chickpkg.pkg.WalUpdater;
 import chickpkg.ui.ChickPkgGui;
@@ -45,6 +46,7 @@ public final class ChickPkgGuiPackTest {
         try {
             peerFlows(root.resolve("peer"));
             syncCancel(root.resolve("sync"));
+            resultWarningMessages(root.resolve("warnings"));
         } finally {
             WalUpdater.deleteTree(root);
         }
@@ -177,6 +179,120 @@ public final class ChickPkgGuiPackTest {
         var pub = new PackageService.PublishedReconcileEntry("id", "n", "1", "", "OK", false, CID, "", "", "", "", "",
                 EnumSet.noneOf(PackageService.DriftKind.class), new ArrayList<>(List.of("a", "b")));
         check(pub.detailMessages().size() == 2 && !pub.toMap().containsKey("detailMessages"), "published entry parallel");
+    }
+
+    private static void resultWarningMessages(Path root) throws Exception {
+        // PublishResult: structured warningMessages, immutability, toMap() parity, and backward-compatible constructors.
+        var pubMsgs = new ArrayList<>(List.of(
+                LocalizedMessage.of("msg.pin.mfsRefusedReplace", "DRIFT_MFS: refused to replace /chick-pkg/pub/p1",
+                        "/chick-pkg/pub/p1"),
+                LocalizedMessage.of("msg.pin.mfsRefusedRemove",
+                        "DRIFT_MFS: overlapping or foreign entry, refused to remove /chick-pkg/pub/p1",
+                        "/chick-pkg/pub/p1"),
+                LocalizedMessage.of("msg.pub.ipnsStale",
+                        "IPNS_STALE: publication changed during name/publish for p1", "p1")));
+        var pubWarnings = pubMsgs.stream().map(LocalizedMessage::fallback).toList();
+        var pubRes = new PackagePublisher.PublishResult("p1", "Pack", "2026-01-01", CID, IPNS, false, 1, 10L, "k",
+                "", pubWarnings, "kid", IPNS, "ikid", "ikname", pubMsgs);
+        pubMsgs.clear();
+        check(pubRes.warningMessages().size() == 3, "PublishResult copies warningMessages defensively");
+        expectUnsupported("PublishResult.warningMessages immutable",
+                () -> pubRes.warningMessages().add(LocalizedMessage.fallbackOnly("x")));
+        check(!pubRes.toMap().containsKey("warningMessages") && pubRes.toMap().get("warnings").equals(pubWarnings),
+                "PublishResult.toMap keeps English warnings and omits warningMessages");
+
+        String pubJa = PanelText.formatMessages(JA, pubRes.warningMessages(), "; ");
+        String pubKo = PanelText.formatMessages(KO, pubRes.warningMessages(), "; ");
+        check(pubJa.contains("MFS ずれ:") && pubJa.contains("IPNS 古い状態:") && !pubJa.contains("%s"), "JA publish warnings: " + pubJa);
+        check(pubKo.contains("MFS 어긋남:") && pubKo.contains("게시") && !pubKo.contains("발행") && !pubKo.contains("%s"),
+                "KO publish warnings + glossary: " + pubKo);
+
+        var legacyPub15 = new PackagePublisher.PublishResult("p1", "Pack", "2026-01-01", CID, IPNS, true, 1, 10L, "k",
+                "", List.of("w1", "w2"), "kid", IPNS, "ikid", "ikname");
+        check(legacyPub15.warningMessages().size() == 2
+                && legacyPub15.warningMessages().get(0).key().isEmpty()
+                && legacyPub15.warningMessages().get(1).fallback().equals("w2"), "legacy 15-arg PublishResult fallback");
+        var legacyPub11 = new PackagePublisher.PublishResult("p1", "Pack", "2026-01-01", CID, IPNS, true, 1, 10L, "k",
+                "", List.of("w1"));
+        check(legacyPub11.warningMessages().size() == 1 && legacyPub11.warningMessages().get(0).fallback().equals("w1"),
+                "legacy 11-arg PublishResult fallback");
+        var legacyPub10 = new PackagePublisher.PublishResult("p1", "Pack", "2026-01-01", CID, IPNS, true, 1, 10L, "k", "");
+        check(legacyPub10.warningMessages().isEmpty(), "legacy 10-arg PublishResult empty warningMessages");
+
+        // UnpinResult & RemoveResult: immutability and backward-compatible constructors.
+        var unpinLegacy5 = new PackageService.UnpinResult("p1", false, false, false, "Legacy warning");
+        check(unpinLegacy5.warning().equals("Legacy warning")
+                && unpinLegacy5.warningMessages().size() == 1
+                && unpinLegacy5.warningMessages().get(0).fallback().equals("Legacy warning"), "legacy 5-arg UnpinResult");
+        expectUnsupported("UnpinResult.warningMessages immutable",
+                () -> unpinLegacy5.warningMessages().add(LocalizedMessage.fallbackOnly("x")));
+        var unpinLegacyBlank = new PackageService.UnpinResult("p1", true, true, false, "", true, true, true, "UNPINNED");
+        check(unpinLegacyBlank.warningMessages().isEmpty(), "blank UnpinResult warning yields empty warningMessages");
+        var unpinLegacyNull = new PackageService.UnpinResult("p1", false, false, false, null);
+        check(unpinLegacyNull.warning().isEmpty() && unpinLegacyNull.warningMessages().isEmpty(), "null UnpinResult warning");
+
+        var removeLegacy = new PackageService.RemoveResult("p1", null, false, false, false, false, false, "Legacy remove");
+        check(removeLegacy.warning().equals("Legacy remove")
+                && removeLegacy.warningMessages().size() == 1
+                && removeLegacy.warningMessages().get(0).fallback().equals("Legacy remove"), "legacy 8-arg RemoveResult");
+        expectUnsupported("RemoveResult.warningMessages immutable",
+                () -> removeLegacy.warningMessages().add(LocalizedMessage.fallbackOnly("x")));
+        var removeLegacyBlank = new PackageService.RemoveResult("p1", null, true, true, true, false, false, "");
+        check(removeLegacyBlank.warningMessages().isEmpty(), "blank RemoveResult warning yields empty warningMessages");
+        var removeLegacyNull = new PackageService.RemoveResult("p1", null, false, false, false, false, false, null);
+        check(removeLegacyNull.warning().isEmpty() && removeLegacyNull.warningMessages().isEmpty(), "null RemoveResult warning");
+
+        // All newly registered warning keys: exact EN fallback parity + distinct JA/KO translations + no raw %s.
+        List<LocalizedMessage> allNew = List.of(
+                LocalizedMessage.of("msg.pin.mfsDriftRetained", "DRIFT_MFS: overlapping or foreign entry retained"),
+                LocalizedMessage.of("msg.pub.ipnsStale", "IPNS_STALE: publication changed during name/publish for p1", "p1"),
+                LocalizedMessage.of("msg.unpin.unknownTarget", "Unknown target"),
+                LocalizedMessage.of("msg.unpin.peerUnavailable", "Peer unavailable: offline", "offline"),
+                LocalizedMessage.of("msg.unpin.peerUnavailableRetained", "Peer unavailable, scoped records retained"),
+                LocalizedMessage.of("msg.unpin.unsafeLegacyId", "Unsafe legacy ID; ownership retained"),
+                LocalizedMessage.of("msg.unpin.mfsRemovalFailed", "MFS removal failed: io", "io"),
+                LocalizedMessage.of("msg.remove.unknownSubscription", "Unknown subscription"),
+                LocalizedMessage.of("msg.remove.unsafeLegacyId", "Unsafe legacy ID: skipped artifact paths and remote changes"),
+                LocalizedMessage.of("msg.remove.differentInstallRoot",
+                        "Skipped deleting folder: installed under different root (/alt)", "/alt"),
+                LocalizedMessage.of("msg.remove.saveFolderChanged",
+                        "Skipped deleting folder: save folder changed before removal"),
+                LocalizedMessage.of("msg.remove.kuboOffline", "Kubo offline: pins/MFS on node were not released"),
+                LocalizedMessage.of("msg.remove.overlapsPublishedSource",
+                        "Skipped deleting folder overlapping published source directory"));
+        for (var msg : allNew) {
+            String en = PanelText.formatMessages(EN, List.of(msg), "; ");
+            String ja = PanelText.formatMessages(JA, List.of(msg), "; ");
+            String ko = PanelText.formatMessages(KO, List.of(msg), "; ");
+            check(en.equals(msg.fallback()), "EN fallback parity for " + msg.key() + ": " + en);
+            check(!ja.isBlank() && !ja.equals(en) && !ja.contains("%s"), "JA translation for " + msg.key() + ": " + ja);
+            check(!ko.isBlank() && !ko.equals(en) && !ko.equals(ja) && !ko.contains("%s"),
+                    "KO translation for " + msg.key() + ": " + ko);
+        }
+        // Placeholder mismatch falls back safely to English without leaking %s.
+        String mismatch = PanelText.formatMessages(KO,
+                List.of(LocalizedMessage.of("msg.pub.ipnsStale", "IPNS_STALE: fallback")), "; ");
+        check(mismatch.equals("IPNS_STALE: fallback"), "placeholder mismatch uses English fallback: " + mismatch);
+
+        // End-to-end PackageService unpinTarget and removeSubscription emit keyed messages alongside English warning().
+        Path data = Files.createDirectories(root.resolve("data"));
+        Path game = Files.createDirectories(root.resolve("game"));
+        new ChickPkgConfig().save(data);
+        var svc = new PackageService(data, game);
+        var unpin = svc.unpinTarget("missing-pack", PackageService.UnpinScope.BOTH);
+        check(unpin.warning().equals("Unknown target") && unpin.warningMessages().size() == 1
+                && unpin.warningMessages().get(0).key().equals("msg.unpin.unknownTarget"),
+                "unpinTarget unknownTarget structured warning");
+        check(PanelText.formatMessages(JA, unpin.warningMessages(), "; ").equals("対象が見つかりません")
+                && PanelText.formatMessages(KO, unpin.warningMessages(), "; ").equals("대상을 찾을 수 없습니다"),
+                "unpinTarget localized formatting");
+        var removed = svc.removeSubscription("missing-sub", true);
+        check(removed.warning().equals("Unknown subscription") && removed.warningMessages().size() == 1
+                && removed.warningMessages().get(0).key().equals("msg.remove.unknownSubscription"),
+                "removeSubscription unknownSubscription structured warning");
+        check(PanelText.formatMessages(JA, removed.warningMessages(), "; ").equals("購読が見つかりません")
+                && PanelText.formatMessages(KO, removed.warningMessages(), "; ").equals("구독을 찾을 수 없습니다"),
+                "removeSubscription localized formatting");
     }
 
     private interface Body { void run() throws Exception; }
