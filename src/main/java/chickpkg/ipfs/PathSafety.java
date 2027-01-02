@@ -72,7 +72,7 @@ public final class PathSafety {
     }
 
     public static void validateSegment(String segment, String context) throws IOException {
-        if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+        if (segment == null || segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
             throw new IOException("Unsafe path segment '" + segment + "' in " + context);
         }
         if (segment.endsWith(".") || segment.endsWith(" ")) {
@@ -80,7 +80,7 @@ public final class PathSafety {
         }
         for (int i = 0; i < segment.length(); i++) {
             char c = segment.charAt(i);
-            if (c < 0x20 || "<>:\"|?*".indexOf(c) >= 0) {
+            if (c < 0x20 || c == 0x7F || "<>:\"/\\|?*".indexOf(c) >= 0) {
                 throw new IOException("Forbidden character in path: " + context);
             }
         }
@@ -128,7 +128,7 @@ public final class PathSafety {
         }
         validateSegment(childName, childName);
         Path child = root.resolve(childName).normalize();
-        if (!child.startsWith(root) || child.equals(root)) {
+        if (!child.startsWith(root) || child.equals(root) || !root.equals(child.getParent())) {
             throw new IOException("Child directory escapes trusted root: " + childName);
         }
         rejectSymlinkOrReparsePoint(child);
@@ -176,12 +176,31 @@ public final class PathSafety {
     }
 
     public static void checkCaseCollisions(Collection<String> normalizedPaths) throws IOException {
-        Map<String, String> seen = new HashMap<>();
+        Map<String, String> seenFiles = new HashMap<>();
+        Map<String, String> seenDirs = new HashMap<>();
         for (String p : normalizedPaths) {
             String key = p.toLowerCase(Locale.ROOT);
-            String prev = seen.put(key, p);
-            if (prev != null) {
-                throw new IOException("Case-insensitive path collision: '" + prev + "' vs '" + p + "'");
+            String prevFile = seenFiles.put(key, p);
+            if (prevFile != null) {
+                throw new IOException("Case-insensitive path collision: '" + prevFile + "' vs '" + p + "'");
+            }
+            String prevDir = seenDirs.get(key);
+            if (prevDir != null) {
+                throw new IOException("File-vs-directory path collision: '" + prevDir + "' vs '" + p + "'");
+            }
+            int slash = p.indexOf('/');
+            while (slash >= 0) {
+                String dirPrefix = p.substring(0, slash);
+                String dirKey = dirPrefix.toLowerCase(Locale.ROOT);
+                String existingFile = seenFiles.get(dirKey);
+                if (existingFile != null) {
+                    throw new IOException("File-vs-directory path collision: '" + existingFile + "' vs '" + p + "'");
+                }
+                String existingDir = seenDirs.putIfAbsent(dirKey, dirPrefix);
+                if (existingDir != null && !existingDir.equals(dirPrefix)) {
+                    throw new IOException("Case-insensitive directory collision: '" + existingDir + "' vs '" + dirPrefix + "'");
+                }
+                slash = p.indexOf('/', slash + 1);
             }
         }
     }
