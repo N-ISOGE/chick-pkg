@@ -42,7 +42,7 @@ public final class KuboClient implements AutoCloseable {
             .connectTimeout(Duration.ofSeconds(3))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
-    private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,100}");
+    private static final Pattern CID_PATTERN = Pattern.compile("Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,128}");
     private static final Pattern IPFS_PATH = Pattern.compile("(?:^|/)ipfs/([^/?#]+)");
     private static final Pattern IPNS_PATH = Pattern.compile("(?:^|/)ipns/([^/?#]+)");
     private static final Pattern MULTIADDR =
@@ -221,20 +221,32 @@ public final class KuboClient implements AutoCloseable {
         if (s.contains(".") && !s.contains("/") && !s.contains(" ") && !s.contains("://")) {
             return classifyIpnsTarget(s);
         }
-        if (s.startsWith("k51") || s.startsWith("k2k4")) {
-            return new ParsedAddress("ipns", s);
+        if (s.startsWith("k51")) {
+            return classifyIpnsTarget(s);
         }
         throw new IOException("Unrecognized CID / IPNS / DNSLink address: " + raw);
     }
 
     private static ParsedAddress classifyIpnsTarget(String target) throws IOException {
-        if (target == null || target.isBlank() || target.contains("..") || target.indexOf('\0') >= 0) {
+        if (target == null || target.isBlank() || target.contains("..") || hasUnsafeTargetChar(target)) {
             throw new IOException("Invalid IPNS/DNSLink target: " + target);
         }
         if (target.contains(".") && !target.startsWith("k51") && !target.startsWith("k2k4")) {
             return new ParsedAddress("dnslink", target);
         }
+        IpnsId.decode(target);
         return new ParsedAddress("ipns", target);
+    }
+
+    private static boolean hasUnsafeTargetChar(String target) {
+        for (int i = 0; i < target.length(); i++) {
+            char c = target.charAt(i);
+            if (c <= 0x20 || c == 0x7F || Character.isWhitespace(c)
+                    || c == '/' || c == '\\' || c == '?' || c == '#') {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String stripSuffix(String s) {
@@ -399,7 +411,8 @@ public final class KuboClient implements AutoCloseable {
         // Kubo can wait for the entire upload before returning response headers.
         Duration timeout = Duration.ofHours(24);
         var base = buildPost("/api/v0/add?wrap-with-directory=true&cid-version=1&raw-leaves=true"
-                + "&chunker=size-1048576&pin=" + pin, timeout);
+                + "&chunker=size-1048576&hash=sha2-256&trickle=false"
+                + "&max-file-links=174&max-directory-links=0&max-hamt-fanout=256&pin=" + pin, timeout);
         var activeStream = new java.util.concurrent.atomic.AtomicReference<MultipartDirectoryStream>();
         AutoCloseable cancelStream = token.onCancel(() -> {
             MultipartDirectoryStream s = activeStream.getAndSet(null);
