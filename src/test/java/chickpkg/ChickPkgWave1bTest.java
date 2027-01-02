@@ -124,22 +124,25 @@ final class ChickPkgWave1bTest {
             Path dataDir = Files.createDirectory(root.resolve("data"));
             var key1 = ChickPkgKeyStore.generateKey(dataDir, "SubKey1", KeyScope.package_scope, "c1");
             var key2 = ChickPkgKeyStore.generateKey(dataDir, "SubKey2", KeyScope.publisher, null);
-            String base = "schema = 1\nid = 'parent'\n";
+            String base = "schema = 1\nid = 'parent'\nversion = '2026-1-1'\n";
 
-            // Pipe and DEL (0x7F) rejected with field label
-            expectIOException("subpackage ipns", () -> ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\nipns = 'k51bad|value'\n"));
-            expectIOException("subpackage ipns", () -> ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\nipns = \"" + key1.ipnsId() + "\\u007F\"\n"));
-            expectIOException("subpackage public_key", () -> ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\npublic_key = 'abc|def'\n"));
-            expectIOException("subpackage public_key", () -> ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\npublic_key = \"" + key1.publicKeyB64() + "\\u007F\"\n"));
+            String dynamic = base + "[[subpackages]]\nid = 'c1'\n";
+            String withPublisher = dynamic + "public_key = '" + key2.publicKeyB64() + "'\n";
+            String withPointer = dynamic + "ipns = '" + key1.ipnsId() + "'\n";
+            expectIOException("Both ipns and public_key", () -> ChickPkgToml.parse(withPublisher));
+            expectIOException("Both ipns and public_key", () -> ChickPkgToml.parse(withPointer));
+            // Test illegal characters after satisfying the two-key presence check.
+            for (String suffix : List.of("|", "\\u007F")) {
+                expectThrows(IOException.class, "invalid pointer", () -> ChickPkgToml.parse(withPublisher
+                        + "ipns = \"" + key1.ipnsId() + suffix + "\"\n"));
+                expectThrows(IOException.class, "invalid publisher", () -> ChickPkgToml.parse(withPointer
+                        + "public_key = \"" + key2.publicKeyB64() + suffix + "\"\n"));
+            }
 
             // Malformed k51 strings rejected via canonical rawPublicKeyFromIpnsId
             for (String badIpns : List.of("k51UPPER", "k51short", "k51" + "0".repeat(59), "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")) {
-                expectThrows(IOException.class, "malformed k51: " + badIpns, () -> ChickPkgToml.parse(base
-                        + "[[subpackages]]\nid = 'c1'\nipns = '" + badIpns + "'\n"));
+                expectThrows(IOException.class, "malformed k51: " + badIpns, () -> ChickPkgToml.parse(withPublisher
+                        + "ipns = '" + badIpns + "'\n"));
             }
 
             ChickPkgToml delegated = ChickPkgToml.parse(base
@@ -152,12 +155,8 @@ final class ChickPkgWave1bTest {
                 expectThrows(IOException.class, "invalid signing key", () -> ChickPkgToml.parse(base
                         + "[[subpackages]]\nid='child'\npublic_key='" + bad + "'\n"));
             }
-            ChickPkgToml matched = ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key1.publicKeyB64() + "'\n");
-            check(matched.subpackages.size() == 1
-                    && matched.subpackages.get(0).ipns().equals(key1.ipnsId())
-                    && matched.subpackages.get(0).publicKey().equals(key1.publicKeyB64()),
-                    "matching ipns and public_key accepted");
+            expectIOException("must differ", () -> ChickPkgToml.parse(base
+                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key1.publicKeyB64() + "'\n"));
 
             // Reserved metadata paths rejected
             for (String reserved : List.of("chick-pkg.toml", "CHICK-PKG-SIG.JSON", "chick-pkg-index.json", "chick-pkg.sig.json", "chick-pkg.toml/sub")) {
@@ -312,7 +311,7 @@ final class ChickPkgWave1bTest {
             Files.delete(packDir.resolve("s/new.bms"));
 
             // 2. BACKUP_ORIG_AND_UPDATE tracks .orig in plannedCreatedRels and cleans it up on rollback
-            WalUpdater crashBeforeMoved = new WalUpdater(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+            WalUpdater crashBeforeMoved = new WalUpdater(dataDir, ipfsRoot, kubo, next -> {
                 if (next == WalUpdater.Stage.MOVED_NEW) throw new IOException("Crash after BACKUP_OLD .orig copy");
             });
             ThreeWayDiff.DiffPlan p2Retry = ThreeWayDiff.compute(rec.files, m2.files, packDir, true, true);
@@ -329,7 +328,7 @@ final class ChickPkgWave1bTest {
                     "Stage 2 rollback preserved user-edited file");
 
             // Also verify crash right before COMMITTED cleans up .orig and restores file + state
-            WalUpdater crashBeforeCommit = new WalUpdater(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, next -> {
+            WalUpdater crashBeforeCommit = new WalUpdater(dataDir, ipfsRoot, kubo, next -> {
                 if (next == WalUpdater.Stage.COMMITTED) throw new IOException("Crash before COMMITTED");
             });
             ThreeWayDiff.DiffPlan p2CommitCrash = ThreeWayDiff.compute(rec.files, m2.files, packDir, true, true);
@@ -528,12 +527,15 @@ final class ChickPkgWave1bTest {
             String chartContent = "#TITLE LegacyJsonChart\n";
             String chartSha = sha256(chartContent);
             String chartMd5 = md5(chartContent);
-            var idx = new ChickPkgIndex(1, "legacy-pack", "2026-01-01-r1",
-                    List.of(new ChickPkgIndex.ChartEntry("s/chart.bms", chartMd5, chartSha, List.of())),
+            var idx = new ChickPkgIndex(1, "legacy-pack", "2026-01-01-r1", "pack",
+                    List.of(new ChickPkgIndex.ChartEntry("s/chart.bms", chartMd5, chartSha, List.of(), List.of())),
                     List.of(new ChickPkgIndex.FileEntry("s/chart.bms", chartContent.length(), chartSha,
-                            ChickPkgManifest.Category.CHART, false)));
+                            ChickPkgManifest.Category.CHART, false),
+                            new ChickPkgIndex.FileEntry("chick-pkg.toml", META.length(), sha256(META),
+                                    ChickPkgManifest.Category.OTHER, false)),
+                    PackageSigner.SabunBinding.EMPTY, List.of(), null);
             PackageIndexStore.saveVerifiedGeneration(dataJson, new PackageIndexStore.StoredIndex(
-                    "legacy-pack", ROOT_CID, System.currentTimeMillis(), false, false, "", 0L, "", idx), null);
+                    "legacy-pack", ROOT_CID, System.currentTimeMillis(), false, false, "", 0L, "", idx));
             var resolution = ChartDownloadService.readOnly(dataJson, gameJson).resolveReadOnly(chartSha, null, false);
             check("index_hit".equals(resolution.status()) && resolution.candidates().size() == 1
                     && "legacy-pack".equals(resolution.candidates().get(0).packageId()),
@@ -916,11 +918,10 @@ final class ChickPkgWave1bTest {
             Files.writeString(source.resolve("chick-pkg.toml"), "schema=1\nid='sub'\nname='Sub'\nversion='2026-1-1'\n");
             Files.writeString(source.resolve("song.bms"), CHART);
             var signed = LocalPackageSigner.signLocalPackage(source, data, publisher, 0L, validK51);
-            var index = ChickPkgIndex.fromScan(BgaClassifier.scanLocalPackage(source, data), source);
+            var index = ChickPkgIndex.parse(Files.readString(source.resolve(ChickPkgIndex.FILE_NAME)));
             PackageIndexStore.saveVerifiedGeneration(data,
                     new PackageIndexStore.StoredIndex("sub", ROOT, System.currentTimeMillis(), true, false,
-                            publisher.ipnsId(), signed.signedAtEpochMs(), signed.filesDigest(), index),
-                    Files.readString(source.resolve(chickpkg.crypto.PackageSigner.SIG_FILE_NAME)));
+                            publisher.ipnsId(), signed.signedAtEpochMs(), signed.filesDigest(), index));
             var state = new State();
             var rec = new State.PackageRecord();
             rec.id = "sub";
@@ -996,10 +997,19 @@ final class ChickPkgWave1bTest {
                     ChickPkgConfig.SourceKind.snapshot, ChickPkgConfig.SubscriptionMode.full_install));
             cfg.save(data);
             var svc = new PackageService(data, root);
+            String packIdx = new ChickPkgIndex(1, "pack", "2026-1-1", "pack",
+                    List.of(new ChickPkgIndex.ChartEntry("song.bms", md5(CHART), sha256(CHART), List.of(), List.of())),
+                    List.of(
+                            new ChickPkgIndex.FileEntry("chick-pkg.toml", META.length(), sha256(META),
+                                    ChickPkgManifest.Category.OTHER, false),
+                            new ChickPkgIndex.FileEntry("song.bms", CHART.length(), sha256(CHART),
+                                    ChickPkgManifest.Category.CHART, false)), PackageSigner.SabunBinding.EMPTY, List.of(), null).toJson();
             node.ls.put(ROOT, List.of(
                     Map.of("Name", "chick-pkg.toml", "Hash", SUB, "Type", 2, "Size", META.length()),
+                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", SUB, "Type", 2, "Size", packIdx.length()),
                     Map.of("Name", "song.bms", "Hash", SONG, "Type", 2, "Size", CHART.length())));
             node.bodies.put(ROOT + "/chick-pkg.toml", META);
+            node.bodies.put(ROOT + "/" + ChickPkgIndex.FILE_NAME, packIdx);
             node.bodies.put(ROOT + "/song.bms", CHART);
 
             // 1. Exact overlap: another owner holds /chick-pkg/sub/pack.
@@ -1277,10 +1287,19 @@ final class ChickPkgWave1bTest {
             node.pins.put(ROOT, "recursive");
             node.pins.put(SUB, "recursive");
             node.pins.put(SONG, "recursive");
+            String legacyPackIdx = new ChickPkgIndex(1, "pack", "2026-1-1", "pack",
+                    List.of(new ChickPkgIndex.ChartEntry("song.bms", md5(CHART), sha256(CHART), List.of(), List.of())),
+                    List.of(
+                            new ChickPkgIndex.FileEntry("chick-pkg.toml", META.length(), sha256(META),
+                                    ChickPkgManifest.Category.OTHER, false),
+                            new ChickPkgIndex.FileEntry("song.bms", CHART.length(), sha256(CHART),
+                                    ChickPkgManifest.Category.CHART, false)), PackageSigner.SabunBinding.EMPTY, List.of(), null).toJson();
             node.ls.put(ROOT, List.of(
                     Map.of("Name", "chick-pkg.toml", "Hash", SUB, "Type", 2, "Size", META.length()),
+                    Map.of("Name", ChickPkgIndex.FILE_NAME, "Hash", SUB, "Type", 2, "Size", legacyPackIdx.length()),
                     Map.of("Name", "song.bms", "Hash", SONG, "Type", 2, "Size", CHART.length())));
             node.bodies.put(ROOT + "/chick-pkg.toml", META);
+            node.bodies.put(ROOT + "/" + ChickPkgIndex.FILE_NAME, legacyPackIdx);
             node.bodies.put(ROOT + "/song.bms", CHART);
 
             var sync = svc.syncSubscriptions("pack", null, null);

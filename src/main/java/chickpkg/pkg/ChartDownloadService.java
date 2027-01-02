@@ -1,6 +1,5 @@
 package chickpkg.pkg;
 
-import chickpkg.crypto.PackageSigner;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.util.AtomicFiles;
@@ -26,19 +25,17 @@ public final class ChartDownloadService {
     private final PackageService service;
     private final Path dataDir;
     private final Path gameBaseDir;
-    private final ChickPkgManifest.Limits limits;
 
-    ChartDownloadService(PackageService service, Path dataDir, Path gameBaseDir, ChickPkgManifest.Limits limits) {
+    ChartDownloadService(PackageService service, Path dataDir, Path gameBaseDir) {
         this.service = service;
         this.dataDir = dataDir;
         this.gameBaseDir = gameBaseDir;
-        this.limits = limits;
     }
 
     /** Lookup-only instance: never opens Kubo, takes the data lock, recovers the WAL or writes. */
     public static ChartDownloadService readOnly(Path dataDir, Path gameBaseDir) {
         return new ChartDownloadService(null, dataDir.toAbsolutePath().normalize(),
-                gameBaseDir.toAbsolutePath().normalize(), ChickPkgManifest.Limits.DEFAULT);
+                gameBaseDir.toAbsolutePath().normalize());
     }
 
     /** The write lock stayed held by another operation for the whole download backoff window. */
@@ -143,9 +140,9 @@ public final class ChartDownloadService {
             var rec = state.packages.get(stored.id());
             if (rec == null || rec.name == null || rec.name.isBlank() || !KuboClient.isValidCid(stored.rootCid())
                     || !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
+            if (!validGeneration(stored, rec)) continue;
             for (var chart : stored.index().charts()) {
                 if (sha != null ? sha.equals(chart.sha256()) : m.equals(chart.md5())) {
-                    if (!validGeneration(stored, rec)) break;
                     return new IndexMatch(stored, chart, rec);
                 }
             }
@@ -153,15 +150,14 @@ public final class ChartDownloadService {
         return null;
     }
 
-    private boolean validGeneration(PackageIndexStore.StoredIndex stored, ChickPkgConfig.State.PackageRecord rec) {
+    static boolean validGeneration(PackageIndexStore.StoredIndex stored, ChickPkgConfig.State.PackageRecord rec) {
         try {
             String delegation = PackageService.storedDelegation(rec);
             if (!stored.signed()) return delegation.isEmpty() && rec.trustedIpnsId.isBlank()
                     && rec.authenticatedPackageId.isBlank();
-            var signature = PackageIndexStore.loadSignature(dataDir, stored.id());
-            if (signature.isEmpty()) return false;
-            var env = PackageSigner.parseEnvelope(signature.get());
             var index = stored.index();
+            var env = index.signature();
+            if (env == null || env.signedAtEpochMs() != stored.signedAtEpochMs()) return false;
             String digest = LocalPackageSigner.computeFilesDigest(index.toManifestFiles());
             return digest.equals(env.filesDigest()) && digest.equals(stored.signedFilesDigest())
                     && env.ipnsId().equals(stored.signerIpnsId())
@@ -169,8 +165,7 @@ public final class ChartDownloadService {
                     && (rec.authenticatedPackageId.isBlank() || rec.authenticatedPackageId.equals(env.id()))
                     && (rec.signedFilesDigest.isBlank() || rec.signedFilesDigest.equals(digest))
                     && rec.signedAtEpochMs <= env.signedAtEpochMs()
-                    && PackageSigner.verifyEnvelope(env, index.id(), index.version(), null, digest, null,
-                            rec.trustedIpnsId, delegation).valid();
+                    && index.verify(rec.trustedIpnsId, delegation).valid();
         } catch (IOException | IllegalArgumentException invalid) {
             return false;
         }
@@ -227,10 +222,12 @@ public final class ChartDownloadService {
         for (var stored : snap.indexes()) {
             var rec = snap.state().packages.get(stored.id());
             if (rec != null && !rec.resolvedCid.isBlank() && !rec.resolvedCid.equals(stored.rootCid())) continue;
+            if (rec != null ? !validGeneration(stored, rec) : stored.signed()) continue;
             for (var c : stored.index().charts()) {
                 if (sha != null ? sha.equals(c.sha256()) : m.equals(c.md5())) {
                     found.add(new Candidate(stored.id(), c.path(), "direct", stored.rootCid(), stored.signed(), stored.stale()));
-                } else if (sha == null && m != null && includeParent && c.orgMd5().contains(m)) {
+                } else if (includeParent && (sha != null && c.orgSha256().contains(sha)
+                        || m != null && c.orgMd5().contains(m))) {
                     parents.add(new Candidate(stored.id(), c.path(), "parent", stored.rootCid(), stored.signed(), stored.stale()));
                 }
             }
@@ -281,7 +278,7 @@ public final class ChartDownloadService {
      * - Transfers under the WAL lock only; waits up to 2 s for it or for the data lock, then fails with {@link DataLockBusyException}
      * - Order: local chart index (0 RPC), stored subscription indexes (lazy song-unit PARTIAL_APPLY install),
      *   legacy hints, then NotFoundException (0 Kubo RPCs) when no source exists
-     * - Verifies signed packages when chick-pkg-sig.json is present
+     * - Verifies embedded signatures and required publisher trust
      * - Verifies requested chart hash in staging BEFORE committing folder, state, pin, or MFS (zero trace on mismatch)
      * - On-demand CID downloads own their own cid-<prefix> folder (prevents remote manifest hijacking existing folders)
      * - appendIpfs stages all files, verifies requested chart hash first, indexes committed charts, and backs up collisions
@@ -338,7 +335,7 @@ public final class ChartDownloadService {
                     + " md5=" + shortHash(md5));
 
             try (KuboClient kubo = service.openKubo(cfg)) {
-                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+                WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo);
 
                 Path baseDir = null;
                 List<Path> allCharts = new ArrayList<>();
@@ -381,7 +378,7 @@ public final class ChartDownloadService {
                     rec.resolvedCid = cid;
                     rec.resolvedAtEpochMs = System.currentTimeMillis();
                     var rootMeta = PackageService.probeRootMetadata(kubo, cid);
-                    var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta.names(), state, rec, trust);
+                    var generation = service.verifiedGeneration(kubo, cid, pkgId, cancel, rootMeta, state, rec, trust);
                     var manifest = generation.manifest();
                     if (generation.index() != null) PackageIndexStore.validateGenerationPaths(dataDir, pkgId);
                     baseDir = PathSafety.validateContainedChildDir(ipfsRoot, pkgId);
@@ -472,7 +469,7 @@ public final class ChartDownloadService {
             if (songDir.equals(owner) && !PathSafety.isReservedMetadataPath(path)) songFiles.put(path, f);
         });
         var charts = index.charts().stream().filter(c -> songFiles.containsKey(c.path()))
-                .map(c -> new ChickPkgManifest.ChartEntry(c.path(), c.md5(), c.sha256(), c.orgMd5(), null)).toList();
+                .map(c -> new ChickPkgManifest.ChartEntry(c.path(), c.md5(), c.sha256(), c.orgMd5(), c.orgSha256())).toList();
         var previous = new LinkedHashMap<String, ChickPkgConfig.State.ManagedFile>();
         rec.files.forEach((path, f) -> {
             if (songFiles.containsKey(path)) previous.put(path, f);
@@ -490,7 +487,7 @@ public final class ChartDownloadService {
         };
         WalUpdater.ApplyResult applied;
         try (KuboClient kubo = service.openKubo(cfg)) {
-            var updater = new WalUpdater(dataDir, ipfsRoot, kubo, limits, WalUpdater.FaultInjector.NONE);
+            var updater = new WalUpdater(dataDir, ipfsRoot, kubo);
             applied = updater.applyLocked(cfg, state, rec, stored.rootCid(), subset, plan, cfg.seeding,
                     cfg.includeBga, cancel, progress, verifier, null, true, null);
         }
@@ -562,13 +559,11 @@ public final class ChartDownloadService {
         try {
             var rootMeta = PackageService.probeRootMetadata(kubo, diffCid);
             List<KuboClient.LsLink> links = rootMeta.links();
-            boolean signed = rootMeta.hasSignature();
-            if (!signed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
-            long cumulative = 0;
+            boolean indexed = rootMeta.hasIndex();
+            if (!indexed && trust.requiresSignature()) throw new IOException("Missing signature for trusted package");
             if (links.isEmpty()) {
                 Path tmp = stagingDir.resolve("single-payload");
-                KuboClient.CatResult res = kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
-                cumulative += res.bytes();
+                kubo.catToFile(diffCid, tmp, MAX_CHART_BYTES, null, null, cancel, progress);
                 String ext = looksLikeJson(tmp) ? ".bmson" : ".bms";
                 String rel = PathSafety.normalizeRelativePath(diffCid.substring(0, Math.min(20, diffCid.length())) + ext);
                 Path finalStaged = PathSafety.resolveContained(stagingDir, rel);
@@ -576,29 +571,27 @@ public final class ChartDownloadService {
                 stagedRelToFile.put(rel, finalStaged);
             } else {
                 Map<String, ChickPkgManifest.FileEntry> tree = new LinkedHashMap<>();
-                if (signed) {
-                    // Only authenticated descriptors may supply payload. Never append the source's own metadata.
-                    var manifest = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta.names(),
+                if (indexed) {
+                    var manifest = service.verifiedGeneration(kubo, diffCid, "append", cancel, rootMeta,
                             state, candidate, trust).manifest();
                     tree.putAll(manifest.files);
                     tree.remove(ChickPkgToml.FILE_NAME);
                 } else {
-                    service.walkLsTree(kubo, diffCid, "", tree, new ArrayList<>());
+                    service.walkLsTree(kubo, links, "", tree, new ArrayList<>(), cancel);
                 }
                 PathSafety.checkCaseCollisions(tree.keySet());
+                long needed = 0;
+                for (var f : tree.values()) needed = Math.addExact(needed, Math.max(0, f.fileSize()));
+                WalUpdater.requireSpace(stagingDir, needed);
                 for (var entry : tree.entrySet()) {
                     String rel = entry.getKey();
                     var descriptor = entry.getValue();
-                    if (signed && (descriptor.fileSize() < 0 || descriptor.sha256().isBlank()))
-                        throw new IOException("Incomplete signed file descriptor: " + rel);
                     if (cancel != null) cancel.throwIfCancelled();
-                    long remaining = limits.maxPackageDownloadBytes() - cumulative;
                     Path staged = PathSafety.resolveContained(stagingDir, rel);
-                    long statSize = signed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
-                    KuboClient.CatResult res = kubo.catToFile(
-                            diffCid + "/" + rel, staged, Math.min(limits.maxSingleFileBytes(), remaining),
-                            statSize >= 0 ? statSize : null, signed ? descriptor.sha256() : null, cancel, progress);
-                    cumulative += res.bytes();
+                    long statSize = indexed ? descriptor.fileSize() : kubo.statFileSize(diffCid + "/" + rel);
+                    kubo.catToFile(diffCid + "/" + rel, staged, Long.MAX_VALUE,
+                            statSize >= 0 ? statSize : null, indexed ? descriptor.sha256() : null, cancel, progress);
+                    WalUpdater.verifyChartMd5(descriptor, staged);
                     stagedRelToFile.put(rel, staged);
                 }
             }

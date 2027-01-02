@@ -85,7 +85,7 @@ final class ChickPkgJournalCliTest {
         String id = "cid-" + CID.substring(0, 16);
         expectIOException("did not contain requested chart hash", () ->
                 svc.downloadByRequest("0".repeat(64), null, CID, null, null, null, null));
-        check(PackageIndexStore.loadIndex(data, id).isEmpty() && PackageIndexStore.loadSignature(data, id).isEmpty(),
+        check(PackageIndexStore.loadIndex(data, id).isEmpty(),
                 "failed staging publishes no generation");
         var chart = pack.index().charts().get(0);
         var installed = svc.downloadByRequest(chart.sha256(), null, CID, null, null, null, null);
@@ -101,11 +101,10 @@ final class ChickPkgJournalCliTest {
                 signer, keys, node.bodies, node.ls);
         svc.downloadByRequest(diff.index().charts().get(0).sha256(), null, null, diffCid,
                 List.of(PackageService.md5OfFile(installed.matchedCharts().get(0))), null, null);
-        for (String folder : List.of("indexes", "signatures")) {
-            try (var entries = Files.list(data.resolve(folder))) {
-                check(entries.toList().equals(List.of(data.resolve(folder).resolve(id + ".json"))), "no append " + folder);
-            }
+        try (var entries = Files.list(data.resolve("indexes"))) {
+            check(entries.toList().equals(List.of(data.resolve("indexes").resolve(id + ".json"))), "no append indexes");
         }
+        check(Files.notExists(data.resolve("signatures")), "single-file generation store creates no signatures dir");
         check(stored.equals(PackageIndexStore.loadIndex(data, id).orElseThrow()), "append preserves base index");
         Path path = data.resolve("indexes").resolve(id + ".json");
         var json = JsonCodec.parseObject(Files.readString(path));
