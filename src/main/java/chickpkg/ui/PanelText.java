@@ -95,6 +95,30 @@ public final class PanelText {
         put("tip.detachMfs", "Stop tracking a drifted MFS entry on this node. The MFS entry itself is not changed.",
                 "このノードでずれた MFS 項目の追跡のみを解除します。MFS 項目自体は変更しません。",
                 "이 노드에서 어긋난 MFS 항목의 추적만 해제합니다. MFS 항목 자체는 변경하지 않습니다.");
+        put("btn.repin", "Re-pin", "再ピン留め", "다시 핀 고정");
+        put("tip.repin", "Re-pin missing CIDs on this Kubo node without re-downloading intact local files.",
+                "ローカルファイルが正常な場合は再ダウンロードせず、不足している CID のみをこの Kubo ノードに再ピン留めします。",
+                "로컬 파일이 정상이면 다시 내려받지 않고, 누락된 CID만 이 Kubo 노드에 다시 핀 고정합니다.");
+        put("btn.importPackKey", "Import pack key", "パックキーを取込", "팩 키 가져오기");
+        put("tip.importPackKey", "Import only the pack IPNS pointer key to Kubo (the offline publisher signing key is never sent).",
+                "パック IPNS ポインターキーのみを Kubo に取り込みます (オフラインの発行者署名キーは送信されません)。",
+                "팩 IPNS 포인터 키만 Kubo로 가져옵니다(오프라인 발행자 서명 키는 전송되지 않습니다).");
+        put("tip.copyRow", "Copy the selected identifier (CID, MFS path, IPNS ID, PeerID, or local path) to the clipboard (Ctrl+C).",
+                "選択した識別子 (CID・MFS パス・IPNS ID・PeerID・ローカルパス) をクリップボードにコピーします (Ctrl+C)。",
+                "선택한 식별자(CID, MFS 경로, IPNS ID, PeerID 또는 로컬 경로)를 클립보드에 복사합니다(Ctrl+C).");
+        put("drift.bar.title", "Drift detected: %s", "ドリフト検出: %s", "드리프트 감지: %s");
+        put("drift.bar.hint", "Choose a safe recovery action for the selected item.",
+                "選択した項目に対して安全な復旧操作を実行できます。",
+                "선택한 항목에 대해 안전한 복구 작업을 실행할 수 있습니다.");
+        put("drift.bar.keyMismatch", "Remote Kubo key ID differs. Open Manage keys to inspect without overwriting remote keys.",
+                "リモート Kubo の鍵 ID が異なります。リモート鍵を上書きせず「キー管理」で確認してください。",
+                "원격 Kubo 키 ID가 다릅니다. 원격 키를 덮어쓰지 않고 '키 관리'에서 확인하세요.");
+        put("st.repinning", "Re-pinning %s...", "%s を再ピン留め中...", "%s 다시 핀 고정 중...");
+        put("st.repinned", "Re-pinned %s", "%s を再ピン留めしました", "%s 다시 핀 고정됨");
+        put("st.repinnedSynced", "Synced and re-pinned %s", "%s を同期して再ピン留めしました", "%s 동기화 및 다시 핀 고정됨");
+        put("err.noPackKeyForPub", "No local pack IPNS key matches this publication.",
+                "この公開物に一致するローカルのパック IPNS キーがありません。",
+                "이 게시물과 일치하는 로컬 팩 IPNS 키가 없습니다.");
         put("title.conn", "Connection & Storage", "接続と保存先", "연결 및 저장소");
         put("badge.unchecked", "UNCHECKED", "未確認", "미확인");
         put("badge.unsaved", "UNSAVED", "未保存", "저장 안 됨");
@@ -569,7 +593,7 @@ public final class PanelText {
     }
 
     public static String t(Locale locale, String key, Object... args) {
-        return String.format(t(locale, key), args);
+        return String.format(locale == null ? Locale.ROOT : locale, t(locale, key), args);
     }
 
     public static String seedingLabel(Locale locale, ChickPkgConfig.Seeding seeding) {

@@ -318,7 +318,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         Map<String, PublisherProfileMeta> byId = new TreeMap<>();
         List<Path> entries;
         try (var stream = Files.list(dir)) {
-            entries = stream.sorted().toList();
+            entries = stream.sorted(Comparator.comparing(p -> p.getFileName().toString())).toList();
         }
         // Pass 1: read public-only .meta.json files first (zero private key access).
         for (Path p : entries) {

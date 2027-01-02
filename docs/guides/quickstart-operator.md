@@ -12,14 +12,16 @@
 
 | 상태 / 드리프트 | 의미 | 안전한 대처 방법 |
 |---|---|---|
-| **`DRIFT_PIN`** | Kubo에 기대한 명시적 핀(recursive/direct)이 없음 | `full_pack` / `installed_only` 상태에서 재동기화(`sync`) 또는 수동 재핀 |
-| **`DRIFT_MFS`** | `/chick-pkg/...` MFS 경로가 외부에서 변경됨 | 대처는 두 가지뿐입니다. **유지(Keep, 기본값)**: 그대로 두고 표시만 합니다. **분리(Detach)**: 원격 MFS를 건드리지 않고 로컬 추적만 끊으려면 GUI **MFS 추적 분리 (`Detach MFS`)** 또는 `--cli mfs-detach --id <id> [--published]` |
-| **`IPNS_PENDING`** | CID는 커밋됐으나 IPNS 발행이 미완료 | GUI 배너 **IPNS만 재시도** 또는 `--cli publish-ipns-only --id <id> --cid <cid> --ipns-key <팩키>` |
-| **`DRIFT_KEY` / `KEY_MISMATCH`** | Kubo에 팩 IPNS 키가 없거나 ID 불일치 | 해당 팩 IPNS 키(`package` 전용)를 확인 후 Kubo로 다시 가져오기 *(오프라인 `publisher` 키는 검사 제외)* |
-| **`PEER_CHANGED`** | 연결된 Kubo PeerID가 바뀜 | GUI **Kubo 확인** 또는 `--cli peer-ack`로 노드 전환 승인. 활성 노드는 하나만 추적하며, 전환하면 `keyExportPendingPeerId`가 설정되어 키 반출 전에 다시 확인합니다 |
+| **`DRIFT_PIN`** | Kubo에 기대한 명시적 핀(recursive/direct)이 없음 | GUI 드리프트 복구 바 **다시 핀 고정 (`Re-pin`)** (로컬 파일이 정상이면 재다운로드 없이 누락 핀만 복구, 파일이 없으면 동기화로 위임) 또는 `full_pack` / `installed_only` 상태에서 재동기화(`sync`) |
+| **`DRIFT_MFS`** | `/chick-pkg/...` MFS 경로가 외부에서 변경됨 | 대처는 두 가지뿐입니다. **유지(Keep, 기본값)**: 그대로 두고 표시만 합니다. **분리(Detach)**: 원격 MFS를 건드리지 않고 로컬 추적만 끊으려면 GUI **MFS 분리 (`Detach MFS`)** 또는 `--cli mfs-detach --id <id> [--published]` |
+| **`IPNS_PENDING`** | CID는 커밋됐으나 IPNS 게시가 미완료 | GUI 배너·드리프트 복구 바 **IPNS만 재시도** 또는 `--cli publish-ipns-only --id <id> --cid <cid> --ipns-key <팩키>` |
+| **`DRIFT_KEY` / `KEY_MISMATCH`** | Kubo에 팩 IPNS 키가 없거나 ID 불일치 | `DRIFT_KEY`는 GUI 드리프트 복구 바 **팩 키 가져오기**(`package` 전용, 오프라인 `publisher` 키 제외), `KEY_MISMATCH`는 **키 관리**에서 원격 키를 덮어쓰지 않고 상태 확인 |
+| **`PEER_CHANGED`** | 연결된 Kubo PeerID가 바뀜 | GUI 연결 카드의 **새 피어 승인 (`Accept new peer`)** 또는 `--cli peer-ack`로 노드 전환 승인. 활성 노드는 하나만 추적하며, 전환하면 `keyExportPendingPeerId`가 설정되어 키 반출 전에 다시 확인합니다 |
 | **`RECHECK`** | `reconcile` 도중 다른 작업이 상태를 변경함 | `reconcile` 한 번 더 실행 |
 | **`RECOVERY_PENDING` + 정상 저널** | 로컬 설치가 중단됨 | 저장 폴더를 그대로 두고 GUI 복구 배너에서 복구한 뒤 `reconcile`로 원격 핀·MFS 확인 |
 | **`RECOVERY_PENDING` + 손상 저널** | `tx.journal`이 깨져 동기화/로드 차단 | `--cli journal-quarantine`으로 `tx.journal.corrupt-*` 격리 후 재동기화 *(정상 저널은 격리 거부)* |
+
+> **팁 (식별자 복사):** GUI 트리에서 Source, Root CID, Pin, MFS, Local, PeerID, CID, IPNS 상세 행을 선택하고 도구 모음 **복사**, 우클릭 메뉴, 또는 `Ctrl+C`로 접두어 없는 순수 값을 바로 복사할 수 있습니다.
 
 ## 3. 자주 쓰는 운영자 CLI 명령
 

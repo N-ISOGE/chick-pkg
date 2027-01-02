@@ -27,6 +27,9 @@ import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyCodeCombination;
+import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.*;
 import javafx.stage.DirectoryChooser;
 import javafx.stage.Stage;
@@ -43,6 +46,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -72,7 +76,7 @@ public final class ChickPkgGui {
     private int busy;
     private final List<Control> actions = new ArrayList<>();
     private final List<Control> configInputs = new ArrayList<>();
-    private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn, importKeyBtn, publishBtn;
+    private Button syncBtn, unpinBtn, removeBtn, detachMfsBtn, copyRowBtn, importKeyBtn, publishBtn;
     private Button publishCopyBtn, publishAddSubBtn;
     private Tooltip unsavedTooltip, unpinTooltip, removeTooltip, detachMfsTooltip;
     private Label statusLabel;
@@ -93,6 +97,7 @@ public final class ChickPkgGui {
     private HBox recoveryBar, dirtyBar;
     private Label summaryLabel, legacyHint, policyHint;
     private PeerChangeBanner peerChangeBanner;
+    private DriftActionBar driftActionBar;
     private PublishBanner publishBanner;
     private TreeView<PackageTreeRow> tree;
     private TextField addName, addSource;
@@ -361,7 +366,11 @@ public final class ChickPkgGui {
         removeTooltip = new Tooltip(t("tip.remove"));
         detachMfsBtn = action(t("btn.detachMfs"), this::detachMfsSelected);
         detachMfsTooltip = new Tooltip(t("tip.detachMfs"));
-        HBox toolbar = new HBox(6, syncBtn, unpinBtn, detachMfsBtn, new Separator(Orientation.VERTICAL), removeBtn);
+        copyRowBtn = new Button(t("btn.copy"));
+        copyRowBtn.setTooltip(new Tooltip(t("tip.copyRow")));
+        copyRowBtn.setDisable(true);
+        copyRowBtn.setOnAction(e -> copySelectedRow());
+        HBox toolbar = new HBox(6, syncBtn, unpinBtn, detachMfsBtn, copyRowBtn, new Separator(Orientation.VERTICAL), removeBtn);
         toolbar.setAlignment(Pos.CENTER_LEFT);
 
         // Shared operation banner: sync and publish runs with progress, Cancel and recovery actions.
@@ -383,10 +392,22 @@ public final class ChickPkgGui {
         legacyHint.setVisible(false);
         legacyHint.setManaged(false);
 
+        driftActionBar = new DriftActionBar(locale, styleFallback,
+                this::repinSelected, this::detachMfsSelected, this::retryPublishedIpnsSelected,
+                this::importPackKeySelected, this::openKeyManagerDialog);
+
         tree = new TreeView<>();
         tree.setShowRoot(false);
         tree.setPrefHeight(220);
         tree.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> updateSelectionButtons());
+        KeyCombination shortcutCopy = new KeyCodeCombination(KeyCode.C, KeyCombination.SHORTCUT_DOWN);
+        tree.setOnKeyPressed(e -> {
+            if (shortcutCopy.match(e) || (e.isControlDown() && e.getCode() == KeyCode.C)) {
+                copySelectedRow();
+                e.consume();
+            }
+        });
+        tree.setCellFactory(tv -> createTreeCell());
         VBox.setVgrow(tree, Priority.ALWAYS);
 
         addName = new TextField();
@@ -408,7 +429,8 @@ public final class ChickPkgGui {
         HBox addBar = new HBox(6, addName, addSource, addMode, add);
         addBar.setAlignment(Pos.CENTER_LEFT);
 
-        return card(header(t("title.subs"), summaryLabel), toolbar, publishBanner.node(), legacyHint, tree, addBar);
+        return card(header(t("title.subs"), summaryLabel), toolbar, publishBanner.node(), legacyHint,
+                driftActionBar.node(), tree, addBar);
     }
 
     // ---- Card 3: policy ----
@@ -908,33 +930,38 @@ public final class ChickPkgGui {
             String lifecycle = ChickPkgConfig.lifecycleOf(sub, rec).name();
             var item = new TreeItem<>(new PackageTreeRow(PanelText.subscriptionSummary(locale, sub.name(), lifecycle,
                     entry != null, drifts, PanelText.seedingLabel(locale, cfg.seeding)), sub.id(), null));
-            Consumer<String> row = text -> item.getChildren().add(new TreeItem<>(new PackageTreeRow(text, sub.id(), null)));
-            row.accept(t("row.source") + ": " + sub.source());
+            BiConsumer<String, String> row = (text, copyValue) -> item.getChildren().add(
+                    new TreeItem<>(new PackageTreeRow(text, sub.id(), null, blankToNull(copyValue))));
+            row.accept(t("row.source") + ": " + sub.source(), sub.source());
             if (sub.mode() != ChickPkgConfig.SubscriptionMode.full_install)
-                row.accept(t("row.mode") + ": " + PanelText.modeLabel(locale, sub.mode()));
+                row.accept(t("row.mode") + ": " + PanelText.modeLabel(locale, sub.mode()), null);
+            String rootCid = rec == null ? ""
+                    : (rec.lastCid != null && !rec.lastCid.isBlank() ? rec.lastCid : rec.resolvedCid);
             row.accept(t("row.root") + ": " + (rec == null ? t("none")
                     : PanelText.rootCidLabel(locale, rec.lastCid, rec.resolvedCid, rec.stale,
-                            rec.lastSyncEpochMs, rec.resolvedAtEpochMs)));
+                            rec.lastSyncEpochMs, rec.resolvedAtEpochMs)), rootCid);
             row.accept(t("row.pin") + ": " + (entry == null ? unchecked
-                    : orNone(entry.pinnedCid()) + " (" + PanelText.seedingStateLabel(locale, entry.seedingState()) + ")"));
+                    : orNone(entry.pinnedCid()) + " (" + PanelText.seedingStateLabel(locale, entry.seedingState()) + ")"),
+                    entry == null ? null : entry.pinnedCid());
             String mfsPath = entry != null ? entry.mfsPath() : pins == null ? "" : pins.mfsPath;
             if (cfg.seeding != Seeding.full_pack && mfsPath.isBlank()) {
-                row.accept(t("row.mfs") + ": " + t("none"));
+                row.accept(t("row.mfs") + ": " + t("none"), null);
             } else {
                 String recorded = entry != null ? entry.mfsCid() : pins == null ? "" : pins.mfsCid;
                 row.accept(t("row.mfs") + ": " + orNone(mfsPath) + " · " + orNone(recorded) + " → "
-                        + (entry == null ? unchecked : orNone(entry.actualMfsCid())));
+                        + (entry == null ? unchecked : orNone(entry.actualMfsCid())), mfsPath);
             }
             String name = rec == null || rec.name == null ? sub.name() : rec.name;
             String localStatus = rec == null ? "unsynced"
                     : GuiHelpers.localStatus(sub.mode(), rec.lastCid, rec.resolvedCid, rec.installedScope,
                             entry != null && entry.localDrift(), local.installedDirs().contains(sub.id()));
-            row.accept(t("row.local") + ": " + local.ipfsRoot().resolve(name) + " · "
-                    + PanelText.localStatusLabel(locale, localStatus));
+            Path localPath = local.ipfsRoot().resolve(name);
+            row.accept(t("row.local") + ": " + localPath + " · "
+                    + PanelText.localStatusLabel(locale, localStatus), localPath.toString());
             row.accept(t("row.peer") + ": " + orNone(peerId) + " · " + t("row.checked") + ": "
-                    + PanelText.time(locale, checkedAt));
-            row.accept(t("row.drift") + ": " + (entry == null ? unchecked : PanelText.driftLabels(locale, entry.drifts())));
-            if (entry != null) details(entry.details(), entry.detailMessages()).forEach(d -> row.accept("· " + d));
+                    + PanelText.time(locale, checkedAt), peerId);
+            row.accept(t("row.drift") + ": " + (entry == null ? unchecked : PanelText.driftLabels(locale, entry.drifts())), null);
+            if (entry != null) details(entry.details(), entry.detailMessages()).forEach(d -> row.accept("· " + d, null));
             item.setExpanded(expanded.contains(key(item.getValue())));
             rootItem.getChildren().add(item);
         }
@@ -949,14 +976,17 @@ public final class ChickPkgGui {
                 var item = new TreeItem<>(new PackageTreeRow(PanelText.subscriptionSummary(locale,
                         pub.name.isBlank() ? pub.id : pub.name, "PUBLISHED", entry != null, drifts, "v" + pub.version),
                         null, pub.id));
-                Consumer<String> row = text -> item.getChildren().add(new TreeItem<>(new PackageTreeRow(text, null, pub.id)));
-                row.accept(t("lbl.cid") + ": " + orNone(pub.cid));
+                BiConsumer<String, String> row = (text, copyValue) -> item.getChildren().add(
+                        new TreeItem<>(new PackageTreeRow(text, null, pub.id, blankToNull(copyValue))));
+                row.accept(t("lbl.cid") + ": " + orNone(pub.cid), pub.cid);
                 String mfsPath = entry != null ? entry.mfsPath() : pins == null ? "" : pins.mfsPath;
                 row.accept(t("row.mfs") + ": " + orNone(mfsPath)
-                        + (mfsPath.isBlank() ? "" : " → " + (entry == null ? unchecked : orNone(entry.actualMfsCid()))));
-                row.accept(t("row.pin") + ": " + (entry == null ? unchecked : orNone(entry.pinnedCid())));
-                if (pub.ipnsPublished) row.accept("IPNS: " + pub.ipnsId);
-                if (entry != null) details(entry.details(), entry.detailMessages()).forEach(d -> row.accept("· " + d));
+                        + (mfsPath.isBlank() ? "" : " → " + (entry == null ? unchecked : orNone(entry.actualMfsCid()))),
+                        mfsPath);
+                row.accept(t("row.pin") + ": " + (entry == null ? unchecked : orNone(entry.pinnedCid())),
+                        entry == null ? null : entry.pinnedCid());
+                if (pub.ipnsPublished || !pub.ipnsId.isBlank()) row.accept("IPNS: " + pub.ipnsId, pub.ipnsId);
+                if (entry != null) details(entry.details(), entry.detailMessages()).forEach(d -> row.accept("· " + d, null));
                 item.setExpanded(expanded.contains(key(item.getValue())));
                 group.getChildren().add(item);
             }
@@ -981,10 +1011,14 @@ public final class ChickPkgGui {
         unpinBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, hasTarget));
         removeBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, isSub));
         detachMfsBtn.setDisable(GuiHelpers.kuboActionDisabled(isBusy, connectionDirty, hasMfsDrift(row)));
+        if (copyRowBtn != null) copyRowBtn.setDisable(row == null || !row.hasCopyValue());
         syncBtn.setTooltip(connectionDirty ? unsavedTooltip : null);
         unpinBtn.setTooltip(connectionDirty ? unsavedTooltip : unpinTooltip);
         removeBtn.setTooltip(connectionDirty ? unsavedTooltip : removeTooltip);
         detachMfsBtn.setTooltip(connectionDirty ? unsavedTooltip : detachMfsTooltip);
+        if (driftActionBar != null) {
+            driftActionBar.update(driftsFor(row), canRetryIpns(row), canImportPackKey(row));
+        }
     }
 
     /** Applies busy + unsaved-connection gating to every Kubo-contacting control. */
@@ -998,12 +1032,139 @@ public final class ChickPkgGui {
         }
         if (publishBanner != null) publishBanner.setKuboGated(connectionDirty);
         if (peerChangeBanner != null) peerChangeBanner.setGated(connectionDirty);
+        if (driftActionBar != null) driftActionBar.setGated(connectionDirty);
     }
 
     /** Localized detail lines; the structured list is used only while it still parallels the text list. */
     private List<String> details(List<String> details, List<chickpkg.pkg.LocalizedMessage> messages) {
         if (messages == null || messages.size() != details.size()) return details;
         return messages.stream().map(m -> PanelText.formatMessage(locale, m)).toList();
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /** All active drift flags for the selected subscription or published row, never masking concurrent flags. */
+    private EnumSet<PackageService.DriftKind> driftsFor(PackageTreeRow row) {
+        var out = EnumSet.noneOf(PackageService.DriftKind.class);
+        if (report == null || row == null) return out;
+        if (row.subscriptionId() != null) {
+            report.packages().stream()
+                    .filter(e -> e.id().equals(row.subscriptionId()))
+                    .findFirst()
+                    .ifPresent(e -> out.addAll(e.drifts()));
+        } else if (row.publishedId() != null) {
+            report.published().stream()
+                    .filter(e -> e.id().equals(row.publishedId()))
+                    .findFirst()
+                    .ifPresent(e -> out.addAll(e.drifts()));
+        }
+        return out;
+    }
+
+    /** Finds the matching package-scope IPNS key for a published package; never returns an offline publisher key. */
+    private PublisherProfileMeta findPackKeyForPublished(String publishedId) {
+        if (local == null || publishedId == null || publishedId.isBlank()) return null;
+        var pub = local.state().published.get(publishedId);
+        if (pub == null) return null;
+        for (var profile : local.keys()) {
+            if (!profile.isPackageKey()) continue;
+            if (!pub.ipnsId.isBlank() && pub.ipnsId.equals(profile.ipnsId())) return profile;
+            if (!pub.ipnsKeyName.isBlank() && (pub.ipnsKeyName.equals(profile.kuboKeyName())
+                    || pub.ipnsKeyName.equals(profile.keyId()))) return profile;
+            if (!pub.keyName.isBlank() && (pub.keyName.equals(profile.kuboKeyName())
+                    || pub.keyName.equals(profile.keyId()))) return profile;
+        }
+        return null;
+    }
+
+    private boolean canRetryIpns(PackageTreeRow row) {
+        if (row == null || row.publishedId() == null || local == null) return false;
+        var pub = local.state().published.get(row.publishedId());
+        return pub != null && !pub.cid.isBlank() && findPackKeyForPublished(row.publishedId()) != null;
+    }
+
+    private boolean canImportPackKey(PackageTreeRow row) {
+        return row != null && row.publishedId() != null && findPackKeyForPublished(row.publishedId()) != null;
+    }
+
+    private TreeCell<PackageTreeRow> createTreeCell() {
+        return new TreeCell<>() {
+            private final ContextMenu menu = new ContextMenu();
+
+            @Override
+            protected void updateItem(PackageTreeRow item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setContextMenu(null);
+                    return;
+                }
+                setText(item.toString());
+                menu.setOnShowing(e -> populateCellContextMenu(menu, item));
+                setContextMenu(menu);
+            }
+        };
+    }
+
+    private void populateCellContextMenu(ContextMenu menu, PackageTreeRow row) {
+        menu.getItems().clear();
+        if (row == null) return;
+        MenuItem copyItem = new MenuItem(t("btn.copy"));
+        copyItem.setDisable(!row.hasCopyValue());
+        copyItem.setOnAction(e -> copyRow(row));
+        menu.getItems().add(copyItem);
+
+        var drifts = driftsFor(row);
+        if (drifts.isEmpty()) return;
+        boolean kuboDisabled = GuiHelpers.kuboActionDisabled(busy > 0, connectionDirty, true);
+        boolean addedSep = false;
+        if (drifts.contains(PackageService.DriftKind.DRIFT_PIN)) {
+            if (!addedSep) { menu.getItems().add(new SeparatorMenuItem()); addedSep = true; }
+            MenuItem mi = new MenuItem(t("btn.repin"));
+            mi.setDisable(kuboDisabled);
+            mi.setOnAction(e -> repinSelected());
+            menu.getItems().add(mi);
+        }
+        if (drifts.contains(PackageService.DriftKind.DRIFT_MFS)) {
+            if (!addedSep) { menu.getItems().add(new SeparatorMenuItem()); addedSep = true; }
+            MenuItem mi = new MenuItem(t("btn.detachMfs"));
+            mi.setDisable(kuboDisabled);
+            mi.setOnAction(e -> detachMfsSelected());
+            menu.getItems().add(mi);
+        }
+        if (drifts.contains(PackageService.DriftKind.IPNS_PENDING) && canRetryIpns(row)) {
+            if (!addedSep) { menu.getItems().add(new SeparatorMenuItem()); addedSep = true; }
+            MenuItem mi = new MenuItem(t("btn.retryIpns"));
+            mi.setDisable(kuboDisabled);
+            mi.setOnAction(e -> retryPublishedIpnsSelected());
+            menu.getItems().add(mi);
+        }
+        if (drifts.contains(PackageService.DriftKind.DRIFT_KEY) && canImportPackKey(row)) {
+            if (!addedSep) { menu.getItems().add(new SeparatorMenuItem()); addedSep = true; }
+            MenuItem mi = new MenuItem(t("btn.importPackKey"));
+            mi.setDisable(kuboDisabled);
+            mi.setOnAction(e -> importPackKeySelected());
+            menu.getItems().add(mi);
+        }
+        if (drifts.contains(PackageService.DriftKind.KEY_MISMATCH)) {
+            if (!addedSep) { menu.getItems().add(new SeparatorMenuItem()); addedSep = true; }
+            MenuItem mi = new MenuItem(t("btn.manageKeys"));
+            mi.setDisable(busy > 0);
+            mi.setOnAction(e -> openKeyManagerDialog());
+            menu.getItems().add(mi);
+        }
+    }
+
+    private void copySelectedRow() {
+        copyRow(selected());
+    }
+
+    private void copyRow(PackageTreeRow row) {
+        if (row == null || !row.hasCopyValue()) return;
+        copyTextToClipboard(row.copyValue());
+        status(t("st.copied", row.copyValue()));
     }
 
     /** True only when the last reconcile reported DRIFT_MFS for the selected package or publication. */
@@ -1381,6 +1542,77 @@ public final class ChickPkgGui {
             status(t("st.mfsDetached", id));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
+    }
+
+    private void repinSelected() {
+        if (blockIfConnectionDirty()) return;
+        var row = selected();
+        if (row == null || (row.subscriptionId() == null && row.publishedId() == null)) return;
+        boolean isPublished = row.subscriptionId() == null;
+        String id = isPublished ? row.publishedId() : row.subscriptionId();
+        long gen = checkGeneration;
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        submit(t("st.repinning", id), token -> {
+            var res = new PackageService(dataDir, gameRoot).repinTarget(id, isPublished, token);
+            DebugLog.logElapsed("gui.repin", t0, "id=" + id + " published=" + isPublished
+                    + " delegatedToSync=" + res.delegatedToSync() + " pinsAdded=" + res.pinsAdded());
+            String msg = t(res.delegatedToSync() ? "st.repinnedSynced" : "st.repinned", id)
+                    + (res.warning().isBlank() ? "" : " · " + res.warning());
+            status(msg);
+            return reconcileAndRead(token);
+        }, result -> applyChecked(result, gen));
+    }
+
+    private void retryPublishedIpnsSelected() {
+        if (blockIfConnectionDirty()) return;
+        var row = selected();
+        if (row == null || row.publishedId() == null || local == null) return;
+        var pub = local.state().published.get(row.publishedId());
+        var packKey = findPackKeyForPublished(row.publishedId());
+        if (pub == null || pub.cid.isBlank() || packKey == null) {
+            status(t("err.noPackKeyForPub"));
+            return;
+        }
+        long gen = checkGeneration;
+        withConfirmedKeyExport(probe -> {
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
+            long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+            submit(t("pub.ipns", pub.name.isBlank() ? pub.id : pub.name), token -> {
+                String ipnsId = PackagePublisher.publishIpnsOnly(dataDir, gameRoot, pub.id, pub.cid,
+                        packKey.keyId(), null, approval, token, null);
+                DebugLog.logElapsed("gui.drift.ipns_retry", t0, "id=" + pub.id + " ipns=" + ipnsId);
+                status(t("pub.ipnsRetried", ipnsId));
+                return reconcileAndRead(token);
+            }, result -> {
+                peerChangedUnconfirmed = false;
+                applyChecked(result, gen);
+            });
+        });
+    }
+
+    private void importPackKeySelected() {
+        if (blockIfConnectionDirty()) return;
+        var row = selected();
+        if (row == null || row.publishedId() == null) return;
+        var packKey = findPackKeyForPublished(row.publishedId());
+        if (packKey == null || !packKey.isPackageKey()) {
+            status(t("err.noPackKeyForPub"));
+            return;
+        }
+        long gen = checkGeneration;
+        withConfirmedKeyExport(probe -> {
+            var approval = new PackageService.KeyExportApproval(probe.endpoint(), probe.peerId(), probe.peerUnknown());
+            long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+            submit(t("st.checking"), token -> {
+                new PackageService(dataDir, gameRoot).importKeyToKubo(packKey.keyId(), approval);
+                DebugLog.logElapsed("gui.drift.import_pack_key", t0, "keyId=" + packKey.keyId());
+                status(t("st.keyImported", packKey.displayName() + " " + packKey.ipnsId()));
+                return reconcileAndRead(token);
+            }, result -> {
+                peerChangedUnconfirmed = false;
+                applyChecked(result, gen);
+            });
+        });
     }
 
     private void addSubscription() {
@@ -2319,6 +2551,7 @@ public final class ChickPkgGui {
         actions.forEach(c -> c.setDisable(now));
         if (publishBanner != null) publishBanner.setBusy(now);
         if (peerChangeBanner != null) peerChangeBanner.setBusy(now);
+        if (driftActionBar != null) driftActionBar.setBusy(now);
         updateKuboGating();
         updatePublishResultButtons();
     }

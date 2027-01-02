@@ -3,12 +3,14 @@ package chickpkg;
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PackageSigner;
+import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 import chickpkg.toml.TomlCodec;
 import chickpkg.pkg.*;
 import chickpkg.rpc.StdioDaemon;
+import chickpkg.ui.PackageTreeRow;
 import chickpkg.ui.PanelText;
 import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
@@ -98,6 +100,8 @@ public final class ChickPkgTestSuite {
         run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
         run("Two-file package and signature v4 interoperability", ChickPkgWireV010Test::runAll);
         run("Pre-tag v0.1.0 hardening regressions (WAL, pins, state, stale, config)", ChickPkgHardeningV010Test::runAll);
+        run("GUI drift UX, repinTarget, and locale determinism",
+                ChickPkgTestSuite::testGuiDriftRepinAndLocaleDeterminism);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -381,7 +385,7 @@ public final class ChickPkgTestSuite {
         var envelope = key == null ? null : LocalPackageSigner.signLocalPackage(dir, keyHome, key, 0L);
         var links = new ArrayList<Map<String, Object>>();
         try (var list = Files.list(dir)) {
-            for (Path p : list.sorted().toList())
+            for (Path p : list.sorted(Comparator.comparing(e -> e.getFileName().toString())).toList())
                 links.add(Map.of("Name", p.getFileName().toString(), "Type", Files.isDirectory(p) ? 1 : 2, "Hash", cid));
         }
         ls.put(cid, links);
@@ -595,7 +599,8 @@ public final class ChickPkgTestSuite {
             var alpha = consumerPack(root.resolve("src-alpha"), "alpha", cidA, "", alphaFiles, signer, keyHome, bodies, ls);
             var betaFiles = new LinkedHashMap<String, String>();
             betaFiles.put("songB/b.bms", chartB);
-            for (int i = 0; i < 33; i++) betaFiles.put(String.format("songC/c%02d.bms", i), "#TITLE C" + i + "\n");
+            for (int i = 0; i < 33; i++)
+                betaFiles.put(String.format(Locale.ROOT, "songC/c%02d.bms", i), "#TITLE C" + i + "\n");
             consumerPack(root.resolve("src-beta"), "beta", cidB, "[sabun]\norg_md5=['" + md5A + "']\n", betaFiles,
                     null, keyHome, bodies, ls);
             consumerPack(root.resolve("src-gamma"), "gamma", cidG, "",
@@ -5863,6 +5868,235 @@ public final class ChickPkgTestSuite {
                         && cliPkgIpns.equals(cliPublished.get("ipnsId"))
                         && cliPubGen.get("ipns_id").equals(cliPublished.get("signerIpnsId")),
                         "G34 CLI: publish --key <pub> --ipns --ipns-key <pkg>");
+            } finally {
+                server.stop(0);
+            }
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    // ---- GUI drift UX, repinTarget, and locale determinism ----
+
+    private static void testGuiDriftRepinAndLocaleDeterminism() throws Exception {
+        // 1. EN/JA/KO dlg.importKey wording & new drift/copy PanelText keys parity
+        String enImport = PanelText.t(Locale.ENGLISH, "dlg.importKey", "http://127.0.0.1:5001");
+        String jaImport = PanelText.t(Locale.JAPANESE, "dlg.importKey", "http://127.0.0.1:5001");
+        String koImport = PanelText.t(Locale.KOREAN, "dlg.importKey", "http://127.0.0.1:5001");
+        check(enImport.contains("pack IPNS pointer key") && enImport.contains("publisher signing key")
+                && enImport.contains("http://127.0.0.1:5001"), "G40: EN dlg.importKey copy: " + enImport);
+        check(jaImport.contains("IPNS") && jaImport.contains("発行者の署名キー")
+                && jaImport.contains("http://127.0.0.1:5001"), "G40: JA dlg.importKey copy: " + jaImport);
+        check(koImport.contains("IPNS") && koImport.contains("발행자 서명 키")
+                && koImport.contains("http://127.0.0.1:5001"), "G40: KO dlg.importKey copy: " + koImport);
+        for (String key : List.of("btn.repin", "tip.repin", "btn.importPackKey", "tip.importPackKey", "tip.copyRow",
+                "drift.bar.hint", "drift.bar.keyMismatch", "err.noPackKeyForPub")) {
+            for (Locale loc : List.of(Locale.ENGLISH, Locale.JAPANESE, Locale.KOREAN)) {
+                String val = PanelText.t(loc, key);
+                check(!val.equals(key) && !val.isBlank(), "G40: PanelText key " + key + " in " + loc);
+            }
+        }
+        check(PanelText.t(Locale.KOREAN, "drift.bar.title", "핀 어긋남").contains("핀 어긋남"),
+                "G40: KO drift.bar.title formatting");
+
+        // 2. Locale isolation under hi-IN-u-nu-deva
+        Locale savedDefault = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("hi-IN-u-nu-deva"));
+            String enSum = PanelText.t(Locale.ENGLISH, "summary", 12, 3);
+            check("12 subscriptions · 3 seeding".equals(enSum),
+                    "G40: PanelText.t(EN) uses ASCII digits under hi-IN-u-nu-deva: " + enSum);
+            String enLine = PanelText.summaryLine(Locale.ENGLISH, 12, 3, 1);
+            check("12 subscriptions · 3 seeding · 1 published".equals(enLine),
+                    "G40: PanelText.summaryLine(EN) uses ASCII digits: " + enLine);
+            String nullLoc = PanelText.t(null, "summary", 12, 3);
+            check("12 subscriptions · 3 seeding".equals(nullLoc),
+                    "G40: PanelText.t(null) falls back to Locale.ROOT ASCII digits: " + nullLoc);
+        } finally {
+            Locale.setDefault(savedDefault);
+        }
+
+        // 3. PackageTreeRow copyValue contract
+        var legacyRow = new PackageTreeRow("Sub [SYNCED]", "sub1", null);
+        check(legacyRow.copyValue() == null && !legacyRow.hasCopyValue(), "G40: 3-arg PackageTreeRow has null copyValue");
+        var detailRow = new PackageTreeRow("Root CID: " + ROOT_CID, "sub1", null, ROOT_CID);
+        check(ROOT_CID.equals(detailRow.copyValue()) && detailRow.hasCopyValue()
+                && ("Root CID: " + ROOT_CID).equals(detailRow.toString()), "G40: 4-arg PackageTreeRow copyValue");
+        var blankCopyRow = new PackageTreeRow("MFS: (none)", "sub1", null, "   ");
+        check(!blankCopyRow.hasCopyValue(), "G40: blank copyValue is not copyable");
+
+        // 4. Deterministic keystore ordering
+        Path root = Files.createTempDirectory("chickpkg-drift-repin-");
+        try {
+            Path data = Files.createDirectories(root.resolve("data"));
+            Path game = Files.createDirectories(root.resolve("game"));
+            var pubKey = ChickPkgKeyStore.generateKey(data, "Zeta Publisher", KeyScope.publisher);
+            var pkgA = ChickPkgKeyStore.generateKey(data, "Alpha Pack Key", KeyScope.package_scope);
+            var pkgPending = ChickPkgKeyStore.generateKey(data, "Pending Pack Key", KeyScope.package_scope);
+            var profiles = ChickPkgKeyStore.listProfiles(data);
+            var ids = profiles.stream().map(PublisherProfileMeta::keyId).toList();
+            var sortedIds = new ArrayList<>(ids);
+            sortedIds.sort(Comparator.naturalOrder());
+            check(ids.equals(sortedIds) && ids.size() == 3, "deterministic keystore profile order: " + ids);
+
+            // Simulate touchProfileUsage so pkgA has a non-zero lastUsedAtEpochMs and SYNCED_KUBO
+            ChickPkgKeyStore.touchProfileUsage(data, pkgA.keyId(), PublisherProfileMeta.SyncState.SYNCED_KUBO);
+            long beforeLastUsed = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).lastUsedAtEpochMs();
+            check(beforeLastUsed > 0, "touchProfileUsage sets lastUsedAtEpochMs");
+
+            // 5. Reconcile read-only key profile invariant + PackageService.repinTarget
+            Map<String, String> remoteKeys = new ConcurrentHashMap<>();
+            Map<String, String> pins = new ConcurrentHashMap<>();
+            AtomicInteger catCalls = new AtomicInteger();
+            Map<String, String> bodies = new ConcurrentHashMap<>();
+            Map<String, List<Map<String, Object>>> ls = new ConcurrentHashMap<>();
+            String packCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            consumerPack(root.resolve("src-repin"), "repinpack", packCid, "",
+                    Map.of("song/s.bms", "#TITLE RepinTest\n", "song/s.wav", "wav-data"),
+                    pubKey, data, bodies, ls);
+
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/api/v0/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                var q = parseQuery(ex.getRequestURI().getRawQuery());
+                String arg = first(q, "arg");
+                switch (path) {
+                    case "/api/v0/version" -> sendText(ex, 200, JsonCodec.stringify(Map.of("Version", "0.43.0")));
+                    case "/api/v0/id" -> sendText(ex, 200, JsonCodec.stringify(Map.of("ID", "peer-g40")));
+                    case "/api/v0/key/list" -> {
+                        var list = remoteKeys.entrySet().stream()
+                                .map(e -> Map.<String, Object>of("Name", e.getKey(), "Id", e.getValue())).toList();
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", list)));
+                    }
+                    case "/api/v0/pin/add" -> {
+                        if (arg != null) pins.put(arg, "true".equals(first(q, "recursive")) ? "recursive" : "direct");
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Pins", arg == null ? List.of() : List.of(arg))));
+                    }
+                    case "/api/v0/pin/ls" -> {
+                        List<String> args = q.getOrDefault("arg", List.of());
+                        String type = first(q, "type");
+                        Map<String, Object> out = new LinkedHashMap<>();
+                        for (String a : args) {
+                            String ptype = pins.get(a);
+                            if (ptype != null && (type == null || "all".equals(type) || ptype.equals(type))) {
+                                out.put(a, Map.of("Type", ptype));
+                            }
+                        }
+                        if (out.isEmpty() && !args.isEmpty()) sendText(ex, 500, "{\"Message\":\"not pinned\"}");
+                        else sendText(ex, 200, JsonCodec.stringify(Map.of("Keys", out)));
+                    }
+                    case "/api/v0/files/stat" -> sendText(ex, 500, "{\"Message\":\"file does not exist\"}");
+                    case "/api/v0/files/mkdir", "/api/v0/files/cp", "/api/v0/files/rm" -> sendText(ex, 200, "{}");
+                    case "/api/v0/ls" -> {
+                        var links = ls.getOrDefault(arg, List.of());
+                        sendText(ex, 200, JsonCodec.stringify(Map.of("Objects", List.of(Map.of("Hash", arg, "Links", links)))));
+                    }
+                    case "/api/v0/cat" -> {
+                        catCalls.incrementAndGet();
+                        String body = bodies.get(arg);
+                        if (body == null) sendText(ex, 500, "{\"Message\":\"missing " + arg + "\"}");
+                        else sendText(ex, 200, body);
+                    }
+                    default -> sendText(ex, 404, "{}");
+                }
+            });
+            server.start();
+            try {
+                String ep = "http://127.0.0.1:" + server.getAddress().getPort();
+                var cfg = new ChickPkgConfig();
+                cfg.kuboEndpoint = ep;
+                cfg.seeding = ChickPkgConfig.Seeding.full_pack;
+                cfg.subscriptions.add(new ChickPkgConfig.Subscription("repinpack", "repinpack", packCid, true));
+                cfg.save(data);
+
+                var svc = new PackageService(data, game);
+
+                // Reconcile reports DRIFT_KEY when key is missing on Kubo, while leaving <keyId>.meta.json sync_state untouched
+                var missingKeyReport = svc.reconcile(null, false, null);
+                check(missingKeyReport.keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY),
+                        "reconcile reports DRIFT_KEY when Kubo key is missing");
+                var metaAfterMissing = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
+                check(metaAfterMissing.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
+                        && metaAfterMissing.lastUsedAtEpochMs() == beforeLastUsed,
+                        "reconcile leaves sync_state and lastUsedAtEpochMs untouched on DRIFT_KEY");
+                check(ChickPkgKeyStore.loadProfileMeta(data, pkgPending.keyId()).syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC,
+                        "reconcile leaves unimported PENDING_SYNC untouched");
+                check(ChickPkgKeyStore.loadProfileMeta(data, pubKey.keyId()).syncState() == PublisherProfileMeta.SyncState.LOCAL_ONLY,
+                        "reconcile leaves publisher LOCAL_ONLY untouched");
+
+                // Reconcile reports KEY_MISMATCH on mismatched key ID, while leaving <keyId>.meta.json sync_state untouched
+                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId() + "mismatch");
+                var mismatchKeyReport = svc.reconcile(null, false, null);
+                check(mismatchKeyReport.keyDrifts().contains(PackageService.DriftKind.KEY_MISMATCH),
+                        "reconcile reports KEY_MISMATCH when Kubo key ID differs");
+                var metaAfterMismatch = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
+                check(metaAfterMismatch.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
+                        && metaAfterMismatch.lastUsedAtEpochMs() == beforeLastUsed,
+                        "reconcile leaves sync_state and lastUsedAtEpochMs untouched on KEY_MISMATCH");
+
+                // Matching key on Kubo clears DRIFT_KEY / KEY_MISMATCH and still leaves sync_state untouched
+                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId());
+                var matchedKeyReport = svc.reconcile(null, false, null);
+                check(!matchedKeyReport.keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY)
+                        && !matchedKeyReport.keyDrifts().contains(PackageService.DriftKind.KEY_MISMATCH),
+                        "reconcile reports no key drift when Kubo key matches");
+                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
+                        "reconcile leaves sync_state untouched when Kubo key matches");
+
+                // Sync subscription once, then remove pin on Kubo -> DRIFT_PIN -> repinTarget without re-downloading files
+                svc.syncSubscriptions("repinpack", null, null);
+                pins.clear();
+                var driftReport = svc.reconcile("repinpack", false, null);
+                check(driftReport.packages().get(0).drifts().contains(PackageService.DriftKind.DRIFT_PIN),
+                        "G40: DRIFT_PIN detected when Kubo pin removed");
+                catCalls.set(0);
+                var repinRes = svc.repinTarget("repinpack", false, null);
+                check(!repinRes.delegatedToSync() && repinRes.pinsAdded() >= 1 && catCalls.get() == 0,
+                        "G40: repinTarget re-pins intact subscription without re-downloading files (cats=" + catCalls.get() + ")");
+                var cleanReport = svc.reconcile("repinpack", false, null);
+                check(!cleanReport.packages().get(0).drifts().contains(PackageService.DriftKind.DRIFT_PIN),
+                        "G40: DRIFT_PIN cleared after repinTarget");
+
+                // Delete local file -> repinTarget delegates to syncSubscriptions and restores file + pin
+                Files.delete(game.resolve("ipfs/repinpack/song/s.bms"));
+                pins.clear();
+                var syncRepinRes = svc.repinTarget("repinpack", false, null);
+                check(syncRepinRes.delegatedToSync() && Files.isRegularFile(game.resolve("ipfs/repinpack/song/s.bms"))
+                        && pins.containsKey(packCid),
+                        "G40: repinTarget delegates to syncSubscriptions when local files are missing");
+
+                // Published package repinTarget
+                var st = ChickPkgConfig.State.load(data);
+                var pubRec = new ChickPkgConfig.State.PublishedRecord();
+                pubRec.id = "pub-repin";
+                pubRec.name = "Pub Repin";
+                pubRec.version = "1.0";
+                pubRec.cid = packCid;
+                pubRec.localDir = root.resolve("src-repin").toString();
+                st.published.put(pubRec.id, pubRec);
+                var peerPins = new ChickPkgConfig.State.PeerPinRecord();
+                peerPins.pinnedCid = packCid;
+                st.peerState("peer-g40").published.put(pubRec.id, peerPins);
+                st.save(data);
+                pins.clear();
+                check(svc.reconcile("pub-repin", false, null).published().get(0).drifts()
+                        .contains(PackageService.DriftKind.DRIFT_PIN), "G40: published DRIFT_PIN detected");
+                var pubRepin = svc.repinTarget("pub-repin", true, null);
+                check(pubRepin.published() && !pubRepin.delegatedToSync() && pubRepin.pinsAdded() == 1
+                        && !svc.reconcile("pub-repin", false, null).published().get(0).drifts()
+                                .contains(PackageService.DriftKind.DRIFT_PIN),
+                        "G40: published repinTarget clears DRIFT_PIN");
+
+                // Offline Kubo must NOT overwrite stored sync_state
+                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId());
+                svc.reconcile(null, false, null);
+                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
+                        "G40: SYNCED_KUBO before offline check");
+                server.stop(0);
+                var offlineRep = svc.reconcile(null, false, null);
+                check(offlineRep.nodeState() == PackageService.NodeReconcileState.KUBO_OFFLINE
+                        && ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
+                        "G40: offline reconcile does not overwrite sync_state");
             } finally {
                 server.stop(0);
             }
