@@ -27,7 +27,10 @@ public final class AtomicFiles {
     private static final long[] NTFS_BACKOFF_MS = { 50, 100, 200, 400, 800 };
     public static final long DEFAULT_LOCK_WAIT_MS = 2_000L;
     public static final long DEFAULT_LOCK_STEP_MS = 25L;
-    private static final ThreadLocal<Integer> L0_HELD = ThreadLocal.withInitial(() -> 0);
+    // Each entry represents one held OS lock. Different directories/keys can nest.
+    private static final ThreadLocal<Set<Path>> L0_HELD = new ThreadLocal<>();
+    private static final ThreadLocal<Set<Path>> WAL_HELD = new ThreadLocal<>();
+    private static final ThreadLocal<Set<Path>> IPNS_HELD = new ThreadLocal<>();
 
     private AtomicFiles() {}
 
@@ -164,7 +167,7 @@ public final class AtomicFiles {
         return acquireDataLock(dataDir, DEFAULT_LOCK_WAIT_MS, null);
     }
 
-    /** L0 must be closed on the acquiring thread. */
+    /** Ownership is tracked on the acquiring thread until the handle is closed. */
     public static Closeable acquireDataLock(Path dataDir, long maxWaitMs, BooleanSupplier cancelled) throws IOException {
         Closeable lock;
         try {
@@ -173,26 +176,83 @@ public final class AtomicFiles {
             DebugLog.log("lock.contention", "kind=" + (busy.local ? "in_jvm" : "cross_proc") + " file=chick-pkg.lock");
             throw busy;
         }
-        L0_HELD.set(L0_HELD.get() + 1);
+        return track(L0_HELD, dataDir, lock);
+    }
+
+    // Canonical like the key in acquireLock, so aliases of one directory (links, letter case) share an entry.
+    private static Path lockKey(Path path) throws IOException {
+        return path.toFile().getCanonicalFile().toPath();
+    }
+
+    private static boolean holds(ThreadLocal<Set<Path>> held, Path path) throws IOException {
+        var paths = held.get();
+        return paths != null && paths.contains(lockKey(path));
+    }
+
+    private static boolean holdsAny(ThreadLocal<Set<Path>> held) {
+        var paths = held.get();
+        return paths != null && !paths.isEmpty();
+    }
+
+    /** LOCKS admits one holder per file, so a held key is never added twice. */
+    private static Closeable track(ThreadLocal<Set<Path>> held, Path path, Closeable lock) throws IOException {
+        Path key;
+        try {
+            key = lockKey(path);
+        } catch (IOException | RuntimeException failure) {
+            try {
+                lock.close();
+            } catch (IOException close) {
+                failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+        if (held.get() == null) held.set(ConcurrentHashMap.newKeySet());
+        var paths = held.get();
+        paths.add(key);
         return new Closeable() {
             private boolean closed;
 
-            public void close() throws IOException {
+            public synchronized void close() throws IOException {
                 if (closed) return;
                 closed = true;
-                try {
-                    lock.close();
-                } finally {
-                    int depth = L0_HELD.get() - 1;
-                    if (depth == 0) L0_HELD.remove();
-                    else L0_HELD.set(depth);
-                }
+                // Untrack first: once the OS lock is free, the same key may be taken again.
+                paths.remove(key);
+                if (held.get() == paths && paths.isEmpty()) held.remove();
+                lock.close();
             }
         };
     }
 
+    public static boolean holdsDataLock(Path dataDir) throws IOException {
+        return holds(L0_HELD, dataDir);
+    }
+
+    public static boolean holdsWalLock(Path dataDir) throws IOException {
+        return holds(WAL_HELD, dataDir);
+    }
+
+    public static Closeable acquireWalLock(Path dataDir) throws IOException {
+        return acquireWalLock(dataDir, DEFAULT_LOCK_WAIT_MS, null);
+    }
+
+    /** Permanent L1 lock. Never unlink its file, even after releasing the OS lock. */
+    public static Closeable acquireWalLock(Path dataDir, long maxWaitMs, BooleanSupplier cancelled) throws IOException {
+        if (holdsAny(L0_HELD) || holdsAny(IPNS_HELD))
+            throw new IllegalStateException("Lock hierarchy violation: cannot acquire WAL under data or IPNS lock");
+        try {
+            var file = dataDir.resolve("locks").resolve("wal.lock");
+            return track(WAL_HELD, dataDir, acquireLock(file, maxWaitMs, DEFAULT_LOCK_STEP_MS, cancelled));
+        } catch (LockBusyException busy) {
+            DebugLog.log("lock.contention", "kind=" + (busy.local ? "in_jvm" : "cross_proc") + " file=locks/wal.lock");
+            throw busy;
+        }
+    }
+
     public static Closeable acquireIpnsLock(Path dataDir, String ipnsId, BooleanSupplier cancelled) throws IOException {
-        if (L0_HELD.get() > 0)
+        if (holdsAny(WAL_HELD))
+            throw new IllegalStateException("Lock hierarchy violation: cannot acquire IPNS under WAL lock");
+        if (holdsAny(L0_HELD))
             throw new IllegalStateException("Lock hierarchy violation: cannot acquire L1 IPNS lock while holding L0 data lock");
         String safeId = ipnsId;
         if (!ipnsId.matches("[A-Za-z0-9_-]{1,80}")) {
@@ -204,6 +264,6 @@ public final class AtomicFiles {
             }
         }
         Path file = dataDir.resolve("locks").resolve("ipns-" + safeId + ".lock");
-        return acquireLock(file, Long.MAX_VALUE / 2, 250L, cancelled);
+        return track(IPNS_HELD, file, acquireLock(file, Long.MAX_VALUE / 2, 250L, cancelled));
     }
 }
