@@ -93,6 +93,7 @@ public final class ChickPkgTestSuite {
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
+        run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -303,7 +304,7 @@ public final class ChickPkgTestSuite {
             var record = ChickPkgConfig.State.load(data).published.get("epic");
             check(result.cid().equals(again.cid()) && original.equals(Files.readString(sig))
                     && record.signedAtEpochMs == env.signedAtEpochMs() && record.publishedFilesDigest.equals(env.filesDigest())
-                    && record.cidProfile.equals("kubo-v0-rawleaves-cidv1-1m"), "unchanged publication and stored signature");
+                    && record.cidProfile.equals("unixfs-v1-2025"), "unchanged publication and stored signature");
             expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, altPubKey.keyId(),
                     false, false, null, null, null));
             Path copy = Files.createDirectory(root.resolve("copy"));
@@ -1799,7 +1800,7 @@ public final class ChickPkgTestSuite {
         check(error.getMessage().contains(message), "unexpected error: " + error);
     }
 
-    private static <T extends Throwable> T expectThrows(Class<T> exType, String label, TestBody body) {
+    static <T extends Throwable> T expectThrows(Class<T> exType, String label, TestBody body) {
         try {
             body.run();
         } catch (Throwable t) {
@@ -1809,11 +1810,11 @@ public final class ChickPkgTestSuite {
         throw new AssertionError(label + ": expected " + exType.getSimpleName() + " but succeeded");
     }
 
-    private static String sha256(String s) throws Exception {
+    static String sha256(String s) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
     }
 
-    private static String md5(String s) throws Exception {
+    static String md5(String s) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8)));
     }
 
@@ -1961,7 +1962,7 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private static final String ROOT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    static final String ROOT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
     private static void testLeafSongs() throws Exception {
         Path root = Files.createTempDirectory("leaf");
@@ -3561,7 +3562,7 @@ public final class ChickPkgTestSuite {
         return startContentServer(catBodies, Map.of());
     }
 
-    private static HttpServer startContentServer(Map<String, String> catBodies, Map<String, List<Map<String, Object>>> lsMap) throws IOException {
+    static HttpServer startContentServer(Map<String, String> catBodies, Map<String, List<Map<String, Object>>> lsMap) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "chickpkg-test-http");
@@ -3591,7 +3592,7 @@ public final class ChickPkgTestSuite {
         return server;
     }
 
-    private static void sendText(HttpExchange ex, int status, String text) throws IOException {
+    static void sendText(HttpExchange ex, int status, String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         ex.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
@@ -3599,7 +3600,7 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private static Map<String, List<String>> parseQuery(String raw) {
+    static Map<String, List<String>> parseQuery(String raw) {
         Map<String, List<String>> map = new LinkedHashMap<>();
         if (raw == null || raw.isEmpty()) return map;
         for (String pair : raw.split("&")) {
@@ -3611,7 +3612,7 @@ public final class ChickPkgTestSuite {
         return map;
     }
 
-    private static String first(Map<String, List<String>> q, String key) {
+    static String first(Map<String, List<String>> q, String key) {
         List<String> list = q.get(key);
         return list == null || list.isEmpty() ? null : list.get(0);
     }

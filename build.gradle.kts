@@ -248,10 +248,19 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             }
         }
         checkDoc(file("README.md"), "README.md", null)
-        val enDocs = collectMarkdown(docsDir, excludeTopDir = "ko")
+        val nonKoDirDocs = collectMarkdown(docsDir, excludeTopDir = "ko")
+        val siblingKoDocs = nonKoDirDocs.filter { it.endsWith(".ko.md", ignoreCase = true) }
+        val enDocs = nonKoDirDocs.filterNot { it.endsWith(".ko.md", ignoreCase = true) }
+        val enDocSet = enDocs.toSet()
+        val siblingPairedEnDocs = siblingKoDocs.map { it.dropLast(6) + ".md" }
+        val orphanSiblingKo = siblingKoDocs.filter { (it.dropLast(6) + ".md") !in enDocSet }
+        check(orphanSiblingKo.isEmpty()) {
+            "Orphan sibling Korean docs without matching EN source: $orphanSiblingKo"
+        }
+        val expectedKoDirDocs = (enDocs - siblingPairedEnDocs.toSet()).sorted()
         val koDocs = collectMarkdown(docsKoDir)
-        check(enDocs == koDocs) {
-            "EN/KO docs parity mismatch: missing in docs/ko=${enDocs - koDocs.toSet()}, extra in docs/ko=${koDocs - enDocs.toSet()}"
+        check(expectedKoDirDocs == koDocs) {
+            "EN/KO docs parity mismatch: missing in docs/ko=${expectedKoDirDocs - koDocs.toSet()}, extra in docs/ko=${koDocs - expectedKoDirDocs.toSet()}"
         }
         for (name in bundledDocs) {
             check(name in enDocs) { "Missing required doc: docs/$name" }
@@ -259,6 +268,12 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
         for (name in enDocs) {
             val enFile = docsDir.resolve(name)
             checkDoc(enFile, "docs/$name", docsRoot)
+        }
+        for (name in siblingKoDocs) {
+            val koFile = docsDir.resolve(name)
+            checkDoc(koFile, "docs/$name", docsRoot)
+        }
+        for (name in koDocs) {
             val koFile = docsKoDir.resolve(name)
             checkDoc(koFile, "docs/ko/$name", docsRoot)
             checkTranslationHeader(koFile, "docs/$name", "docs/ko/$name")
