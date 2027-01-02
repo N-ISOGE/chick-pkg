@@ -94,7 +94,8 @@ public final class ChickPkgTestSuite {
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
-        run("v0.1.0 schema freeze: pure 2-file, chick-pkg-sig-v4 RFC 8032 vectors, Stage 2 pre-freeze, Kubo delegation (Group 42)",
+        run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
+        run("v0.1.0 schema freeze: pure 2-file, chick-pkg-sig-v4 RFC 8032 vectors, Stage 2 pre-freeze, Kubo delegation (Group 43)",
                 ChickPkgTestSuite::testV010SchemaFreezeAndReleaseTrain);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
