@@ -94,7 +94,9 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
-        run("GUI drift UX, reconcile sync_state persistence, repinTarget and locale determinism (Group 40)",
+        run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
+        run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
+        run("GUI drift UX, reconcile sync_state persistence, repinTarget and locale determinism (Group 42)",
                 ChickPkgTestSuite::testGuiDriftSyncStateAndLocaleDeterminism);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
@@ -306,7 +308,7 @@ public final class ChickPkgTestSuite {
             var record = ChickPkgConfig.State.load(data).published.get("epic");
             check(result.cid().equals(again.cid()) && original.equals(Files.readString(sig))
                     && record.signedAtEpochMs == env.signedAtEpochMs() && record.publishedFilesDigest.equals(env.filesDigest())
-                    && record.cidProfile.equals("kubo-v0-rawleaves-cidv1-1m"), "unchanged publication and stored signature");
+                    && record.cidProfile.equals("unixfs-v1-2025"), "unchanged publication and stored signature");
             expectIOException("--allow-republish-change", () -> PackagePublisher.publish(data, root, pack, altPubKey.keyId(),
                     false, false, null, null, null));
             Path copy = Files.createDirectory(root.resolve("copy"));
@@ -1803,7 +1805,7 @@ public final class ChickPkgTestSuite {
         check(error.getMessage().contains(message), "unexpected error: " + error);
     }
 
-    private static <T extends Throwable> T expectThrows(Class<T> exType, String label, TestBody body) {
+    static <T extends Throwable> T expectThrows(Class<T> exType, String label, TestBody body) {
         try {
             body.run();
         } catch (Throwable t) {
@@ -1813,11 +1815,11 @@ public final class ChickPkgTestSuite {
         throw new AssertionError(label + ": expected " + exType.getSimpleName() + " but succeeded");
     }
 
-    private static String sha256(String s) throws Exception {
+    static String sha256(String s) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
     }
 
-    private static String md5(String s) throws Exception {
+    static String md5(String s) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8)));
     }
 
@@ -1890,6 +1892,40 @@ public final class ChickPkgTestSuite {
         }
     }
 
+    private static void testToml10Boundary() throws Exception {
+        String base = "schema = 1\nid = \"sample\"\n";
+        Map<String, String> v11Vectors = new LinkedHashMap<>();
+        v11Vectors.put("multiline inline table", base + "extra = {\n  a = 1\n}\n");
+        v11Vectors.put("trailing comma in inline table", base + "extra = { a = 1, }\n");
+        v11Vectors.put("\\e escape", base + "name = \"esc\\echar\"\n");
+        v11Vectors.put("\\xHH escape", base + "name = \"hex\\x41char\"\n");
+        v11Vectors.put("HH:MM time literal", base + "release_time = 12:30\n");
+
+        for (var entry : v11Vectors.entrySet()) {
+            String label = entry.getKey();
+            String toml = entry.getValue();
+            IOException codecErr = expectThrows(IOException.class, "TomlCodec rejects " + label,
+                    () -> TomlCodec.parse(toml));
+            String codecMsg = codecErr.getMessage() == null ? "" : codecErr.getMessage();
+            check(codecMsg.startsWith("Invalid TOML syntax:") && codecMsg.contains("TOML 1.0.0"),
+                    "TomlCodec error hint for " + label + ": " + codecMsg);
+
+            IOException pkgErr = expectThrows(IOException.class, "ChickPkgToml rejects " + label,
+                    () -> ChickPkgToml.parse(toml));
+            String pkgMsg = pkgErr.getMessage() == null ? "" : pkgErr.getMessage();
+            check(pkgMsg.startsWith("Invalid TOML syntax:") && pkgMsg.contains("TOML 1.0.0"),
+                    "ChickPkgToml error hint for " + label + ": " + pkgMsg);
+        }
+
+        String validV10 = base + "name = \"hex\\u0041char\"\nextra = { a = 1 }\nrelease_time = 12:30:00\n";
+        var parsedMap = TomlCodec.parse(validV10);
+        check("hexAchar".equals(TomlCodec.asString(parsedMap, "name"))
+                && LocalTime.of(12, 30, 0).equals(parsedMap.get("release_time")),
+                "valid TOML 1.0.0 control vector parses cleanly");
+        var parsedPkg = ChickPkgToml.parse(validV10);
+        check("hexAchar".equals(parsedPkg.name), "ChickPkgToml accepts valid TOML 1.0.0 control vector");
+    }
+
     private static void testClassifier() throws Exception {
         Path root = Files.createTempDirectory("scan");
         try {
@@ -1931,7 +1967,7 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private static final String ROOT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    static final String ROOT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
     private static void testLeafSongs() throws Exception {
         Path root = Files.createTempDirectory("leaf");
@@ -3531,7 +3567,7 @@ public final class ChickPkgTestSuite {
         return startContentServer(catBodies, Map.of());
     }
 
-    private static HttpServer startContentServer(Map<String, String> catBodies, Map<String, List<Map<String, Object>>> lsMap) throws IOException {
+    static HttpServer startContentServer(Map<String, String> catBodies, Map<String, List<Map<String, Object>>> lsMap) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "chickpkg-test-http");
@@ -3561,7 +3597,7 @@ public final class ChickPkgTestSuite {
         return server;
     }
 
-    private static void sendText(HttpExchange ex, int status, String text) throws IOException {
+    static void sendText(HttpExchange ex, int status, String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         ex.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
@@ -3569,7 +3605,7 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    private static Map<String, List<String>> parseQuery(String raw) {
+    static Map<String, List<String>> parseQuery(String raw) {
         Map<String, List<String>> map = new LinkedHashMap<>();
         if (raw == null || raw.isEmpty()) return map;
         for (String pair : raw.split("&")) {
@@ -3581,7 +3617,7 @@ public final class ChickPkgTestSuite {
         return map;
     }
 
-    private static String first(Map<String, List<String>> q, String key) {
+    static String first(Map<String, List<String>> q, String key) {
         List<String> list = q.get(key);
         return list == null || list.isEmpty() ? null : list.get(0);
     }
@@ -4833,7 +4869,7 @@ public final class ChickPkgTestSuite {
                         () -> PackagePublisher.publishIpnsOnly(dataDir, gameDir, "my-pub", cidA, "k", null, null, null, null));
                 check(namePublishCalls.get() == 0, "P0rev: 0 name/publish calls on stale retry");
 
-                // Claude P0 #1: acknowledgePeer persists keyExportPendingPeerId across fresh service/GUI restart
+                // acknowledgePeer persists keyExportPendingPeerId across fresh service/GUI restart
                 peerRef.set("PeerNew");
                 svc.acknowledgePeer("PeerNew");
                 check("PeerNew".equals(ChickPkgConfig.State.load(dataDir).keyExportPendingPeerId),

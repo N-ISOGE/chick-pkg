@@ -1,5 +1,6 @@
 package chickpkg.crypto;
 
+import chickpkg.ipfs.IpnsId;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
 import chickpkg.util.AtomicFiles;
@@ -43,7 +44,6 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     private static final int KEY_SCHEMA = 2;
     private static final int MAX_RECOVERY_CODE_LENGTH = 16 * 1024;
-    private static final Pattern IPNS_ID_PATTERN = Pattern.compile("k51[0-9a-z]{59}");
     private static final int MAX_DISPLAY_NAME_LEN = 80;
     private static final int PBKDF2_ITERATIONS = 210_000;
     private static final int SALT_BYTES = 16;
@@ -873,24 +873,7 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     /** Extracts the 32-byte raw Ed25519 public key directly from a k51... libp2p-key CIDv1 IPNS ID. */
     public static byte[] rawPublicKeyFromIpnsId(String ipnsId) throws IOException {
-        if (ipnsId == null || !IPNS_ID_PATTERN.matcher(ipnsId).matches()) {
-            throw new IOException("Unsupported IPNS CIDv1 key format: " + ipnsId);
-        }
-        byte[] raw;
-        try {
-            raw = new BigInteger(ipnsId.substring(1), 36).toByteArray();
-        } catch (NumberFormatException e) {
-            throw new IOException("Invalid base36 IPNS ID: " + ipnsId, e);
-        }
-        int off = (raw.length == 41 && raw[0] == 0) ? 1 : 0;
-        if (raw.length - off != 40) {
-            throw new IOException("Unexpected IPNS CIDv1 byte length: " + (raw.length - off));
-        }
-        if (raw[off] != 0x01 || raw[off + 1] != 0x72 || raw[off + 2] != 0x00 || raw[off + 3] != 0x24
-                || raw[off + 4] != 0x08 || raw[off + 5] != 0x01 || raw[off + 6] != 0x12 || raw[off + 7] != 0x20) {
-            throw new IOException("IPNS ID is not an Ed25519 libp2p-key CIDv1: " + ipnsId);
-        }
-        return Arrays.copyOfRange(raw, off + 8, off + 40);
+        return IpnsId.decode(ipnsId);
     }
 
     /** Resolves either a base64 raw Ed25519 public key or a k51... IPNS ID into 32 raw bytes. */

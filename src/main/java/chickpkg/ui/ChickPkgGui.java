@@ -1441,8 +1441,9 @@ public final class ChickPkgGui {
                     + " pinsRemoved=" + result.pinsRemoved() + " mfsRemoved=" + result.mfsRemoved()
                     + " driftBlocked=" + result.mfsDriftBlocked());
             boolean confirmed = !"UNKNOWN".equalsIgnoreCase(result.seedingState()) && result.verified();
+            String warning = PanelText.formatMessages(locale, result.warningMessages(), "; ");
             status(t(confirmed ? "st.unpinned" : "st.unpinUnverified", id)
-                    + (result.warning().isBlank() ? "" : " · " + result.warning()));
+                    + (warning.isBlank() ? "" : " · " + warning));
             return reconcileAndRead(token);
         }, result -> applyChecked(result, gen));
     }
@@ -1506,7 +1507,8 @@ public final class ChickPkgGui {
                 return;
             }
             applyLocal(done.local(), false);
-            status(t("st.removed", name) + (res.warning().isBlank() ? "" : " · " + res.warning()));
+            String warning = PanelText.formatMessages(locale, res.warningMessages(), "; ");
+            status(t("st.removed", name) + (warning.isBlank() ? "" : " · " + warning));
         });
     }
 
@@ -2334,8 +2336,8 @@ public final class ChickPkgGui {
                 return;
             }
             if (ipns) peerChangedUnconfirmed = false;
-            if (!res.warnings().isEmpty()) {
-                String warnings = String.join("; ", res.warnings());
+            String warnings = PanelText.formatMessages(locale, res.warningMessages(), "; ");
+            if (!warnings.isBlank()) {
                 row.showOutcome(PublishBanner.Stage.DONE, t("pub.d.warnMfs", shortCid(res.cid()), warnings),
                         false, true, ipnsActive, false);
                 status(t("pub.warnMfs", res.name(), shortCid(res.cid()), warnings) + refreshNote);
