@@ -1629,7 +1629,6 @@ public final class PackageService {
                 token.throwIfCancelled();
             }
             boolean verifiedPeer = !peerId.isBlank();
-            Map<String, PublisherProfileMeta.SyncState> syncStateUpdates = new LinkedHashMap<>();
             if (verifiedPeer) {
                 try {
                     remote = kubo.keyList();
@@ -1647,19 +1646,6 @@ public final class PackageService {
                                         profile.ipnsId().equals(p.lastPublishedIpnsId)
                                         || p.ipnsPublished && profile.ipnsId().equals(p.ipnsId)))) {
                             keys.checkKey(remote, profile.kuboKeyName(), profile.ipnsId());
-                            if (overrideCfg == null) {
-                                boolean matches = profile.ipnsId().equals(remote.get(profile.kuboKeyName()));
-                                PublisherProfileMeta.SyncState desired = matches
-                                        ? PublisherProfileMeta.SyncState.SYNCED_KUBO
-                                        : PublisherProfileMeta.SyncState.DRIFT;
-                                if (profile.syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC
-                                        && desired == PublisherProfileMeta.SyncState.DRIFT) {
-                                    continue;
-                                }
-                                if (profile.syncState() != desired) {
-                                    syncStateUpdates.put(profile.keyId(), desired);
-                                }
-                            }
                         }
                     }
                 }
@@ -1767,13 +1753,6 @@ public final class PackageService {
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = Math.max(snapshot.lastReconciledEpochMs, checkedAt);
                     snapshot.save(dataDir);
-                }
-            }
-            if (overrideCfg == null && !syncStateUpdates.isEmpty()) {
-                try {
-                    ChickPkgKeyStore.updateProfileSyncStates(dataDir, syncStateUpdates);
-                } catch (IOException ignored) {
-                    // Key sync state metadata update is non-critical.
                 }
             }
             if (DebugLog.isEnabled()) {

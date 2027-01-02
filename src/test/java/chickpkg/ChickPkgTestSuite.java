@@ -96,8 +96,8 @@ public final class ChickPkgTestSuite {
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
-        run("GUI drift UX, reconcile sync_state persistence, repinTarget and locale determinism (Group 42)",
-                ChickPkgTestSuite::testGuiDriftSyncStateAndLocaleDeterminism);
+        run("GUI drift UX, repinTarget, and locale determinism",
+                ChickPkgTestSuite::testGuiDriftRepinAndLocaleDeterminism);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5774,9 +5774,9 @@ public final class ChickPkgTestSuite {
         }
     }
 
-    // ---- Group 40: GUI drift UX, reconcile sync_state persistence, repinTarget, locale determinism ----
+    // ---- GUI drift UX, repinTarget, and locale determinism ----
 
-    private static void testGuiDriftSyncStateAndLocaleDeterminism() throws Exception {
+    private static void testGuiDriftRepinAndLocaleDeterminism() throws Exception {
         // 1. EN/JA/KO dlg.importKey wording & new drift/copy PanelText keys parity
         String enImport = PanelText.t(Locale.ENGLISH, "dlg.importKey", "http://127.0.0.1:5001");
         String jaImport = PanelText.t(Locale.JAPANESE, "dlg.importKey", "http://127.0.0.1:5001");
@@ -5823,8 +5823,8 @@ public final class ChickPkgTestSuite {
         var blankCopyRow = new PackageTreeRow("MFS: (none)", "sub1", null, "   ");
         check(!blankCopyRow.hasCopyValue(), "G40: blank copyValue is not copyable");
 
-        // 4. Deterministic keystore ordering & metadata-only updateProfileSyncStates
-        Path root = Files.createTempDirectory("chickpkg-g40-");
+        // 4. Deterministic keystore ordering
+        Path root = Files.createTempDirectory("chickpkg-drift-repin-");
         try {
             Path data = Files.createDirectories(root.resolve("data"));
             Path game = Files.createDirectories(root.resolve("game"));
@@ -5835,29 +5835,14 @@ public final class ChickPkgTestSuite {
             var ids = profiles.stream().map(PublisherProfileMeta::keyId).toList();
             var sortedIds = new ArrayList<>(ids);
             sortedIds.sort(Comparator.naturalOrder());
-            check(ids.equals(sortedIds) && ids.size() == 3, "G40: deterministic keystore profile order: " + ids);
+            check(ids.equals(sortedIds) && ids.size() == 3, "deterministic keystore profile order: " + ids);
 
             // Simulate touchProfileUsage so pkgA has a non-zero lastUsedAtEpochMs and SYNCED_KUBO
             ChickPkgKeyStore.touchProfileUsage(data, pkgA.keyId(), PublisherProfileMeta.SyncState.SYNCED_KUBO);
             long beforeLastUsed = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).lastUsedAtEpochMs();
-            check(beforeLastUsed > 0, "G40: touchProfileUsage sets lastUsedAtEpochMs");
+            check(beforeLastUsed > 0, "touchProfileUsage sets lastUsedAtEpochMs");
 
-            // updateProfileSyncStates: skips publisher, preserves PENDING_SYNC on DRIFT, skips deleted, preserves lastUsedAtEpochMs
-            ChickPkgKeyStore.updateProfileSyncStates(data, Map.of(
-                    pubKey.keyId(), PublisherProfileMeta.SyncState.DRIFT,
-                    pkgPending.keyId(), PublisherProfileMeta.SyncState.DRIFT,
-                    "nonexistent-deleted-key", PublisherProfileMeta.SyncState.DRIFT,
-                    pkgA.keyId(), PublisherProfileMeta.SyncState.DRIFT));
-            check(ChickPkgKeyStore.loadProfileMeta(data, pubKey.keyId()).syncState() == PublisherProfileMeta.SyncState.LOCAL_ONLY,
-                    "G40: publisher key stays LOCAL_ONLY");
-            check(ChickPkgKeyStore.loadProfileMeta(data, pkgPending.keyId()).syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC,
-                    "G40: unimported PENDING_SYNC key preserved on DRIFT");
-            var pkgAAfterDrift = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
-            check(pkgAAfterDrift.syncState() == PublisherProfileMeta.SyncState.DRIFT
-                    && pkgAAfterDrift.lastUsedAtEpochMs() == beforeLastUsed,
-                    "G40: updateProfileSyncStates updates DRIFT and preserves lastUsedAtEpochMs");
-
-            // 5. Reconcile sync_state persistence + PackageService.repinTarget
+            // 5. Reconcile read-only key profile invariant + PackageService.repinTarget
             Map<String, String> remoteKeys = new ConcurrentHashMap<>();
             Map<String, String> pins = new ConcurrentHashMap<>();
             AtomicInteger catCalls = new AtomicInteger();
@@ -5924,39 +5909,37 @@ public final class ChickPkgTestSuite {
 
                 var svc = new PackageService(data, game);
 
-                // Reconcile recovery: DRIFT -> SYNCED_KUBO when matching key is present on Kubo
-                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId());
-                svc.reconcile(null, false, null);
-                var metaSynced = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
-                check(metaSynced.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
-                        && metaSynced.lastUsedAtEpochMs() == beforeLastUsed,
-                        "G40: reconcile recovers DRIFT -> SYNCED_KUBO preserving lastUsedAtEpochMs");
+                // Reconcile reports DRIFT_KEY when key is missing on Kubo, while leaving <keyId>.meta.json sync_state untouched
+                var missingKeyReport = svc.reconcile(null, false, null);
+                check(missingKeyReport.keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY),
+                        "reconcile reports DRIFT_KEY when Kubo key is missing");
+                var metaAfterMissing = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
+                check(metaAfterMissing.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
+                        && metaAfterMissing.lastUsedAtEpochMs() == beforeLastUsed,
+                        "reconcile leaves sync_state and lastUsedAtEpochMs untouched on DRIFT_KEY");
                 check(ChickPkgKeyStore.loadProfileMeta(data, pkgPending.keyId()).syncState() == PublisherProfileMeta.SyncState.PENDING_SYNC,
-                        "G40: reconcile keeps unimported PENDING_SYNC unchanged");
+                        "reconcile leaves unimported PENDING_SYNC untouched");
                 check(ChickPkgKeyStore.loadProfileMeta(data, pubKey.keyId()).syncState() == PublisherProfileMeta.SyncState.LOCAL_ONLY,
-                        "G40: reconcile keeps publisher LOCAL_ONLY");
+                        "reconcile leaves publisher LOCAL_ONLY untouched");
 
-                // overrideCfg != null must NOT persist sync_state changes
-                remoteKeys.clear();
-                var overrideCfg = ChickPkgConfig.load(data);
-                svc.reconcile(overrideCfg, null, false, null);
-                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
-                        "G40: reconcile with overrideCfg != null does not overwrite sync_state");
-
-                // Missing key on configured endpoint persists DRIFT
-                svc.reconcile(null, false, null);
-                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.DRIFT,
-                        "G40: reconcile persists DRIFT when Kubo key missing");
-
-                // Mismatched key ID also persists DRIFT
-                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId());
-                svc.reconcile(null, false, null);
-                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
-                        "G40: reconcile back to SYNCED_KUBO");
+                // Reconcile reports KEY_MISMATCH on mismatched key ID, while leaving <keyId>.meta.json sync_state untouched
                 remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId() + "mismatch");
-                svc.reconcile(null, false, null);
-                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.DRIFT,
-                        "G40: reconcile persists DRIFT on KEY_MISMATCH");
+                var mismatchKeyReport = svc.reconcile(null, false, null);
+                check(mismatchKeyReport.keyDrifts().contains(PackageService.DriftKind.KEY_MISMATCH),
+                        "reconcile reports KEY_MISMATCH when Kubo key ID differs");
+                var metaAfterMismatch = ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId());
+                check(metaAfterMismatch.syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO
+                        && metaAfterMismatch.lastUsedAtEpochMs() == beforeLastUsed,
+                        "reconcile leaves sync_state and lastUsedAtEpochMs untouched on KEY_MISMATCH");
+
+                // Matching key on Kubo clears DRIFT_KEY / KEY_MISMATCH and still leaves sync_state untouched
+                remoteKeys.put(pkgA.kuboKeyName(), pkgA.ipnsId());
+                var matchedKeyReport = svc.reconcile(null, false, null);
+                check(!matchedKeyReport.keyDrifts().contains(PackageService.DriftKind.DRIFT_KEY)
+                        && !matchedKeyReport.keyDrifts().contains(PackageService.DriftKind.KEY_MISMATCH),
+                        "reconcile reports no key drift when Kubo key matches");
+                check(ChickPkgKeyStore.loadProfileMeta(data, pkgA.keyId()).syncState() == PublisherProfileMeta.SyncState.SYNCED_KUBO,
+                        "reconcile leaves sync_state untouched when Kubo key matches");
 
                 // Sync subscription once, then remove pin on Kubo -> DRIFT_PIN -> repinTarget without re-downloading files
                 svc.syncSubscriptions("repinpack", null, null);
