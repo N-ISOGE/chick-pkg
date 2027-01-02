@@ -35,6 +35,28 @@ public final class WalUpdater {
         StagingVerifier NONE = dir -> {};
     }
 
+    @FunctionalInterface
+    interface DeleteOp {
+        boolean delete(Path target) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface CopyOp {
+        void copy(Path src, Path dst) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface DeleteTreeOp {
+        void deleteTree(Path dir) throws IOException;
+    }
+
+    record IoOps(DeleteOp delete, CopyOp copy, DeleteTreeOp deleteTree) {
+        static final IoOps DEFAULT = new IoOps(
+                ChickPkgConfig::deleteWithBackoff,
+                ChickPkgConfig::copyWithBackoff,
+                WalUpdater::deleteTree);
+    }
+
     /**
      * {@code warningMessages} carry UI keys from the source; {@code warnings} keeps their English fallback text
      * for CLI/JSON and legacy callers.
@@ -64,9 +86,10 @@ public final class WalUpdater {
     private final Path ipfsRoot;
     private final KuboClient kubo;
     private final FaultInjector faultInjector;
+    private final IoOps ioOps;
 
     public WalUpdater(Path dataDir, Path ipfsRoot, KuboClient kubo) {
-        this(dataDir, ipfsRoot, kubo, FaultInjector.NONE);
+        this(dataDir, ipfsRoot, kubo, FaultInjector.NONE, IoOps.DEFAULT);
     }
 
     public WalUpdater(
@@ -75,10 +98,21 @@ public final class WalUpdater {
             KuboClient kubo,
             FaultInjector faultInjector
     ) {
+        this(dataDir, ipfsRoot, kubo, faultInjector, IoOps.DEFAULT);
+    }
+
+    WalUpdater(
+            Path dataDir,
+            Path ipfsRoot,
+            KuboClient kubo,
+            FaultInjector faultInjector,
+            IoOps ioOps
+    ) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.ipfsRoot = ipfsRoot.toAbsolutePath().normalize();
         this.kubo = kubo;
         this.faultInjector = faultInjector == null ? FaultInjector.NONE : faultInjector;
+        this.ioOps = ioOps == null ? IoOps.DEFAULT : ioOps;
     }
 
     public Path journalFile() {
@@ -104,17 +138,107 @@ public final class WalUpdater {
         Long version = parsed.exactIntValue();
         if (!parsed.fieldPresent() || (version != 2L && version != 3L))
             throw new IOException("Corrupt tx.journal: unsupported schemaVersion: " + version);
-        String stage = JsonCodec.asString(parsed.object(), "stage");
+        Map<String, Object> obj = parsed.object();
+        String stage = JsonCodec.asString(obj, "stage");
         try {
             Stage.valueOf(Objects.toString(stage, ""));
-            String name = PathSafety.validatePackageName(JsonCodec.asString(parsed.object(), "packageName"));
-            parsed.object().put("packageName", name);
-        } catch (IOException e) {
-            throw new IOException("Corrupt tx.journal: " + e.getMessage(), e);
         } catch (IllegalArgumentException e) {
             throw new IOException("Corrupt tx.journal stage: " + stage, e);
         }
-        return parsed.object();
+        try {
+            obj.put("packageName", PathSafety.validatePackageName(JsonCodec.asString(obj, "packageName")));
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: invalid packageName: " + e.getMessage(), e);
+        }
+        Object rawKind = obj.get("kind");
+        if (!obj.containsKey("kind")) {
+            validateRelativePathList(obj, "backups");
+            validateRelativePathList(obj, "createdTargets");
+            if (obj.get("prevRecord") != null
+                    && !(obj.get("prevRecord") instanceof Map<?, ?>)) {
+                throw new IOException("Corrupt tx.journal: prevRecord must be an object");
+            }
+            return obj;
+        }
+        if ("append".equals(rawKind)) {
+            if (version != 3L) {
+                throw new IOException("Corrupt tx.journal: append journal requires schemaVersion 3");
+            }
+            validateAppendJournal(obj);
+            return obj;
+        }
+        throw new IOException("Corrupt tx.journal: unsupported kind: " + rawKind);
+    }
+
+    private static void validateAppendJournal(Map<String, Object> obj) throws IOException {
+        Object rawStaging = obj.get("stagingDir");
+        if (!(rawStaging instanceof String stagingName)
+                || !stagingName.startsWith(".staging-diff-")
+                || stagingName.contains("/") || stagingName.contains("\\")) {
+            throw new IOException("Corrupt tx.journal: invalid stagingDir: " + rawStaging);
+        }
+        try {
+            PathSafety.validateSegment(stagingName, stagingName);
+        } catch (IOException e) {
+            throw new IOException("Corrupt tx.journal: invalid stagingDir: " + e.getMessage(), e);
+        }
+        validateRelativePathList(obj, "createdTargets");
+        validateRelativePathList(obj, "createdDirs");
+        validateAppendOrigBackups(obj);
+    }
+
+    private static void validateRelativePathList(Map<String, Object> obj, String field) throws IOException {
+        if (!obj.containsKey(field) || obj.get(field) == null) return;
+        Object raw = obj.get(field);
+        if (!(raw instanceof List<?> list)) {
+            throw new IOException("Corrupt tx.journal: " + field + " must be a list");
+        }
+        for (Object item : list) {
+            if (!(item instanceof String rel)) {
+                throw new IOException("Corrupt tx.journal: " + field + " entries must be strings");
+            }
+            try {
+                validateJournalPath(obj, rel);
+            } catch (IOException e) {
+                throw new IOException("Corrupt tx.journal: invalid " + field + " path: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private static void validateJournalPath(Map<String, Object> obj, String rel) throws IOException {
+        String normalized = PathSafety.normalizeRelativePath(rel);
+        if ("append".equals(obj.get("kind")) && !normalized.startsWith(obj.get("packageName") + "/")) {
+            throw new IOException("Append path outside package: " + rel);
+        }
+    }
+
+    private static void validateAppendOrigBackups(Map<String, Object> obj) throws IOException {
+        if (!obj.containsKey("origBackups") || obj.get("origBackups") == null) return;
+        Object raw = obj.get("origBackups");
+        if (!(raw instanceof List<?> list)) {
+            throw new IOException("Corrupt tx.journal: origBackups must be a list");
+        }
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> entry)) {
+                throw new IOException("Corrupt tx.journal: origBackups entries must be objects");
+            }
+            Object targetObj = entry.get("target");
+            Object backupObj = entry.get("backup");
+            if (!(targetObj instanceof String targetRel) || !(backupObj instanceof String backupRel)) {
+                throw new IOException("Corrupt tx.journal: origBackups entries require string target and backup");
+            }
+            try {
+                validateJournalPath(obj, targetRel);
+                validateJournalPath(obj, backupRel);
+                String prefix = targetRel + ".orig";
+                if (!backupRel.equals(prefix) && !(backupRel.startsWith(prefix + ".")
+                        && backupRel.substring(prefix.length() + 1).matches("[1-9][0-9]*"))) {
+                    throw new IOException("Invalid .orig backup for " + targetRel);
+                }
+            } catch (IOException e) {
+                throw new IOException("Corrupt tx.journal: invalid origBackups path: " + e.getMessage(), e);
+            }
+        }
     }
 
     /**
@@ -130,10 +254,13 @@ public final class WalUpdater {
         if (j.containsKey("ipfsRoot") && !ipfsRoot.toString().equals(j.get("ipfsRoot")))
             throw new IOException("Restore previous ipfs_root before journal recovery");
         String stageStr = JsonCodec.asString(j, "stage");
+        Stage stage = Stage.valueOf(stageStr);
+        if ("append".equals(j.get("kind"))) {
+            return recoverAppendJournal(jf, j, stage);
+        }
         String safePkgName = JsonCodec.asString(j, "packageName");
         String pkgId = JsonCodec.asString(j, "packageId");
         if (pkgId != null) PackageIndexStore.invalidateStatCache(dataDir, pkgId);
-        Stage stage = Stage.valueOf(stageStr);
 
         // Reconstruct and validate roots strictly from trusted ipfsRoot + validated packageName
         Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
@@ -141,7 +268,7 @@ public final class WalUpdater {
         Path rollbackDir = stagingDir.resolve("rollback");
 
         if (stage == Stage.COMMITTED) {
-            deleteTree(stagingDir);
+            ioOps.deleteTree().deleteTree(stagingDir);
             // Snapshot only: the journal overlay must not be persisted into state.json.
             var state = ChickPkgConfig.State.loadSnapshot(dataDir);
             var rec = state.packages.get(pkgId);
@@ -149,13 +276,13 @@ public final class WalUpdater {
                 rec.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
                 state.save(dataDir);
             }
-            ChickPkgConfig.deleteWithBackoff(jf);
+            ioOps.delete().delete(jf);
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=COMMITTED action=cleanup_completed");
             return true;
         }
         if (stage == Stage.ROLLED_BACK) {
-            deleteTree(stagingDir);
-            ChickPkgConfig.deleteWithBackoff(jf);
+            ioOps.deleteTree().deleteTree(stagingDir);
+            ioOps.delete().delete(jf);
             DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=ROLLED_BACK action=rollback_cleanup_completed");
             return true;
         }
@@ -183,7 +310,7 @@ public final class WalUpdater {
             }
         }
         for (Path target : createdTargets) {
-            ChickPkgConfig.deleteWithBackoff(target);
+            ioOps.delete().delete(target);
         }
         int skippedIdentical = 0;
         for (var restore : restores.entrySet()) {
@@ -196,17 +323,18 @@ public final class WalUpdater {
             }
             Files.createDirectories(target.getParent());
             // Retain the source in case a later restore fails and recovery is retried.
-            ChickPkgConfig.copyWithBackoff(backup, target);
+            ioOps.copy().copy(backup, target);
         }
 
         // Restore previous state.json entry if it had been mutated
         if (pkgId != null && !pkgId.isBlank() && j.containsKey("prevRecord")) {
             // Snapshot only: the journal overlay must not be persisted into state.json.
+            Object rawPrev = j.get("prevRecord");
             ChickPkgConfig.State st = ChickPkgConfig.State.loadSnapshot(dataDir);
-            Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
-            if (prevRecMap == null) {
+            if (rawPrev == null) {
                 st.packages.remove(pkgId);
             } else {
+                Map<String, Object> prevRecMap = JsonCodec.asObject(j, "prevRecord");
                 var restored = ChickPkgConfig.State.PackageRecord.fromMap(pkgId, prevRecMap);
                 // Pin ownership can change independently of the local file transaction.
                 var current = st.packages.get(pkgId);
@@ -220,8 +348,8 @@ public final class WalUpdater {
         // Persist ROLLED_BACK BEFORE removing rollback backups so a crash during cleanup remains idempotent.
         writeJournal(Stage.ROLLED_BACK, Objects.toString(pkgId, ""), safePkgName,
                 Objects.toString(JsonCodec.asString(j, "targetCid"), ""), List.of(), List.of(), null);
-        deleteTree(stagingDir);
-        ChickPkgConfig.deleteWithBackoff(jf);
+        ioOps.deleteTree().deleteTree(stagingDir);
+        ioOps.delete().delete(jf);
         DebugLog.log("wal.recover", "pkg=" + pkgId + " stage=" + stage
                 + " backups=" + restores.size()
                 + " skippedIdentical=" + skippedIdentical
@@ -390,9 +518,33 @@ public final class WalUpdater {
             }
         }
 
-        // Stage 2: BACKUP_OLD (copy existing overwritten/deleted targets to rollbackDir + .orig copies)
+        // Stage 2: BACKUP_OLD (validate all TOCTOU checks before copying backups or .orig files)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.BACKUP_OLD);
+        for (ThreeWayDiff.PlannedAction act : plan.actions()) {
+            checkCancelled(cancel);
+            if (act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_NEW) {
+                Path target = PathSafety.resolveContained(packageDir, act.path());
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Local file appeared during staging: " + act.path());
+                }
+            } else if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED
+                    || act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE) {
+                Path target = PathSafety.resolveContained(packageDir, act.path());
+                if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                    var previous = record.files.get(act.path());
+                    if (previous == null) {
+                        previous = record.files.entrySet().stream()
+                                .filter(e -> e.getKey().equalsIgnoreCase(act.path()))
+                                .map(Map.Entry::getValue).findFirst().orElse(null);
+                    }
+                    if (previous == null || !ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(previous.sha256()))
+                        throw new IOException("Local file changed during staging: " + act.path());
+                }
+            }
+        }
+        Map<Path, Path> plannedOrigCopies = new LinkedHashMap<>();
+        Path normPackageDir = packageDir.toAbsolutePath().normalize();
         for (ThreeWayDiff.PlannedAction act : plan.actions()) {
             checkCancelled(cancel);
             if (act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE
@@ -400,17 +552,6 @@ public final class WalUpdater {
                     || act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED) {
                 Path target = PathSafety.resolveContained(packageDir, act.path());
                 if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED
-                            || act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE) {
-                        var previous = record.files.get(act.path());
-                        if (previous == null) {
-                            previous = record.files.entrySet().stream()
-                                    .filter(e -> e.getKey().equalsIgnoreCase(act.path()))
-                                    .map(Map.Entry::getValue).findFirst().orElse(null);
-                        }
-                        if (previous == null || !ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(previous.sha256()))
-                            throw new IOException("Local file changed during staging: " + act.path());
-                    }
                     Path rb = PathSafety.resolveContained(rollbackDir, act.path());
                     Files.createDirectories(rb.getParent());
                     ChickPkgConfig.copyWithBackoff(target, rb);
@@ -418,13 +559,20 @@ public final class WalUpdater {
 
                     if (act.kind() == ThreeWayDiff.ActionKind.BACKUP_ORIG_AND_UPDATE) {
                         Path orig = nextOrigPath(packageDir, target, reservedPaths);
-                        ChickPkgConfig.copyWithBackoff(target, orig);
-                        origBackups++;
+                        String origRel = PathSafety.normalizeRelativePath(
+                                normPackageDir.relativize(orig.toAbsolutePath().normalize()).toString().replace('\\', '/'));
+                        plannedCreatedRels.add(origRel);
+                        plannedOrigCopies.put(target, orig);
                     }
                 }
             }
         }
         writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        for (var origCopy : plannedOrigCopies.entrySet()) {
+            checkCancelled(cancel);
+            ChickPkgConfig.copyWithBackoff(origCopy.getKey(), origCopy.getValue());
+            origBackups++;
+        }
 
         // Stage 3: MOVED_NEW (move from payloadDir -> packageDir; delete obsolete managed files)
         checkCancelled(cancel);
@@ -466,9 +614,17 @@ public final class WalUpdater {
         boolean sameCid = targetCid.equals(record.lastCid);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.RECOVERY_PENDING;
         if (partial) {
-            if (record.lastCid == null || record.lastCid.isBlank()) record.lastCid = targetCid;
             boolean diverged = existingInState != null && existingInState.lastCid != null && !existingInState.lastCid.isBlank()
                     && !existingInState.lastCid.equals(targetCid);
+            // Preserve provenance for older records that predate per-file CIDs.
+            if (diverged) {
+                String priorCid = existingInState.lastCid;
+                record.files.replaceAll((path, file) -> file.sourceCid().isBlank()
+                        ? new ChickPkgConfig.State.ManagedFile(file.sha256(), file.fileSize(), file.category(),
+                                file.preserve(), file.state(), priorCid)
+                        : file);
+            }
+            record.lastCid = targetCid;
             if (diverged || (!"FULL".equals(record.installedScope) && !"NON_BGA".equals(record.installedScope)))
                 record.installedScope = "PARTIAL";
         } else {
@@ -497,7 +653,7 @@ public final class WalUpdater {
                 }
             }
             record.files.put(f.path(), new ChickPkgConfig.State.ManagedFile(
-                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status));
+                    finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status, targetCid));
         }
 
         if (!partial) record.chartHashIndex.clear();
@@ -566,10 +722,10 @@ public final class WalUpdater {
         writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
         state.save(dataDir);
-        deleteTree(stagingDir);
+        ioOps.deleteTree().deleteTree(stagingDir);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
-        ChickPkgConfig.deleteWithBackoff(journalFile());
+        ioOps.delete().delete(journalFile());
         int pinCount = !partial && seeding == ChickPkgConfig.Seeding.full_pack ? 1 : desired.size();
         DebugLog.logElapsed("sync.apply", t0, "pkg=" + record.id + " files=" + downloaded
                 + " bytes=" + cumulative + " pins=" + pinCount + " deleted=" + deleted);
@@ -599,6 +755,127 @@ public final class WalUpdater {
         j.put("createdTargets", createdRels);
         j.put("prevRecord", prevRecordSnapshot);
         ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
+    }
+
+    static void writeAppendJournal(
+            Path dataDir,
+            Path ipfsRoot,
+            Stage stage,
+            String packageName,
+            String stagingDirName,
+            List<String> createdTargetRels,
+            List<String> createdDirRels,
+            List<Map<String, Object>> origBackups
+    ) throws IOException {
+        Map<String, Object> j = new LinkedHashMap<>();
+        j.put("schemaVersion", 3);
+        j.put("kind", "append");
+        j.put("packageName", PathSafety.validatePackageName(packageName));
+        j.put("stage", stage.name());
+        j.put("pending", stage == Stage.COMMITTED ? "CLEANUP_PENDING" : "RECOVERY_PENDING");
+        j.put("ipfsRoot", ipfsRoot.toAbsolutePath().normalize().toString());
+        j.put("stagingDir", stagingDirName);
+        j.put("createdTargets", createdTargetRels);
+        j.put("createdDirs", createdDirRels);
+        j.put("origBackups", origBackups);
+        validateAppendJournal(j);
+        ChickPkgConfig.writeAtomicDurable(dataDir.toAbsolutePath().normalize().resolve("tx.journal"),
+                JsonCodec.stringifyPretty(j));
+    }
+
+    private boolean recoverAppendJournal(Path jf, Map<String, Object> j, Stage stage) throws IOException {
+        PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
+        String stagingName = JsonCodec.asString(j, "stagingDir");
+        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, stagingName);
+        if (stage == Stage.COMMITTED || stage == Stage.ROLLED_BACK) {
+            ioOps.deleteTree().deleteTree(stagingDir);
+            ioOps.delete().delete(jf);
+            DebugLog.log("wal.recover", "kind=append stage=" + stage + " action=cleanup_completed");
+            return true;
+        }
+
+        // Validate ALL paths under ipfsRoot BEFORE mutating any files.
+        List<Path> createdFiles = new ArrayList<>();
+        List<Object> createdRels = JsonCodec.asList(j, "createdTargets");
+        if (createdRels != null) {
+            for (Object item : createdRels) {
+                if (!(item instanceof String rel)) throw new IOException("Invalid createdTargets entry in tx.journal");
+                Path target = PathSafety.resolveContained(ipfsRoot, rel);
+                if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Refusing to delete directory as created target: " + target);
+                }
+                createdFiles.add(target);
+            }
+        }
+        Map<Path, Path> origRestores = new LinkedHashMap<>();
+        List<Object> origBackupEntries = JsonCodec.asList(j, "origBackups");
+        if (origBackupEntries != null) {
+            for (Object item : origBackupEntries) {
+                if (!(item instanceof Map<?, ?> entry)) throw new IOException("Invalid origBackups entry in tx.journal");
+                Object tObj = entry.get("target");
+                Object bObj = entry.get("backup");
+                if (!(tObj instanceof String targetRel) || !(bObj instanceof String backupRel)) {
+                    throw new IOException("Invalid origBackups entry in tx.journal");
+                }
+                Path target = PathSafety.resolveContained(ipfsRoot, targetRel);
+                Path backup = PathSafety.resolveContained(ipfsRoot, backupRel);
+                if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Refusing to restore over directory: " + target);
+                }
+                if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Invalid .orig backup in tx.journal: " + backup);
+                }
+                origRestores.put(target, backup);
+            }
+        }
+        List<Path> createdDirs = new ArrayList<>();
+        List<Object> createdDirRels = JsonCodec.asList(j, "createdDirs");
+        if (createdDirRels != null) {
+            for (Object item : createdDirRels) {
+                if (!(item instanceof String rel)) throw new IOException("Invalid createdDirs entry in tx.journal");
+                createdDirs.add(PathSafety.resolveContained(ipfsRoot, rel));
+            }
+        }
+
+        int filesDeleted = 0;
+        for (Path target : createdFiles) {
+            if (ioOps.delete().delete(target)) filesDeleted++;
+        }
+        int restoredCount = 0;
+        for (var restore : origRestores.entrySet()) {
+            Path target = restore.getKey();
+            Path backup = restore.getValue();
+            if (Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) {
+                if (target.getParent() != null) Files.createDirectories(target.getParent());
+                ChickPkgConfig.moveWithBackoff(backup, target);
+                restoredCount++;
+            }
+        }
+        int dirsDeleted = 0;
+        for (int i = createdDirs.size() - 1; i >= 0; i--) {
+            Path dir = createdDirs.get(i);
+            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) && isEmptyDirectory(dir)) {
+                if (ioOps.delete().delete(dir)) dirsDeleted++;
+            }
+        }
+
+        writeAppendJournal(dataDir, ipfsRoot, Stage.ROLLED_BACK, JsonCodec.asString(j, "packageName"),
+                stagingName, List.of(), List.of(), List.of());
+        ioOps.deleteTree().deleteTree(stagingDir);
+        ioOps.delete().delete(jf);
+        DebugLog.log("wal.recover", "kind=append stage=" + stage
+                + " restored=" + restoredCount
+                + " createdRemoved=" + filesDeleted
+                + " dirsRemoved=" + dirsDeleted
+                + " action=rolled_back");
+        return true;
+    }
+
+    private static boolean isEmptyDirectory(Path dir) throws IOException {
+        try (var entries = Files.list(dir)) {
+            return entries.findFirst().isEmpty();
+        }
     }
 
     private static boolean sameContent(Path target, Path backup) {

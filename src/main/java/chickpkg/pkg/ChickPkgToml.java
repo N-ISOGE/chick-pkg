@@ -1,5 +1,6 @@
 package chickpkg.pkg;
 
+import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PackageSigner.SabunBinding;
@@ -198,7 +199,7 @@ public final class ChickPkgToml {
             throw new IOException("Expected [[subpackages]] table array");
         if (rawSubs instanceof List<?> list) {
             Set<String> seenIds = new HashSet<>();
-            Set<String> seenPaths = new HashSet<>();
+            List<String> paths = new ArrayList<>();
             for (Object item : list) {
                 if (!(item instanceof Map<?, ?> m)) {
                     throw new IOException("Invalid [[subpackages]] entry");
@@ -214,6 +215,9 @@ public final class ChickPkgToml {
                 }
                 String rawPath = field(sm, "path", String.class, subId).trim();
                 String subPath = PathSafety.normalizeRelativePath(rawPath);
+                if (PathSafety.isReservedMetadataPath(subPath)) {
+                    throw new IOException("Subpackage path must not use reserved metadata name: " + subPath);
+                }
                 String subCid = field(sm, "cid", String.class, "").trim();
                 String subIpns = field(sm, "ipns", String.class, "").trim();
                 String subPub = field(sm, "public_key", String.class, "").trim();
@@ -227,9 +231,7 @@ public final class ChickPkgToml {
                 }
                 if (!subIpns.isEmpty()) {
                     validateNoControlOrPipe(subIpns, "subpackage ipns");
-                    if (!subIpns.startsWith("k51")) {
-                        throw new IOException("Subpackage ipns must be a k51... libp2p-key CIDv1: " + subIpns);
-                    }
+                    ChickPkgKeyStore.rawPublicKeyFromIpnsId(subIpns);
                 }
                 if (!subPub.isEmpty()) {
                     validateBase64Key32(subPub, "subpackage public_key");
@@ -247,11 +249,13 @@ public final class ChickPkgToml {
                         throw new IOException("Invalid subpackage mode (expected pinned or dynamic): " + mode);
                     }
                 }
-                if (!seenIds.add(subId) || !seenPaths.add(subPath.toLowerCase(Locale.ROOT))) {
-                    throw new IOException("Duplicate subpackage id or path: " + subId + " (" + subPath + ")");
+                if (!seenIds.add(subId)) {
+                    throw new IOException("Duplicate subpackage id: " + subId);
                 }
+                paths.add(subPath);
                 subpackages.add(new SubpackageEntry(subId, subPath, subCid, subIpns, subPub, required));
             }
+            PathSafety.checkCaseCollisions(paths);
         }
 
         return new ChickPkgToml(
@@ -362,8 +366,8 @@ public final class ChickPkgToml {
     private static void validateNoControlOrPipe(String value, String label) throws IOException {
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c < 0x20 || Character.isWhitespace(c)) {
-                throw new IOException("Invalid whitespace or control character in " + label);
+            if (c < 0x20 || c == 0x7F || c == '|' || Character.isWhitespace(c)) {
+                throw new IOException("Invalid control, whitespace, or pipe character in " + label);
             }
         }
     }
