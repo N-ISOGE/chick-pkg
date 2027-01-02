@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -20,16 +21,15 @@ public final class PathSafety {
         int slash = normalizedRelPath.indexOf('/');
         String first = slash < 0 ? normalizedRelPath : normalizedRelPath.substring(0, slash);
         return "chick-pkg.toml".equalsIgnoreCase(first)
-                || "chick-pkg-sig.json".equalsIgnoreCase(first)
                 || "chick-pkg-index.json".equalsIgnoreCase(first)
-                || isObsoleteSignaturePath(normalizedRelPath);
+                || isRetiredMetadata(first);
     }
 
-    /** Old root signature name ({@code chick-pkg.sig.json}); never payload and never trusted. */
-    public static boolean isObsoleteSignaturePath(String normalizedRelPath) {
-        int slash = normalizedRelPath.indexOf('/');
-        String first = slash < 0 ? normalizedRelPath : normalizedRelPath.substring(0, slash);
-        return "chick-pkg.sig.json".equalsIgnoreCase(first);
+    public static boolean isRetiredMetadata(String name) {
+        return "chick-pkg-sig.json".equalsIgnoreCase(name)
+                || "chick-pkg.sig.json".equalsIgnoreCase(name)
+                || "chick-pkg.json".equalsIgnoreCase(name)
+                || "chick-pkg.manifest.json".equalsIgnoreCase(name);
     }
 
     private static final Pattern WINDOWS_RESERVED =
@@ -46,7 +46,7 @@ public final class PathSafety {
         if (raw == null || raw.isBlank()) {
             throw new IOException("Empty relative path");
         }
-        String unified = raw.replace('\\', '/');
+        String unified = raw;
         if (unified.startsWith("/") || unified.startsWith("//") || DRIVE_PREFIX.matcher(unified).matches()) {
             throw new IOException("Absolute or drive path rejected: " + raw);
         }
@@ -77,6 +77,11 @@ public final class PathSafety {
         }
         for (int i = 0; i < segment.length(); i++) {
             char c = segment.charAt(i);
+            if (Character.isSurrogate(c)) {
+                if (i + 1 >= segment.length() || !Character.isSurrogatePair(c, segment.charAt(++i)))
+                    throw new IOException("Lone surrogate in path");
+                continue;
+            }
             if (c < 0x20 || c == 0x7F || "<>:\"/\\|?*".indexOf(c) >= 0) {
                 throw new IOException("Forbidden character in path: " + context);
             }
@@ -172,11 +177,24 @@ public final class PathSafety {
         return normalized;
     }
 
+    private static String collisionKey(String path) {
+        return Normalizer.normalize(path, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+    }
+
+    public static boolean hasDecomposedSequence(String path) {
+        if (Normalizer.isNormalized(path, Normalizer.Form.NFC)) return false;
+        // A compatibility ideograph alone can change under NFC without a decomposed sequence.
+        return path.codePoints().anyMatch(c -> Character.getType(c) == Character.NON_SPACING_MARK
+                || Character.getType(c) == Character.COMBINING_SPACING_MARK
+                || Character.getType(c) == Character.ENCLOSING_MARK)
+                || path.matches(".*[\\u1100-\\u1112][\\u1161-\\u1175].*");
+    }
+
     public static void checkCaseCollisions(Collection<String> normalizedPaths) throws IOException {
         Map<String, String> seenFiles = new HashMap<>();
         Map<String, String> seenDirs = new HashMap<>();
         for (String p : normalizedPaths) {
-            String key = p.toLowerCase(Locale.ROOT);
+            String key = collisionKey(p);
             String prevFile = seenFiles.put(key, p);
             if (prevFile != null) {
                 throw new IOException("Case-insensitive path collision: '" + prevFile + "' vs '" + p + "'");
@@ -188,7 +206,7 @@ public final class PathSafety {
             int slash = p.indexOf('/');
             while (slash >= 0) {
                 String dirPrefix = p.substring(0, slash);
-                String dirKey = dirPrefix.toLowerCase(Locale.ROOT);
+                String dirKey = collisionKey(dirPrefix);
                 String existingFile = seenFiles.get(dirKey);
                 if (existingFile != null) {
                     throw new IOException("File-vs-directory path collision: '" + existingFile + "' vs '" + p + "'");

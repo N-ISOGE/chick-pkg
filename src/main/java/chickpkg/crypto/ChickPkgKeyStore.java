@@ -589,15 +589,30 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
     }
 
     public static KeyRecord bindPackageId(Path dataDir, String keyRef, String packageId) throws IOException {
+        return binding(dataDir, keyRef, packageId, null, true);
+    }
+
+    public static void checkBinding(Path dataDir, KeyRecord key, String packageId) throws IOException {
+        binding(dataDir, key.keyId(), packageId, key.ipnsId(), false);
+    }
+
+    public static KeyRecord bindPackageId(Path dataDir, KeyRecord key, String packageId) throws IOException {
+        return binding(dataDir, key.keyId(), packageId, key.ipnsId(), true);
+    }
+
+    private static KeyRecord binding(Path dataDir, String keyRef, String packageId, String expectedIpns,
+            boolean commit) throws IOException {
         if (packageId == null || !PACKAGE_ID_PATTERN.matcher(packageId).matches())
             throw new IOException("Invalid package id");
         try (var ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, null)) {
             Path dir = keysDir(dataDir);
             var key = loadKey(dataDir, keyRef);
+            if (expectedIpns != null && !expectedIpns.equals(key.ipnsId())) throw new IOException("Keystore key changed");
             if (key.keyScope() != KeyScope.package_scope) throw new IOException("Expected package key");
             checkBinding(dir, listProfilesUnlocked(dir), packageId, key.keyId());
             if (packageId.equals(key.boundPackageId())) return key;
             if (!key.boundPackageId().isBlank()) throw new IOException("Key already bound to " + key.boundPackageId());
+            if (!commit) return key;
             var updated = new KeyRecord(key.keyId(), key.keyAlgo(), key.keyFormat(), key.keyScope(),
                     key.publicKeyB64(), key.ipnsId(), key.privateKeyPkcs8B64(), key.createdAtEpochMs(),
                     packageId, key.displayName(), key.kuboKeyName(), key.lastUsedAtEpochMs(), key.syncState());
@@ -797,8 +812,19 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         }
     }
 
+    // RFC 8032 section 5.1.7 encodes S in little-endian order.
+    private static final BigInteger ED25519_ORDER = BigInteger.ONE.shiftLeft(252)
+            .add(new BigInteger("27742317777372353535851937790883648493"));
+
+    static boolean canonicalSignature(byte[] signature) {
+        if (signature == null || signature.length != 64) return false;
+        byte[] scalar = new byte[32];
+        for (int i = 0; i < 32; i++) scalar[i] = signature[63 - i];
+        return new BigInteger(1, scalar).compareTo(ED25519_ORDER) < 0;
+    }
+
     public static boolean verify(byte[] rawPublicKey, byte[] message, byte[] signatureBytes) throws IOException {
-        if (rawPublicKey == null || rawPublicKey.length != 32 || signatureBytes == null || signatureBytes.length != 64) {
+        if (rawPublicKey == null || rawPublicKey.length != 32 || !canonicalSignature(signatureBytes)) {
             return false;
         }
         try {
@@ -838,7 +864,9 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
 
     /** Extracts the 32-byte raw Ed25519 public key directly from a k51... libp2p-key CIDv1 IPNS ID. */
     public static byte[] rawPublicKeyFromIpnsId(String ipnsId) throws IOException {
-        return IpnsId.decode(ipnsId);
+        byte[] raw = IpnsId.decode(ipnsId);
+        if (!ipnsIdFromRawPublicKey(raw).equals(ipnsId)) throw new IOException("Non-canonical IPNS ID");
+        return raw;
     }
 
     /** Resolves either a base64 raw Ed25519 public key or a k51... IPNS ID into 32 raw bytes. */
@@ -852,14 +880,18 @@ public final class ChickPkgKeyStore implements PublisherIdentityStore {
         if (s.startsWith("k51")) {
             return rawPublicKeyFromIpnsId(s);
         }
+        return decodeCanonicalBase64(s, 32);
+    }
+
+    public static byte[] decodeCanonicalBase64(String s, int length) throws IOException {
         byte[] decoded;
         try {
             decoded = Base64.getDecoder().decode(s);
         } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid base64 public key: " + s, e);
+            throw new IOException("Invalid Base64", e);
         }
-        if (decoded.length != 32) {
-            throw new IOException("Expected 32-byte Ed25519 public key, got " + decoded.length);
+        if (decoded.length != length || !Base64.getEncoder().encodeToString(decoded).equals(s)) {
+            throw new IOException("Expected canonical Base64 of " + length + " bytes");
         }
         return decoded;
     }

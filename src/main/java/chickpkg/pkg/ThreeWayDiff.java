@@ -212,14 +212,27 @@ public final class ThreeWayDiff {
     }
 
     public static String sha256OfFile(Path file) throws IOException {
+        return hashFile(file, false).sha256();
+    }
+
+    record Hashes(String sha256, String md5) {}
+
+    /** MD5 is a legacy chart lookup key. SHA-256 authenticates the same bytes. */
+    @SuppressWarnings("java:S4790")
+    static Hashes hashFile(Path file, boolean chart) throws IOException {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
+            MessageDigest legacy = chart ? MessageDigest.getInstance("MD5") : null;
             byte[] buf = new byte[64 * 1024];
             try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
                 int n;
-                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                    if (legacy != null) legacy.update(buf, 0, n);
+                }
             }
-            return HexFormat.of().formatHex(md.digest());
+            return new Hashes(HexFormat.of().formatHex(md.digest()),
+                    legacy == null ? "" : HexFormat.of().formatHex(legacy.digest()));
         } catch (NoSuchAlgorithmException e) {
             throw new AssertionError(e);
         }

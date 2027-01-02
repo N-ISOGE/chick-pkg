@@ -485,11 +485,19 @@ public final class ChickPkgGuiPackTest {
         String chart = "#TITLE First\n";
         String sha = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                 .digest(chart.getBytes(StandardCharsets.UTF_8)));
-        String manifest = """
-                {"schemaVersion":1,"id":"first","name":"First","version":"1",
-                 "charts":[{"path":"a.bms","sha256":"%1$s"}],
-                 "files":[{"path":"a.bms","fileSize":%2$d,"sha256":"%1$s","category":"chart","preserve":false}]}
-                """.formatted(sha, chart.length());
+        String md5 = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("MD5")
+                .digest(chart.getBytes(StandardCharsets.UTF_8)));
+        String toml = "schema = 1\nid = \"first\"\nname = \"First\"\nversion = \"2026-1-1-r1\"\n";
+        String tomlSha = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(toml.getBytes(StandardCharsets.UTF_8)));
+        String indexJson = """
+                {"schemaVersion":1,"id":"first","version":"2026-1-1-r1","package_kind":"pack",
+                 "toml":{"path":"chick-pkg.toml","fileSize":%3$d,"sha256":"%4$s","category":"other","preserve":false},
+                 "charts":[{"path":"a.bms","md5":"%5$s","sha256":"%1$s"}],
+                 "files":[
+                   {"path":"a.bms","fileSize":%2$d,"sha256":"%1$s","category":"chart","preserve":false}
+                 ]}
+                """.formatted(sha, chart.length(), toml.length(), tomlSha, md5);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "gui-pack-kubo");
@@ -501,10 +509,16 @@ public final class ChickPkgGuiPackTest {
                 case "/api/v0/version" -> send(ex, 200, "{\"Version\":\"0.43.1\"}");
                 case "/api/v0/id" -> send(ex, 200, "{\"ID\":\"12D3KooWSync\"}");
                 case "/api/v0/ls" -> send(ex, 200, """
-                        {"Objects":[{"Links":[{"Name":"chick-pkg.json","Hash":"%s","Type":2}]}]}
+                        {"Objects":[{"Links":[
+                          {"Name":"chick-pkg.toml","Hash":"%1$s","Type":2},
+                          {"Name":"chick-pkg-index.json","Hash":"%1$s","Type":2}
+                        ]}]}
                         """.formatted(CID));
-                case "/api/v0/cat" -> send(ex, 200, ex.getRequestURI().getQuery().contains("chick-pkg.json")
-                        ? manifest : chart);
+                case "/api/v0/cat" -> {
+                    String q = ex.getRequestURI().getQuery();
+                    send(ex, 200, q.contains("chick-pkg-index.json") ? indexJson
+                            : q.contains("chick-pkg.toml") ? toml : chart);
+                }
                 case "/api/v0/name/resolve" -> {
                     entered.countDown();
                     try {
