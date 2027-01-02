@@ -22,6 +22,8 @@ preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP as normal f
 
 Every field is type-checked strictly: a value of the wrong TOML type (for example `authors = "me"`, `preserve_stagefile = "yes"` or `[ignore] patterns = "private/**"`) is an error, never silently replaced by a default. The root `authors` and `event` keys are the only place they are read. A legacy `[meta]` table is ignored, and saving the metadata removes it.
 
+> **TOML 1.0.0 only:** Configure editors and formatters for **TOML v1.0.0**. TOML v1.1.0 syntax—such as multiline inline tables, trailing commas in inline tables, `\e`/`\xHH` escapes, and `HH:MM` time literals—is rejected by the parser.
+
 ### Optional Sections (Exceptions Only)
 
 ```toml

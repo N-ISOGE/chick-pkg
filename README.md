@@ -18,7 +18,7 @@ Standalone IPFS BMS song-downloader and publisher plugin for [beatoraja](https:/
 
 ## Quick Start
 
-1. **Install:** Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` are present.
+1. **Install** `chick-pkg-0.1.0.zip` by extracting it into `<beatoraja>/tools/`. The ZIP starts with `chick-pkg/`. Check that `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist. beatoraja requires a real directory at `tools/chick-pkg` and rejects symbolic links there.
 2. **Start Kubo:** Run IPFS Desktop or Kubo v0.42+ / v0.43+ (local loopback RPC is auto-discovered via `$IPFS_PATH/api` → `~/.ipfs/api` → `http://127.0.0.1:5001`).
 3. **Connect in beatoraja:** Open **External Tools** → select `chick-pkg` as the **Song Downloader**, ensure `ipfs/` (or a parent directory covering it) is in your BMS roots, and click **Open settings** to launch the standalone `--gui` window.
 
@@ -76,9 +76,11 @@ Documentation is organized into three layers:
 Requires a JDK 17 distribution bundling JavaFX 17 (e.g., Liberica JDK 17 Full `jdk+fx`):
 
 ```bash
-./gradlew --no-daemon check distZip
+./gradlew --no-daemon check distZip --warning-mode all
 ```
 
-- Runs all **40 test groups** (`chickPkgTest`), bundle documentation link checks (`verifyBundleDocs`), package layer checks (`verifyArchitectureBoundaries`), host-API exclusion checks (`verifyJarExcludesHostApi`), and distribution ZIP checks (`verifyDistZip`: exact JAR set, pinned SHA-256 of the bundled codecs, zero host classes in every bundled JAR, `tool.json`, and license notices).
+- Runs all **41 test groups** (`chickPkgTest`).
+- Checks UTF-8 and line endings (`verifyTextHygiene`), documentation links and anchors (`verifyBundleDocs`), package boundaries (`verifyArchitectureBoundaries`) and host class exclusion (`verifyJarExcludesHostApi`).
+- Validates the ZIP layout, JAR set, codec checksums, manifest, host class exclusion, `tool.json`, documentation and license notices (`verifyDistZip`).
 - Produces the installable distribution ZIP at `build/distributions/chick-pkg-0.1.0.zip`.
 - Follows the 3-tier release train documented in [`specs/README.md`](specs/README.md): **`v0.1.0`** (Base Release Gate — pure 2-file wire format, `chick-pkg-sig-v4`, Kubo delegation, and Stage 2 schema pre-freeze), **`v0.1.x`** (incremental operational improvements), and **`v0.2+`** (Stage 2 recursive subpackage and sabun overlay runtime).
