@@ -137,14 +137,18 @@ public final class ChickPkgCorePackTest {
         cli(data, 1, "", "unpin", "--id", "missing");
         cli(data, 1, "", "remove", "--id", "missing");
 
-        // config-get omits [ui]: a config-get -> config-set round trip keeps the stored locale.
+        // Both complete and older configuration payloads preserve the stored locale and comments.
         Path ui = Files.createDirectory(root.resolve("ui-roundtrip"));
         Files.writeString(ui.resolve("config.toml"), "# keep\n[ui]\nlocale = \"ja\"\n");
         var got = new LinkedHashMap<>(JsonCodec.parseObject(cli(ui, 0, "", "config-get")));
-        check(!got.containsKey("ui"), "config-get JSON stays backward-compatible (no ui)");
+        check(Map.of("locale", "ja").equals(got.get("ui")), "config-get reports [ui] locale");
         cli(ui, 0, JsonCodec.stringify(got), "config-set");
         check(ChickPkgConfig.load(ui).uiLocale.equals("ja")
                 && Files.readString(ui.resolve("config.toml")).contains("# keep"), "config-set keeps [ui] locale");
+        got.remove("ui");
+        cli(ui, 0, JsonCodec.stringify(got), "config-set");
+        check(ChickPkgConfig.load(ui).uiLocale.equals("ja")
+                && Files.readString(ui.resolve("config.toml")).contains("# keep"), "config-set without ui keeps locale");
         got.put("ui", Map.of("locale", "ko"));
         cli(ui, 0, JsonCodec.stringify(got), "config-set");
         check(ChickPkgConfig.load(ui).uiLocale.equals("ko"), "explicit ui.locale is applied");

@@ -6,6 +6,7 @@ import chickpkg.pkg.ChickPkgConfig;
 import chickpkg.pkg.LocalizedMessage;
 import chickpkg.pkg.PackageService;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -407,6 +408,11 @@ public final class PanelText {
         put("grp.published", "Published", "公開済み", "게시됨");
         put("row.source", "Source", "ソース", "원본");
         put("row.root", "Root CID", "ルート CID", "루트 CID");
+        put("row.synced", "Last sync", "最終同期", "최근 동기화");
+        put("root.resolved", "%s (resolved)", "%s（解決済み）", "%s (조회 결과)");
+        put("root.stale", "%s (resolved, may be outdated)", "%s（解決済み・古い可能性あり）",
+                "%s (조회 결과가 오래되었을 수 있음)");
+        put("root.installedStale", "%s (may be outdated)", "%s（古い可能性あり）", "%s (오래되었을 수 있음)");
         put("row.pin", "Pin", "ピン", "핀");
         put("row.mfs", "MFS", "MFS", "MFS");
         put("row.local", "Local", "ローカル", "로컬");
@@ -493,6 +499,9 @@ public final class PanelText {
         put("msg.pin.unresolvedCid", "Unresolved pin CID: %s", "ピンの CID を解決できません: %s", "핀 CID를 확인할 수 없습니다: %s");
         put("msg.pin.unpinWithheldUnresolved", "Unpin withheld: unresolved CID for %s",
                 "ピン解除を保留しました: %s の CID を解決できません", "핀 해제를 보류했습니다: %s의 CID를 확인할 수 없습니다");
+        put("msg.pin.unpinWithheldLegacyUnresolved", "Unpin withheld: unresolved legacy v1 pin path retained",
+                "ピン解除を保留しました: 未解決の旧 v1 ピン経路を保持しています",
+                "핀 해제를 보류했습니다: 미해석 구 v1 핀 경로를 유지합니다");
         put("msg.pin.unpinWithheldUnknownType", "Unpin withheld: unknown pin type for %s",
                 "ピン解除を保留しました: %s のピン種別が不明です", "핀 해제를 보류했습니다: %s의 핀 종류를 알 수 없습니다");
         put("msg.pin.mfsSkippedLegacyOwner", "MFS skipped: invalid legacy owner ID; pins unchanged",
@@ -684,13 +693,45 @@ public final class PanelText {
         return isRemoteRpc(rpcUrl) || peerUnknown || peerChanged;
     }
 
+    public static String rootCidLabel(Locale locale, String lastCid, String resolvedCid, boolean stale) {
+        return rootCidLabel(locale, lastCid, resolvedCid, stale, 0L, 0L);
+    }
+
+    public static String rootCidLabel(Locale locale, String lastCid, String resolvedCid, boolean stale,
+            long lastSyncEpochMs, long resolvedAtEpochMs) {
+        String label;
+        if (lastCid != null && !lastCid.isBlank()) {
+            label = stale ? t(locale, "root.installedStale", lastCid) : lastCid;
+        } else if (resolvedCid != null && !resolvedCid.isBlank()) {
+            label = t(locale, stale ? "root.stale" : "root.resolved", resolvedCid);
+        } else {
+            label = t(locale, "none");
+        }
+        long ts = GuiHelpers.lastSyncTimestampMs(lastSyncEpochMs, resolvedAtEpochMs);
+        return ts > 0 ? label + " · " + t(locale, "row.synced") + ": " + time(locale, ts) : label;
+    }
+
     /** Derives a unique subscription ID from the display name, falling back to the source text. */
     public static String subscriptionId(String name, String source, Collection<String> existing) {
         String base = slug(name);
         if (base.isEmpty()) base = slug(source);
         if (base.isEmpty()) base = "sub-" + Integer.toHexString(Objects.hashCode(source));
+        Set<String> taken = new HashSet<>();
+        if (existing != null) {
+            for (String id : existing) {
+                if (id != null) taken.add(id.toLowerCase(Locale.ROOT));
+            }
+        }
+        // A bare "cid" is valid until a collision adds a numeric suffix.
+        if (base.equals("cid") && taken.contains(base)) base = "sub-cid";
+        try {
+            ChickPkgConfig.validateNewSubscriptionId(base);
+        } catch (IOException reserved) {
+            // Slugs are at most 48 ASCII characters, leaving room for the prefix and counter.
+            base = "sub-" + base;
+        }
         String id = base;
-        for (int n = 2; existing.contains(id); n++) id = base + "-" + n;
+        for (int n = 2; taken.contains(id); n++) id = base + "-" + n;
         return id;
     }
 
