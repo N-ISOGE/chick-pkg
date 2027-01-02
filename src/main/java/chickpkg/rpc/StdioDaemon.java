@@ -158,14 +158,21 @@ public final class StdioDaemon {
         }
         String method = JsonCodec.asString(msg, "method");
         Object id = msg.get("id");
-        Map<String, Object> params = JsonCodec.asObject(msg, "params");
-
         if (method == null) return;
+
+        Object rawParams = msg.get("params");
+        if (msg.containsKey("params") && !(rawParams instanceof Map<?, ?>)) {
+            if (id != null) {
+                sendError(id, ERR_INVALID_PARAMS, "params must be a JSON object", null);
+            }
+            return;
+        }
+        Map<String, Object> params = rawParams == null ? Map.of() : JsonCodec.asObject(msg, "params");
 
         switch (method) {
             case "initialize" -> handleInitialize(id, params);
             case "ipfs.healthCheck", "pack.syncNow", "pack.reconcile", "ipfs.pinControl" ->
-                    handleControl(id, method, params == null ? Map.of() : params);
+                    handleControl(id, method, params);
             case "chart.resolve" -> handleResolve(id, params);
             case "download" -> handleDownload(id, params);
             case "$/cancelRequest" -> handleCancel(params);
@@ -419,7 +426,7 @@ public final class StdioDaemon {
      */
     private void handleInitialize(Object id, Map<String, Object> params) {
         Long proto = JsonCodec.asLong(params, "protocolVersion");
-        if (proto != null && proto.intValue() != 1) {
+        if (params.containsKey("protocolVersion") && !Long.valueOf(1L).equals(proto)) {
             if (id != null) sendError(id, ERR_INVALID_PARAMS, "Unsupported protocolVersion: " + proto, null);
             return;
         }

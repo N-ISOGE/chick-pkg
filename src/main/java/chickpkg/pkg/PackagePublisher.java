@@ -371,7 +371,7 @@ public final class PackagePublisher {
                 pub.publishedAtEpochMs = System.currentTimeMillis();
                 pub.publishedFilesDigest = signature.filesDigest();
                 pub.signedAtEpochMs = signature.signedAtEpochMs();
-                pub.cidProfile = "kubo-v0-rawleaves-cidv1-1m";
+                pub.cidProfile = "unixfs-v1-2025";
                 state.published.put(meta.id, pub);
                 if (peerId.isBlank()) state.save(dataDir);
                 else mfsPath = commitPins(dataDir, kubo, state, peerId, pub, keepSeedingAndMfs, token, warningMessages);
