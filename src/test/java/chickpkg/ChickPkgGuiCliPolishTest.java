@@ -375,10 +375,10 @@ final class ChickPkgGuiCliPolishTest {
         check("ja".equals(ChickPkgConfig.load(data).uiLocale) && Files.readString(config).contains("# keep"),
                 "locale and TOML comments round trip");
         Path dir = Files.createDirectory(data.resolveSibling("scan-source"));
-        Files.writeString(dir.resolve(ChickPkgToml.FILE_NAME), "schema=1\nid='sample'\n");
+        Files.writeString(dir.resolve(ChickPkgToml.FILE_NAME), "schema=1\nversion='2026-1-1'\nid='sample'\n");
         Files.writeString(dir.resolve("chart.bms"), "#TITLE Test\n");
         Files.writeString(Files.createDirectory(dir.resolve("child")).resolve(ChickPkgToml.FILE_NAME),
-                "schema=1\nid='child'\n");
+                "schema=1\nversion='2026-1-1'\nid='child'\n");
         var scan = cli(data, 0, "", "--cli", "scan-local", "--dir", dir.toString());
         check(List.of("child").equals(scan.get("excluded_nested"))
                 && scan.get("excluded_nested").equals(scan.get("excludedNestedPackages")), "both nested fields");

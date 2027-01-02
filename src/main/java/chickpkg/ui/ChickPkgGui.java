@@ -2,6 +2,7 @@ package chickpkg.ui;
 
 import chickpkg.crypto.ChickPkgKeyStore;
 import chickpkg.crypto.KeyScope;
+import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PublisherProfileMeta;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
@@ -1231,9 +1232,10 @@ public final class ChickPkgGui {
         }, err -> {
             // Neither cancellation nor failure triggers another Kubo request; only local files are re-read.
             boolean cancelled = job.flow.syncAborted(job.cancelRequested, err) == SyncFlowModel.State.CANCELLED;
-            String msg = cancelled ? t("sync.cancelled") : t("sync.failed", PanelText.message(err));
+            String detail = PanelText.message(err).replace(PackageSigner.V3_UNSUPPORTED, PackageSigner.v3Unsupported(locale));
+            String msg = cancelled ? t("sync.cancelled") : t("sync.failed", detail);
             bannerRow.showSyncOutcome(cancelled ? PublishBanner.Stage.CANCELLED : PublishBanner.Stage.FAILED,
-                    cancelled ? "" : PanelText.message(err), true);
+                    cancelled ? "" : detail, true);
             status(msg);
             job.flow.localRefresh();
             reloadLocal(false);
