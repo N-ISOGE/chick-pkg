@@ -85,7 +85,7 @@ PEM export is restricted exclusively to Tier 2 `package` keys. Attempting to exp
 
 Producers MUST embed the signature envelope as the optional top-level `signature` object inside `chick-pkg-index.json` (UTF-8 JSON, capped at 16 MiB for the entire index document). Separate signature files (`chick-pkg-sig.json`, `chick-pkg.sig.json`) are **forbidden** at the package root ([Package Format section 5.1](./01-package-format-spec.md#51-boundaries-and-two-tier-ignores)). A subscribing Client stores the verified index — including its embedded `signature` — in a single consolidated file at `<dataDir>/indexes/<id>.json` and MUST NOT place `chick-pkg-index.json` inside the installed package directory or create a separate `<dataDir>/signatures/` directory ([Sync, WAL and State](./04-sync-wal-and-state-spec.md#36-per-subscription-artifacts)).
 
-Apply the [strict JSON and integer rules](./01-package-format-spec.md#31-json-profile-and-root), including duplicate-key rejection at every depth and full-width schema comparison. The reader is **fail-closed**: a missing or wrong-type member is an error, never a default. A required text value MUST be a nonblank string and is retained without trimming or case folding.
+Apply the [strict JSON and integer rules](./01-package-format-spec.md#31-strict-json-profile), including duplicate-key rejection at every depth and full-width schema comparison. The reader is **fail-closed**: a missing or wrong-type member is an error, never a default. A required text value MUST be a nonblank string and is retained without trimming or case folding.
 
 | Member | Type | Requirement or read behavior |
 | --- | --- | --- |

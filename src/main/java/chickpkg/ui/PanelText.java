@@ -503,10 +503,41 @@ public final class PanelText {
                 "피어를 확인할 수 없어 MFS와 핀 해제를 건너뛰었습니다");
         put("msg.pin.mfsRefusedReplace", "DRIFT_MFS: refused to replace %s",
                 "MFS ずれ: %s の置き換えを拒否しました", "MFS 어긋남: %s 교체를 거부했습니다");
-        put("msg.pin.mfsRefusedRemove", "DRIFT_MFS: overlap or foreign entry, refused to remove %s",
+        put("msg.pin.mfsRefusedRemove", "DRIFT_MFS: overlapping or foreign entry, refused to remove %s",
                 "MFS ずれ: 重複または他の項目のため %s の削除を拒否しました",
                 "MFS 어긋남: 겹치거나 다른 항목이라 %s 삭제를 거부했습니다");
+        put("msg.pin.mfsDriftRetained", "DRIFT_MFS: overlapping or foreign entry retained",
+                "MFS ずれ: 重複または他の項目をそのまま保持しました",
+                "MFS 어긋남: 겹치거나 다른 항목을 그대로 유지했습니다");
         put("msg.pin.mfsSkipped", "MFS skipped: %s", "MFS をスキップしました: %s", "MFS를 건너뛰었습니다: %s");
+        put("msg.pub.ipnsStale", "IPNS_STALE: publication changed during name/publish for %s",
+                "IPNS 古い状態: %s の IPNS 公開中に公開内容が変更されました",
+                "IPNS 오래됨: %s의 IPNS 게시 중 게시 내용이 변경되었습니다");
+        put("msg.unpin.unknownTarget", "Unknown target", "対象が見つかりません", "대상을 찾을 수 없습니다");
+        put("msg.unpin.peerUnavailable", "Peer unavailable: %s", "ピアを確認できません: %s", "피어를 확인할 수 없습니다: %s");
+        put("msg.unpin.peerUnavailableRetained", "Peer unavailable, scoped records retained",
+                "ピアを確認できないため、ピア別レコードを保持しました",
+                "피어를 확인할 수 없어 피어별 기록을 유지했습니다");
+        put("msg.unpin.unsafeLegacyId", "Unsafe legacy ID; ownership retained",
+                "旧形式の安全でない ID のため、所有権を保持しました",
+                "안전하지 않은 이전 형식 ID이므로 소유권을 유지했습니다");
+        put("msg.unpin.mfsRemovalFailed", "MFS removal failed: %s", "MFS の削除に失敗しました: %s", "MFS 제거 실패: %s");
+        put("msg.remove.unknownSubscription", "Unknown subscription", "購読が見つかりません", "구독을 찾을 수 없습니다");
+        put("msg.remove.unsafeLegacyId", "Unsafe legacy ID: skipped artifact paths and remote changes",
+                "旧形式の安全でない ID のため、関連ファイルとノード側の変更をスキップしました",
+                "안전하지 않은 이전 형식 ID이므로 관련 파일 경로와 원격 변경을 건너뛰었습니다");
+        put("msg.remove.differentInstallRoot", "Skipped deleting folder: installed under different root (%s)",
+                "フォルダー削除をスキップしました: 別の保存先ルートにインストールされています (%s)",
+                "폴더 삭제를 건너뛰었습니다: 다른 설치 루트에 설치되어 있습니다 (%s)");
+        put("msg.remove.saveFolderChanged", "Skipped deleting folder: save folder changed before removal",
+                "フォルダー削除をスキップしました: 削除前に保存先フォルダーが変更されました",
+                "폴더 삭제를 건너뛰었습니다: 제거 전에 저장 폴더가 변경되었습니다");
+        put("msg.remove.kuboOffline", "Kubo offline: pins/MFS on node were not released",
+                "Kubo オフライン: ノード上のピンと MFS は解除されませんでした",
+                "Kubo 오프라인: 노드의 핀과 MFS는 해제되지 않았습니다");
+        put("msg.remove.overlapsPublishedSource", "Skipped deleting folder overlapping published source directory",
+                "公開元フォルダーと重複するため、フォルダー削除をスキップしました",
+                "게시 원본 폴더와 겹치므로 폴더 삭제를 건너뛰었습니다");
         put("msg.reconcile.recheckPackage", "RECHECK: package or transaction changed during audit",
                 "再確認: 検査中にパッケージまたは処理が変更されました",
                 "재확인: 검사 중 패키지 또는 트랜잭션이 변경되었습니다");

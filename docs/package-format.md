@@ -24,6 +24,8 @@ preserve_stagefile = true     # keep #STAGEFILE / #BANNER / #BACKBMP as normal f
 
 Every field is type-checked strictly: a value of the wrong TOML type (for example `authors = "me"`, `preserve_stagefile = "yes"` or `[ignore] patterns = "private/**"`) is an error, never silently replaced by a default. Undefined top-level keys and tables (including the legacy `[meta]` table) are **rejected fail-closed**. For user or third-party tool metadata, use namespaced extension tables under `[x.<namespace>]` (for example `[x.event]` or `[x.my_tool]`); contents of `[x.<namespace>]` are passed through unvalidated and preserved verbatim across lossless metadata saves, while direct scalar keys under `[x]` are rejected.
 
+> **TOML 1.0.0 only:** Configure editors and formatters for **TOML v1.0.0**. TOML v1.1.0 syntax—such as multiline inline tables, trailing commas in inline tables, `\e`/`\xHH` escapes, and `HH:MM` time literals—is rejected by the parser.
+
 ### Optional Sections (Exceptions Only)
 
 ```toml
