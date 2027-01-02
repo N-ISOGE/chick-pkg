@@ -94,7 +94,8 @@ public final class ChickPkgTestSuite {
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
-        run("Pure 2-file package contract enforcement, reserved path blocking & legacyUnattributed preservation (Group 42)",
+        run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
+        run("Pure 2-file package contract enforcement, reserved path blocking & legacyUnattributed preservation (Group 43)",
                 ChickPkgTestSuite::testTwoFileContractEnforcement);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }

@@ -261,6 +261,7 @@ final class PublishBanner {
             retryBtn.setDisable(kuboDisabled);
             retryBtn.setTooltip(tip);
             addSubBtn.setDisable(busy);
+            dismissBtn.setDisable(!GuiHelpers.canDismissBannerRow(busy));
         }
 
         private void setDetail(String text) {
