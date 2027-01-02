@@ -97,6 +97,7 @@ public final class ChickPkgTestSuite {
         run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
         run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
         run("Two-file package and signature v4 interoperability", ChickPkgWireV010Test::runAll);
+        run("Publisher key formats and sabun binding", ChickPkgWireV010Test::publisherKeyFormats);
         run("Pre-tag v0.1.0 hardening regressions (WAL, pins, state, stale, config)", ChickPkgHardeningV010Test::runAll);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
@@ -2066,8 +2067,8 @@ public final class ChickPkgTestSuite {
                     [[subpackages]]
                     id='child'
                     ipns='%s'
-                    public_key='%s'
-                    """.formatted(ROOT_CID, key.ipnsId(), childPublisher.publicKeyB64()));
+                    publisher_key='%s'
+                    """.formatted(ROOT_CID, key.ipnsId(), childPublisher.ipnsId()));
             Path chart = Files.writeString(pack.resolve("song.bms"), "#TITLE original");
             var parent = LocalPackageSigner.signLocalPackage(pack, publisher);
             var signedChild = LocalPackageSigner.signLocalPackage(child, null, childPublisher, 0L, key.ipnsId());

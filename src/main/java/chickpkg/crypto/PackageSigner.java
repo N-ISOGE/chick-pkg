@@ -32,31 +32,39 @@ public final class PackageSigner {
 
     public enum AuthoringState { DRAFT, INDEXED, SIGNED, DIRTY, INVALID }
 
-    public record SabunBinding(String baseId, String baseCid, String baseIpns, String basePublicKey,
-            String overlayMode) {
-        public static final SabunBinding EMPTY = new SabunBinding("", "", "", "", "");
+    public record SabunBinding(String baseId, String baseCid, String baseIpns, String basePublisherKey,
+            String basePublisherKeyFormat, String overlayMode) {
+        public static final SabunBinding EMPTY = new SabunBinding("", "", "", "", "", "");
         public boolean isEmpty() { return baseId.isEmpty(); }
         public Map<String, Object> toMap() {
             var m = new LinkedHashMap<String, Object>();
             m.put("base_id", baseId);
             if (!baseCid.isEmpty()) m.put("base_cid", baseCid);
             if (!baseIpns.isEmpty()) m.put("base_ipns", baseIpns);
-            if (!basePublicKey.isEmpty()) m.put("base_public_key", basePublicKey);
+            if (!basePublisherKey.isEmpty()) {
+                m.put("base_publisher_key", basePublisherKey);
+                m.put("base_publisher_key_format", basePublisherKeyFormat);
+            }
             m.put("overlay_mode", overlayMode);
             return m;
         }
     }
 
-    public record SubpackageEntry(String id, String path, String cid, String ipns, String publicKey, boolean required) {
+    /** {@code publisherKeyFormat} is always resolved: explicit when a key is present, empty otherwise. */
+    public record SubpackageEntry(String id, String path, String cid, String ipns, String publisherKey,
+            String publisherKeyFormat, boolean required) {
         public boolean isPinned() { return !cid.isEmpty(); }
-        public boolean isDynamic() { return !isPinned() && !ipns.isEmpty() && !publicKey.isEmpty(); }
+        public boolean isDynamic() { return !isPinned() && !ipns.isEmpty() && !publisherKey.isEmpty(); }
         public Map<String, Object> toMap() {
             var m = new LinkedHashMap<String, Object>();
             m.put("id", id);
             m.put("path", path);
             if (!cid.isEmpty()) m.put("cid", cid);
             if (!ipns.isEmpty()) m.put("ipns", ipns);
-            if (!publicKey.isEmpty()) m.put("public_key", publicKey);
+            if (!publisherKey.isEmpty()) {
+                m.put("publisher_key", publisherKey);
+                m.put("publisher_key_format", publisherKeyFormat);
+            }
             m.put("required", required);
             return m;
         }
@@ -166,7 +174,8 @@ public final class PackageSigner {
         appendField(sb, "sabun.base_id", sabun.baseId());
         appendField(sb, "sabun.base_cid", sabun.baseCid());
         appendField(sb, "sabun.base_ipns", sabun.baseIpns());
-        appendField(sb, "sabun.base_public_key", sabun.basePublicKey());
+        appendField(sb, "sabun.base_publisher_key_format", sabun.basePublisherKeyFormat());
+        appendField(sb, "sabun.base_publisher_key", sabun.basePublisherKey());
         appendField(sb, "sabun.overlay_mode", sabun.overlayMode());
         List<SubpackageEntry> sorted = new ArrayList<>(subpackages);
         sorted.sort(Comparator.comparing(SubpackageEntry::id));
@@ -176,7 +185,8 @@ public final class PackageSigner {
             appendField(sb, "sub.path", ref.path());
             appendField(sb, "sub.cid", ref.cid());
             appendField(sb, "sub.ipns", ref.ipns());
-            appendField(sb, "sub.public_key", ref.publicKey());
+            appendField(sb, "sub.publisher_key_format", ref.publisherKeyFormat());
+            appendField(sb, "sub.publisher_key", ref.publisherKey());
             appendField(sb, "sub.required", Boolean.toString(ref.required()));
         }
         return sb.toString().getBytes(StandardCharsets.UTF_8);
@@ -368,11 +378,12 @@ public final class PackageSigner {
             }
             if (childChartsDigest == null || childChartsDigest.isBlank())
                 return invalid(childEnvelopeOrNull, "Missing child charts_digest");
-            validateKeyPair(ref.publicKey(), ref.ipns());
+            byte[] publisher = validateKeyPair(ref.publisherKey(), ref.publisherKeyFormat(), ref.ipns());
             return verifyEnvelope(childEnvelopeOrNull, subpackageId, null, null, KeyScope.publisher,
-                    childFilesDigest, childChartsDigest, null, null, ref.publicKey(), ref.ipns());
+                    childFilesDigest, childChartsDigest, null, null,
+                    Base64.getEncoder().encodeToString(publisher), ref.ipns());
         }
-        return new VerificationResult(false, "Subpackage has neither pinned cid nor dynamic ipns/public_key",
+        return new VerificationResult(false, "Subpackage has neither pinned cid nor dynamic ipns/publisher_key",
                 "", "", KeyScope.publisher, AuthoringState.DRAFT);
     }
 
@@ -380,10 +391,12 @@ public final class PackageSigner {
         return new VerificationResult(false, reason, env.ipnsId(), env.publicKeyB64(), env.keyScope(), AuthoringState.INVALID);
     }
 
-    public static void validateKeyPair(String publicKey, String ipns) throws IOException {
-        if (Arrays.equals(ChickPkgKeyStore.decodeCanonicalBase64(publicKey, 32),
-                ChickPkgKeyStore.rawPublicKeyFromIpnsId(ipns)))
+    /** Returns the raw publisher key. The comparison uses raw bytes, so two spellings of one key never pass. */
+    public static byte[] validateKeyPair(String publisherKey, String format, String ipns) throws IOException {
+        byte[] publisher = PublisherKeyCodec.decodePublisherKey(publisherKey, format);
+        if (Arrays.equals(publisher, ChickPkgKeyStore.rawPublicKeyFromIpnsId(ipns)))
             throw new IOException("Publisher and delegated IPNS keys must differ");
+        return publisher;
     }
 
     public static boolean sameSubpackages(List<SubpackageEntry> a, List<SubpackageEntry> b) {

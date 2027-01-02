@@ -127,16 +127,16 @@ final class ChickPkgWave1bTest {
             String base = "schema = 1\nid = 'parent'\nversion = '2026-1-1'\n";
 
             String dynamic = base + "[[subpackages]]\nid = 'c1'\n";
-            String withPublisher = dynamic + "public_key = '" + key2.publicKeyB64() + "'\n";
+            String withPublisher = dynamic + "publisher_key = '" + key2.ipnsId() + "'\n";
             String withPointer = dynamic + "ipns = '" + key1.ipnsId() + "'\n";
-            expectIOException("Both ipns and public_key", () -> ChickPkgToml.parse(withPublisher));
-            expectIOException("Both ipns and public_key", () -> ChickPkgToml.parse(withPointer));
+            expectIOException("Both ipns and publisher_key", () -> ChickPkgToml.parse(withPublisher));
+            expectIOException("Both ipns and publisher_key", () -> ChickPkgToml.parse(withPointer));
             // Test illegal characters after satisfying the two-key presence check.
             for (String suffix : List.of("|", "\\u007F")) {
                 expectThrows(IOException.class, "invalid pointer", () -> ChickPkgToml.parse(withPublisher
                         + "ipns = \"" + key1.ipnsId() + suffix + "\"\n"));
                 expectThrows(IOException.class, "invalid publisher", () -> ChickPkgToml.parse(withPointer
-                        + "public_key = \"" + key2.publicKeyB64() + suffix + "\"\n"));
+                        + "publisher_key = \"" + key2.ipnsId() + suffix + "\"\n"));
             }
 
             // Malformed k51 strings rejected via canonical rawPublicKeyFromIpnsId
@@ -146,17 +146,17 @@ final class ChickPkgWave1bTest {
             }
 
             ChickPkgToml delegated = ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key2.publicKeyB64() + "'\n");
+                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublisher_key = '" + key2.ipnsId() + "'\n");
             check(!key1.publicKeyB64().equals(key2.publicKeyB64())
                     && delegated.subpackages.get(0).ipns().equals(key1.ipnsId())
-                    && delegated.subpackages.get(0).publicKey().equals(key2.publicKeyB64()),
+                    && delegated.subpackages.get(0).publisherKey().equals(key2.ipnsId()),
                     "distinct IPNS pointer and signing key accepted");
             for (String bad : List.of("bad!", "AQID")) {
                 expectThrows(IOException.class, "invalid signing key", () -> ChickPkgToml.parse(base
-                        + "[[subpackages]]\nid='child'\npublic_key='" + bad + "'\n"));
+                        + "[[subpackages]]\nid='child'\nipns='" + key1.ipnsId() + "'\npublisher_key='" + bad + "'\n"));
             }
             expectIOException("must differ", () -> ChickPkgToml.parse(base
-                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublic_key = '" + key1.publicKeyB64() + "'\n"));
+                    + "[[subpackages]]\nid = 'c1'\nipns = '" + key1.ipnsId() + "'\npublisher_key = '" + key1.ipnsId() + "'\n"));
 
             // Reserved metadata paths rejected
             for (String reserved : List.of("chick-pkg.toml", "CHICK-PKG-SIG.JSON", "chick-pkg-index.json", "chick-pkg.sig.json", "chick-pkg.toml/sub")) {

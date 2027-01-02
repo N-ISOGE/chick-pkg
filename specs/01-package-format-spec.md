@@ -89,12 +89,17 @@ Digits are ASCII. Producers SHOULD use `<year>-<month>-<day>-<tag>` or omit the 
 | `org_md5` | string list | Base-chart MD5 values. Each element MUST be 32 lowercase hexadecimal digits. |
 | `org_sha256` | string list | Base-chart SHA-256 values. Each element MUST be 64 lowercase hexadecimal digits. RECOMMENDED for diffs of `.bmson` charts, and usable for BMS diffs whose base chart is known by SHA-256. |
 | `base_id` | string | ID of the base package. MUST match the root ID regex. Required when any other `base_*` key is present. |
-| `base_cid` | string | Fixed base snapshot. MUST be a CID accepted by section 7.2. Mutually exclusive with `base_ipns` and `base_public_key`. |
-| `base_ipns` | string | The base package's online `package` pointer, a canonical `k51…` name ([Signing and Trust section 2.2](./02-signing-and-trust-spec.md#22-ipns-identity)). Requires `base_public_key`. |
-| `base_public_key` | string | The base package's offline `publisher` signing key, canonical padded Base64 of 32 bytes. Requires `base_ipns`. |
+| `base_cid` | string | Fixed base snapshot. MUST be a CID accepted by section 7.2. Mutually exclusive with `base_ipns` and `base_publisher_key`. |
+| `base_ipns` | string | The base package's online `package` pointer, a canonical `k51…` name ([Signing and Trust section 2.2](./02-signing-and-trust-spec.md#22-ipns-identity)). Requires `base_publisher_key`. |
+| `base_publisher_key` | string | The base package's offline `publisher` signing key, spelled as `base_publisher_key_format` prescribes. Requires `base_ipns`. |
+| `base_publisher_key_format` | string | `libp2p-key-cidv1` (default when `base_publisher_key` is present), `ed25519-raw-b64` or `multikey` ([Signing and Trust section 2.5](./02-signing-and-trust-spec.md#25-publisher-key-formats-in-references)). MUST NOT be present without `base_publisher_key`. |
 | `overlay_mode` | string | `add_only` or `override`. Defaults to `add_only` when a base is declared. MUST NOT be present without a declared base. |
 
-A malformed element fails the whole document. A *declared base* means that `base_id` is present. A dynamic base MUST satisfy `rawKey(base_public_key) != rawKey(base_ipns)`. A base that has `base_id` but neither `base_cid` nor the dynamic pair is *unresolved*. It MAY exist in a local draft and MUST be rejected on publish. Declaring `[sabun]` does not trigger an overlay merge in `v0.1.0` (section 8).
+A malformed element fails the whole document. A *declared base* means that `base_id` is present. A dynamic base MUST satisfy `rawKey(base_publisher_key) != rawKey(base_ipns)`, compared as 32 raw bytes after decoding. The former key `base_public_key` is an unknown key.
+
+**No empty table.** A present `[sabun]` MUST declare something. A table without any `base_*` key or `overlay_mode` whose `org_md5` and `org_sha256` are both absent or empty MUST be rejected (`Empty [sabun]`). Omit the table instead.
+
+A base that has `base_id` but neither `base_cid` nor the dynamic pair is *unresolved*. It MAY exist in a local draft and MUST be rejected on publish. Declaring `[sabun]` does not trigger an overlay merge in `v0.1.0` (section 8).
 
 #### 2.1.2 Extension namespace — `[etc.<namespace>]`
 
@@ -118,14 +123,17 @@ Each array member MUST be a table. A missing `subpackages` value yields no refer
 | --- | --- |
 | `id` | Required. Apply the root ID regex. IDs MUST be unique. |
 | `path` | Defaults to the child ID when absent. Reject blank strings. Validate per section 4. Paths MUST be unique after the collision key of section 4. |
-| `cid` | A fixed snapshot. MUST be a CID accepted by section 7.2. Mutually exclusive with `ipns` and `public_key`. |
-| `ipns` | The child's online `package` pointer, a canonical `k51…` name. Requires `public_key`. |
-| `public_key` | The child's offline `publisher` signing key, canonical padded Base64 of exactly 32 bytes. Requires `ipns`. |
+| `cid` | A fixed snapshot. MUST be a CID accepted by section 7.2. Mutually exclusive with `ipns` and `publisher_key`. |
+| `ipns` | The child's online `package` pointer, a canonical `k51…` name. Requires `publisher_key`. |
+| `publisher_key` | The child's offline `publisher` signing key, spelled as `publisher_key_format` prescribes. Requires `ipns`. |
+| `publisher_key_format` | `libp2p-key-cidv1` (default when `publisher_key` is present), `ed25519-raw-b64` or `multikey` ([Signing and Trust section 2.5](./02-signing-and-trust-spec.md#25-publisher-key-formats-in-references)). MUST NOT be present without `publisher_key`. |
 | `required` | Boolean, default `true`. States whether a runtime that installs children must be able to resolve this child. It is signed. |
 
-A dynamic child MUST supply **both** `public_key` and `ipns`, and the two MUST identify different keys: `rawKey(public_key) != rawKey(ipns)`. Supplying only one of them, or mixing either with `cid`, is rejected. The chain rules are in [Signing and Trust section 5.3](./02-signing-and-trust-spec.md#53-subpackage-and-sabun-chains).
+The location (`cid` or `ipns`) and the signer (`publisher_key` with `publisher_key_format`) are separate axes, and `[sabun]` uses the same pair with the prefix `base_`. The former key `public_key` is an unknown key.
 
-With `cid`, `ipns` and `public_key` all absent, the entry is **unresolved**. It MAY exist in a local draft. A Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`).
+A dynamic child MUST supply **both** `publisher_key` and `ipns`, and the two MUST identify different keys: `rawKey(publisher_key) != rawKey(ipns)`, compared as 32 raw bytes after decoding. Supplying only one of them, or mixing either with `cid`, is rejected. The chain rules are in [Signing and Trust section 5.3](./02-signing-and-trust-spec.md#53-subpackage-and-sabun-chains).
+
+With `cid`, `ipns` and `publisher_key` all absent, the entry is **unresolved**. It MAY exist in a local draft. A Producer MUST refuse to publish a package that contains any unresolved reference (`Cannot publish unresolved subpackages`).
 
 ### 2.3 Lossless editing
 
@@ -288,7 +296,7 @@ Each `charts[]` member has the following members. Chart paths MUST be unique (`I
 | `org_md5` | array of strings | Base-chart MD5 values, sorted and without duplicates. Omitted when empty. |
 | `org_sha256` | array of strings | Base-chart SHA-256 values, sorted and without duplicates. Omitted when empty. |
 
-`sabun` has `base_id`, `overlay_mode` (always the resolved value) and either `base_cid` or both `base_ipns` and `base_public_key`. Each `subpackages[]` member has `id`, `path` (always the resolved value), `required` and either `cid` or both `ipns` and `public_key`. The value rules are those of sections 2.1.1 and 2.2. An unresolved reference in a local draft omits all its selectors. A Client MUST reject one in a remote index.
+`sabun` has `base_id`, `overlay_mode` (always the resolved value) and either `base_cid` or `base_ipns`, `base_publisher_key` and `base_publisher_key_format`. Each `subpackages[]` member has `id`, `path` (always the resolved value), `required` and either `cid` or `ipns`, `publisher_key` and `publisher_key_format`. A Producer MUST write the resolved format explicitly, including when the TOML omits it. A Reader resolves an absent format to `libp2p-key-cidv1`, so both spellings reconstruct the same signed payload. The value rules are those of sections 2.1.1 and 2.2. An unresolved reference in a local draft omits all its selectors. A Client MUST reject one in a remote index.
 
 Malformed hash text anywhere in the document fails with `Invalid index hash`.
 
@@ -331,7 +339,7 @@ charts_digest = SHA256( sort(path) -> path NUL sha256 NUL md5 NUL
 
 ### 6.5 Subpackage equality (`sameSubpackages`)
 
-Two subpackage lists are equal when they have the same length and, after sorting both by `id`, all six resolved fields (`id`, `path`, `cid`, `ipns`, `public_key`, `required`) are equal pairwise, with an absent selector equal to an absent selector. The order in the source documents is not significant. This rule applies to signature reuse and to the comparison of a remote index with its TOML.
+Two subpackage lists are equal when they have the same length and, after sorting both by `id`, all seven resolved fields (`id`, `path`, `cid`, `ipns`, `publisher_key`, `publisher_key_format`, `required`) are equal pairwise, with an absent selector equal to an absent selector. An omitted format equals an explicit `libp2p-key-cidv1`. Two different spellings of one key are not equal. The sabun base binding is compared in the same resolved form. The order in the source documents is not significant. This rule applies to signature reuse and to the comparison of a remote index with its TOML.
 
 ## 7. Kubo import profile and CID grammar
 
@@ -404,7 +412,11 @@ id = "extra"
 | `[etc.example]` with arbitrary content; `etc = 1`; `[etc]` with `x = 1` | Accept the first. Reject the other two. |
 | An inline table that spans lines or ends with a trailing comma | Reject each (TOML 1.1.0 only). |
 | `org_sha256 = ["ABC"]`, or a 64-digit value with uppercase letters | Reject each at parse time. |
-| A child with `ipns` but no `public_key`, or with both identifying the same key | Reject each. |
+| A child with `ipns` but no `publisher_key`, or with both identifying the same key in any format | Reject each. The same applies to the `base_*` keys of `[sabun]`. |
+| `publisher_key_format` without `publisher_key`, or `base_publisher_key_format` without `base_publisher_key` | Reject each. |
+| `subpackages[0].public_key` or `sabun.base_public_key` | Reject each as an unknown key. |
+| A dynamic reference with the format omitted, and the same reference with `libp2p-key-cidv1` | Accept both. They are equal and have the same signed frames. |
+| `[sabun]` with no keys, or with only `org_md5 = []` and `org_sha256 = []` | Reject each with `Empty [sabun]`. |
 | Glob `**/X` against `x` and `a/b/x`; `Extras/` against `EXTRAS/sub/notes`; `**/\[sp\]/*.TMP` against `a/[SP]/z.tmp`; `**/[!b]1.pNg` against `a/[SP]/A1.PNG` | Match each. |
 | Glob `*.psd` against `art/a.psd`; `[` or `a\` as a pattern | The first does not match. The other two fail parsing with `Invalid glob`. |
 | A root entry or `files[].path` of `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json` or `chick-pkg.manifest.json` in any case | Reject each. |

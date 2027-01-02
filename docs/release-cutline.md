@@ -41,8 +41,8 @@ All items in Track A MUST be completed and verified before tagging `v0.1.0`.
 
 The following schemas are frozen in [Spec 01](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/01-package-format-spec.md) and [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md), so that `v0.2+` can add behavior without a new schema version.
 
-1. **`[[subpackages]]`:** `id`, `path`, `required`, and either a fixed `cid` or the dynamic pair `public_key` + `ipns`. The two keys of the pair must be different keys. The index carries the same references in resolved form, and the parent signature covers them.
-2. **`[sabun]`:** `org_md5`, `org_sha256`, the base binding (`base_id` with either `base_cid` or `base_ipns` + `base_public_key`) and `overlay_mode` (`add_only` or `override`).
+1. **`[[subpackages]]`:** `id`, `path`, `required`, and either a fixed `cid` or the dynamic pair `publisher_key` + `ipns`. An optional `publisher_key_format` is `libp2p-key-cidv1` (default), `ed25519-raw-b64` or `multikey`. The two keys of the pair must be different keys. The index carries the same references in resolved form, and the parent signature covers them.
+2. **`[sabun]`:** `org_md5`, `org_sha256`, the base binding (`base_id` with either `base_cid` or `base_ipns` + `base_publisher_key`, with an optional `base_publisher_key_format` of the same three formats) and `overlay_mode` (`add_only` or `override`). An empty table is rejected.
 3. **`package_kind`:** `pack`, `sabun` or `collection`.
 
 `v0.1.0` parses, validates and signs these fields. It does not install children or merge overlays.
@@ -95,7 +95,7 @@ No item of this track changes a frozen wire format.
 ### 3.1 Trust & Key Operations
 
 - **Four standalone trust documents.** Key rotation, revocation, delegation records and identity statements are added as four **orthogonal, separately signed documents**. Each is bound to a `package_id`, and their precedence is deterministic. They never extend `chick-pkg-sig-v4`.
-- **One active package key with revoked history.** A package has exactly one active online `package` IPNS key at a time. Replaced keys are kept as a revoked history, so that an old pointer can be recognized and refused.
+- **One active package key with revoked history.** A package has at most one active online `package` IPNS key at a time. Replaced keys are kept as a revoked history, so that an old pointer can be recognized and refused. Section 5.3 defines the rotation procedure.
 - **Offline publisher key recovery.** Guided recovery of an offline `publisher` key from an encrypted `chickpkg-key-v1:` recovery code or an offline backup. The plaintext key never leaves the local machine.
 - **Cloud key backup (`KeySyncBackend`, OAuth).** An optional backend for encrypted key backups, implemented outside `chickpkg.crypto`. Its stages have the fixed priority **1A → 1B-P → 1B-S**, and a later stage does not start before the earlier one is complete. The scope of each stage is specified before its implementation starts.
   1. **1A — Encrypted vault with an optional passphrase.** Keys are encrypted locally and only the encrypted vault is stored in the cloud.
@@ -135,7 +135,7 @@ These items do not extend `chick-pkg-sig-v4`.
 
 ## 5. Post-v0.1.0 Design Addendum (Non-Normative)
 
-The following two post-`v0.1.0` design studies are recorded for roadmap continuity. Neither study changes any `v0.1.0` wire format, signature payload (`chick-pkg-sig-v4`), storage schema, or host protocol contract (**zero `v0.1.0` wire impact**).
+The following two post-`v0.1.0` design studies (5.1 and 5.2) and the finalized `v0.1.x` rotation procedure (5.3) are recorded for roadmap continuity. None of them changes any `v0.1.0` wire format, signature payload (`chick-pkg-sig-v4`), storage schema, or host protocol contract (**zero `v0.1.0` wire impact**).
 
 ### 5.1 Offline `publisher` Key Compromise & Loss Recovery
 
@@ -150,6 +150,30 @@ The following two post-`v0.1.0` design studies are recorded for roadmap continui
 - **`reason = "compromised"` handling:** Blocks new syncs for the affected publisher/package while preserving already-installed local files on disk and displaying a clear warning badge.
 - **Anti-freeze & anti-rollback envelope:** Standalone attestation bundles require explicit `schema`, `issuer_pubkey`, a strictly monotonic `seq`, and a bounded `max_ttl` to detect freeze and rollback attacks.
 - **Local override auto-invalidation:** Any user-configured local override is automatically invalidated whenever a verified bundle reports `reason = "compromised"` or advances to a higher `seq`.
+
+### 5.3 `package` Key Rotation: 4-Step Procedure (`v0.1.x`)
+
+This procedure replaces the online `package` IPNS key of one package. The offline `publisher` key does not change, so subscribers keep their pinned publisher. Loss or compromise of the `publisher` key itself is covered by section 5.1.
+
+**Key hierarchy.** `publisher (1) -> package id (N) -> active package key (<= 1) + revoked history`. One publisher key signs for any number of package IDs. Each package ID has at most one active `package` key. Its replaced keys stay in a local `KeyLifecycleStore` as revoked history and are never activated again.
+
+1. **Generate an unbound key.** Create a new `package` key without a `bound_package_id`. The current key stays active.
+2. **Sign the revocation offline.** The offline `publisher` key signs a standalone `chick-pkg-revoke-v1` document that names the revoked pointer and carries `package_id`, `reason = "rotated"` and `replacement_ipns` (the `k51...` of the new key). The old `package` key never signs it.
+3. **Swap atomically on the local machine.** In one local commit, move the old key to the revoked history and bind the new key to the package ID. After an interruption, either the old key or the new key is active, never both and never neither.
+4. **Re-sign, re-publish and distribute.** Sign the package again with the `publisher` key and the new `delegated_ipns`, publish it under the new pointer, and distribute the revocation document together with the new address.
+
+`replacement_ipns` names only a new online pointer. It never introduces a new signing key, which is why it does not conflict with the kill-switch rule of section 5.1. A client follows it only when the document verifies under the publisher that is already pinned for that `package_id`, and the release at the new pointer must still pass every normal signature, delegation and rollback check.
+
+### 5.4 Key Lifecycle & Attestation Document Taxonomy (Non-Normative Summary)
+
+The four orthogonal document kinds below have distinct target keys, signers and failure modes; none of the post-`v0.1.0` documents modifies `chick-pkg-sig-v4`:
+
+| Document Kind | Milestone | Role | Target Key | Signer | `replacement_ipns` | Consumer Behavior |
+|---|---|---|---|---|---|---|
+| `chick-pkg-sig-v4` | `v0.1.0` (frozen) | Package release signature (embedded in `chick-pkg-index.json`) | Content digests (`files_digest`, `charts_digest`) + `delegated_ipns` | Offline `publisher` key | No (`delegated_ipns` is current active pointer) | Online & `verifyOffline` integrity, delegation, rollback checks |
+| `chick-pkg-revocation-v1` | Post-`v0.1.0` (§5.1) | Offline `publisher` root key compromise/loss kill-switch | Offline `publisher` key itself | Offline `publisher` key *(or `v0.2+` recovery quorum)* | **Forbidden** (root trust broken; no automatic key replacement) | Fail-closed (block new syncs, preserve installed files) + explicit out-of-band re-pinning UX |
+| `chick-pkg-revoke-v1` | `v0.1.x` (§5.3) | Planned online `package` pointer key rotation | Online `package` IPNS pointer key for one `package_id` | Living offline `publisher` key *(never old `package` key)* | **Included** (new online pointer `k51...` only) | Follow new pointer only when verified under pinned `publisher`, then run full signature/delegation/rollback checks |
+| External Trust/Block attestation bundle | `v0.1.x` / `v0.2+` (§5.2) | Third-party/community trust, block or compromise attestation | Publisher or package trust state | External `issuer_pubkey` | No (`schema`, monotonic `seq`, `max_ttl`, expiry) | Degrade to `UNKNOWN` on expiry (7-day read-only `Trust` grace); `reason="compromised"` blocks new syncs, preserves local files with badge, auto-invalidates local overrides |
 
 ---
 
