@@ -178,11 +178,13 @@ fun normalizePosixPath(baseDir: String, relativeTarget: String): String? {
 
 val verifyBundleDocs = tasks.register("verifyBundleDocs") {
     group = "verification"
-    description = "Verify root README, all bundled docs and the repository-only specs/ suite exist, are non-empty, stay within docs/ boundaries, and contain no broken relative links or anchors."
+    description = "Verify root README, all bundled EN/KO docs and repository-only EN/KO specs/ suites exist with 1:1 parity, translation headers, docs/ boundaries, and no broken relative links or anchors."
     doLast {
         val docsDir = file("docs")
+        val docsKoDir = docsDir.resolve("ko")
         val docsRoot = docsDir.toPath().normalize().toAbsolutePath()
         val specsDir = file("specs")
+        val specsKoDir = specsDir.resolve("ko")
         val specsRequired = listOf(
             "README.md",
             "01-package-format-spec.md",
@@ -190,6 +192,21 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             "03-host-protocol-spec.md",
             "04-sync-wal-and-state-spec.md"
         )
+        val headerRegex = Regex("""^<!-- Translation Source: ([^\s|]+) \| Version: [^\s|]+ \| Base Commit: [0-9a-fA-F]{7,40} -->$""")
+        fun collectMarkdown(root: File, excludeTopDir: String? = null): List<String> =
+            root.walkTopDown()
+                .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                .map { it.relativeTo(root).invariantSeparatorsPath }
+                .filter { excludeTopDir == null || !it.startsWith("$excludeTopDir/") }
+                .sorted()
+                .toList()
+        fun checkTranslationHeader(docFile: File, expectedSource: String, label: String) {
+            val firstLine = docFile.readText(Charsets.UTF_8).lineSequence().firstOrNull()?.trimEnd('\r').orEmpty()
+            val match = headerRegex.matchEntire(firstLine)
+            check(match != null && match.groupValues[1] == expectedSource) {
+                "Missing or invalid translation header in $label (expected Translation Source: $expectedSource)"
+            }
+        }
         val anchorCache = mutableMapOf<File, Set<String>>()
         fun anchorsOf(mdFile: File): Set<String> =
             anchorCache.getOrPut(mdFile.canonicalFile) {
@@ -231,26 +248,51 @@ val verifyBundleDocs = tasks.register("verifyBundleDocs") {
             }
         }
         checkDoc(file("README.md"), "README.md", null)
+        val nonKoDirDocs = collectMarkdown(docsDir, excludeTopDir = "ko")
+        val siblingKoDocs = nonKoDirDocs.filter { it.endsWith(".ko.md", ignoreCase = true) }
+        val enDocs = nonKoDirDocs.filterNot { it.endsWith(".ko.md", ignoreCase = true) }
+        val enDocSet = enDocs.toSet()
+        val siblingPairedEnDocs = siblingKoDocs.map { it.dropLast(6) + ".md" }
+        val orphanSiblingKo = siblingKoDocs.filter { (it.dropLast(6) + ".md") !in enDocSet }
+        check(orphanSiblingKo.isEmpty()) {
+            "Orphan sibling Korean docs without matching EN source: $orphanSiblingKo"
+        }
+        val expectedKoDirDocs = (enDocs - siblingPairedEnDocs.toSet()).sorted()
+        val koDocs = collectMarkdown(docsKoDir)
+        check(expectedKoDirDocs == koDocs) {
+            "EN/KO docs parity mismatch: missing in docs/ko=${expectedKoDirDocs - koDocs.toSet()}, extra in docs/ko=${koDocs - expectedKoDirDocs.toSet()}"
+        }
         for (name in bundledDocs) {
-            check(docsDir.resolve(name).isFile) { "Missing required doc: docs/$name" }
+            check(name in enDocs) { "Missing required doc: docs/$name" }
         }
-        for (docFile in docsDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
-            .sortedBy { it.invariantSeparatorsPath }
-        ) {
-            val label = docFile.relativeTo(projectDir).invariantSeparatorsPath
-            checkDoc(docFile, label, docsRoot)
+        for (name in enDocs) {
+            val enFile = docsDir.resolve(name)
+            checkDoc(enFile, "docs/$name", docsRoot)
         }
-        // Repository-only open specifications: validated here but intentionally NOT packaged into distZip.
+        for (name in siblingKoDocs) {
+            val koFile = docsDir.resolve(name)
+            checkDoc(koFile, "docs/$name", docsRoot)
+        }
+        for (name in koDocs) {
+            val koFile = docsKoDir.resolve(name)
+            checkDoc(koFile, "docs/ko/$name", docsRoot)
+            checkTranslationHeader(koFile, "docs/$name", "docs/ko/$name")
+        }
+        // Repository-only open specifications: validated here (EN + KO) but intentionally NOT packaged into distZip.
+        val enSpecs = collectMarkdown(specsDir, excludeTopDir = "ko")
+        val koSpecs = collectMarkdown(specsKoDir)
+        check(enSpecs == koSpecs) {
+            "EN/KO specs parity mismatch: missing in specs/ko=${enSpecs - koSpecs.toSet()}, extra in specs/ko=${koSpecs - enSpecs.toSet()}"
+        }
         for (name in specsRequired) {
-            check(specsDir.resolve(name).isFile) { "Missing required spec: specs/$name" }
+            check(name in enSpecs) { "Missing required spec: specs/$name" }
         }
-        for (specFile in specsDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
-            .sortedBy { it.invariantSeparatorsPath }
-        ) {
-            val label = specFile.relativeTo(projectDir).invariantSeparatorsPath
-            checkDoc(specFile, label, null)
+        for (name in enSpecs) {
+            val enFile = specsDir.resolve(name)
+            checkDoc(enFile, "specs/$name", null)
+            val koFile = specsKoDir.resolve(name)
+            checkDoc(koFile, "specs/ko/$name", null)
+            checkTranslationHeader(koFile, "specs/$name", "specs/ko/$name")
         }
     }
 }
@@ -642,15 +684,24 @@ val verifyDistZip = tasks.register("verifyDistZip") {
 
             val notices = zip.getEntry("chick-pkg/licenses/THIRD_PARTY_NOTICES.md")
             check(notices != null && notices.size > 0) { "distZip missing or empty chick-pkg/licenses/THIRD_PARTY_NOTICES.md" }
-
-            // Verify all 10 bundled docs exist, are non-empty, and all relative links resolve inside the ZIP.
+            // Verify all bundled docs (EN + KO) exist, are non-empty, and all relative links/anchors resolve inside the ZIP.
+            val docsDir = file("docs")
+            val expectedDocs = docsDir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                .map { it.relativeTo(docsDir).invariantSeparatorsPath }
+                .sorted()
+                .toList()
+            for (doc in bundledDocs) {
+                check(doc in expectedDocs) { "Missing required bundled doc in workspace: docs/$doc" }
+                check("ko/$doc" in expectedDocs) { "Missing required bundled Korean doc in workspace: docs/ko/$doc" }
+            }
             val zipAnchorCache = mutableMapOf<String, Set<String>>()
             fun zipAnchorsOf(entryName: String): Set<String> =
                 zipAnchorCache.getOrPut(entryName) {
                     val text = zip.getInputStream(zip.getEntry(entryName)).use { it.readBytes().toString(Charsets.UTF_8) }
                     extractMarkdownAnchors(text)
                 }
-            for (doc in bundledDocs) {
+            for (doc in expectedDocs) {
                 val entryName = "chick-pkg/docs/$doc"
                 val docEntry = zip.getEntry(entryName)
                 check(docEntry != null && !docEntry.isDirectory && docEntry.size > 0) {

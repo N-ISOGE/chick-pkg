@@ -42,11 +42,12 @@ There is no separate signature file and no alternative manifest. A subscriber ve
 | 03 | [Host Protocol](./03-host-protocol-spec.md) | `tool.json` (`song.download`, `library.notify`, `chart.resolve`), process isolation, `--stdio` NDJSON JSON-RPC 2.0, four-step `download` order, read-only `chart.resolve`, error codes, legacy table IPFS hints, `--cli` (including `lookup`, `verify-offline` and the sanitized `diag-export`), `--gui`. |
 | 04 | [Sync, WAL & State](./04-sync-wal-and-state-spec.md) | 3-way diff, indexed sync (`full_install` / `index_only`), 4-stage `tx.journal` (`apply` / `append`) and `PARTIAL_APPLY`, the lock hierarchy, `state.json` v2, `config.toml` (`source_kind`, `mode`, `[ui] locale`), per-subscription index and stat-cache artifacts, Kubo RPC transport, pin/MFS ownership, read-only reconciliation, diagnostic logging. |
 
-Related non-normative documentation:
+Related non-normative documentation and translations:
 
 - [Project README](../README.md) — overview, installation, and build.
 - [Documentation index](../docs/README.md) — guides, architecture, and UML.
 - [Release cutline](../docs/release-cutline.md) ([Korean](../docs/release-cutline.ko.md)) — what lands in `v0.1.0`, `v0.1.x` and `v0.2+`.
+- [한국어 번역 스펙 인덱스 (Korean Specification Suite)](./ko/README.md) — 1:1 Korean translation of this suite.
 
 ## 3. Conformance Language
 
