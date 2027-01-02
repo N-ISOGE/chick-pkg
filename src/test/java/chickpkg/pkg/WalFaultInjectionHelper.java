@@ -40,7 +40,7 @@ public final class WalFaultInjectionHelper {
                 WalUpdater::deleteTree
         );
         WalUpdater failingUpdater = new WalUpdater(
-                dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, WalUpdater.FaultInjector.NONE, failingDelete);
+                dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE, failingDelete);
         boolean threw = false;
         try {
             failingUpdater.recoverIfNeeded();
@@ -75,7 +75,7 @@ public final class WalFaultInjectionHelper {
                 }
         );
         WalUpdater lockedCleanup = new WalUpdater(
-                dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, WalUpdater.FaultInjector.NONE, failingCleanup);
+                dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE, failingCleanup);
         boolean threw = false;
         try {
             lockedCleanup.apply(recoveredState, rec, cidV2, m2, p2, ChickPkgConfig.Seeding.none, true, null, null);

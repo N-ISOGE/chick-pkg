@@ -141,13 +141,19 @@ public final class JsonCodec {
         }
     }
 
+    private static String checkedString(String value) {
+        if (value.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff))
+            throw new IllegalArgumentException("Lone surrogate in JSON string");
+        return value;
+    }
+
     private static JsonElement readElement(JsonReader reader) throws IOException {
         return switch (reader.peek()) {
             case BEGIN_OBJECT -> {
                 reader.beginObject();
                 JsonObject obj = new JsonObject();
                 while (reader.hasNext()) {
-                    String name = reader.nextName();
+                    String name = checkedString(reader.nextName());
                     if (obj.has(name)) throw new IllegalArgumentException("Duplicate JSON key: " + name);
                     obj.add(name, readElement(reader));
                 }
@@ -161,7 +167,7 @@ public final class JsonCodec {
                 reader.endArray();
                 yield array;
             }
-            case STRING -> new JsonPrimitive(reader.nextString());
+            case STRING -> new JsonPrimitive(checkedString(reader.nextString()));
             // Keep the numeric spelling so 3e0 and 3.0 cannot become integer schema versions.
             case NUMBER -> new JsonPrimitive(ToNumberPolicy.LAZILY_PARSED_NUMBER.readNumber(reader));
             case BOOLEAN -> new JsonPrimitive(reader.nextBoolean());

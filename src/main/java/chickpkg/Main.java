@@ -333,23 +333,9 @@ public final class Main {
                 if (scanDir == null || keyRef == null || keyRef.isBlank())
                     throw new IOException("--dir and --key are required for sign");
                 var publisherKey = ChickPkgKeyStore.loadKey(dataDir, keyRef);
-                String delegatedIpns = "";
                 String ipnsKeyRef = options.get("--ipns-key");
-                if (ipnsKeyRef != null && !ipnsKeyRef.isBlank()) {
-                    var ipnsKey = ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
-                    if (ipnsKey.keyScope() != KeyScope.package_scope) {
-                        throw new IOException("IPNS delegation requires a package key");
-                    }
-                    if (publisherKey.keyScope() != KeyScope.publisher)
-                        throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
-                    var meta = BgaClassifier.scanLocalPackage(scanDir, dataDir).metadata();
-                    if (meta.keyScope != null && meta.keyScope != KeyScope.publisher)
-                        throw new IOException(ChickPkgKeyStore.ERR_SIGNING_REQUIRES_PUBLISHER);
-                    var bound = ChickPkgKeyStore.bindPackageId(dataDir, ipnsKey.keyId(), meta.id);
-                    if (!bound.ipnsId().equals(ipnsKey.ipnsId())) throw new IOException("Keystore key changed");
-                    delegatedIpns = bound.ipnsId();
-                }
-                var envelope = LocalPackageSigner.signLocalPackage(scanDir, dataDir, publisherKey, 0L, delegatedIpns);
+                var ipnsKey = ipnsKeyRef == null || ipnsKeyRef.isBlank() ? null : ChickPkgKeyStore.loadKey(dataDir, ipnsKeyRef);
+                var envelope = LocalPackageSigner.signWithKeys(scanDir, dataDir, publisherKey, ipnsKey);
                 resp.put("ok", true);
                 resp.putAll(envelope.toMap());
                 resp.put("authoring_state", PackageSigner.AuthoringState.SIGNED.name());
@@ -385,7 +371,11 @@ public final class Main {
                 resp.put("excluded_nested", scan.excludedNestedPackages());
                 resp.put("authoring_state", LocalPackageSigner.evaluateAuthoringState(scanDir).name());
                 resp.put("excludedNestedPackages", scan.excludedNestedPackages());
-                resp.put("warnings", scan.cp932Warnings());
+                var warnings = new ArrayList<>(scan.cp932Warnings());
+                for (String path : scan.files().keySet()) {
+                    if (chickpkg.ipfs.PathSafety.hasDecomposedSequence(path)) warnings.add("NFD path: " + path);
+                }
+                resp.put("warnings", warnings);
                 resp.put("files", scan.files().values().stream().map(f -> Map.of("path", f.path(),
                         "category", f.category().wireValue(), "sha256", f.sha256(), "fileSize", f.fileSize(),
                         "preserve", f.preserve())).toList());

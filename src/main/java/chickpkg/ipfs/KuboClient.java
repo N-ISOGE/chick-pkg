@@ -726,7 +726,7 @@ public final class KuboClient implements AutoCloseable {
 
     /**
      * Lists directory links with size=false (avoids recursive stat latency).
-     * Pass resolveType=true when traversing legacy directories lacking chick-pkg.json so link types (dir vs file) are resolved.
+     * Pass resolveType=true when traversing plain directories to resolve link types.
      */
     public List<LsLink> listDir(String cidOrSubpath, boolean resolveType) throws IOException {
         return listDir(cidOrSubpath, resolveType, null);
@@ -844,7 +844,9 @@ public final class KuboClient implements AutoCloseable {
             try (FileChannel ch = FileChannel.open(destFile,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
                 streamWithWatchdog(in, cancel, (buf, n) -> {
-                    written[0] += n;
+                    if (expectedSize != null && expectedSize >= 0 && n > expectedSize - written[0])
+                        throw new IOException("Size mismatch for " + cidPath + ": stream exceeds " + expectedSize);
+                    written[0] = Math.addExact(written[0], n);
                     if (written[0] > maxBytes) {
                         throw new IOException("File exceeds maximum allowed size (" + maxBytes + " bytes): " + cidPath);
                     }

@@ -91,38 +91,44 @@ public final class WalUpdater {
     private final Path dataDir;
     private final Path ipfsRoot;
     private final KuboClient kubo;
-    private final ChickPkgManifest.Limits limits;
     private final FaultInjector faultInjector;
     private final IoOps ioOps;
 
     public WalUpdater(Path dataDir, Path ipfsRoot, KuboClient kubo) {
-        this(dataDir, ipfsRoot, kubo, ChickPkgManifest.Limits.DEFAULT, FaultInjector.NONE, IoOps.DEFAULT);
+        this(dataDir, ipfsRoot, kubo, FaultInjector.NONE, IoOps.DEFAULT);
     }
 
     public WalUpdater(
             Path dataDir,
             Path ipfsRoot,
             KuboClient kubo,
-            ChickPkgManifest.Limits limits,
             FaultInjector faultInjector
     ) {
-        this(dataDir, ipfsRoot, kubo, limits, faultInjector, IoOps.DEFAULT);
+        this(dataDir, ipfsRoot, kubo, faultInjector, IoOps.DEFAULT);
     }
 
     WalUpdater(
             Path dataDir,
             Path ipfsRoot,
             KuboClient kubo,
-            ChickPkgManifest.Limits limits,
             FaultInjector faultInjector,
             IoOps ioOps
     ) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.ipfsRoot = ipfsRoot.toAbsolutePath().normalize();
         this.kubo = kubo;
-        this.limits = limits;
         this.faultInjector = faultInjector == null ? FaultInjector.NONE : faultInjector;
         this.ioOps = ioOps == null ? IoOps.DEFAULT : ioOps;
+    }
+
+    static void requireSpace(Path root, long bytes) throws IOException {
+        if (bytes < 0 || bytes > Files.getFileStore(root).getUsableSpace())
+            throw new IOException("Insufficient disk space for staging");
+    }
+
+    static void verifyChartMd5(ChickPkgManifest.FileEntry file, Path staged) throws IOException {
+        if (!file.md5().isEmpty() && !file.md5().equals(PackageService.md5OfFile(staged)))
+            throw new IOException("Chart MD5 mismatch: " + file.path());
     }
 
     public Path journalFile() {
@@ -463,10 +469,7 @@ public final class WalUpdater {
         PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
         Files.createDirectories(ipfsRoot);
         Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
-        if (plan.estimatedDownloadBytes() > limits.maxPackageDownloadBytes()) {
-            throw new IOException("Planned download exceeds limit (" + limits.maxPackageDownloadBytes()
-                    + " bytes): " + plan.estimatedDownloadBytes());
-        }
+requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
         // No journal or live package changes until staging and verification succeed.
         deleteTree(stagingDir);
         try {
@@ -520,8 +523,6 @@ public final class WalUpdater {
             ChickPkgManifest.FileEntry f = act.targetFile();
             Path stagedPath = PathSafety.resolveContained(payloadDir, f.path());
             String cidPath = targetCid + "/" + f.path();
-            long remaining = limits.maxPackageDownloadBytes() - cumulative;
-            long singleCap = Math.min(limits.maxSingleFileBytes(), remaining);
             Long expectedSize = f.fileSize() >= 0 ? f.fileSize() : null;
             if (expectedSize == null && (f.sha256() == null || f.sha256().isBlank())) {
                 long statSize = kubo.statFileSize(cidPath);
@@ -533,15 +534,16 @@ public final class WalUpdater {
             if (prefetchedToml != null && ChickPkgToml.FILE_NAME.equals(f.path())) {
                 long size = prefetchedToml.getBytes(StandardCharsets.UTF_8).length;
                 String hash = ThreeWayDiff.sha256OfText(prefetchedToml);
-                if (size > singleCap || expectedSize == null || size != expectedSize || !hash.equals(f.sha256()))
+                if (size > KuboClient.MAX_MANIFEST_BYTES || expectedSize == null || size != expectedSize || !hash.equals(f.sha256()))
                     throw new IOException("Prefetched TOML does not match index");
                 ChickPkgConfig.writeAtomicDurable(stagedPath, prefetchedToml);
                 res = new KuboClient.CatResult(size, hash);
             } else {
-                res = kubo.catToFile(cidPath, stagedPath, singleCap, expectedSize, f.sha256(), cancel, fileProgress, false);
+                res = kubo.catToFile(cidPath, stagedPath, Long.MAX_VALUE, expectedSize, f.sha256(), cancel, fileProgress, false);
+                verifyChartMd5(f, stagedPath);
             }
             downloadedResults.put(f.path(), res);
-            cumulative += res.bytes();
+            cumulative = Math.addExact(cumulative, res.bytes());
             downloaded++;
             if (progress != null) progress.onFile(downloaded, totalDownloads, cumulative);
         }
