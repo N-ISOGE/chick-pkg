@@ -26,9 +26,9 @@ Throughout this specification, regexes match the entire input unless stated othe
 
 ### 2.1 Parsing and fields
 
-Producers MUST emit TOML v1.0 in valid UTF-8. In the reference implementation, local reads fail on invalid UTF-8. For remote reads, `KuboClient.catString` replaces malformed byte sequences with U+FFFD before parsing.
+Producers MUST emit strictly TOML v1.0.0 in valid UTF-8. TOML v1.1.0 constructs—including multiline inline tables, trailing commas in inline tables, `\e` or `\xHH` basic-string escapes, and `HH:MM` time literals without seconds—are NOT supported and MUST be rejected. In the reference implementation, local reads fail on invalid UTF-8. For remote reads, `KuboClient.catString` replaces malformed byte sequences with U+FFFD before parsing.
 
-Readers MUST reject null input and any syntax error, including duplicate definitions. The reference uses TomlJ and rejects the whole result when `hasErrors()` is true. It never uses a partial parse.
+Readers MUST reject null input and any syntax error, including duplicate definitions and TOML v1.1.0-only syntax. The reference uses TomlJ (TOML v1.0.0) and rejects the whole result when `hasErrors()` is true. It never uses a partial parse.
 
 Typed reads are **fail-closed**. A key that is present with the wrong TOML type MUST be rejected with an error and MUST NOT be treated as absent or replaced by its default. Only an absent key selects its default. A string list is an array whose elements are all strings. A present value that is not an array, or an array containing any non-string element, is an error. A table-valued key (`[bga]`, `[preserve]`, `[sabun]`, `[ignore]`) whose value is not a table is an error. Unknown root keys, and unknown keys inside `[bga]`, `[preserve]` and `[sabun]`, do not affect classification. Unknown keys inside `[ignore]` are rejected (below).
 

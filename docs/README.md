@@ -6,7 +6,7 @@
 
 ### Installation & Setup
 
-1. Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist.
+1. Extract `chick-pkg-0.1.0.zip` into your `<beatoraja>/tools/` directory so `tools/chick-pkg/tool.json` and `tools/chick-pkg/lib/chick-pkg.jar` exist. *(Unlike upstream plugin ZIPs with a top-level `tools/` folder, `chick-pkg-0.1.0.zip` has `chick-pkg/` at its root, so extract it directly into `<beatoraja>/tools/`. Do not place a symbolic link at `tools/chick-pkg` — beatoraja forbids symlinks at `tools/<id>`.)*
 2. Start an IPFS Kubo node (IPFS Desktop or Kubo v0.42+ / v0.43+).
 3. Open the beatoraja launcher → **External Tools** → select `chick-pkg` as the **Song Downloader**, and ensure `ipfs/` is included in your BMS roots.
 4. Click **Open settings** to launch the `chick-pkg` settings and publishing window (`chickpkg.Main --gui`), or run `--cli` commands from a terminal.
@@ -95,9 +95,9 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 `chick-pkg` は、標準 IPFS Kubo HTTP RPC（`/api/v0/*`）を使って BMS 楽曲パッケージの取得・差分更新・署名検証・公開・ピン管理を行う beatoraja 0.9.0+ 向け独立プラグイン（`tools/chick-pkg/`）です。beatoraja 本体の外部ツール設計（Java クラス非契約・別プロセス分離）に完全準拠しており、本体改造なしで純正 beatoraja 0.9.0 上でそのまま動作します。
 
 ### 導入と起動
-1. 配布 ZIP（`chick-pkg-0.1.0.zip`）を `<beatoraja>/tools/` フォルダに展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します。
+1. 配布 ZIP（`chick-pkg-0.1.0.zip`）を `<beatoraja>/tools/` フォルダに展開し、`tools/chick-pkg/tool.json` と `tools/chick-pkg/lib/chick-pkg.jar` を配置します（最上位に `tools/` を持つ上流 ZIP と異なり、本 ZIP の最上位フォルダは `chick-pkg/` のため `<beatoraja>/tools/` 直下に展開してください。また、beatoraja は `tools/<id>` へのシンボリックリンクを禁止しているため、実ディレクトリとして配置してください）。
 2. Kubo ノード（IPFS Desktop または Kubo v0.42+ / v0.43+）を起動します。
-3. ランチャーの **External Tools** で Song Downloader に `chick-pkg` を選択し（BMS ルートに `ipfs/` を含める）、**Open settings** ボタンから独立設定・公開ウィンドウ（`--gui`）を開きます（スクリプトからは `--cli` も利用可能）。
+3. ランチャーの **外部ツール連携** → **プラグイン** で Song Downloader に `chick-pkg` を選択し（BMS ルートに `ipfs/` を含める）、**Open settings** ボタンから独立設定・公開ウィンドウ（`--gui`）を開きます（スクリプトからは `--cli` も利用可能）。
 
 ### 主な仕様
 - **起動時無通信と 3 平面 Reconcile:** 設定ウィンドウを開いただけでは Kubo に接続せず `UNCHECKED` で開始します。**Kubo を確認**または `--cli reconcile` で版・PeerID・ピン・MFS・ローカルファイルを照合し、同時発生したすべてのドリフト（`DRIFT_PIN` / `DRIFT_MFS` / `DRIFT_KEY` / `KEY_MISMATCH` / `PEER_CHANGED`）を表示します。
@@ -113,7 +113,7 @@ Publishing with **Keep seeding / Expose in MFS** enabled pins the uploaded root 
 `chick-pkg`는 표준 IPFS Kubo HTTP RPC(`/api/v0/*`)를 통해 BMS 악보 패키지를 취득·증분 갱신·서명 검증·게시·핀 관리하는 beatoraja 0.9.0+ 독립 플러그인(`tools/chick-pkg/`)입니다. beatoraja의 프로세스 격리 외부 도구 원칙(Java 클래스 비계약 · 별도 프로세스 `"gui"`)을 그대로 따르므로 호스트 본체 수정 없이 순정 beatoraja 0.9.0에서 바로 동작합니다.
 
 ### 설치 및 실행
-1. 배포 ZIP(`chick-pkg-0.1.0.zip`)을 `<beatoraja>/tools/` 폴더에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`를 배치합니다.
+1. 배포 ZIP(`chick-pkg-0.1.0.zip`)을 `<beatoraja>/tools/` 폴더에 풀어 `tools/chick-pkg/tool.json`과 `tools/chick-pkg/lib/chick-pkg.jar`를 배치합니다. *(최상위에 `tools/`를 두는 상류 ZIP과 달리 이 ZIP은 최상위 폴더가 `chick-pkg/`이므로 `<beatoraja>/tools/` 안에 바로 풀면 됩니다. 또한 beatoraja는 `tools/<id>` 위치의 심볼릭 링크를 금지하므로 실제 디렉터리로 배치하세요.)*
 2. Kubo 노드(IPFS Desktop 또는 Kubo v0.42+ / v0.43+)를 실행합니다.
 3. 런처 **External Tools**에서 곡 다운로더로 `chick-pkg`를 선택하고(BMS 루트에 `ipfs/` 포함), **Open settings** 버튼으로 독립 설정·게시 창(`--gui`)을 엽니다(터미널/스크립트에서는 `--cli`도 지원).
 

@@ -220,7 +220,7 @@ Client는 저장된 레코드를 한 종류에서 다른 종류로 암묵적으�
 
 ### 5.2.2 오프라인 자체 검증
 
-`verifyOffline(id, mode)`는 Kubo에 접속하거나 쓰기를 수행하지 않고 저장된 세대에 대해 설치된 패키지를 검증합니다. [동기화, WAL 및 상태 2.6절](./04-sync-wal-and-state-spec.md#26-데이터-잠금-l1--l0)의 유한 백오프로 데이터 잠금을 획득하며 이후에도 다른 작업이 잠금을 보유 중이면 실패합니다. 모드는 `FULL`(모든 색인 파일), `NON_BGA`(`bga` 카테고리 파일 건너뜀), `INSTALLED_ONLY`(기록된 `MANAGED` 파일만 고려)입니다. 결과 상태는 `PASS`, `DRIFT`, `INCOMPLETE`, `FAIL` 중 하나이며 `detail`과 `driftFiles`, `missingFiles`, `tamperedFiles` 목록과 함께 보고됩니다. 검증은 두 단계로 이루어집니다.
+`verifyOffline(id, mode)`는 Kubo에 접속하거나 쓰기를 수행하지 않고 저장된 세대에 대해 설치된 패키지를 검증합니다. [동기화, WAL 및 상태 2.6절](./04-sync-wal-and-state-spec.md#26-데이터-락-l1--l0)의 유한 백오프로 데이터 잠금을 획득하며 이후에도 다른 작업이 잠금을 보유 중이면 실패합니다. 모드는 `FULL`(모든 색인 파일), `NON_BGA`(`bga` 카테고리 파일 건너뜀), `INSTALLED_ONLY`(기록된 `MANAGED` 파일만 고려)입니다. 결과 상태는 `PASS`, `DRIFT`, `INCOMPLETE`, `FAIL` 중 하나이며 `detail`과 `driftFiles`, `missingFiles`, `tamperedFiles` 목록과 함께 보고됩니다. 검증은 두 단계로 이루어집니다.
 
 **1단계: 저장된 세대.** Client는 `<dataDir>/indexes/<id>.json`과 `<dataDir>/signatures/<id>.json`을 읽고 다음을 순서대로 평가해야(`MUST`) 합니다.
 
@@ -301,7 +301,7 @@ GUI는 승인을 프로브된 엔드포인트와 피어 상태에 바인딩합�
 
 CID와 게시 레코드는 선택적 IPNS 게시 **전에** 커밋됩니다. 업로드 후 IPNS 오류는 `CANCELLED`, `REMOTE_OUTCOME_UNKNOWN`(요청이 전송되었으나 응답이 유실되어 이름이 업데이트되었을 수도 아닐 수도 있음) 또는 `FAILED`(6.5절) 중 하나의 사유를 가진 부분 결과를 남깁니다. `publishIpnsOnly`를 통한 재시도는 CID를 검증해야(`MUST`) 하고, 해당 패키지 ID의 저장 게시 레코드가 정확히 그 CID와 일치하는 `ipnsId` 및 `ipnsKeyId`/`ipnsKeyName`을 가지며 해당 패키지 ID에 바인딩된 Tier 2 `package` 키임을 요구해야 합니다. 오래된 CID나 불일치 키는 `Refusing stale IPNS publish for <id>` 또는 `Refusing IPNS publish with mismatched key`로 거부됩니다. 재시도는 동일한 내보내기 경계를 사용합니다.
 
-**잠금 순서 및 대기 IPNS.** IPNS 게시는 모든 데이터 잠금(`L0`) 구간 전에 IPNS-ID별 잠금 `L1`(위임 패키지 키의 `ipns_id`를 키로 함)을 획득하며 `name/publish`는 `L0` 밖에서 실행됩니다. 동일 IPNS ID의 두 게시는 직렬화되고 서로 다른 ID는 병렬 진행됩니다([동기화, WAL 및 상태 2.6절](./04-sync-wal-and-state-spec.md#26-데이터-잠금-l1--l0) 및 [4.4절](./04-sync-wal-and-state-spec.md#44-시딩-정책-및-핀-교체)). 위임 `ipnsId`가 있으나(`!ipnsId.isBlank()`) 아직 IPNS에 게시되지 않은 커밋 CID 게시물은 일시적 `name/publish` 실패나 응답 유실 후를 포함해 `ipnsPublished = false`를 유지하며, reconcile이 이를 `IPNS_PENDING`으로 보고합니다([5.1절](./04-sync-wal-and-state-spec.md#51-평면)). CID 전용 게시물(`ipnsId = ""`)은 절대 `IPNS_PENDING`으로 보고되지 않습니다. Client는 저장된 게시물이 방금 게시한 CID 및 위임 IPNS 키를 여전히 가지고 있을 때만 `ipnsPublished = true`를 기록합니다. 그사이 더 새로운 CID가 커밋되었다면 이전 시도는 새 레코드를 대기 상태로 두고 `IPNS_STALE` 경고를 발행합니다.
+**잠금 순서 및 대기 IPNS.** IPNS 게시는 모든 데이터 잠금(`L0`) 구간 전에 IPNS-ID별 잠금 `L1`(위임 패키지 키의 `ipns_id`를 키로 함)을 획득하며 `name/publish`는 `L0` 밖에서 실행됩니다. 동일 IPNS ID의 두 게시는 직렬화되고 서로 다른 ID는 병렬 진행됩니다([동기화, WAL 및 상태 2.6절](./04-sync-wal-and-state-spec.md#26-데이터-락-l1--l0) 및 [4.4절](./04-sync-wal-and-state-spec.md#44-시딩-정책-및-핀-교체)). 위임 `ipnsId`가 있으나(`!ipnsId.isBlank()`) 아직 IPNS에 게시되지 않은 커밋 CID 게시물은 일시적 `name/publish` 실패나 응답 유실 후를 포함해 `ipnsPublished = false`를 유지하며, reconcile이 이를 `IPNS_PENDING`으로 보고합니다([5.1절](./04-sync-wal-and-state-spec.md#51-평면planes)). CID 전용 게시물(`ipnsId = ""`)은 절대 `IPNS_PENDING`으로 보고되지 않습니다. Client는 저장된 게시물이 방금 게시한 CID 및 위임 IPNS 키를 여전히 가지고 있을 때만 `ipnsPublished = true`를 기록합니다. 그사이 더 새로운 CID가 커밋되었다면 이전 시도는 새 레코드를 대기 상태로 두고 `IPNS_STALE` 경고를 발행합니다.
 
 ### 6.4 키 스코프 및 2계층 위임 자격
 
