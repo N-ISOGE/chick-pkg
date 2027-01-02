@@ -32,7 +32,7 @@ Legacy records with state `INSTALLED` or a blank state MUST be read as `MANAGED`
 
 ### 1.2 Inputs
 
-`compute(H1, H2, packageDir, includeBga, preserveOrig)` where each H2 entry has `path`, `category` (`CHART`, `BGA`, …; Spec 01), `sha256` (MAY be blank for legacy trees), `fileSize`, and `preserve`. An H1 entry is looked up by exact path, then case-insensitively.
+`compute(H1, H2, packageDir, includeBga, preserveOrig)` where each H2 entry has `path`, `category` (`CHART`, `BGA`, …; Spec 01), `sha256` (MAY be blank for legacy trees), `fileSize`, and `preserve`. An H1 entry is looked up by exact path, then case-insensitively. When an H1 entry matches only case-insensitively (a case-only rename) and the new-cased path is absent on a case-sensitive filesystem, the Client inspects the old-cased regular file (without following symlinks) to detect local user edits: pristine old-cased files plan `DOWNLOAD_UPDATE` (except disabled BGA which keeps `SKIP_EXCLUDED_BGA`), locally edited files with `H1 = H2` plan `KEEP_UNCHANGED_UPSTREAM_LOCAL_EDIT`, and locally edited files with `H1 ≠ H2` apply conflict rules `C1`–`C3`.
 
 ### 1.3 Decision Matrix — Files Present in H2
 
@@ -70,7 +70,7 @@ For each H1 path not present in H2:
 
 | # | Condition | Action |
 | --- | --- | --- |
-| R0 | H2 contains the same path case-insensitively (case-only rename) | none — MUST NOT delete; the physical file is shared on case-insensitive filesystems |
+| R0 | H2 contains the same path case-insensitively (case-only rename), **and** both the old-cased and new-cased paths exist as regular files (without following symlinks) referring to the same physical file (`Files.isSameFile`) | none — MUST NOT delete; the physical file is shared on case-insensitive filesystems. On case-sensitive filesystems where the paths do not refer to the same physical regular file, evaluation falls through to R1–R3 so pristine old-cased paths are deleted (`DELETE_MANAGED`) during apply and locally edited old-cased files are preserved (`KEEP_MODIFIED_ON_REMOVAL`) |
 | R1 | Local file absent or not a regular file | none |
 | R2 | H1 sha256 known and L = H1 | `DELETE_MANAGED` |
 | R3 | Otherwise | `KEEP_MODIFIED_ON_REMOVAL` (file becomes `UNTRACKED`; warning) |

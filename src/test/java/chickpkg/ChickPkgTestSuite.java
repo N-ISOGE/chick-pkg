@@ -98,6 +98,8 @@ public final class ChickPkgTestSuite {
         run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
         run("Two-file package and signature v4 interoperability", ChickPkgWireV010Test::runAll);
         run("Pre-tag v0.1.0 hardening regressions (WAL, pins, state, stale, config)", ChickPkgHardeningV010Test::runAll);
+        run("Kubo I/O bounds, WAL fsync/hash perf, and POSIX case-only renames",
+                ChickPkgTestSuite::testKuboIoWalPerfAndPosixCaseRename);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -3079,7 +3081,16 @@ public final class ChickPkgTestSuite {
             check(byPath.get("s/conflict.bms") == ThreeWayDiff.ActionKind.BACKUP_ORIG_AND_UPDATE, "conflict -> .orig");
             check(byPath.get("s/preserve.txt") == ThreeWayDiff.ActionKind.SKIP_PRESERVED_CONFLICT, "preserve=true skipped");
             check(byPath.get("s/bga.mp4") == ThreeWayDiff.ActionKind.SKIP_DELETED_BGA, "deleted BGA not resurrected");
-            check(!byPath.containsKey("s/CaseRename.bms"), "case-only rename does not delete physical file");
+            boolean caseSensitiveFs = !Files.exists(pkgDir.resolve("s/caserename.bms"), LinkOption.NOFOLLOW_LINKS);
+            if (caseSensitiveFs) {
+                check(byPath.get("s/caserename.bms") == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE,
+                        "POSIX case-only rename downloads new casing");
+                check(byPath.get("s/CaseRename.bms") == ThreeWayDiff.ActionKind.DELETE_MANAGED,
+                        "POSIX case-only rename deletes pristine old casing");
+            } else {
+                check(!byPath.containsKey("s/caserename.bms"), "case-insensitive rename keeps current file");
+                check(!byPath.containsKey("s/CaseRename.bms"), "case-only rename does not delete physical file");
+            }
             check(byPath.get("s/removed.bms") == ThreeWayDiff.ActionKind.DELETE_MANAGED, "removed managed deleted");
             check(!byPath.containsKey("s/custom_user.bms"), "untracked user file untouched");
             check(plan.warnings().stream().anyMatch(w -> w.contains("Song DB Update")), "DB refresh warning");
@@ -5868,6 +5879,339 @@ public final class ChickPkgTestSuite {
             }
         } finally {
             WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void testKuboIoWalPerfAndPosixCaseRename() throws Exception {
+        // 1. Bounded sendRaw / sendRawCancellable (Content-Length cap, chunked cap, idle stall)
+        //    + early Content-Length rejection in catToFile / catBytes + shared watchdog close safety
+        byte[] samplePayload = new byte[4096];
+        Arrays.fill(samplePayload, (byte) 'A');
+        String sampleSha = sha256(new String(samplePayload, StandardCharsets.UTF_8));
+        AtomicBoolean catStallHit = new AtomicBoolean(false);
+
+        HttpServer kuboServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        kuboServer.setExecutor(Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "chickpkg-g40-http");
+            t.setDaemon(true);
+            return t;
+        }));
+        kuboServer.createContext("/api/v0/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            Map<String, List<String>> q = parseQuery(ex.getRequestURI().getRawQuery());
+            switch (path) {
+                case "/api/v0/version" -> {
+                    long oversized = KuboClient.MAX_CONTROL_RESPONSE_BYTES + 1024L;
+                    ex.sendResponseHeaders(200, oversized);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write("{\"Version\":\"0.43.1\"}".getBytes(StandardCharsets.UTF_8));
+                    } catch (IOException ignored) {}
+                }
+                case "/api/v0/id" -> {
+                    // Chunked response exceeding MAX_CONTROL_RESPONSE_BYTES
+                    ex.sendResponseHeaders(200, 0);
+                    byte[] chunk = new byte[64 * 1024];
+                    Arrays.fill(chunk, (byte) ' ');
+                    long sent = 0;
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write('{');
+                        while (sent <= KuboClient.MAX_CONTROL_RESPONSE_BYTES + 64 * 1024L) {
+                            os.write(chunk);
+                            sent += chunk.length;
+                        }
+                    } catch (IOException ignored) {}
+                }
+                case "/api/v0/ls" -> {
+                    // Stalls past streamIdleTimeout on sendRawCancellable
+                    ex.sendResponseHeaders(200, 0);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write('{');
+                        os.flush();
+                        Thread.sleep(1500);
+                    } catch (IOException | InterruptedException ignored) {}
+                }
+                case "/api/v0/cat" -> {
+                    String arg = first(q, "arg");
+                    if (arg != null && arg.contains("stall")) {
+                        catStallHit.set(true);
+                        ex.sendResponseHeaders(200, 0);
+                        try (OutputStream os = ex.getResponseBody()) {
+                            os.write("part".getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                            Thread.sleep(1500);
+                        } catch (IOException | InterruptedException ignored) {}
+                        return;
+                    }
+                    ex.sendResponseHeaders(200, samplePayload.length);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write(samplePayload);
+                    } catch (IOException ignored) {}
+                }
+                default -> sendText(ex, 404, "Not Found");
+            }
+        });
+        kuboServer.start();
+        Path tmp = Files.createTempDirectory("chickpkg-g40-");
+        try {
+            URI ep = URI.create("http://127.0.0.1:" + kuboServer.getAddress().getPort());
+            try (KuboClient client = new KuboClient(ep, "", Duration.ofSeconds(5), Duration.ofMillis(300))) {
+                expectIOException("exceeds limit", client::version);
+                expectIOException("exceeds limit", client::tryPeerId);
+                expectIOException("stalled", () -> client.listDir(ROOT_CID, false, new KuboClient.CancellationToken()));
+
+                // Early Content-Length rejection must not create parent dirs or partial files
+                Path oversizedOut = tmp.resolve("no-dir-1/over.bin");
+                expectIOException("exceeds maximum", () -> client.catToFile(
+                        ROOT_CID + "/ok.bin", oversizedOut, 100, null, null, null, null, false));
+                check(Files.notExists(oversizedOut) && Files.notExists(oversizedOut.getParent()),
+                        "G40: oversized Content-Length creates no partial file");
+
+                Path mismatchOut = tmp.resolve("no-dir-2/mismatch.bin");
+                expectIOException("Size mismatch", () -> client.catToFile(
+                        ROOT_CID + "/ok.bin", mismatchOut, 8192, 2048L, null, null, null, false));
+                check(Files.notExists(mismatchOut) && Files.notExists(mismatchOut.getParent()),
+                        "G40: mismatched Content-Length creates no partial file");
+
+                expectIOException("exceeds limit", () -> client.catBytes(ROOT_CID + "/ok.bin", 100, null));
+                byte[] okBytes = client.catBytes(ROOT_CID + "/ok.bin", 8192, null);
+                check(Arrays.equals(samplePayload, okBytes), "G40: catBytes pre-sized read exact");
+
+                Path nonDurableOut = tmp.resolve("staged/ok.bin");
+                KuboClient.CatResult nonDurableRes = client.catToFile(
+                        ROOT_CID + "/ok.bin", nonDurableOut, 8192, (long) samplePayload.length, sampleSha, null, null, false);
+                check(nonDurableRes.bytes() == samplePayload.length && sampleSha.equals(nonDurableRes.sha256()),
+                        "G40: catToFile(durable=false) verified");
+            }
+
+            // Shared watchdog: closing multiple clients must not spawn extra threads or break sibling clients
+            for (int i = 0; i < 8; i++) {
+                try (KuboClient transientClient = new KuboClient(ep, "", Duration.ofSeconds(2), Duration.ofMillis(250))) {
+                    transientClient.catBytes(ROOT_CID + "/ok.bin", 8192, null);
+                }
+            }
+            KuboClient siblingA = new KuboClient(ep, "", Duration.ofSeconds(2), Duration.ofMillis(250));
+            KuboClient siblingB = new KuboClient(ep, "", Duration.ofSeconds(2), Duration.ofMillis(250));
+            siblingA.close();
+            try (siblingB) {
+                byte[] fromB = siblingB.catBytes(ROOT_CID + "/ok.bin", 8192, null);
+                check(Arrays.equals(samplePayload, fromB), "G40: sibling client works after closing another");
+                catStallHit.set(false);
+                expectIOException("stalled", () -> siblingB.catBytes(ROOT_CID + "/stall", 8192, null));
+                check(catStallHit.get(), "G40: shared watchdog still enforces idle stall on sibling client");
+            }
+            long watchdogThreads = Thread.getAllStackTraces().keySet().stream()
+                    .filter(t -> "chickpkg-kubo-watchdog".equals(t.getName()) && t.isAlive())
+                    .count();
+            check(watchdogThreads == 1L, "G40: single shared watchdog thread, got=" + watchdogThreads);
+
+            // 2. WalUpdater deferred staging fsync, unconditional BACKUP_OLD journal, Stage 2 mutation check, .orig, legacy MD5 reuse
+            String cid1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            String cid2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+            String cid3 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7llz";
+            String aV1 = "#TITLE A1\n";
+            String bV1 = "#TITLE B1\n";
+            String bV2 = "#TITLE B2-updated\n";
+            String cV2 = "#TITLE C2-new\n";
+            HttpServer walServer = startContentServer(Map.of(
+                    cid1 + "/s/a.bms", aV1,
+                    cid1 + "/s/b.bms", bV1,
+                    cid2 + "/s/a.bms", aV1,
+                    cid2 + "/s/b.bms", bV2,
+                    cid2 + "/s/c.bms", cV2,
+                    cid3 + "/s/caserename.bms", aV1
+            ));
+            try (KuboClient kubo = new KuboClient(URI.create("http://127.0.0.1:" + walServer.getAddress().getPort()), "")) {
+                Path dataDir = tmp.resolve("wal-data");
+                Path ipfsRoot = tmp.resolve("wal-ipfs");
+                ChickPkgConfig.State st = new ChickPkgConfig.State();
+                ChickPkgConfig.State.PackageRecord rec = new ChickPkgConfig.State.PackageRecord();
+                rec.id = "g40-pack";
+                rec.name = "G40Pack";
+                rec.address = cid1;
+
+                ChickPkgManifest m1 = new ChickPkgManifest(1, "g40-pack", "G40Pack", "1", "", List.of(),
+                        Map.of(
+                                "s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", aV1.length(), sha256(aV1), ChickPkgManifest.Category.CHART, false),
+                                "s/b.bms", new ChickPkgManifest.FileEntry("s/b.bms", bV1.length(), sha256(bV1), ChickPkgManifest.Category.CHART, false)
+                        ), List.of());
+                WalUpdater wal = new WalUpdater(dataDir, ipfsRoot, kubo);
+                var plan1 = ThreeWayDiff.compute(rec.files, m1.files, ipfsRoot.resolve("G40Pack"), true, true);
+                wal.apply(st, rec, cid1, m1, plan1, false, true, null, null);
+                check(aV1.equals(Files.readString(ipfsRoot.resolve("G40Pack/s/a.bms"))), "G40 WAL: v1 a.bms installed");
+                check(bV1.equals(Files.readString(ipfsRoot.resolve("G40Pack/s/b.bms"))), "G40 WAL: v1 b.bms installed");
+
+                // Stage 2 mid-staging modification detection
+                ChickPkgManifest m2 = new ChickPkgManifest(1, "g40-pack", "G40Pack", "2", "", List.of(),
+                        Map.of(
+                                "s/a.bms", new ChickPkgManifest.FileEntry("s/a.bms", aV1.length(), sha256(aV1), ChickPkgManifest.Category.CHART, false),
+                                "s/b.bms", new ChickPkgManifest.FileEntry("s/b.bms", bV2.length(), sha256(bV2), ChickPkgManifest.Category.CHART, false),
+                                "s/c.bms", new ChickPkgManifest.FileEntry("s/c.bms", cV2.length(), sha256(cV2), ChickPkgManifest.Category.CHART, false)
+                        ), List.of());
+                var plan2 = ThreeWayDiff.compute(rec.files, m2.files, ipfsRoot.resolve("G40Pack"), true, true);
+                expectIOException("Local file changed during staging", () -> wal.apply(st, rec, cid2, m2, plan2,
+                        ChickPkgConfig.Seeding.none, true, null, null, payloadDir ->
+                                Files.writeString(ipfsRoot.resolve("G40Pack/s/b.bms"), "mutated-mid-staging")));
+                check(wal.recoverIfNeeded(), "G40 WAL: recover after Stage 2 mutation");
+                // Restore pristine b.bms
+                Files.writeString(ipfsRoot.resolve("G40Pack/s/b.bms"), bV1);
+
+                // Crash at BACKUP_OLD and MOVED_NEW hooks both fire and roll back cleanly
+                List<WalUpdater.Stage> seenStages = new ArrayList<>();
+                WalUpdater failAtBackup = new WalUpdater(dataDir, ipfsRoot, kubo, next -> {
+                    seenStages.add(next);
+                    if (next == WalUpdater.Stage.BACKUP_OLD) throw new IOException("fault at BACKUP_OLD");
+                });
+                expectIOException("fault at BACKUP_OLD", () -> failAtBackup.apply(st, rec, cid2, m2, plan2, false, true, null, null));
+                check(seenStages.equals(List.of(WalUpdater.Stage.BACKUP_OLD)), "G40 WAL: BACKUP_OLD hook invoked");
+                check(wal.recoverIfNeeded() && bV1.equals(Files.readString(ipfsRoot.resolve("G40Pack/s/b.bms"))),
+                        "G40 WAL: recovery after BACKUP_OLD fault");
+
+                seenStages.clear();
+                WalUpdater failAtMoved = new WalUpdater(dataDir, ipfsRoot, kubo, next -> {
+                    seenStages.add(next);
+                    if (next == WalUpdater.Stage.MOVED_NEW) throw new IOException("fault at MOVED_NEW");
+                });
+                expectIOException("fault at MOVED_NEW", () -> failAtMoved.apply(st, rec, cid2, m2, plan2, false, true, null, null));
+                check(seenStages.equals(List.of(WalUpdater.Stage.BACKUP_OLD, WalUpdater.Stage.MOVED_NEW)),
+                        "G40 WAL: both BACKUP_OLD and MOVED_NEW hooks invoked");
+                Map<String, Object> backupJournal = JsonCodec.parseObject(Files.readString(wal.journalFile()));
+                check("BACKUP_OLD".equals(backupJournal.get("stage")) && "G40Pack".equals(backupJournal.get("packageName")),
+                        "G40 WAL: unconditional BACKUP_OLD journal persisted with packageName");
+                check(wal.recoverIfNeeded() && Files.notExists(ipfsRoot.resolve("G40Pack/s/c.bms"))
+                        && bV1.equals(Files.readString(ipfsRoot.resolve("G40Pack/s/b.bms"))),
+                        "G40 WAL: recovery after MOVED_NEW fault");
+
+                // Legacy chart MD5 reuse: inject sentinel MD5 for unchanged s/a.bms
+                rec.chartHashIndex.entrySet().removeIf(e -> e.getKey().startsWith("md5:") && "s/a.bms".equals(e.getValue()));
+                rec.chartHashIndex.put("md5:sentinel-reused-md5", "s/a.bms");
+                st.save(dataDir);
+                wal.apply(st, rec, cid2, m2, plan2, false, true, null, null);
+                check("s/a.bms".equals(rec.chartHashIndex.get("md5:sentinel-reused-md5")),
+                        "G40 WAL: unchanged legacy chart MD5 reused");
+                check("s/b.bms".equals(rec.chartHashIndex.get("md5:" + md5(bV2))),
+                        "G40 WAL: updated legacy chart MD5 recomputed");
+                check("s/c.bms".equals(rec.chartHashIndex.get("md5:" + md5(cV2))),
+                        "G40 WAL: new legacy chart MD5 computed");
+
+                // COMMITTED journal overlays CLEANUP_PENDING cleanly in State.load and recovers to INSTALLED
+                Files.createDirectories(ipfsRoot.resolve(".staging-G40Pack/payload"));
+                Files.writeString(wal.journalFile(), JsonCodec.stringifyPretty(Map.of(
+                        "schemaVersion", 3,
+                        "stage", "COMMITTED",
+                        "pending", "CLEANUP_PENDING",
+                        "ipfsRoot", ipfsRoot.toAbsolutePath().normalize().toString(),
+                        "packageId", "g40-pack",
+                        "packageName", "G40Pack",
+                        "targetCid", cid2,
+                        "backups", List.of(),
+                        "createdTargets", List.of()
+                )));
+                check(ChickPkgConfig.State.load(dataDir).packages.get("g40-pack").lifecycle
+                        == ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING, "G40 WAL: COMMITTED overlays CLEANUP_PENDING");
+                check(wal.recoverIfNeeded() && Files.notExists(wal.journalFile())
+                        && Files.notExists(ipfsRoot.resolve(".staging-G40Pack")), "G40 WAL: COMMITTED recovery cleans up");
+                check(ChickPkgConfig.State.load(dataDir).packages.get("g40-pack").lifecycle
+                        == ChickPkgConfig.PackageLifecycle.INSTALLED, "G40 WAL: lifecycle restored to INSTALLED");
+
+                // 3. ThreeWayDiff lazy hashing (BGA exclusion, size mismatch, unknown size fallback)
+                Path diffDir = Files.createDirectories(tmp.resolve("lazy-diff"));
+                Files.createDirectories(diffDir.resolve("s"));
+                Files.writeString(diffDir.resolve("s/untracked-bga.mp4"), "local-bga-bytes");
+                Files.writeString(diffDir.resolve("s/managed-bga.mp4"), "edited-bga-different-size");
+                Files.writeString(diffDir.resolve("s/unknown-size.bms"), aV1);
+                Map<String, ChickPkgConfig.State.ManagedFile> lazyPrev = new LinkedHashMap<>();
+                lazyPrev.put("s/managed-bga.mp4", new ChickPkgConfig.State.ManagedFile(
+                        sha256("orig"), 4, ChickPkgManifest.Category.BGA, false));
+                lazyPrev.put("s/unknown-size.bms", new ChickPkgConfig.State.ManagedFile(
+                        sha256(aV1), -1, ChickPkgManifest.Category.CHART, false));
+                Map<String, ChickPkgManifest.FileEntry> lazyNext = new LinkedHashMap<>();
+                lazyNext.put("s/untracked-bga.mp4", new ChickPkgManifest.FileEntry(
+                        "s/untracked-bga.mp4", 10, sha256("remote-bga"), ChickPkgManifest.Category.BGA, false));
+                lazyNext.put("s/managed-bga.mp4", new ChickPkgManifest.FileEntry(
+                        "s/managed-bga.mp4", 4, sha256("orig"), ChickPkgManifest.Category.BGA, false));
+                lazyNext.put("s/unknown-size.bms", new ChickPkgManifest.FileEntry(
+                        "s/unknown-size.bms", -1, sha256(aV1), ChickPkgManifest.Category.CHART, false));
+                var lazyPlan = ThreeWayDiff.compute(lazyPrev, lazyNext, diffDir, false, true);
+                Map<String, ThreeWayDiff.ActionKind> lazyByPath = new HashMap<>();
+                for (var a : lazyPlan.actions()) lazyByPath.put(a.path(), a.kind());
+                check(lazyByPath.get("s/untracked-bga.mp4") == ThreeWayDiff.ActionKind.SKIP_PRESERVED_CONFLICT,
+                        "G40 diff: excluded untracked BGA kept");
+                check(lazyByPath.get("s/managed-bga.mp4") == ThreeWayDiff.ActionKind.SKIP_PRESERVED_CONFLICT,
+                        "G40 diff: size-mismatched managed BGA kept");
+                check(!lazyByPath.containsKey("s/unknown-size.bms"),
+                        "G40 diff: unknown fileSize (<0) falls back to SHA-256 and skips unchanged file");
+
+                // 4. POSIX case-only renames (pristine, H1==H2 edited, H1!=H2 edited, disabled BGA, WalUpdater apply)
+                Path caseDir = Files.createDirectories(ipfsRoot.resolve("CasePack"));
+                Files.createDirectories(caseDir.resolve("s"));
+                Files.writeString(caseDir.resolve("s/CaseRename.bms"), aV1);
+                boolean caseSensitiveFs = !Files.exists(caseDir.resolve("s/caserename.bms"), LinkOption.NOFOLLOW_LINKS);
+                String userEdit = "#TITLE local-user-edit\n";
+                Files.writeString(caseDir.resolve("s/EditedSame.bms"), userEdit);
+                Files.writeString(caseDir.resolve("s/EditedDiff.bms"), userEdit);
+                Files.writeString(caseDir.resolve("s/Video.mp4"), "bga-v1");
+
+                Map<String, ChickPkgConfig.State.ManagedFile> casePrev = new LinkedHashMap<>();
+                casePrev.put("s/CaseRename.bms", new ChickPkgConfig.State.ManagedFile(sha256(aV1), aV1.length(), ChickPkgManifest.Category.CHART, false));
+                casePrev.put("s/EditedSame.bms", new ChickPkgConfig.State.ManagedFile(sha256(aV1), aV1.length(), ChickPkgManifest.Category.CHART, false));
+                casePrev.put("s/EditedDiff.bms", new ChickPkgConfig.State.ManagedFile(sha256(aV1), aV1.length(), ChickPkgManifest.Category.CHART, true));
+                casePrev.put("s/Video.mp4", new ChickPkgConfig.State.ManagedFile(sha256("bga-v1"), 6, ChickPkgManifest.Category.BGA, false));
+
+                Map<String, ChickPkgManifest.FileEntry> caseNext = new LinkedHashMap<>();
+                caseNext.put("s/caserename.bms", new ChickPkgManifest.FileEntry("s/caserename.bms", aV1.length(), sha256(aV1), ChickPkgManifest.Category.CHART, false));
+                caseNext.put("s/editedsame.bms", new ChickPkgManifest.FileEntry("s/editedsame.bms", aV1.length(), sha256(aV1), ChickPkgManifest.Category.CHART, false));
+                caseNext.put("s/editeddiff.bms", new ChickPkgManifest.FileEntry("s/editeddiff.bms", bV2.length(), sha256(bV2), ChickPkgManifest.Category.CHART, true));
+                caseNext.put("s/video.mp4", new ChickPkgManifest.FileEntry("s/video.mp4", 6, sha256("bga-v1"), ChickPkgManifest.Category.BGA, false));
+
+                var casePlan = ThreeWayDiff.compute(casePrev, caseNext, caseDir, false, true);
+                Map<String, ThreeWayDiff.ActionKind> caseByPath = new HashMap<>();
+                for (var a : casePlan.actions()) caseByPath.put(a.path(), a.kind());
+                if (caseSensitiveFs) {
+                    check(caseByPath.get("s/caserename.bms") == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE,
+                            "G40 POSIX: pristine case-only rename downloads new casing");
+                    check(caseByPath.get("s/CaseRename.bms") == ThreeWayDiff.ActionKind.DELETE_MANAGED,
+                            "G40 POSIX: pristine case-only rename deletes old casing");
+                    check(caseByPath.get("s/editedsame.bms") == ThreeWayDiff.ActionKind.KEEP_UNCHANGED_UPSTREAM_LOCAL_EDIT,
+                            "G40 POSIX: H1==H2 edited case-only rename keeps local edit");
+                    check(caseByPath.get("s/EditedSame.bms") == ThreeWayDiff.ActionKind.KEEP_MODIFIED_ON_REMOVAL,
+                            "G40 POSIX: H1==H2 edited old casing preserved on removal");
+                    check(caseByPath.get("s/editeddiff.bms") == ThreeWayDiff.ActionKind.SKIP_PRESERVED_CONFLICT,
+                            "G40 POSIX: H1!=H2 edited preserve=true skipped");
+                    check(caseByPath.get("s/EditedDiff.bms") == ThreeWayDiff.ActionKind.KEEP_MODIFIED_ON_REMOVAL,
+                            "G40 POSIX: H1!=H2 edited old casing preserved on removal");
+                    check(caseByPath.get("s/video.mp4") == ThreeWayDiff.ActionKind.SKIP_EXCLUDED_BGA,
+                            "G40 POSIX: disabled BGA case-only rename skips new casing");
+                    check(caseByPath.get("s/Video.mp4") == ThreeWayDiff.ActionKind.DELETE_MANAGED,
+                            "G40 POSIX: disabled BGA case-only rename deletes pristine old casing");
+
+                    // Apply via WalUpdater and verify on-disk result
+                    ChickPkgConfig.State.PackageRecord caseRec = new ChickPkgConfig.State.PackageRecord();
+                    caseRec.id = "case-pack";
+                    caseRec.name = "CasePack";
+                    caseRec.address = cid3;
+                    caseRec.files.putAll(casePrev);
+                    st.packages.put(caseRec.id, caseRec);
+                    st.save(dataDir);
+                    ChickPkgManifest caseManifest = new ChickPkgManifest(1, "case-pack", "CasePack", "2", "", List.of(), caseNext, List.of());
+                    wal.apply(st, caseRec, cid3, caseManifest, casePlan, false, false, null, null);
+                    check(Files.isRegularFile(caseDir.resolve("s/caserename.bms"), LinkOption.NOFOLLOW_LINKS)
+                            && aV1.equals(Files.readString(caseDir.resolve("s/caserename.bms"))),
+                            "G40 POSIX apply: new casing installed");
+                    check(Files.notExists(caseDir.resolve("s/CaseRename.bms"), LinkOption.NOFOLLOW_LINKS),
+                            "G40 POSIX apply: pristine old casing removed");
+                    check(Files.isRegularFile(caseDir.resolve("s/EditedSame.bms"), LinkOption.NOFOLLOW_LINKS)
+                            && userEdit.equals(Files.readString(caseDir.resolve("s/EditedSame.bms")))
+                            && Files.notExists(caseDir.resolve("s/editedsame.bms"), LinkOption.NOFOLLOW_LINKS),
+                            "G40 POSIX apply: edited old casing preserved without duplicate");
+                    check(Files.notExists(caseDir.resolve("s/Video.mp4"), LinkOption.NOFOLLOW_LINKS),
+                            "G40 POSIX apply: disabled pristine BGA old casing removed");
+                }
+            } finally {
+                walServer.stop(0);
+            }
+        } finally {
+            kuboServer.stop(0);
+            WalUpdater.deleteTree(tmp);
         }
     }
 }

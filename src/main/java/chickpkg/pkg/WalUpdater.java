@@ -7,9 +7,14 @@ import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 /**
@@ -558,7 +563,7 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
                 ChickPkgConfig.writeAtomicDurable(stagedPath, prefetchedToml);
                 res = new KuboClient.CatResult(size, hash);
             } else {
-                res = kubo.catToFile(cidPath, stagedPath, Long.MAX_VALUE, expectedSize, f.sha256(), cancel, fileProgress);
+                res = kubo.catToFile(cidPath, stagedPath, Long.MAX_VALUE, expectedSize, f.sha256(), cancel, fileProgress, false);
                 verifyChartMd5(f, stagedPath);
             }
             downloadedResults.put(f.path(), res);
@@ -584,6 +589,9 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
                 throw e;
             }
         }
+
+        // Single durability barrier on staged payload files before acquiring data.lock, moving into packageDir, and journaling MOVED_NEW.
+        flushStagedFiles(payloadDir, plan.downloads(), prefetchedToml != null, cancel);
 
         return downloadedResults;
     }
@@ -635,25 +643,16 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
         // Stage 2: BACKUP_OLD (validate all TOCTOU checks before copying backups or .orig files)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.BACKUP_OLD);
+        Map<String, ChickPkgConfig.State.ManagedFile> prevFilesLower = new HashMap<>(record.files.size() * 2);
+        for (var e : record.files.entrySet()) {
+            prevFilesLower.putIfAbsent(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
+        }
         for (ThreeWayDiff.PlannedAction act : plan.actions()) {
             checkCancelled(cancel);
             if (act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_NEW) {
                 Path target = PathSafety.resolveContained(packageDir, act.path());
                 if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                     throw new IOException("Local file appeared during staging: " + act.path());
-                }
-            } else if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED
-                    || act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE) {
-                Path target = PathSafety.resolveContained(packageDir, act.path());
-                if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    var previous = record.files.get(act.path());
-                    if (previous == null) {
-                        previous = record.files.entrySet().stream()
-                                .filter(e -> e.getKey().equalsIgnoreCase(act.path()))
-                                .map(Map.Entry::getValue).findFirst().orElse(null);
-                    }
-                    if (previous == null || !ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(previous.sha256()))
-                        throw new IOException("Local file changed during staging: " + act.path());
                 }
             }
         }
@@ -668,7 +667,22 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
                 if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
                     Path rb = PathSafety.resolveContained(rollbackDir, act.path());
                     Files.createDirectories(rb.getParent());
-                    ChickPkgConfig.copyWithBackoff(target, rb);
+                    if (act.kind() == ThreeWayDiff.ActionKind.DELETE_MANAGED
+                            || act.kind() == ThreeWayDiff.ActionKind.DOWNLOAD_UPDATE) {
+                        var previous = record.files.get(act.path());
+                        if (previous == null) {
+                            previous = prevFilesLower.get(act.path().toLowerCase(Locale.ROOT));
+                        }
+                        if (previous == null) {
+                            throw new IOException("Local file changed during staging: " + act.path());
+                        }
+                        String targetSha = copyAndSha256WithBackoff(target, rb);
+                        if (!targetSha.equalsIgnoreCase(previous.sha256())) {
+                            throw new IOException("Local file changed during staging: " + act.path());
+                        }
+                    } else {
+                        ChickPkgConfig.copyWithBackoff(target, rb);
+                    }
                     backupRels.add(act.path());
 
                     if (act.kind() == ThreeWayDiff.ActionKind.BACKUP_ORIG_AND_UPDATE) {
@@ -688,7 +702,7 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
             origBackups++;
         }
 
-        // Stage 3: MOVED_NEW (move from payloadDir -> packageDir; delete obsolete managed files)
+        // Stage 3: MOVED_NEW (journal written before any move/delete; move payloadDir -> packageDir)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.MOVED_NEW);
         writeJournal(Stage.MOVED_NEW, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
@@ -775,6 +789,14 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
                     finalSha == null ? "" : finalSha, finalSize, f.category(), f.preserve(), status, targetCid));
         }
 
+        Map<String, String> prevChartMd5ByPath = new HashMap<>();
+        if (manifest.charts.isEmpty() && !partial) {
+            for (var e : record.chartHashIndex.entrySet()) {
+                if (e.getKey().startsWith("md5:")) {
+                    prevChartMd5ByPath.put(e.getValue(), e.getKey().substring(4));
+                }
+            }
+        }
         if (!partial) record.chartHashIndex.clear();
         for (ChickPkgManifest.ChartEntry c : manifest.charts) {
             if (c.sha256() != null) record.chartHashIndex.put("sha256:" + c.sha256(), c.path());
@@ -783,12 +805,24 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
         // For legacy packages without manifest charts[], index downloaded chart hashes directly
         if (manifest.charts.isEmpty() && !partial) {
             for (var e : record.files.entrySet()) {
-                if (PathSafety.isChartPath(e.getKey()) && !e.getValue().sha256().isBlank()) {
-                    record.chartHashIndex.put("sha256:" + e.getValue().sha256(), e.getKey());
-                    Path chartPath = PathSafety.resolveContained(packageDir, e.getKey());
+                String relPath = e.getKey();
+                ChickPkgConfig.State.ManagedFile mf = e.getValue();
+                if (PathSafety.isChartPath(relPath) && !mf.sha256().isBlank()) {
+                    record.chartHashIndex.put("sha256:" + mf.sha256(), relPath);
+                    Path chartPath = PathSafety.resolveContained(packageDir, relPath);
                     if (Files.isRegularFile(chartPath, LinkOption.NOFOLLOW_LINKS)) {
-                        String md5 = PackageService.md5OfFile(chartPath);
-                        if (md5 != null) record.chartHashIndex.put("md5:" + md5, e.getKey());
+                        String cachedMd5 = null;
+                        if (!downloadedResults.containsKey(relPath)) {
+                            ChickPkgConfig.State.ManagedFile oldMf = prevFilesCopy.get(relPath);
+                            if (oldMf != null && mf.state() == ChickPkgConfig.FileState.MANAGED
+                                    && oldMf.state() == ChickPkgConfig.FileState.MANAGED
+                                    && mf.sha256().equalsIgnoreCase(oldMf.sha256())) {
+                                cachedMd5 = prevChartMd5ByPath.get(relPath);
+                            }
+                        }
+                        String md5 = (cachedMd5 != null && !cachedMd5.isBlank())
+                                ? cachedMd5 : PackageService.md5OfFile(chartPath);
+                        if (md5 != null) record.chartHashIndex.put("md5:" + md5, relPath);
                     }
                 }
             }
@@ -836,11 +870,9 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
         state.packages.put(record.id, record);
         state.save(dataDir);
 
-        // Stage 4: COMMITTED
+        // Stage 4: COMMITTED (State.load overlays CLEANUP_PENDING from COMMITTED tx.journal)
         faultInjector.beforeStageTransition(Stage.COMMITTED);
-        writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
-        record.lifecycle = ChickPkgConfig.PackageLifecycle.CLEANUP_PENDING;
-        state.save(dataDir);
+        writeJournal(Stage.COMMITTED, record.id, safePkgName, targetCid, List.of(), List.of(), null);
         ioOps.deleteTree().deleteTree(stagingDir);
         record.lifecycle = ChickPkgConfig.PackageLifecycle.INSTALLED;
         state.save(dataDir);
@@ -875,6 +907,53 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
         j.put("createdTargets", createdRels);
         j.put("prevRecord", prevRecordSnapshot);
         ChickPkgConfig.writeAtomicDurable(journalFile(), JsonCodec.stringifyPretty(j));
+    }
+
+    private static final long[] STAGE2_BACKOFF_MS = { 50, 100, 200, 400, 800 };
+
+    private static void flushStagedFiles(Path payloadDir, List<ThreeWayDiff.PlannedAction> downloads,
+            boolean prefetchedTomlDurable, KuboClient.CancellationToken cancel) throws IOException {
+        for (ThreeWayDiff.PlannedAction act : downloads) {
+            checkCancelled(cancel);
+            String rel = act.targetFile().path();
+            if (prefetchedTomlDurable && ChickPkgToml.FILE_NAME.equals(rel)) continue;
+            Path stagedPath = PathSafety.resolveContained(payloadDir, rel);
+            try (FileChannel ch = FileChannel.open(stagedPath, StandardOpenOption.WRITE)) {
+                ch.force(true);
+            }
+        }
+    }
+
+    private static String copyAndSha256WithBackoff(Path src, Path dst) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt <= STAGE2_BACKOFF_MS.length; attempt++) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] buf = new byte[64 * 1024];
+                try (InputStream in = Files.newInputStream(src, LinkOption.NOFOLLOW_LINKS);
+                     OutputStream out = Files.newOutputStream(dst,
+                             StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        md.update(buf, 0, n);
+                        out.write(buf, 0, n);
+                    }
+                }
+                return HexFormat.of().formatHex(md.digest());
+            } catch (NoSuchAlgorithmException e) {
+                throw new AssertionError(e);
+            } catch (FileSystemException e) {
+                last = e;
+                if (attempt == STAGE2_BACKOFF_MS.length) break;
+                try {
+                    Thread.sleep(STAGE2_BACKOFF_MS[attempt]);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted during backup copy retry", ie);
+                }
+            }
+        }
+        throw last;
     }
 
     static void writeAppendJournal(
@@ -1152,9 +1231,9 @@ requireSpace(ipfsRoot, plan.estimatedDownloadBytes());
 
     static boolean sameContent(Path target, Path backup) {
         try {
-            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return false;
-            if (Files.size(target) != Files.size(backup)) return false;
-            return ThreeWayDiff.sha256OfFile(target).equalsIgnoreCase(ThreeWayDiff.sha256OfFile(backup));
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) return false;
+            return Files.mismatch(target, backup) == -1L;
         } catch (IOException e) {
             // Unreadable target: fall back to restoring from the backup.
             return false;

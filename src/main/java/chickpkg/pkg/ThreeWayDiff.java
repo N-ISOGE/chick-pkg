@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
@@ -14,7 +15,7 @@ import java.util.*;
 /**
  * OSTree-style 3-way SHA-256 diff planner:
  * - H1 == H2 with local edits -> keep user's local edit untouched
- * - Case-only renames on NTFS (A.bms -> a.bms) -> handled safely without deleting target
+ * - Case-only renames (A.bms -> a.bms) -> handled safely on both case-insensitive (NTFS/APFS) and case-sensitive (POSIX) filesystems
  * - Policy exclusions can be restored while user deletions remain absent
  */
 public final class ThreeWayDiff {
@@ -57,6 +58,15 @@ public final class ThreeWayDiff {
 
     private ThreeWayDiff() {}
 
+    private static BasicFileAttributes readRegularAttrs(Path path) {
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs.isRegularFile() ? attrs : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     public static DiffPlan compute(
             Map<String, ChickPkgConfig.State.ManagedFile> prevFiles,
             Map<String, ChickPkgManifest.FileEntry> nextFiles,
@@ -71,7 +81,7 @@ public final class ThreeWayDiff {
             Map<String, ChickPkgManifest.FileEntry> nextFiles, Path packageDir, boolean includeBga,
             boolean preserveOrig, Map<String, PackageIndexStore.CachedStat> cache) throws IOException {
         Map<String, ChickPkgConfig.State.ManagedFile> prev = prevFiles == null ? Map.of() : prevFiles;
-        // Case-insensitive lookup for NTFS case-only rename detection
+        // Case-insensitive lookup for case-only rename detection
         Map<String, String> prevLowerToExact = new HashMap<>();
         for (String k : prev.keySet()) prevLowerToExact.put(k.toLowerCase(Locale.ROOT), k);
         Map<String, String> nextLowerToExact = new HashMap<>();
@@ -83,41 +93,67 @@ public final class ThreeWayDiff {
 
         for (ChickPkgManifest.FileEntry next : nextFiles.values()) {
             String rel = next.path();
+            String ciPrev = null;
             ChickPkgConfig.State.ManagedFile old = prev.get(rel);
             if (old == null) {
-                String ciPrev = prevLowerToExact.get(rel.toLowerCase(Locale.ROOT));
+                ciPrev = prevLowerToExact.get(rel.toLowerCase(Locale.ROOT));
                 if (ciPrev != null) old = prev.get(ciPrev);
             }
             Path localPath = PathSafety.resolveContained(packageDir, rel);
-            boolean existsLocal = Files.isRegularFile(localPath, LinkOption.NOFOLLOW_LINKS);
+            BasicFileAttributes localAttrs = readRegularAttrs(localPath);
+            boolean existsLocal = localAttrs != null;
             // Hints may skip an unchanged file only. Never authorize an overwrite or deletion from a stat.
             var hint = cache.get(rel);
             if (hint != null && existsLocal && old != null && old.state() == ChickPkgConfig.FileState.MANAGED
                     && (includeBga || next.category() != ChickPkgManifest.Category.BGA)
                     && hint.sha256().equalsIgnoreCase(old.sha256()) && hint.sha256().equalsIgnoreCase(next.sha256())
-                    && hint.size() == next.fileSize() && Files.size(localPath) == hint.size()
-                    && Files.getLastModifiedTime(localPath, LinkOption.NOFOLLOW_LINKS).toMillis() == hint.mtimeMs())
+                    && hint.size() == next.fileSize() && localAttrs.size() == hint.size()
+                    && localAttrs.lastModifiedTime().toMillis() == hint.mtimeMs())
                 continue;
-            String localSha = existsLocal ? sha256OfFile(localPath) : null;
+
+            // On case-sensitive filesystems, a case-only rename has localPath absent while oldPath still exists.
+            Path oldPath = null;
+            BasicFileAttributes oldAttrs = null;
+            if (!existsLocal && ciPrev != null && !ciPrev.equals(rel)) {
+                oldPath = PathSafety.resolveContained(packageDir, ciPrev);
+                oldAttrs = readRegularAttrs(oldPath);
+            }
+
+            String localSha = null;
+            boolean targetShaKnown = next.sha256() != null && !next.sha256().isBlank();
+            boolean oldShaKnown = old != null && old.sha256() != null && !old.sha256().isBlank();
 
             if (next.category() == ChickPkgManifest.Category.BGA) {
-                if (!existsLocal && old != null && old.category() == ChickPkgManifest.Category.BGA
+                if (!existsLocal && oldAttrs == null && old != null && old.category() == ChickPkgManifest.Category.BGA
                         && old.state() != ChickPkgConfig.FileState.EXCLUDED_BY_POLICY) {
                     actions.add(new PlannedAction(rel, ActionKind.SKIP_DELETED_BGA, next, "User deleted BGA"));
                     continue;
                 }
-                if (includeBga && existsLocal && old != null && old.sha256().isBlank()
-                        && (next.sha256() == null || !localSha.equalsIgnoreCase(next.sha256()))) {
-                    actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "Unverified local BGA kept"));
-                    continue;
+                if (includeBga && existsLocal && old != null && old.sha256().isBlank()) {
+                    boolean matchesTarget = targetShaKnown
+                            && (next.fileSize() < 0 || localAttrs.size() == next.fileSize());
+                    if (matchesTarget) {
+                        localSha = sha256OfFile(localPath);
+                        matchesTarget = next.sha256().equalsIgnoreCase(localSha);
+                    }
+                    if (!matchesTarget) {
+                        actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "Unverified local BGA kept"));
+                        continue;
+                    }
                 }
                 if (!includeBga) {
                     if (!existsLocal) {
                         actions.add(new PlannedAction(rel, ActionKind.SKIP_EXCLUDED_BGA, next, "BGA disabled"));
                     } else if (old != null && old.category() == ChickPkgManifest.Category.BGA
                             && old.state() == ChickPkgConfig.FileState.MANAGED
-                            && localSha.equalsIgnoreCase(old.sha256())) {
-                        actions.add(new PlannedAction(rel, ActionKind.DELETE_MANAGED, next, "BGA disabled"));
+                            && oldShaKnown
+                            && (old.fileSize() < 0 || localAttrs.size() == old.fileSize())) {
+                        if (localSha == null) localSha = sha256OfFile(localPath);
+                        if (localSha.equalsIgnoreCase(old.sha256())) {
+                            actions.add(new PlannedAction(rel, ActionKind.DELETE_MANAGED, next, "BGA disabled"));
+                        } else {
+                            actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "Local BGA kept"));
+                        }
                     } else {
                         actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "Local BGA kept"));
                     }
@@ -125,9 +161,11 @@ public final class ThreeWayDiff {
                 }
             }
 
-            boolean targetShaKnown = next.sha256() != null && !next.sha256().isBlank();
-            if (existsLocal && targetShaKnown && next.sha256().equalsIgnoreCase(localSha)) {
-                continue;
+            if (existsLocal && targetShaKnown && (next.fileSize() < 0 || localAttrs.size() == next.fileSize())) {
+                if (localSha == null) localSha = sha256OfFile(localPath);
+                if (next.sha256().equalsIgnoreCase(localSha)) {
+                    continue;
+                }
             }
 
             if (old == null) {
@@ -148,14 +186,41 @@ public final class ThreeWayDiff {
                 continue;
             }
 
+            // Case-only rename on a case-sensitive filesystem: inspect oldPath for local edits before downloading.
+            if (!existsLocal && oldAttrs != null) {
+                boolean oldMatchesPrev = oldShaKnown
+                        && (old.fileSize() < 0 || oldAttrs.size() == old.fileSize())
+                        && old.sha256().equalsIgnoreCase(sha256OfFile(oldPath));
+                if (oldMatchesPrev) {
+                    actions.add(new PlannedAction(rel, ActionKind.DOWNLOAD_UPDATE, next, "Update H1->H2"));
+                    downloadBytes = Math.addExact(downloadBytes, Math.max(0, next.fileSize()));
+                } else if (oldShaKnown && targetShaKnown && old.sha256().equalsIgnoreCase(next.sha256())) {
+                    actions.add(new PlannedAction(rel, ActionKind.KEEP_UNCHANGED_UPSTREAM_LOCAL_EDIT, next, "Upstream unchanged; keeping user edit"));
+                } else if (next.preserve()) {
+                    actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "User edit preserved (preserve=true)"));
+                    warnings.add("Preserved user-modified file (preserve=true): " + rel);
+                } else if (preserveOrig) {
+                    actions.add(new PlannedAction(rel, ActionKind.BACKUP_ORIG_AND_UPDATE, next, "User edit backed up to .orig"));
+                    downloadBytes = Math.addExact(downloadBytes, Math.max(0, next.fileSize()));
+                    warnings.add("User-modified file backed up to .orig before update: " + rel);
+                } else {
+                    actions.add(new PlannedAction(rel, ActionKind.SKIP_PRESERVED_CONFLICT, next, "User edit kept (preserveOrig=false)"));
+                    warnings.add("Kept user-modified file: " + rel);
+                }
+                continue;
+            }
+
             // Upstream unchanged (H1 == H2) and local file exists (user edited it) -> keep user edit untouched!
-            boolean oldShaKnown = old.sha256() != null && !old.sha256().isBlank();
             if (existsLocal && oldShaKnown && targetShaKnown && old.sha256().equalsIgnoreCase(next.sha256())) {
                 actions.add(new PlannedAction(rel, ActionKind.KEEP_UNCHANGED_UPSTREAM_LOCAL_EDIT, next, "Upstream unchanged; keeping user edit"));
                 continue;
             }
 
-            boolean localMatchesPrev = existsLocal && oldShaKnown && old.sha256().equalsIgnoreCase(localSha);
+            boolean localMatchesPrev = false;
+            if (existsLocal && oldShaKnown && (old.fileSize() < 0 || localAttrs.size() == old.fileSize())) {
+                if (localSha == null) localSha = sha256OfFile(localPath);
+                localMatchesPrev = old.sha256().equalsIgnoreCase(localSha);
+            }
             if (!existsLocal || localMatchesPrev) {
                 actions.add(new PlannedAction(rel, ActionKind.DOWNLOAD_UPDATE, next, "Update H1->H2"));
                 downloadBytes = Math.addExact(downloadBytes, Math.max(0, next.fileSize()));
@@ -174,20 +239,29 @@ public final class ThreeWayDiff {
             }
         }
 
-        // Files present in H1 but removed in H2 (skip case-only renames present in nextLowerToExact!)
+        // Files present in H1 but removed in H2 (skip case-only renames only when both paths refer to the same physical regular file)
         boolean removedChart = false;
         for (var entry : prev.entrySet()) {
             String rel = entry.getKey();
             if (nextFiles.containsKey(rel)) continue;
-            if (nextLowerToExact.containsKey(rel.toLowerCase(Locale.ROOT))) {
-                // Case-only rename on NTFS/APFS: same physical file, do NOT delete!
-                continue;
-            }
             ChickPkgConfig.State.ManagedFile old = entry.getValue();
             Path localPath = PathSafety.resolveContained(packageDir, rel);
-            if (!Files.isRegularFile(localPath, LinkOption.NOFOLLOW_LINKS)) continue;
-            String localSha = sha256OfFile(localPath);
-            if (old.sha256() != null && !old.sha256().isBlank() && old.sha256().equalsIgnoreCase(localSha)) {
+            BasicFileAttributes localAttrs = readRegularAttrs(localPath);
+            if (localAttrs == null) continue;
+            String nextExact = nextLowerToExact.get(rel.toLowerCase(Locale.ROOT));
+            if (nextExact != null) {
+                Path nextPath = PathSafety.resolveContained(packageDir, nextExact);
+                BasicFileAttributes nextAttrs = readRegularAttrs(nextPath);
+                if (nextAttrs != null && Files.isSameFile(localPath, nextPath)) {
+                    // Case-only rename on case-insensitive FS (NTFS/APFS): same physical file, do NOT delete!
+                    continue;
+                }
+            }
+            boolean oldShaKnown = old.sha256() != null && !old.sha256().isBlank();
+            boolean matchesOld = oldShaKnown
+                    && (old.fileSize() < 0 || localAttrs.size() == old.fileSize())
+                    && old.sha256().equalsIgnoreCase(sha256OfFile(localPath));
+            if (matchesOld) {
                 actions.add(new PlannedAction(rel, ActionKind.DELETE_MANAGED, null, "Removed in new manifest"));
                 if (PathSafety.isChartPath(rel)) removedChart = true;
             } else {
