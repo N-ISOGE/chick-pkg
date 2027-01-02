@@ -339,10 +339,18 @@ final class PinOwnership {
             if (direct.isEmpty()) addInstalledPin(kubo, root, true, added, cancel);
             var legacy = state.legacyUnattributed.computeIfAbsent(record.id,
                     id -> new ChickPkgConfig.State.LegacyPinRecord());
+            if (direct.isEmpty() && legacy.pinnedCid.isBlank()) {
+                legacy.pinnedCid = root;
+            }
             var protectedPins = new LinkedHashSet<>(legacy.directPins);
             protectedPins.addAll(direct);
             protectedPins.addAll(added.values());
             legacy.directPins = new ArrayList<>(protectedPins);
+            for (var entry : added.entrySet()) {
+                if (KuboClient.isValidCid(entry.getValue())) {
+                    legacy.resolvedPins.put(entry.getKey(), entry.getValue());
+                }
+            }
             record.pinnedCid = root;
             record.directPins = new ArrayList<>(direct);
             return;

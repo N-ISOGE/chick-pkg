@@ -128,12 +128,32 @@ The `[[subpackages]]` and `[sabun]` schemas are already frozen in Track A.
 These items do not extend `chick-pkg-sig-v4`.
 
 - **Trust/Block bundle expiry and freeze defense:** Trust and Block bundles expire, so that a withheld update (freeze attack) can be detected.
-- **`compromised` trust state:** warn-only. Local files are kept.
+- **`compromised` trust state:** blocks new syncs while preserving already-installed local files on disk with a warning badge (see section 5.2).
 - **VirusTotal (VT) lookup:** the default behavior is to warn and ask for confirmation.
 
 ---
 
-## 5. Open Pull Request Triage
+## 5. Post-v0.1.0 Design Addendum (Non-Normative)
+
+The following two post-`v0.1.0` design studies are recorded for roadmap continuity. Neither study changes any `v0.1.0` wire format, signature payload (`chick-pkg-sig-v4`), storage schema, or host protocol contract (**zero `v0.1.0` wire impact**).
+
+### 5.1 Offline `publisher` Key Compromise & Loss Recovery
+
+- **Kill-switch only (`chick-pkg-revocation-v1`):** The planned revocation document acts strictly as an orthogonal, standalone signed kill-switch bound to `package_id` (no replacement key is carried inside revocation, and `chick-pkg-sig-v4` is untouched).
+- **Phased recovery path:**
+  1. **`v0.1.x` — Model 1 (Fail-closed + explicit re-pinning UX):** On revocation or key loss, clients fail closed while preserving installed files and guide the user through explicit out-of-band verification and re-pinning to the publisher's new offline key.
+  2. **`v0.2+` — Model 2 (`recovery_pubkeys[]` quorum) / Model 3 (Community attestation):** Optional threshold recovery via pre-registered offline recovery keys or independent community attestations, introduced without altering `chick-pkg-sig-v4`.
+
+### 5.2 External Trust/Block Attestation Lifecycle
+
+- **Expiry & read-only grace:** External Trust/Block attestation bundles carry an expiry timestamp; once expired, status degrades to `UNKNOWN`, with a **7-day read-only `Trust` grace window** for already-trusted entries while blocking silent trust extensions.
+- **`reason = "compromised"` handling:** Blocks new syncs for the affected publisher/package while preserving already-installed local files on disk and displaying a clear warning badge.
+- **Anti-freeze & anti-rollback envelope:** Standalone attestation bundles require explicit `schema`, `issuer_pubkey`, a strictly monotonic `seq`, and a bounded `max_ttl` to detect freeze and rollback attacks.
+- **Local override auto-invalidation:** Any user-configured local override is automatically invalidated whenever a verified bundle reports `reason = "compromised"` or advances to a higher `seq`.
+
+---
+
+## 6. Open Pull Request Triage
 
 1. **Before the `v0.1.0` tag, merge Track A only.** Select and rebase only pull requests that deliver an item of section 2.
 2. **Label and hold the rest.** A pull request for Track B is labeled `v0.1.x` and one for Track C is labeled `v0.2+`. Both wait until `v0.1.0` is tagged.
@@ -141,7 +161,7 @@ These items do not extend `chick-pkg-sig-v4`.
 
 ---
 
-## 6. Related References
+## 7. Related References
 
 - [Documentation Overview](README.md)
 - [Package Format Reference](package-format.md)

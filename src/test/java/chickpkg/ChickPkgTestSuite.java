@@ -99,6 +99,7 @@ public final class ChickPkgTestSuite {
         run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
         run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
         run("Two-file package and signature v4 interoperability", ChickPkgWireV010Test::runAll);
+        run("Pre-tag v0.1.0 hardening regressions (WAL, pins, state, stale, config)", ChickPkgHardeningV010Test::runAll);
         run("GUI drift UX, repinTarget, and locale determinism",
                 ChickPkgTestSuite::testGuiDriftRepinAndLocaleDeterminism);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
@@ -944,11 +945,13 @@ public final class ChickPkgTestSuite {
             server.stop(0);
             var offline = svc.syncSubscriptions("alpha", null, null);
             alphaRec = ChickPkgConfig.State.load(data).packages.get("alpha");
-            check(alphaRec.stale && cidA.equals(alphaRec.resolvedCid) && alphaRec.resolvedAtEpochMs == resolvedAt
+            check(!alphaRec.stale && cidA.equals(alphaRec.resolvedCid) && alphaRec.resolvedAtEpochMs == resolvedAt
                     && offline.get(0).warnings().get(0).contains("Resolution failed")
-                    && PackageIndexStore.loadIndex(data, "alpha").orElseThrow().stale(), "offline resolve marks stale");
+                    && !PackageIndexStore.loadIndex(data, "alpha").orElseThrow().stale(),
+                    "offline snapshot fallback keeps cached CID without marking stale");
             check(lookup.resolveReadOnly(shaD, null, false).candidates().stream()
-                    .anyMatch(c -> "alpha".equals(c.packageId()) && c.stale()), "lookup reports stale candidates");
+                    .anyMatch(c -> "alpha".equals(c.packageId()) && !c.stale()),
+                    "lookup keeps snapshot candidates non-stale");
 
             // Snapshot and subscription sources never inherit trust without confirmation.
             expectIOException("requires confirmation", () -> svc.convertSubscriptionSource("alpha", signer.ipnsId(),
