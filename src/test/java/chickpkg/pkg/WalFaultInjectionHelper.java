@@ -98,6 +98,29 @@ public final class WalFaultInjectionHelper {
         }
     }
 
+    public static java.util.Map<String, Object> parseJournal(String raw) throws IOException {
+        return WalUpdater.parseJournal(raw);
+    }
+
+    public static List<Path> commitAppendWithFault(
+            Path dataDir,
+            Path ipfsRoot,
+            Path baseDir,
+            Path stagingDir,
+            String targetCid,
+            java.util.Map<String, Path> staged,
+            boolean preserveOrig,
+            ChickPkgConfig.State state,
+            WalUpdater.FaultInjector faultInjector,
+            boolean recoverOnFailure
+    ) throws IOException {
+        try (var wal = chickpkg.util.AtomicFiles.acquireWalLock(dataDir);
+             var data = chickpkg.util.AtomicFiles.acquireDataLock(dataDir)) {
+            return ChartDownloadService.commitAppend(dataDir, ipfsRoot, baseDir, stagingDir, targetCid, staged,
+                    preserveOrig, state, Set.of(), faultInjector, recoverOnFailure);
+        }
+    }
+
     public static void assertAppendSecondMoveRollback(
             Path baseDir,
             Path firstTarget,

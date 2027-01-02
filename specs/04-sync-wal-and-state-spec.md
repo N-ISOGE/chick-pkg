@@ -136,7 +136,7 @@ One file describes one pending transaction of either kind: **`apply`** installs 
 | Field | Kind | Semantics |
 | --- | --- | --- |
 | `schemaVersion` | both | Exact integer. Writers MUST write `3`; readers MUST accept `2` and `3` only. |
-| `kind` | both | `"apply"` or `"append"`. A writer MUST write it for `append`. An absent `kind` means `apply`, for compatibility with earlier journals. Any other value, including `null`, is corrupt. A version 2 journal MUST NOT have `kind = "append"`. |
+| `kind` | both | `"apply"` or `"append"`. Writers emit `"apply"` for apply journals and `"append"` for append journals. An absent `kind` means `apply`, for compatibility with earlier journals. Any other value, including `null` or a non-string, is corrupt. A version 2 journal MUST NOT have `kind = "append"`. |
 | `stage` | both | `STAGING`, `BACKUP_OLD`, `MOVED_NEW`, `COMMITTED`, `ROLLED_BACK`. Both kinds pass through `BACKUP_OLD`. |
 | `pending` | both | `CLEANUP_PENDING` when `stage = COMMITTED`, else `RECOVERY_PENDING`. Persisted so the outstanding obligation is known even if later writes fail. |
 | `ipfsRoot` | both | Absolute placement root at write time. |
@@ -144,13 +144,13 @@ One file describes one pending transaction of either kind: **`apply`** installs 
 | `packageName` | both | **Required.** Folder name; re-validated on recovery. Every target of an `append` MUST lie inside this folder. |
 | `targetCid` | both | Target content CID (the diff CID for `append`), retained in the rollback-completion journal. |
 | `backups` | `apply` | Package-relative paths copied to the rollback area. |
-| `createdTargets` | both | Package-relative paths of new files whose targets did not exist before the move. |
-| `createdDirs` | `append` | Package-relative paths of directories that the transaction creates, parents first. |
-| `origBackups` | `append` | Array of `{"target", "backup"}` objects with package-relative paths: the existing file and the `.orig` name reserved for it (§1.6). |
+| `createdTargets` | both | Paths of newly created files whose targets did not exist before the move (for `apply`, package-relative paths, plus reserved `.orig` backup copies created in `BACKUP_OLD`; for `append`, `ipfsRoot`-relative paths prefixed with `<packageName>/`). |
+| `createdDirs` | `append` | `ipfsRoot`-relative paths prefixed with `<packageName>/` of directories that the transaction creates, parents first. |
+| `origBackups` | `append` | Array of `{"target", "backup"}` objects with `ipfsRoot`-relative paths prefixed with `<packageName>/`: the existing file and the `.orig` name reserved for it (§1.6). |
 | `stagingDir` | `append` | Name of the staging directory directly under `ipfsRoot`. One path segment that starts with `.staging-diff-` and contains only ASCII letters and digits after it. |
-| `prevRecord` | both | Snapshot of the previous package record. Only an explicit JSON `null` means that there was no record. An absent member, or a value that is neither an object nor `null`, is corrupt in the stages `STAGING`, `BACKUP_OLD` and `MOVED_NEW`. |
+| `prevRecord` | both | Snapshot of the previous package record. When present, MUST be a JSON object or explicit `null` (`null` removes the record on rollback). A value that is neither an object nor `null` is corrupt. |
 
-Entries in `backups`, `createdTargets`, `createdDirs` and `origBackups` MUST be package-relative. `ipfsRoot` is absolute and is checked against the trusted current root. Recovery MUST reconstruct every absolute path from the **current** trusted `ipfsRoot` and the validated `packageName`, never from absolute paths in the journal: `packageDir = <ipfsRoot>/<packageName>`. The staging directory is `<ipfsRoot>/.staging-<packageName>` with the subdirectories `payload/` and `rollback/` for `apply`, and `<ipfsRoot>/<stagingDir>` with `payload/` for `append`.
+Entries in `apply` `backups` and `createdTargets` MUST be package-relative; entries in `append` `createdTargets`, `createdDirs` and `origBackups` MUST be `ipfsRoot`-relative and begin with `<packageName>/`. `ipfsRoot` is absolute and is checked against the trusted current root. Recovery MUST reconstruct every absolute path from the **current** trusted `ipfsRoot` and the validated `packageName`, never from absolute paths in the journal: `packageDir = <ipfsRoot>/<packageName>`. The staging directory is `<ipfsRoot>/.staging-<packageName>` with the subdirectories `payload/` and `rollback/` for `apply`, and `<ipfsRoot>/<stagingDir>` with `payload/` for `append`.
 
 **Corruption.** An invalid `kind`, a wrong type, a missing required field, or a path that escapes `packageDir` or `ipfsRoot` makes the journal corrupt. The reader MUST stop with `Corrupt tx.journal: …` before any filesystem mutation, and the operator can move the file away with `journal-quarantine` (§2.3).
 
@@ -188,8 +188,8 @@ stateDiagram-v2
 2. **`BACKUP_OLD`.** For every `DOWNLOAD_UPDATE`, `BACKUP_ORIG_AND_UPDATE`, or `DELETE_MANAGED` whose target is an existing regular file:
    - for `DELETE_MANAGED` and `DOWNLOAD_UPDATE`, re-hash the target and abort (`Local file changed during staging`) unless it still equals the recorded hash;
    - copy the target to `rollback/<path>`;
-   - for `BACKUP_ORIG_AND_UPDATE`, also copy it to its reserved `.orig` slot (§1.6). These user-facing `.orig` copies are not journaled.
-   Then write the journal at `BACKUP_OLD` with `backups` and `createdTargets`.
+   - for `BACKUP_ORIG_AND_UPDATE`, reserve its `.orig` slot (§1.6) and add that `.orig` path to `createdTargets`.
+   Write the journal at `BACKUP_OLD` with `backups` and `createdTargets` **before** writing the `.orig` copies, then copy each `BACKUP_ORIG_AND_UPDATE` target to its reserved `.orig` slot.
 3. **`MOVED_NEW`.** Write the journal at `MOVED_NEW` **before** the first move. Immediately before moving a file listed in `createdTargets`, check again that its target does not exist and abort otherwise (`Target appeared during staging`), so a file that someone else created meanwhile is never overwritten. Move each payload file to its target, delete each `DELETE_MANAGED` target, rebuild the record (`lifecycle = RECOVERY_PENDING`, `lastCid`, `includeBga`, `tracksExclusions = true`, `lastSyncEpochMs`, `files`, `chartHashIndex`), apply the configured Kubo pin and MFS changes (`reconcilePins`, §4.4), set `installRoot = ipfsRoot`, and save `state.json`.
 4. **`COMMITTED`.** Write the journal at `COMMITTED`, save the record as `CLEANUP_PENDING`, delete the staging tree, save the record as `INSTALLED`, then delete the journal.
 
@@ -219,14 +219,17 @@ Recovery runs under `L0` and needs no WAL lock: a transaction holds `L0` from it
 6. **`ROLLED_BACK`:** delete the staging tree, delete the journal.
 7. **`STAGING`, `BACKUP_OLD`, `MOVED_NEW`** (`apply`; the `append` rules are in §2.8):
    1. Before any file mutation, validate the entries of `backups` and `createdTargets`: each `backups` entry must be a string resolving inside `packageDir` and `rollback/`, and the rollback copy must exist as a regular file; each `createdTargets` entry must be a string resolving inside `packageDir`. A missing array is treated as empty, and a value of any other type is corrupt.
-   2. At `MOVED_NEW`, delete every `createdTargets` path whose staged payload file is gone, because only a completed move removes it. A target whose payload is still staged was not placed by this transaction and MUST be left alone.
+   2. Never delete unmoved `createdTargets`:
+      - At `STAGING`, no file in `packageDir` was created or moved; delete zero `createdTargets`.
+      - At `BACKUP_OLD`, no payload file was moved; delete only a `createdTargets` entry that is a reserved `.orig` copy of a `backups` entry whose bytes match (or form a leading prefix of) the corresponding rollback copy, and leave every unmoved download target untouched.
+      - At `MOVED_NEW`, delete every `createdTargets` path whose staged payload file is gone, because only a completed move (or a `BACKUP_OLD` `.orig` copy) leaves no staged payload file. A target whose payload is still staged in `payload/` was not placed by this transaction and MUST be left alone.
    3. **Copy** (not move) each rollback file back to its target, creating parent directories, so a retried recovery still has its source.
    4. After restoring files, process `prevRecord` only for a non-blank `packageId`: `null` removes the record; an object replaces it, **except** that `pinnedCid` and `directPins` keep their current values, because Kubo pin ownership changes independently of the local transaction. The type of `prevRecord` was already checked in step 2, so a wrong value never removes a record. Record deserialization can fail after file restoration. Save `state.json`.
    5. Write the journal at `ROLLED_BACK` (empty lists, `prevRecord: null`) **before** deleting rollback data, so a crash during cleanup is idempotent.
    6. Delete the staging tree, then the journal.
 8. If any step fails, the journal MUST be retained so recovery can be retried.
 
-Rollback restores journaled backup targets and removes journaled newly created download targets, and restores the record. User-facing `.orig` copies and newly created package directories are not journaled for removal and may remain after rollback.
+Rollback restores journaled backup targets, removes journaled newly created download targets (when moved) and `BACKUP_OLD` `.orig` copies, and restores the record. Newly created package directories are not journaled for removal and may remain after rollback.
 
 **Remote effects before commit.** Pin and MFS calls run during `MOVED_NEW`, before saving the updated state and writing `COMMITTED`. A failure can leave only some remote changes applied, or leave the peer record out of step with Kubo. Local rollback preserves `kuboPeers` and cannot undo those remote calls. `reconcile` audits the recorded ownership and reports observable drift without modifying pins or MFS. Inspect the node for unrecorded effects. A subsequent sync can reapply policy, and foreign MFS entries require an operator decision.
 
@@ -291,9 +294,9 @@ An `append` transaction commits a staged diff (Spec 03 §4.3) into an existing p
   "packageName": "Sample Pack",
   "stagingDir": ".staging-diff-bafybeigdyrzt5sf",
   "targetCid": "bafy…",
-  "createdTargets": ["song/extra/another.bms"],
-  "createdDirs": ["song/extra"],
-  "origBackups": [{ "target": "song/a.bms", "backup": "song/a.bms.orig" }],
+  "createdTargets": ["Sample Pack/song/extra/another.bms"],
+  "createdDirs": ["Sample Pack/song/extra"],
+  "origBackups": [{ "target": "Sample Pack/song/a.bms", "backup": "Sample Pack/song/a.bms.orig" }],
   "prevRecord": { "id": "sample-pack", "…": "…" }
 }
 ```
@@ -356,13 +359,13 @@ The following **additive** `PackageRecord` fields do not change `schemaVersion`.
 | --- | --- | --- | --- |
 | `sourceCid` | string, optional | omitted when blank | Root CID of the generation that installed **this** file. After partial installs (§2.2) one record can hold files of several generations. |
 
-A record written before `sourceCid` existed falls back to the record's `lastCid`. Whenever a Client fetches or pins an installed file again, it MUST prefer `<sourceCid>/<path>` over `<lastCid>/<path>`, so a file of an older generation is never looked up in a root that does not contain it. A nonblank `sourceCid` that is not a valid CID is corrupt. An unknown `ManagedFile` key is ignored on read and is not written back (§3.2 item 5).
+A record written before `sourceCid` existed falls back to the record's `lastCid`. Whenever a Client fetches or pins an installed file again, it MUST prefer `<sourceCid>/<path>` over `<lastCid>/<path>`, so a file of an older generation is never looked up in a root that does not contain it. On load (`State.loadSnapshot`), a present non-null `sourceCid` that is not a string, or a non-empty string that is not a valid CID (including whitespace-only or padded values), MUST fail closed as corrupt `state.json`. An unknown `ManagedFile` key is ignored on read and is not written back (§3.2 item 5).
 
 **`PublishedRecord`** (`published.<id>`): `id`, `name`, `version`, `localDir`, `cid`, `ipnsId` (the delegated Tier 2 package `k51…` when IPNS-delegated, or `""` for CID-only publications), `ipnsPublished`, `keyName` (the offline publisher key's display name), `publishedAtEpochMs`, and nine additive fields that a reader MUST treat as optional and that a writer omits when blank or zero: `keyId` (immutable publisher key ID; defaults on read to `keyName` for older records), `signerIpnsId` (the offline publisher's `k51…` identity), `ipnsKeyId` (the delegated Tier 2 package key's immutable ID), `ipnsKeyName` (the delegated package key's Kubo-safe `kuboKeyName`), `publishedFilesDigest` (the `files_digest` of the signature that was uploaded), `signedAtEpochMs` (that signature's `signed_at_epoch_ms`, omitted when `0`), `cidProfile` (an identifier of how the CID was built, `unixfs-v1-2025`, [Spec 01 §7.1](./01-package-format-spec.md#71-unixfs-parameters)), `lastSignerIpnsId` (the publisher identity of the last committed release) and `lastPublishedIpnsId` (the last delegated package `k51…` of this publication). `lastPublishedIpnsId` is kept when a later release is CID-only and has a blank `ipnsId`, so returning to IPNS with a different pointer is still detected as a changed delegation. An unknown or older `cidProfile` value, such as `kubo-v0-rawleaves-cidv1-1m`, is kept as written until the next publish and is never used to rebuild a CID. The digest, timestamp, key IDs and the two `last…IpnsId` values feed the republication guard and the monotonic `signed_at` rule (Spec 02 §6.5, §6.6). A record written before these fields existed loads with empty or zero values. `ipnsPublished` is `false` while the record's current `cid` has not been published to IPNS. When `!ipnsPublished && !ipnsId.isBlank()`, this persistent marker is the only IPNS-pending state (§4.4), and a reachable reconcile reports it as `IPNS_PENDING` (§5.1); CID-only records (`ipnsId = ""`) are never `IPNS_PENDING`.
 
 **`PeerPinRecord`**: `pinnedCid` (root pin), `directPins` (pinned IPFS paths; under `installed_only` this contains the root CID on full installs, intermediate directories and eligible file paths, §4.4), `resolvedPins` (pinned path → resolved directory or file CID; omitted when empty; MAY include the root-to-root mapping), `mfsPath`, `mfsCid`.
 
-**`LegacyPinRecord`**: `pinnedCid`, `directPins`.
+**`LegacyPinRecord`**: `pinnedCid`, `directPins`, `resolvedPins` (optional map of pinned path → resolved leaf or directory CID; omitted when empty).
 
 **`PackageLifecycle`**: `UNINSTALLED`, `SYNCING`, `APPLYING`, `INSTALLED`, `UPDATE_AVAILABLE`, `CLEANUP_PENDING`, `RECOVERY_PENDING`, `DISABLED`. Reported lifecycle: a persisted `RECOVERY_PENDING`/`CLEANUP_PENDING` wins; a disabled subscription is `DISABLED`; no record is `UNINSTALLED`; an installed record whose subscription source is a literal CID different from `lastCid` is `UPDATE_AVAILABLE`. A record whose `installedScope` is `PARTIAL` is the exception: it is reported `INSTALLED`, not `UPDATE_AVAILABLE`, while the source CID equals its recorded `resolvedCid` (also when `lastCid` is blank), so a song unit installed from the current generation never leaves a record stuck in `UPDATE_AVAILABLE`.
 
@@ -392,7 +395,7 @@ Ownership queries, each excluding the querying owner:
 
 `resolvedPins` protects file and directory CIDs shared through different paths. Before removal compare the actual CID against the new set, other owners on this peer and `legacyUnattributed` (§4.4). An unresolved path never authorizes removal.
 
-**Peer scoping.** Only a live `id` response authorizes changes to `kuboPeers.<peerId>`, pin removal or MFS writes. The saved `lastActivePeerId` supports offline display and peer change detection. If the endpoint lacks `id`, retain all peer records. A full install with no peer history may add pins and quarantine them under `legacyUnattributed`. Partial installs skip seeding without a verified peer.
+**Peer scoping.** Only a live `id` response authorizes changes to `kuboPeers.<peerId>`, pin removal or MFS writes. The saved `lastActivePeerId` supports offline display and peer change detection. If the endpoint lacks `id`, retain all peer records. A full install with no peer history may add pins and quarantine them under `legacyUnattributed`, preserving all already-resolved leaf and directory CIDs in `legacyUnattributed.<id>.resolvedPins` so subsequent root GC or unpin of unrelated packages is not blocked when the quarantined root is later unavailable. Partial installs skip seeding without a verified peer.
 
 **Kubo pin model and operational boundary.**
 
