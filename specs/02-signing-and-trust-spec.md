@@ -89,6 +89,20 @@ PEM export is restricted exclusively to Tier 2 `package` keys. Attempting to exp
 2. Base64 is the standard alphabet with padding and no line breaks. A Reader decodes the text, encodes the bytes again and requires the result to equal the original string verbatim. This rejects missing padding, whitespace, the URL-safe alphabet and nonzero trailing bits.
 3. Strings that contain a lone UTF-16 surrogate MUST be rejected before any encoding or hashing.
 
+### 2.5 Publisher key formats in references
+
+A `[[subpackages]]` entry (`publisher_key` with `publisher_key_format`) and a `[sabun]` base (`base_publisher_key` with `base_publisher_key_format`) name the offline `publisher` key of another package. The format is a closed, case-sensitive allowlist. An omitted format resolves to `libp2p-key-cidv1` when the key is present and to the empty string when it is absent. Any other value, and a format without its key, MUST be rejected.
+
+| Format | The only accepted spelling |
+| --- | --- |
+| `libp2p-key-cidv1` | The canonical lowercase `k51…` of section 2.2, without an `ipns://` or `/ipns/` prefix. |
+| `ed25519-raw-b64` | Canonical padded standard Base64 (section 2.4) of exactly the 32 raw key bytes. |
+| `multikey` | Multibase base58btc: `z` followed by the base58btc text of exactly 34 bytes, which are the multicodec varint `ed 01` (`ed25519-pub`) and the 32 raw key bytes. |
+
+For `multikey` a Reader MUST reject a missing `z`, a character outside the base58btc alphabet (including `0`, `O`, `I`, `l`, `=` and whitespace), a payload that is not exactly 34 bytes, and any other codec prefix, such as `ec 01` (`x25519-pub`), `80 26` (`ed25519-priv`) or an overlong varint. It MUST then encode the 34 bytes again and require `"z" || base58btc(bytes)` to equal the input verbatim, which rejects added leading `1` digits. Every valid value has 48 characters and begins with `z6Mk`.
+
+A Reader MUST decode the key with the declared format only. It MUST NOT guess the format from the value or try another one. All three formats yield the same 32 raw bytes, and `rawKey` in this suite means that result. Key comparisons use raw bytes. The signed payload uses the declared format and the exact spelling (section 4.2), so changing the spelling requires a new signature. These fields are unrelated to the signer's own `public_key` and `key_format` members of section 3.
+
 ## 3. Embedded signature object
 
 The signature is the `signature` member of `chick-pkg-index.json` ([Package Format section 6](./01-package-format-spec.md#6-derived-package-index--chick-pkg-indexjson)). There is no separate signature file. The [JSON profile](./01-package-format-spec.md#31-json-profile) applies.
@@ -180,18 +194,20 @@ The frames are emitted in exactly this order.
 | 13 | `sabun.base_id` | Empty when no base is declared. |
 | 14 | `sabun.base_cid` | Empty unless the base is fixed. |
 | 15 | `sabun.base_ipns` | Empty unless the base is dynamic. |
-| 16 | `sabun.base_public_key` | Empty unless the base is dynamic. |
-| 17 | `sabun.overlay_mode` | `add_only` or `override`, or empty when no base is declared. |
-| 18 | `sub_count` | Number of `subpackages`, `0` when absent. |
+| 16 | `sabun.base_publisher_key_format` | The resolved format of section 2.5. Empty unless the base is dynamic. |
+| 17 | `sabun.base_publisher_key` | The declared spelling. Empty unless the base is dynamic. |
+| 18 | `sabun.overlay_mode` | `add_only` or `override`, or empty when no base is declared. |
+| 19 | `sub_count` | Number of `subpackages`, `0` when absent. |
 
-Then, for each subpackage in ascending order of `id`, emit six frames.
+Then, for each subpackage in ascending order of `id`, emit seven frames. `sub.publisher_key_format` is the resolved format, so it is never empty for a dynamic child, and it is empty for a fixed or unresolved child.
 
 ```text
 sub.id
 sub.path
 sub.cid
 sub.ipns
-sub.public_key
+sub.publisher_key_format
+sub.publisher_key
 sub.required
 ```
 
@@ -276,18 +292,18 @@ The explicit conversion (`PackageService.convertSubscriptionSource(id, newSource
 `verifySubpackageChain` assumes an already verified parent. Find its signed reference with the requested child ID. An undeclared child MUST fail.
 
 - **Fixed (`cid`).** Require the actual child CID to equal the signed `cid`. This check relies on the parent signature and requires no child signature.
-- **Dynamic (`public_key` + `ipns`).** The parent names two different keys of the child: `public_key` is the child's offline `publisher` signing key and `ipns` is the child's online `package` pointer. Require `rawKey(public_key) != rawKey(ipns)` and a valid child signature, and require all of the following.
+- **Dynamic (`publisher_key` + `ipns`).** The parent names two different keys of the child: `publisher_key` is the child's offline `publisher` signing key and `ipns` is the child's online `package` pointer. Decode `publisher_key` under its signed `publisher_key_format` (section 2.5). Require `rawKey(publisher_key) != rawKey(ipns)` and a valid child signature, and require all of the following.
 
   ```text
-  child.signature.public_key     == parent.public_key
-  child.signature.delegated_ipns == parent.ipns
-  child.id                       == parent.id
+  rawKey(child.signature.public_key) == rawKey(parent.publisher_key)
+  child.signature.delegated_ipns     == parent.ipns
+  child.id                           == parent.id
   ```
 
   Here `parent.*` means the fields of the parent's signed reference. The child's digests are recomputed from the actual child index as in section 5.2.
 - **Unresolved.** Fail with `DRAFT`. The declaration establishes no child trust, and a publish rejects it.
 
-**Sabun base.** The same rules apply to a `[sabun]` base binding. `base_cid` is the fixed form. `base_ipns` and `base_public_key` together are the dynamic form, with the same mutual exclusivity, the same key inequality and the same three equalities against `base_public_key`, `base_ipns` and `base_id`.
+**Sabun base.** The same rules apply to a `[sabun]` base binding. `base_cid` is the fixed form. `base_ipns` and `base_publisher_key` (with `base_publisher_key_format`) together are the dynamic form, with the same mutual exclusivity, the same key inequality and the same three equalities against `base_publisher_key`, `base_ipns` and `base_id`.
 
 Clients MUST NOT infer verification of descendants from one successful link. In `v0.1.0` chain verification is a library operation. Remote sync checks the parent's declarations and excludes declared child trees without automatically syncing them.
 
@@ -423,7 +439,7 @@ A partial failure carries a `PublishOutcomeReason`. `OK` is the success value. `
 
 Use the deterministic [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) test vector 1 key pair for the offline `publisher` signer (32-byte seed `9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60`, 32-byte raw public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`, Base64 `11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=`, derived `ipns_id` `k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq`).
 
-The package has one chart and the root TOML. File `s/a.bms` consists of ASCII `abc` without a newline and is a `chart`. File `chick-pkg.toml` consists of the following UTF-8 lines, each terminated by LF, with no BOM or blank lines. Both have `preserve = false`. The child pointer is derived from the RFC 8032 test vector 3 public key `fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025`. The child directory need not exist to compute the parent signature. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
+The package has one chart and the root TOML. File `s/a.bms` consists of ASCII `abc` without a newline and is a `chart`. File `chick-pkg.toml` consists of the following UTF-8 lines, each terminated by LF, with no BOM or blank lines. Both have `preserve = false`. The child pointer is derived from the RFC 8032 test vector 3 public key `fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025`. The TOML omits `publisher_key_format`, while the index and the signed payload carry the resolved `libp2p-key-cidv1`. The child directory need not exist to compute the parent signature. When extracting the vector from a Markdown checkout, use LF for the TOML and payload even if the surrounding document uses CRLF.
 
 ```toml
 schema = 1
@@ -436,16 +452,16 @@ org_md5 = ["d41d8cd98f00b204e9800998ecf8427e"]
 id = "art"
 path = "絵"
 ipns = "k51qzi5uqu5dmgzhp7n1yf37vqiaa9120i9f52c67s2jjxkghlckplsbn0jrxh"
-public_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+publisher_key = "k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq"
 required = true
 ```
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `chick-pkg.toml` | 312 | `54c74a6ee4e5fe4dabea82500fdf73035e0ead2a128bbbc4235a73a3d69232d5` |
+| `chick-pkg.toml` | 333 | `ce8e2692668a8d625467e7d4d61f02bedff58cc25b7a7553f2f20588f66ccfd0` |
 | `s/a.bms` | 3 | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |
 
-The MD5 of `s/a.bms` is `900150983cd24fb0d6963f7d28e17f72`. The digests are `files_digest` `82143abab8b32532b510b96ab99b12913a48f3b36d73774e53c65eac7cdbdf41` and `charts_digest` `a9fb6908e682bf568f55b5b528a2a5c27302e52c868f821611bab18c08c53f1d`.
+The MD5 of `s/a.bms` is `900150983cd24fb0d6963f7d28e17f72`. The digests are `files_digest` `48084f9345123155a630e8d2989ecea691ad79b6e7d356d14811ceef034e23f3` and `charts_digest` `a9fb6908e682bf568f55b5b528a2a5c27302e52c868f821611bab18c08c53f1d`.
 
 The following CID-only `chick-pkg-index.json` MUST verify. Local verification of the matching folder reports `valid = true`, `reason = OK` and `authoring_state = SIGNED`.
 
@@ -455,7 +471,7 @@ The following CID-only `chick-pkg-index.json` MUST verify. Local verification of
   "id": "demo",
   "version": "2026-1-5-r1",
   "package_kind": "pack",
-  "toml": {"path":"chick-pkg.toml","fileSize":312,"sha256":"54c74a6ee4e5fe4dabea82500fdf73035e0ead2a128bbbc4235a73a3d69232d5","category":"other","preserve":false},
+  "toml": {"path":"chick-pkg.toml","fileSize":333,"sha256":"ce8e2692668a8d625467e7d4d61f02bedff58cc25b7a7553f2f20588f66ccfd0","category":"other","preserve":false},
   "charts": [
     {"path":"s/a.bms","md5":"900150983cd24fb0d6963f7d28e17f72","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","org_md5":["d41d8cd98f00b204e9800998ecf8427e"]}
   ],
@@ -463,7 +479,7 @@ The following CID-only `chick-pkg-index.json` MUST verify. Local verification of
     {"path":"s/a.bms","fileSize":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","category":"chart","preserve":false}
   ],
   "subpackages": [
-    {"id":"art","path":"絵","ipns":"k51qzi5uqu5dmgzhp7n1yf37vqiaa9120i9f52c67s2jjxkghlckplsbn0jrxh","public_key":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=","required":true}
+    {"id":"art","path":"絵","ipns":"k51qzi5uqu5dmgzhp7n1yf37vqiaa9120i9f52c67s2jjxkghlckplsbn0jrxh","publisher_key":"k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq","publisher_key_format":"libp2p-key-cidv1","required":true}
   ],
   "signature": {
     "payload_version": "chick-pkg-sig-v4",
@@ -472,15 +488,15 @@ The following CID-only `chick-pkg-index.json` MUST verify. Local verification of
     "key_scope": "publisher",
     "public_key": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
     "ipns_id": "k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq",
-    "files_digest": "82143abab8b32532b510b96ab99b12913a48f3b36d73774e53c65eac7cdbdf41",
+    "files_digest": "48084f9345123155a630e8d2989ecea691ad79b6e7d356d14811ceef034e23f3",
     "charts_digest": "a9fb6908e682bf568f55b5b528a2a5c27302e52c868f821611bab18c08c53f1d",
     "signed_at_epoch_ms": 1700000000000,
-    "signature": "fW8kP1fPVNcYbsR8Gv0mfDsRcvqC/uTfwggTudowo831LCwf62f+CKNNOrEHvTHYFKFhq5oq14Qi9JmLs9zSCQ=="
+    "signature": "ZzIm+PBu+IvwMbDk5LPcE0q4U1RMTay62pp/RHYTzD4ht2AiZ2JE/e/X6gs7wJlbANJ5igr5hyml25E2yXWpBQ=="
   }
 }
 ```
 
-The canonical payload is **798 bytes**, including the LF after the last line. Its SHA-256 for diagnostics is `3b639c1f326cd6eebeda8a8772a11943c88b56e666d20659525dec4b04a4e1ba`. Verify the signature over the payload itself.
+The canonical payload is **902 bytes**, including the LF after the last line. Its SHA-256 for diagnostics is `25af0678a51ab98da267efb9033383604e11747445f9128f78525fdead212352`. Verify the signature over the payload itself.
 
 ```text
 chick-pkg-sig-v4
@@ -493,24 +509,34 @@ key_scope=9:publisher
 public_key=44:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
 ipns_id=62:k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq
 delegated_ipns=0:
-files_digest=64:82143abab8b32532b510b96ab99b12913a48f3b36d73774e53c65eac7cdbdf41
+files_digest=64:48084f9345123155a630e8d2989ecea691ad79b6e7d356d14811ceef034e23f3
 charts_digest=64:a9fb6908e682bf568f55b5b528a2a5c27302e52c868f821611bab18c08c53f1d
 signed_at=13:1700000000000
 sabun.base_id=0:
 sabun.base_cid=0:
 sabun.base_ipns=0:
-sabun.base_public_key=0:
+sabun.base_publisher_key_format=0:
+sabun.base_publisher_key=0:
 sabun.overlay_mode=0:
 sub_count=1:1
 sub.id=3:art
 sub.path=3:絵
 sub.cid=0:
 sub.ipns=62:k51qzi5uqu5dmgzhp7n1yf37vqiaa9120i9f52c67s2jjxkghlckplsbn0jrxh
-sub.public_key=44:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+sub.publisher_key_format=16:libp2p-key-cidv1
+sub.publisher_key=62:k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq
 sub.required=4:true
 ```
 
-**Delegated IPNS variant.** Adding `"delegated_ipns": "k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw"` to the signature object (RFC 8032 test vector 2 public key `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`) changes frame 9 to `delegated_ipns=62:k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw`. The payload is then **861 bytes** with SHA-256 `5ca3fa94fb6a61f537e6e17383bc1afeed7502a37d34363e0ce17ead1fc392c9` and Ed25519 signature `Bz/NVZDy9Z/VITQ8/iEpewgnBTwfb+mT/hVHmDS3XK+IF6BZqJ13RWkL5wohP10qXuLFJprudHDspnhAkpcMDA==`. Verifying with that pointer as `expectedDelegatedIpns` MUST succeed, while supplying `expectedDelegatedIpns = ipns_id` MUST fail with `Delegated IPNS must not equal publisher signer key`.
+**Delegated IPNS variant.** Adding `"delegated_ipns": "k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw"` to the signature object (RFC 8032 test vector 2 public key `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`) changes frame 9 to `delegated_ipns=62:k51qzi5uqu5dhpjot0f7ncinr7yh3njwtxy129qjgpbdu9rydw02vtek4g2ubw`. The payload is then **965 bytes** with SHA-256 `e7f2e94197aa6c89a73c9c5bf58db9a047c61f9bda73b201d8d5cd6d84ec5c76` and Ed25519 signature `QZ8DzbGf638qdrD5xvOTiJVOUrC2LA1+kZuWqnrjn2dHHFXZwqptbl7Vgbnujjz2iU0X2AYP9Enm8RsdlHcACQ==`. Verifying with that pointer as `expectedDelegatedIpns` MUST succeed, while supplying `expectedDelegatedIpns = ipns_id` MUST fail with `Delegated IPNS must not equal publisher signer key`.
+
+**Publisher key formats.** The three accepted spellings of the signer key above MUST decode to the same 32 raw bytes.
+
+| `publisher_key_format` | `publisher_key` |
+| --- | --- |
+| `libp2p-key-cidv1` | `k51qzi5uqu5dljtg5upm7x7ugan9lql3ewyknv4r4mhhkwzn8n7cnbd1unfwgq` |
+| `ed25519-raw-b64` | `11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=` |
+| `multikey` | `z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw` |
 
 **Negative checks.** Each of the following MUST fail.
 
@@ -522,6 +548,9 @@ sub.required=4:true
 | The required `key_format` member is missing, or a member `schema` or `expires_at_epoch_ms` is added to `signature` | Rejected before the signature is evaluated. |
 | `payload_version` is `chick-pkg-sig-v3` | Rejected as unsupported. |
 | `public_key` without its final `=` | Rejected as non-canonical Base64. |
+| A reference key from the table above under either of the other two formats, or `ipns://` before the `k51…` | Rejected. |
+| The `multikey` above with `1` inserted after `z`, with the codec prefix `ec 01`, or with a payload that is not 34 bytes | Rejected. |
+| The reference in the index respelled as the equivalent `multikey` without signing again | Signature verification fails. |
 | An installed timestamp of `1700000000001` | Remote rollback rejection, even though the signature remains valid. |
 
 See also the [publishing guide](../docs/publishing.md).

@@ -41,8 +41,8 @@ Track A의 모든 항목은 `v0.1.0` 태그 전에 완료하고 검증해야 합
 
 다음 스키마를 [Spec 01](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/01-package-format-spec.md)과 [Spec 02](https://github.com/N-ISOGE/chick-pkg/blob/main/specs/02-signing-and-trust-spec.md)에 동결하여 `v0.2+`가 새 스키마 버전 없이 동작을 추가할 수 있게 합니다.
 
-1. **`[[subpackages]]`:** `id`, `path`, `required`와 고정 `cid` 또는 동적 쌍 `public_key` + `ipns` 중 하나. 쌍의 두 키는 서로 다른 키여야 합니다. 인덱스는 같은 참조를 해석된 형태로 담고 부모 서명이 이를 보호합니다.
-2. **`[sabun]`:** `org_md5`, `org_sha256`, 베이스 바인딩(`base_id`와 함께 `base_cid` 또는 `base_ipns` + `base_public_key`), `overlay_mode`(`add_only` 또는 `override`).
+1. **`[[subpackages]]`:** `id`, `path`, `required`와 고정 `cid` 또는 동적 쌍 `publisher_key` + `ipns` 중 하나. 선택 항목 `publisher_key_format`은 `libp2p-key-cidv1`(기본값), `ed25519-raw-b64`, `multikey` 중 하나입니다. 쌍의 두 키는 서로 다른 키여야 합니다. 인덱스는 같은 참조를 해석된 형태로 담고 부모 서명이 이를 보호합니다.
+2. **`[sabun]`:** `org_md5`, `org_sha256`, 베이스 바인딩(`base_id`와 함께 `base_cid` 또는 `base_ipns` + `base_publisher_key`, 선택 항목 `base_publisher_key_format`은 같은 세 형식), `overlay_mode`(`add_only` 또는 `override`). 빈 테이블은 거부합니다.
 3. **`package_kind`:** `pack`, `sabun`, `collection`.
 
 `v0.1.0`은 이 필드들을 파싱하고 검증하고 서명합니다. 하위 패키지를 설치하거나 오버레이를 병합하지는 않습니다.
@@ -95,7 +95,7 @@ Track A의 모든 항목은 `v0.1.0` 태그 전에 완료하고 검증해야 합
 ### 3.1 신뢰 및 키 운영
 
 - **독립 신뢰 문서 4종.** 키 교체, 폐기, 위임 기록, 신원 진술을 서로 **직교하는, 따로 서명된 문서** 4종으로 추가합니다. 각 문서는 `package_id`에 묶이고 우선순위는 결정론적입니다. `chick-pkg-sig-v4`를 확장하지 않습니다.
-- **활성 패키지 키 1개와 폐기 이력.** 패키지의 활성 온라인 `package` IPNS 키는 한 번에 정확히 하나입니다. 교체된 키는 폐기 이력으로 남겨 옛 포인터를 식별하고 거부할 수 있게 합니다.
+- **활성 패키지 키 1개와 폐기 이력.** 패키지의 활성 온라인 `package` IPNS 키는 한 번에 최대 하나입니다. 교체된 키는 폐기 이력으로 남겨 옛 포인터를 식별하고 거부할 수 있게 합니다. 교체 절차는 5.3절에서 정의합니다.
 - **오프라인 발행자 키 복구.** 암호화된 `chickpkg-key-v1:` 복구 코드나 오프라인 백업에서 오프라인 `publisher` 키를 복구하는 절차를 안내합니다. 평문 키는 로컬 컴퓨터를 벗어나지 않습니다.
 - **클라우드 키 백업 (`KeySyncBackend`, OAuth).** 암호화된 키 백업을 위한 선택적 백엔드이며 `chickpkg.crypto` 밖에 구현합니다. 단계의 우선순위는 **1A → 1B-P → 1B-S**로 고정되어 있고, 앞 단계가 끝나기 전에 다음 단계를 시작하지 않습니다. 각 단계의 범위는 구현을 시작하기 전에 명세합니다.
   1. **1A — 선택적 암호문구를 지원하는 암호화 보관함.** 키를 로컬에서 암호화하고 암호화된 보관함만 클라우드에 저장합니다.
@@ -135,7 +135,7 @@ Track A의 모든 항목은 `v0.1.0` 태그 전에 완료하고 검증해야 합
 
 ## 5. Post-v0.1.0 설계 부록 (비규범)
 
-아래 두 건의 `v0.1.0` 이후 설계 검토 결과를 로드맵 연속성을 위해 기록합니다. 두 항목 모두 `v0.1.0`의 와이어 포맷, 서명 페이로드(`chick-pkg-sig-v4`), 저장소 스키마, 호스트 프로토콜 계약에 **어떠한 변경도 주지 않습니다(`v0.1.0` 와이어 영향 0)**.
+아래 두 건의 `v0.1.0` 이후 설계 검토 결과(5.1, 5.2)와 확정된 `v0.1.x` 교체 절차(5.3)를 로드맵 연속성을 위해 기록합니다. 세 항목 모두 `v0.1.0`의 와이어 포맷, 서명 페이로드(`chick-pkg-sig-v4`), 저장소 스키마, 호스트 프로토콜 계약에 **어떠한 변경도 주지 않습니다(`v0.1.0` 와이어 영향 0)**.
 
 ### 5.1 오프라인 `publisher` 키 침해·분실 복구
 
@@ -150,6 +150,30 @@ Track A의 모든 항목은 `v0.1.0` 태그 전에 완료하고 검증해야 합
 - **`reason = "compromised"` 처리:** 해당 발행자·패키지의 신규 동기화를 차단하되, 로컬에 이미 설치된 파일은 보존하고 경고 배지를 표시합니다.
 - **동결·롤백 방어 봉투:** 독립 증명 번들은 동결(freeze) 및 롤백 공격을 감지하기 위해 명시적 `schema`, `issuer_pubkey`, 엄격히 단조 증가 `seq`, 상한 `max_ttl`을 요구합니다.
 - **로컬 재정의 자동 무효화:** 검증된 번들이 `reason = "compromised"`를 보고하거나 더 높은 `seq`로 갱신되면 사용자가 설정한 로컬 재정의(override)는 자동으로 무효화됩니다.
+
+### 5.3 `package` 키 교체: 4단계 절차 (`v0.1.x`)
+
+이 절차는 패키지 하나의 온라인 `package` IPNS 키를 교체합니다. 오프라인 `publisher` 키는 바뀌지 않으므로 구독자가 고정한 발행자도 그대로입니다. `publisher` 키 자체의 분실이나 침해는 5.1절에서 다룹니다.
+
+**키 계층.** `publisher (1) -> package id (N) -> active package key (<= 1) + revoked history`. 발행자 키 하나가 여러 패키지 ID에 서명합니다. 패키지 ID마다 활성 `package` 키는 최대 하나입니다. 교체된 키는 로컬 `KeyLifecycleStore`에 폐기 이력으로 남으며 다시 활성화하지 않습니다.
+
+1. **바인딩되지 않은 키 생성.** `bound_package_id`가 없는 새 `package` 키를 만듭니다. 기존 키는 계속 활성 상태입니다.
+2. **오프라인에서 폐기 문서 서명.** 오프라인 `publisher` 키가 독립 문서 `chick-pkg-revoke-v1`에 서명합니다. 이 문서는 폐기할 포인터를 명시하고 `package_id`, `reason = "rotated"`, `replacement_ipns`(새 키의 `k51...`)를 담습니다. 기존 `package` 키로는 서명하지 않습니다.
+3. **로컬에서 원자적으로 교체.** 한 번의 로컬 커밋으로 기존 키를 폐기 이력으로 옮기고 새 키를 패키지 ID에 바인딩합니다. 도중에 중단되어도 기존 키와 새 키 중 정확히 하나만 활성 상태입니다.
+4. **재서명, 재게시, 배포.** `publisher` 키와 새 `delegated_ipns`로 패키지에 다시 서명하고 새 포인터로 게시한 뒤, 폐기 문서를 새 주소와 함께 배포합니다.
+
+`replacement_ipns`는 새 온라인 포인터만 가리킵니다. 새 서명 키를 도입하지 않으므로 5.1절의 킬스위치 규칙과 충돌하지 않습니다. 클라이언트는 해당 `package_id`에 이미 고정된 발행자로 문서가 검증될 때만 이 포인터를 따르며, 새 포인터의 릴리스도 일반적인 서명·위임·롤백 검사를 모두 통과해야 합니다.
+
+### 5.4 키 수명주기·폐기·증명 문서 종류 구분표 (비규범 요약)
+
+아래 네 직교 독립 문서는 대상 키·서명 주체·실패 모드가 서로 다르며, `v0.1.0` 이후 문서 3종은 모두 `chick-pkg-sig-v4`를 변경하지 않습니다:
+
+| 문서 종류 | 단계 | 역할 | 대상 키 | 서명 주체 | `replacement_ipns` | 소비자 동작 |
+|---|---|---|---|---|---|---|
+| `chick-pkg-sig-v4` | `v0.1.0` (동결) | 패키지 릴리스 서명 (`chick-pkg-index.json` 내장) | 콘텐츠 다이제스트(`files_digest`, `charts_digest`) + `delegated_ipns` | 오프라인 `publisher` 키 | 없음 (`delegated_ipns`는 현재 활성 포인터) | 온라인·오프라인(`verifyOffline`) 무결성·위임·롤백 검증 |
+| `chick-pkg-revocation-v1` | Post-`v0.1.0` (§5.1) | 오프라인 `publisher` 루트 키 침해·분실 킬스위치 | 오프라인 `publisher` 키 자체 | 오프라인 `publisher` 키 *(또는 `v0.2+` 복구 정족수)* | **금지** (루트 신뢰 상실로 자동 키 교체 불가) | Fail-closed(신규 동기화 차단, 설치 파일 보존) + 대역 외 검증 후 명시적 재고정 UX |
+| `chick-pkg-revoke-v1` | `v0.1.x` (§5.3) | 온라인 `package` 포인터 키 계획 교체(Rotation) | 특정 `package_id`의 온라인 `package` IPNS 포인터 키 | 살아 있는 오프라인 `publisher` 키 *(구 `package` 키 서명 금지)* | **포함** (새 온라인 포인터 `k51...`만 지정) | 고정된 `publisher` 검증 통과 시에만 새 포인터 추적 + 일반 서명·위임·롤백 재검증 |
+| 외부 Trust/Block 증명 번들 | `v0.1.x` / `v0.2+` (§5.2) | 제3자·커뮤니티 신뢰/차단/침해 판정 증명 | 발행자 또는 패키지 신뢰 상태 | 외부 `issuer_pubkey` | 없음 (`schema`, 단조 `seq`, `max_ttl`, 만료) | 만료 시 `UNKNOWN`(Trust 7일 읽기 유예), `reason="compromised"` 시 신규 동기화 차단·로컬 보존·경고 배지·로컬 재정의 자동 무효화 |
 
 ---
 

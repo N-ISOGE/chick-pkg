@@ -47,7 +47,7 @@ paths = ["song01/custom.bms"]     # never overwrite a locally modified copy
 org_md5 = ["fedcba9876543210fedcba9876543210"]   # base charts referenced by a diff pack
 org_sha256 = ["fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"]   # recommended for .bmson diffs
 base_id = "base-pack"             # optional base package, with either base_cid ...
-base_cid = "bafy..."              # ... or base_ipns + base_public_key
+base_cid = "bafy..."              # ... or base_ipns + base_publisher_key (+ optional base_publisher_key_format)
 overlay_mode = "add_only"         # add_only (default) | override
 
 [[subpackages]]
@@ -58,7 +58,8 @@ cid = "bafy..."                   # fixed snapshot (covered by parent signature)
 [[subpackages]]
 id = "live-pack"
 ipns = "k51..."                   # dynamic tracking: the child's online package pointer ...
-public_key = "<base64>"           # ... AND its offline publisher signing key (both required, different keys)
+publisher_key = "k51..."          # ... AND its offline publisher signing key (both required, different keys)
+publisher_key_format = "libp2p-key-cidv1"   # optional: libp2p-key-cidv1 (default) | ed25519-raw-b64 | multikey
 required = false                  # default true
 
 [etc.example-tool]                # free-form extension namespace for users and vendors
@@ -67,7 +68,19 @@ theme = "night"
 
 Only a `publisher` key can sign a package, so `key_scope = "package"` is rejected when the file is parsed. To delegate an IPNS pointer, use `--ipns-key` with a separate `package` key.
 
-Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or **both** `ipns` and `public_key` (never mixed). The two keys must be different: the offline publisher key signs, and the online package key only moves the pointer. `[sabun]` follows the same rule for `base_cid` versus `base_ipns` + `base_public_key`. An entry that sets none of the three is *unresolved*. It parses as a local draft, but publishing a package that contains one is refused.
+Each `[[subpackages]]` entry needs a unique `id` and `path`, and sets either `cid` or **both** `ipns` and `publisher_key` (never mixed). The two keys must be different: the offline publisher key signs, and the online package key only moves the pointer. `[sabun]` follows the same rule for `base_cid` versus `base_ipns` + `base_publisher_key`. An entry that sets none of the three is *unresolved*. It parses as a local draft, but publishing a package that contains one is refused. The earlier names `public_key` and `base_public_key` are rejected as unknown keys.
+
+`publisher_key_format` (and `base_publisher_key_format`) states how the publisher key is written. Each format accepts exactly one spelling of a key, and the value must match the declared format:
+
+| Format | Value |
+| --- | --- |
+| `libp2p-key-cidv1` (default) | The publisher's `ipns_id` as shown by `--cli key-list`: lowercase `k51...`, without `ipns://` or `/ipns/`. |
+| `ed25519-raw-b64` | The publisher's `public_key` as shown by `--cli key-list`: padded standard Base64 of the 32 raw key bytes. |
+| `multikey` | `z6Mk...`: base58btc with the prefix `z` over exactly 34 bytes (`0xed 0x01` + the 32 raw key bytes), in canonical form. |
+
+Any other format is refused, and so is a format without its key. The index always records the format explicitly, and the signature covers both the format and the key.
+
+A `[sabun]` table must contain something: leave the table out instead of writing it empty or with only empty `org_md5` / `org_sha256` lists.
 
 `[etc.<namespace>]` is the only place for your own keys. Editors keep it, the tool never interprets it or copies it into the index, and the signature still protects it because the SHA-256 of the whole `chick-pkg.toml` is signed.
 

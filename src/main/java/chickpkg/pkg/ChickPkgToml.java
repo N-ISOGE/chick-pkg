@@ -4,6 +4,7 @@ import chickpkg.crypto.PackageSigner;
 import chickpkg.crypto.PackageSigner.SabunBinding;
 import chickpkg.crypto.KeyScope;
 import chickpkg.crypto.PackageSigner.SubpackageEntry;
+import chickpkg.crypto.PublisherKeyCodec;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.toml.TomlCodec;
@@ -171,32 +172,48 @@ public final class ChickPkgToml {
         return value;
     }
 
-    private static void validateSelectors(String cid, String ipns, String pub) throws IOException {
+    /** Resolves an omitted format, so the TOML, the index and the signed payload all carry one explicit value. */
+    private static String keyFormat(Map<String, Object> m, String keyField, String key) throws IOException {
+        String format = selector(m, keyField + "_format");
+        if (key.isEmpty()) {
+            if (!format.isEmpty()) throw new IOException(keyField + "_format requires " + keyField);
+            return "";
+        }
+        return format.isEmpty() ? PublisherKeyCodec.DEFAULT_FORMAT : format;
+    }
+
+    private static void validateSelectors(String cid, String ipns, String key, String format) throws IOException {
         if (!cid.isEmpty()) {
-            if (!ipns.isEmpty() || !pub.isEmpty() || !KuboClient.isValidCid(cid))
+            if (!ipns.isEmpty() || !key.isEmpty() || !KuboClient.isValidCid(cid))
                 throw new IOException("Invalid or conflicting cid");
-        } else if (!ipns.isEmpty() || !pub.isEmpty()) {
-            if (ipns.isEmpty() || pub.isEmpty()) throw new IOException("Both ipns and public_key are required");
-            PackageSigner.validateKeyPair(pub, ipns);
+        } else if (!ipns.isEmpty() || !key.isEmpty()) {
+            if (ipns.isEmpty() || key.isEmpty()) throw new IOException("Both ipns and publisher_key are required");
+            PackageSigner.validateKeyPair(key, format, ipns);
         }
     }
 
     static SabunBinding parseSabun(Map<String, Object> root, boolean index) throws IOException {
         if (!root.containsKey("sabun")) return SabunBinding.EMPTY;
         var m = table(root, "sabun");
-        if (index) keys(m, "sabun.", "base_id", "base_cid", "base_ipns", "base_public_key", "overlay_mode");
-        else keys(m, "sabun.", "base_id", "base_cid", "base_ipns", "base_public_key", "overlay_mode",
-                "org_md5", "org_sha256");
-        if (!index && Set.of("org_md5", "org_sha256").containsAll(m.keySet())) return SabunBinding.EMPTY;
+        if (index) keys(m, "sabun.", "base_id", "base_cid", "base_ipns", "base_publisher_key",
+                "base_publisher_key_format", "overlay_mode");
+        else keys(m, "sabun.", "base_id", "base_cid", "base_ipns", "base_publisher_key",
+                "base_publisher_key_format", "overlay_mode", "org_md5", "org_sha256");
+        if (!index && Set.of("org_md5", "org_sha256").containsAll(m.keySet())) {
+            if (strings(root, "sabun", "org_md5").isEmpty() && strings(root, "sabun", "org_sha256").isEmpty())
+                throw new IOException("Empty [sabun]: declare org_md5, org_sha256 or a base package");
+            return SabunBinding.EMPTY;
+        }
         String id = selector(m, "base_id");
         if (!ID_PATTERN.matcher(id).matches()) throw new IOException("Invalid sabun.base_id");
         String cid = selector(m, "base_cid");
         String ipns = selector(m, "base_ipns");
-        String pub = selector(m, "base_public_key");
-        validateSelectors(cid, ipns, pub);
+        String key = selector(m, "base_publisher_key");
+        String format = keyFormat(m, "base_publisher_key", key);
+        validateSelectors(cid, ipns, key, format);
         String mode = field(m, "overlay_mode", String.class, index ? "" : "add_only");
         if (!Set.of("add_only", "override").contains(mode)) throw new IOException("Invalid sabun.overlay_mode");
-        return new SabunBinding(id, cid, ipns, pub, mode);
+        return new SabunBinding(id, cid, ipns, key, format, mode);
     }
 
     static List<SubpackageEntry> parseSubpackages(Map<String, Object> root, boolean index) throws IOException {
@@ -212,7 +229,8 @@ public final class ChickPkgToml {
                 }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sm = (Map<String, Object>) m;
-                keys(sm, "subpackages[" + subpackages.size() + "].", "id", "path", "cid", "ipns", "public_key", "required");
+                keys(sm, "subpackages[" + subpackages.size() + "].", "id", "path", "cid", "ipns",
+                        "publisher_key", "publisher_key_format", "required");
                 String subId = field(sm, "id", String.class, "");
                 if (!ID_PATTERN.matcher(subId).matches()) {
                     throw new IOException("Invalid subpackage id: " + subId);
@@ -226,13 +244,14 @@ public final class ChickPkgToml {
                 }
                 String subCid = selector(sm, "cid");
                 String subIpns = selector(sm, "ipns");
-                String subPub = selector(sm, "public_key");
-                validateSelectors(subCid, subIpns, subPub);
+                String subKey = selector(sm, "publisher_key");
+                String subFormat = keyFormat(sm, "publisher_key", subKey);
+                validateSelectors(subCid, subIpns, subKey, subFormat);
                 if (!seenIds.add(subId)) {
                     throw new IOException("Duplicate subpackage id: " + subId);
                 }
                 paths.add(subPath);
-                subpackages.add(new SubpackageEntry(subId, subPath, subCid, subIpns, subPub,
+                subpackages.add(new SubpackageEntry(subId, subPath, subCid, subIpns, subKey, subFormat,
                         field(sm, "required", Boolean.class, true)));
             }
             PathSafety.checkCaseCollisions(paths);
