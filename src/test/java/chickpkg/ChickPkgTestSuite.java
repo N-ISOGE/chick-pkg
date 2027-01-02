@@ -98,6 +98,8 @@ public final class ChickPkgTestSuite {
         run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
         run("Two-file package and signature v4 interoperability", ChickPkgWireV010Test::runAll);
         run("Pre-tag v0.1.0 hardening regressions (WAL, pins, state, stale, config)", ChickPkgHardeningV010Test::runAll);
+        run("Publish scan-reuse, 2-pass hashing, upload tamper detection, oversized chart streaming",
+                ChickPkgTestSuite::testPublishScanReuseAndSinglePassClassification);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
 
@@ -5869,5 +5871,220 @@ public final class ChickPkgTestSuite {
         } finally {
             WalUpdater.deleteTree(root);
         }
+    }
+
+    private static void testPublishScanReuseAndSinglePassClassification() throws Exception {
+        Path root = Files.createTempDirectory("publish-scan-reuse");
+        try {
+            Path data = Files.createDirectory(root.resolve("data"));
+            Path game = Files.createDirectory(root.resolve("game"));
+            Path pack = Files.createDirectory(root.resolve("pack"));
+            Path emptyDir = Files.createDirectory(root.resolve("empty"));
+            Path sigOnlyDir = Files.createDirectory(root.resolve("sig-only"));
+            Path song = Files.createDirectory(pack.resolve("song"));
+            Path nested = Files.createDirectory(pack.resolve("nested-sub"));
+
+            Files.writeString(pack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = \"scan-reuse\"\nname = \"Scan Reuse Pack\"\nversion = \"2026-12-29-r1\"\n");
+            Path bmsFile = song.resolve("chart.bms");
+            Path bmsonFile = song.resolve("chart.bmson");
+            Files.writeString(bmsFile, "#TITLE Reuse\n#STAGEFILE cover.png\n#BMP01 movie.mp4\n");
+            Files.writeString(bmsonFile, "{\"info\":{\"title\":\"Reuse\",\"eyecatch_image\":\"cover.png\"},\"bga\":{\"bga_header\":[{\"id\":1,\"name\":\"movie.mp4\"}]}}");
+            Files.writeString(song.resolve("cover.png"), "png-bytes");
+            Files.writeString(song.resolve("movie.mp4"), "mp4-bytes");
+            Files.writeString(song.resolve("sound.ogg"), "ogg-bytes");
+            // Nested package should be excluded in a single directory listing pass.
+            Files.writeString(nested.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = \"nested-child\"\nname = \"Child\"\nversion = \"2026-12-29-r1\"\n");
+            Files.writeString(nested.resolve("ignored.bms"), "#TITLE Child\n");
+
+            // 1. Single-pass scan populates exact SHA-256 and chart MD5s; ChickPkgIndex.fromScan needs zero chart reads.
+            var scan = BgaClassifier.scanLocalPackage(pack, data);
+            check(scan.excludedNestedPackages().equals(List.of("nested-sub")),
+                    "G40: nested package excluded in single directory listing");
+            check(scan.files().get("song/movie.mp4").category() == ChickPkgManifest.Category.BGA
+                    && scan.files().get("song/cover.png").category() == ChickPkgManifest.Category.OTHER
+                    && scan.files().get("song/sound.ogg").category() == ChickPkgManifest.Category.AUDIO,
+                    "G40: BGA/OTHER/AUDIO classification preserved");
+            check(scan.chartMd5s().size() == 2
+                    && PackageService.md5OfFile(bmsFile).equals(scan.chartMd5s().get("song/chart.bms"))
+                    && PackageService.md5OfFile(bmsonFile).equals(scan.chartMd5s().get("song/chart.bmson")),
+                    "G40: scanLocalPackage populates exact chart MD5s");
+            check(ThreeWayDiff.sha256OfFile(bmsFile).equals(scan.files().get("song/chart.bms").sha256())
+                    && ThreeWayDiff.sha256OfFile(bmsonFile).equals(scan.files().get("song/chart.bmson").sha256()),
+                    "G40: scanLocalPackage populates exact chart SHA-256");
+
+            String indexFromPack = ChickPkgIndex.fromScan(scan, pack).toJson();
+            String indexFromEmpty = ChickPkgIndex.fromScan(scan, emptyDir).toJson();
+            check(indexFromPack.equals(indexFromEmpty),
+                    "G40: ChickPkgIndex.fromScan produces identical JSON without re-reading charts from disk");
+            var legacyScan = new BgaClassifier.ClassifiedPackage(scan.metadata(), scan.files(),
+                    scan.excludedNestedPackages(), scan.cp932Warnings());
+            check(indexFromPack.equals(ChickPkgIndex.fromScan(legacyScan, pack).toJson()),
+                    "G40: ChickPkgIndex.fromScan fallback matches when chartMd5s is empty");
+
+            // 2. LocalPackageSigner.signLocalPackage(pre-scanned) writes & self-verifies without re-scanning payload files.
+            var pubKey = ChickPkgKeyStore.generateKey(data, "g40-pub", KeyScope.publisher);
+            var env = LocalPackageSigner.signLocalPackage(sigOnlyDir, data, scan, pubKey, 0L, "");
+            check(Files.isRegularFile(sigOnlyDir.resolve(ChickPkgIndex.FILE_NAME)),
+                    "G40: pre-scanned signLocalPackage writes signed index without reading payload dir");
+            Files.copy(sigOnlyDir.resolve(ChickPkgIndex.FILE_NAME), pack.resolve(ChickPkgIndex.FILE_NAME),
+                    StandardCopyOption.REPLACE_EXISTING);
+            check(LocalPackageSigner.verifyLocalPackage(pack, pubKey.ipnsId()).valid()
+                    && env.filesDigest().equals(LocalPackageSigner.computeFilesDigest(scan.files())),
+                    "G40: pre-scanned signature verifies against local package");
+            Files.delete(pack.resolve(ChickPkgIndex.FILE_NAME));
+
+            // 3. End-to-end PackagePublisher.publish: 2-pass hashing, KuboClient addDirectory/addDirectoryMeasured,
+            //    and fail-closed upload tamper detection.
+            byte[] payloadBytes = new byte[1024 * 1024];
+            new Random(42L).nextBytes(payloadBytes);
+            Path largePayload = song.resolve("payload.bin");
+            Files.write(largePayload, payloadBytes);
+
+            String fakeCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+            AtomicInteger addCalls = new AtomicInteger();
+            AtomicInteger pinCalls = new AtomicInteger();
+            AtomicInteger mfsCalls = new AtomicInteger();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            try {
+                server.createContext("/api/v0/id", ex -> sendHttpText(ex, 200, "{\"ID\":\"12D3KooWG40Peer\"}"));
+                server.createContext("/api/v0/add", ex -> {
+                    addCalls.incrementAndGet();
+                    try (InputStream in = ex.getRequestBody()) {
+                        in.transferTo(OutputStream.nullOutputStream());
+                    }
+                    sendHttpText(ex, 200, "{\"Name\":\"\",\"Hash\":\"" + fakeCid + "\",\"Size\":\"1024\"}\n");
+                });
+                server.createContext("/api/v0/pin/ls", ex -> sendHttpText(ex, 200, "{\"Keys\":{}}"));
+                server.createContext("/api/v0/pin/add", ex -> {
+                    pinCalls.incrementAndGet();
+                    sendHttpText(ex, 200, "{\"Pins\":[\"" + fakeCid + "\"]}");
+                });
+                server.createContext("/api/v0/files/stat", ex -> sendHttpText(ex, 404, "does not exist"));
+                server.createContext("/api/v0/files/mkdir", ex -> sendHttpText(ex, 200, ""));
+                server.createContext("/api/v0/files/cp", ex -> {
+                    mfsCalls.incrementAndGet();
+                    sendHttpText(ex, 200, "");
+                });
+                server.start();
+
+                URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+                var cfg = ChickPkgConfig.load(data);
+                cfg.kuboEndpoint = endpoint.toString();
+                cfg.save(data);
+
+                // Verify KuboClient.addDirectory (no digests) and addDirectoryMeasured (with digests) both work.
+                try (var kubo = new KuboClient(endpoint, "", true, Duration.ofSeconds(5), Duration.ofSeconds(5))) {
+                    String plainCid = kubo.addDirectory(pack, List.of("chick-pkg.toml", "song/chart.bms"), false, null, null);
+                    check(fakeCid.equals(plainCid), "G40: addDirectory succeeds without computing digests");
+                    var measured = kubo.addDirectoryMeasured(pack, List.of("chick-pkg.toml", "song/chart.bms"),
+                            false, null, null, null);
+                    check(fakeCid.equals(measured.cid())
+                            && ThreeWayDiff.sha256OfFile(bmsFile).equals(measured.streamedDigests().get("song/chart.bms"))
+                            && Files.size(bmsFile) == measured.streamedSizes().get("song/chart.bms"),
+                            "G40: addDirectoryMeasured returns exact streamed digests and sizes");
+                }
+
+                // Tamper between scan and upload must fail closed with "Package changed while uploading" and commit nothing.
+                String originalBms = Files.readString(bmsFile);
+                AtomicBoolean mutated = new AtomicBoolean(false);
+                PackagePublisher.PublishProgress tamperDuringUpload = (stage, done, total, bytes, totalBytes, detail) -> {
+                    if (stage == PackagePublisher.PublishStage.UPLOADING && done == 0
+                            && mutated.compareAndSet(false, true)) {
+                        try {
+                            Files.writeString(bmsFile, originalBms + "#TAMPERED\n");
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    }
+                };
+                expectIOException("Package changed while uploading", () -> PackagePublisher.publish(
+                        data, game, pack, pubKey.keyId(), true, false, null, null, null, null, tamperDuringUpload));
+                check(mutated.get() && pinCalls.get() == 0 && mfsCalls.get() == 0
+                        && ChickPkgConfig.State.load(data).published.isEmpty(),
+                        "G40: upload tamper commits no CID, pin, or MFS link");
+                Files.writeString(bmsFile, originalBms);
+                Files.deleteIfExists(pack.resolve(ChickPkgIndex.FILE_NAME));
+
+                // Clean publish: verify 2-pass hashing (2 disk reads + 1 in-process loopback socket read < 4x payload).
+                long rcharBefore = readProcSelfIoRchar();
+                var pubResult = PackagePublisher.publish(data, game, pack, pubKey.keyId(), true, false, null, null, null);
+                long rcharAfter = readProcSelfIoRchar();
+                check(fakeCid.equals(pubResult.cid()) && pinCalls.get() == 1 && mfsCalls.get() == 1
+                        && LocalPackageSigner.verifyLocalPackage(pack, pubKey.ipnsId()).valid(),
+                        "G40: clean publish succeeds and produces verified signature");
+                if (rcharBefore >= 0 && rcharAfter >= rcharBefore) {
+                    long readDelta = rcharAfter - rcharBefore;
+                    long payloadSize = payloadBytes.length;
+                    check(readDelta >= 2L * payloadSize && readDelta < 4L * payloadSize,
+                            "G40: publish reads payload in 2 passes (rchar delta=" + readDelta + ", payload=" + payloadSize + ")");
+                }
+            } finally {
+                server.stop(0);
+            }
+
+            // 4. Oversized chart file (> MAX_CHART_HEADER_BYTES): bounded heap, exact SHA-256 & MD5, Level 0 video BGA.
+            Path bigPack = Files.createDirectory(root.resolve("big-pack"));
+            Path bigSong = Files.createDirectory(bigPack.resolve("huge"));
+            Files.writeString(bigPack.resolve(ChickPkgToml.FILE_NAME),
+                    "schema = 1\nid = \"big-chart\"\nname = \"Big Chart\"\nversion = \"2026-12-29-r1\"\n");
+            Path bigChart = bigSong.resolve("oversized.bms");
+            long targetSize = BgaClassifier.MAX_CHART_HEADER_BYTES + 64L * 1024L;
+            byte[] chunk = "#00111:01010101010101010101010101010101010101010101010101010101010101\n"
+                    .getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = Files.newOutputStream(bigChart)) {
+                long written = 0;
+                while (written < targetSize) {
+                    int toWrite = (int) Math.min(chunk.length, targetSize - written);
+                    out.write(chunk, 0, toWrite);
+                    written += toWrite;
+                }
+            }
+            Files.writeString(bigSong.resolve("bga.mp4"), "video-bytes");
+            Files.writeString(bigSong.resolve("cover.png"), "image-bytes");
+
+            String expectedBigSha = ThreeWayDiff.sha256OfFile(bigChart);
+            String expectedBigMd5 = PackageService.md5OfFile(bigChart);
+            var bigScan = BgaClassifier.scanLocalPackage(bigPack, data);
+            var bigEntry = bigScan.files().get("huge/oversized.bms");
+            check(bigEntry != null && bigEntry.fileSize() == targetSize
+                    && expectedBigSha.equals(bigEntry.sha256())
+                    && expectedBigMd5.equals(bigScan.chartMd5s().get("huge/oversized.bms")),
+                    "G40: oversized chart preserves exact size, SHA-256, and MD5");
+            check(bigScan.files().get("huge/bga.mp4").category() == ChickPkgManifest.Category.BGA
+                    && bigScan.files().get("huge/cover.png").category() == ChickPkgManifest.Category.OTHER,
+                    "G40: oversized chart falls back to Level 0 video BGA classification");
+            var bigIndex = ChickPkgIndex.fromScan(bigScan, emptyDir);
+            check(bigIndex.charts().size() == 1
+                    && expectedBigMd5.equals(bigIndex.charts().get(0).md5())
+                    && expectedBigSha.equals(bigIndex.charts().get(0).sha256()),
+                    "G40: ChickPkgIndex.fromScan reuses oversized chart MD5 without disk reads");
+        } finally {
+            WalUpdater.deleteTree(root);
+        }
+    }
+
+    private static void sendHttpText(HttpExchange ex, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = ex.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    private static long readProcSelfIoRchar() {
+        Path procIo = Path.of("/proc/self/io");
+        if (!Files.isReadable(procIo)) return -1L;
+        try {
+            for (String line : Files.readAllLines(procIo, StandardCharsets.UTF_8)) {
+                if (line.startsWith("rchar:")) {
+                    return Long.parseLong(line.substring("rchar:".length()).trim());
+                }
+            }
+        } catch (IOException | NumberFormatException ignored) {
+            return -1L;
+        }
+        return -1L;
     }
 }

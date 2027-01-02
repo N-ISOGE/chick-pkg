@@ -22,9 +22,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * BodyPublisher overhead while reporting real-time upload progress and honoring cancellation).
  */
 final class MultipartDirectoryStream extends InputStream {
+    record FileEntry(String normalizedPath, Path resolvedPath) {}
+
     private static final byte[] CRLF = "\r\n".getBytes(StandardCharsets.US_ASCII);
-    private final Path rootDir;
-    private final List<String> paths;
+    private final List<FileEntry> entries;
     private final String boundary;
     private final byte[] closingBoundary;
     private final KuboClient.CancellationToken token;
@@ -47,15 +48,18 @@ final class MultipartDirectoryStream extends InputStream {
     boolean finishedFiles() { return closingQueued; }
     private volatile boolean closed;
 
-    MultipartDirectoryStream(Path rootDir, List<String> paths, String boundary,
-            KuboClient.CancellationToken token, KuboClient.UploadProgress uploadProgress) {
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new AssertionError(e);
+    MultipartDirectoryStream(List<FileEntry> entries, String boundary,
+            KuboClient.CancellationToken token, KuboClient.UploadProgress uploadProgress, boolean computeDigests) {
+        if (computeDigests) {
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new AssertionError(e);
+            }
+        } else {
+            digest = null;
         }
-        this.rootDir = rootDir;
-        this.paths = paths;
+        this.entries = entries;
         this.boundary = boundary;
         this.closingBoundary = ("--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII);
         this.token = token;
@@ -89,16 +93,20 @@ final class MultipartDirectoryStream extends InputStream {
                 if (active != null) {
                     int n = active.read(dst, off + total, len - total);
                     if (n > 0) {
-                        digest.update(dst, off + total, n);
+                        if (digest != null) {
+                            digest.update(dst, off + total, n);
+                        }
                         fileBytes += n;
                         total += n;
                         sentBytes += n;
                         if (uploadProgress != null) {
-                            uploadProgress.onStream(nextIndex, paths.size(), sentBytes, currentPath);
+                            uploadProgress.onStream(nextIndex, entries.size(), sentBytes, currentPath);
                         }
                         continue;
                     }
-                    digests.put(currentPath, HexFormat.of().formatHex(digest.digest()));
+                    if (digest != null) {
+                        digests.put(currentPath, HexFormat.of().formatHex(digest.digest()));
+                    }
                     sizes.put(currentPath, fileBytes);
                     fileBytes = 0;
                     closeCurrentFile();
@@ -106,12 +114,10 @@ final class MultipartDirectoryStream extends InputStream {
                     bufPos = 0;
                     continue;
                 }
-                if (nextIndex < paths.size()) {
-                    currentPath = paths.get(nextIndex++);
-                    Path file = PathSafety.resolveContained(rootDir, currentPath);
-                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-                        throw new IOException("Expected a regular file: " + currentPath);
-                    }
+                if (nextIndex < entries.size()) {
+                    FileEntry entry = entries.get(nextIndex++);
+                    currentPath = entry.normalizedPath();
+                    Path file = entry.resolvedPath();
                     String encoded = URLEncoder.encode(currentPath, StandardCharsets.UTF_8)
                             .replace("%2F", "/").replace("+", "%20")
                             .replace("*", "%2A").replace("%7E", "~");
@@ -130,7 +136,7 @@ final class MultipartDirectoryStream extends InputStream {
                         return total > 0 ? total : -1;
                     }
                     if (uploadProgress != null) {
-                        uploadProgress.onStream(nextIndex, paths.size(), sentBytes, currentPath);
+                        uploadProgress.onStream(nextIndex, entries.size(), sentBytes, currentPath);
                     }
                     continue;
                 }

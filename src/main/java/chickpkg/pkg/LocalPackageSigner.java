@@ -55,6 +55,13 @@ public final class LocalPackageSigner {
         return signScan(packageDir, dataDir, scan, key, minPreviousSignedAt, delegatedIpns);
     }
 
+    public static SignedEnvelope signLocalPackage(Path packageDir, Path dataDir,
+            BgaClassifier.ClassifiedPackage scanned, ChickPkgKeyStore.KeyRecord key,
+            long minPreviousSignedAt, String delegatedIpns) throws IOException {
+        return signScan(packageDir, dataDir, Objects.requireNonNull(scanned, "scanned"),
+                key, minPreviousSignedAt, delegatedIpns);
+    }
+
     /** Commit a package key binding only after the saved index has passed self-verification. */
     public static SignedEnvelope signWithKeys(Path packageDir, Path dataDir, ChickPkgKeyStore.KeyRecord publisher,
             ChickPkgKeyStore.KeyRecord pointer) throws IOException {

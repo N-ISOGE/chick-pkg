@@ -167,8 +167,9 @@ public record ChickPkgIndex(int schemaVersion, String id, String version, String
             else files.add(entry);
             if (f.category() == ChickPkgManifest.Category.CHART) {
                 if (!PathSafety.isChartPath(f.path())) throw new IOException("Invalid chart path: " + f.path());
-                if (f.md5().isEmpty()) throw new IOException("Missing chart MD5: " + f.path());
-                charts.add(new ChartEntry(f.path(), f.md5(), f.sha256(), md5s, shas));
+                String md5 = !f.md5().isEmpty() ? f.md5() : scan.chartMd5s().getOrDefault(f.path(), "");
+                if (md5.isEmpty()) throw new IOException("Missing chart MD5: " + f.path());
+                charts.add(new ChartEntry(f.path(), md5, f.sha256(), md5s, shas));
             }
         }
         if (toml == null) throw new IOException("Missing chick-pkg.toml");
