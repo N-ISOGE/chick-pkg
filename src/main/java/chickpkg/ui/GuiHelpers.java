@@ -18,6 +18,16 @@ import java.util.concurrent.Callable;
 public final class GuiHelpers {
     private GuiHelpers() {}
 
+    /** Default mode in the GUI Add Subscription bar (zero pins and zero disk usage until needed). */
+    public static SubscriptionMode defaultAddSubscriptionMode() {
+        return SubscriptionMode.index_only;
+    }
+
+    /** Most recent sync or resolve timestamp in epoch milliseconds, or 0 when neither is recorded. */
+    public static long lastSyncTimestampMs(long lastSyncEpochMs, long resolvedAtEpochMs) {
+        return Math.max(Math.max(0L, lastSyncEpochMs), Math.max(0L, resolvedAtEpochMs));
+    }
+
     /** {@code ipns://<id>} while the IPNS pointer is active, otherwise the raw CID. */
     public static String resolveShareAddress(String cid, String ipnsId, boolean ipnsPublished) {
         if (hasActiveIpns(ipnsId, ipnsPublished)) return "ipns://" + ipnsId.trim();
@@ -31,6 +41,10 @@ public final class GuiHelpers {
     /** Kubo-contacting actions wait for the worker, for unsaved connection edits, and for a valid target. */
     public static boolean kuboActionDisabled(boolean busy, boolean connectionDirty, boolean targetAvailable) {
         return busy || connectionDirty || !targetAvailable;
+    }
+
+    public static boolean canDismissBannerRow(boolean busy) {
+        return !busy;
     }
 
     public static boolean canAcceptPeer(boolean busy, boolean connectionDirty, String detectedPeerId) {
