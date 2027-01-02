@@ -92,7 +92,8 @@ public final class ChickPkgTestSuite {
         run("Journal, indexed downloads, CLI and pin ownership (Group 38)", ChickPkgJournalCliTest::runAll);
         run("Headless UI models: publish/sync flows, locale chain, badge, structured warnings, DAG signing (Group 39)",
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
-        run("WAL Stage 2 TOCTOU/.orig tracking and appendIpfs WAL recovery (Group 40)",
+        run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
+        run("WAL Stage 2 TOCTOU/.orig tracking and appendIpfs WAL recovery",
                 ChickPkgTestSuite::testWalStage2AndAppendRecovery);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
@@ -1885,6 +1886,40 @@ public final class ChickPkgTestSuite {
         } finally {
             WalUpdater.deleteTree(data);
         }
+    }
+
+    private static void testToml10Boundary() throws Exception {
+        String base = "schema = 1\nid = \"sample\"\n";
+        Map<String, String> v11Vectors = new LinkedHashMap<>();
+        v11Vectors.put("multiline inline table", base + "extra = {\n  a = 1\n}\n");
+        v11Vectors.put("trailing comma in inline table", base + "extra = { a = 1, }\n");
+        v11Vectors.put("\\e escape", base + "name = \"esc\\echar\"\n");
+        v11Vectors.put("\\xHH escape", base + "name = \"hex\\x41char\"\n");
+        v11Vectors.put("HH:MM time literal", base + "release_time = 12:30\n");
+
+        for (var entry : v11Vectors.entrySet()) {
+            String label = entry.getKey();
+            String toml = entry.getValue();
+            IOException codecErr = expectThrows(IOException.class, "TomlCodec rejects " + label,
+                    () -> TomlCodec.parse(toml));
+            String codecMsg = codecErr.getMessage() == null ? "" : codecErr.getMessage();
+            check(codecMsg.startsWith("Invalid TOML syntax:") && codecMsg.contains("TOML 1.0.0"),
+                    "TomlCodec error hint for " + label + ": " + codecMsg);
+
+            IOException pkgErr = expectThrows(IOException.class, "ChickPkgToml rejects " + label,
+                    () -> ChickPkgToml.parse(toml));
+            String pkgMsg = pkgErr.getMessage() == null ? "" : pkgErr.getMessage();
+            check(pkgMsg.startsWith("Invalid TOML syntax:") && pkgMsg.contains("TOML 1.0.0"),
+                    "ChickPkgToml error hint for " + label + ": " + pkgMsg);
+        }
+
+        String validV10 = base + "name = \"hex\\u0041char\"\nextra = { a = 1 }\nrelease_time = 12:30:00\n";
+        var parsedMap = TomlCodec.parse(validV10);
+        check("hexAchar".equals(TomlCodec.asString(parsedMap, "name"))
+                && LocalTime.of(12, 30, 0).equals(parsedMap.get("release_time")),
+                "valid TOML 1.0.0 control vector parses cleanly");
+        var parsedPkg = ChickPkgToml.parse(validV10);
+        check("hexAchar".equals(parsedPkg.name), "ChickPkgToml accepts valid TOML 1.0.0 control vector");
     }
 
     private static void testClassifier() throws Exception {
@@ -4830,7 +4865,7 @@ public final class ChickPkgTestSuite {
                         () -> PackagePublisher.publishIpnsOnly(dataDir, gameDir, "my-pub", cidA, "k", null, null, null, null));
                 check(namePublishCalls.get() == 0, "P0rev: 0 name/publish calls on stale retry");
 
-                // Claude P0 #1: acknowledgePeer persists keyExportPendingPeerId across fresh service/GUI restart
+                // acknowledgePeer persists keyExportPendingPeerId across fresh service/GUI restart
                 peerRef.set("PeerNew");
                 svc.acknowledgePeer("PeerNew");
                 check("PeerNew".equals(ChickPkgConfig.State.load(dataDir).keyExportPendingPeerId),
