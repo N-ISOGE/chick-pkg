@@ -862,7 +862,7 @@ final class ChickPkgWave1bTest {
                 check("size-1048576".equals(first(q, "chunker")), "chunker=size-1048576");
                 check("sha2-256".equals(first(q, "hash")), "hash=sha2-256");
                 check("false".equals(first(q, "trickle")), "trickle=false");
-                check("174".equals(first(q, "max-file-links")), "max-file-links=174");
+                check("1024".equals(first(q, "max-file-links")), "max-file-links=1024");
                 check("0".equals(first(q, "max-directory-links")), "max-directory-links=0");
                 check("256".equals(first(q, "max-hamt-fanout")), "max-hamt-fanout=256");
                 check(expectedPin.equals(first(q, "pin")), "pin=" + expectedPin);
