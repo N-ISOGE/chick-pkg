@@ -174,6 +174,15 @@ public final class ChickPkgConfig {
         return fromMap(root, false);
     }
 
+    void loadAuthToken(Map<?, ?> kubo) throws IOException {
+        String name = field(kubo, "auth_token_env", "").trim();
+        if (name.isEmpty()) return;
+        if (!name.matches("[A-Za-z_][A-Za-z0-9_]{0,127}"))
+            throw new IOException("Invalid auth_token_env: expected an environment variable name ([A-Za-z_][A-Za-z0-9_]*), not a raw token value");
+        authTokenEnv = name;
+        kuboBearerToken = nonNull(System.getenv(name));
+    }
+
     private static ChickPkgConfig fromMap(Map<String, Object> root, boolean stored) throws IOException {
         ChickPkgConfig cfg = new ChickPkgConfig();
         if (!(root.getOrDefault("kubo", Map.of()) instanceof Map<?, ?> k)
@@ -192,13 +201,7 @@ public final class ChickPkgConfig {
             }
         }
         cfg.localNodeOnly = cfg.automatic;
-        cfg.authTokenEnv = field(k, "auth_token_env", "").trim();
-        if (!cfg.authTokenEnv.isEmpty()) {
-            if (!cfg.authTokenEnv.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")) {
-                throw new IOException("Invalid auth_token_env: expected an environment variable name ([A-Za-z_][A-Za-z0-9_]*), not a raw token value");
-            }
-            cfg.kuboBearerToken = nonNull(System.getenv(cfg.authTokenEnv));
-        }
+        cfg.loadAuthToken(k);
         cfg.gatewayFallback = field(p, "gateway_fallback", false);
         cfg.debugLog = field(p, "debug_log", false);
         cfg.includeBga = field(p, "include_bga", true);
@@ -430,12 +433,29 @@ public final class ChickPkgConfig {
     }
 
     public static java.io.Closeable acquireDataLock(Path dataDir) throws IOException {
-        return AtomicFiles.acquireDataLock(dataDir, 0L, null);
+        // Manual recovery takes this lock first, so a pending journal needs the WAL lock before it.
+        boolean holdsWal = AtomicFiles.holdsWalLock(dataDir);
+        if (holdsWal || !hasPendingJournal(dataDir)) {
+            var data = AtomicFiles.acquireDataLock(dataDir, 0L, null);
+            if (holdsWal || !hasPendingJournal(dataDir)) return data;
+            // The journal appeared before the lock was granted: retry in WAL -> data order.
+            data.close();
+        }
+        var wal = AtomicFiles.acquireWalLock(dataDir, 0L, null);
+        try {
+            var data = AtomicFiles.acquireDataLock(dataDir, 0L, null);
+            return () -> {
+                try (wal) { data.close(); }
+            };
+        } catch (IOException | RuntimeException failure) {
+            wal.close();
+            throw failure;
+        }
     }
 
     /** Appends synced chart paths for subsequent --stdio library/added delivery. */
     public static void appendPendingAddedCharts(Path dataDir, List<Path> charts) throws IOException {
-        try (java.io.Closeable lock = acquireDataLock(dataDir)) {
+        try (java.io.Closeable lock = AtomicFiles.acquireDataLock(dataDir, 0L, null)) {
             appendPendingAddedChartsLocked(dataDir, charts);
         }
     }
@@ -454,7 +474,7 @@ public final class ChickPkgConfig {
     }
 
     public static List<Path> drainPendingAddedCharts(Path dataDir) throws IOException {
-        try (var ignored = acquireDataLock(dataDir)) {
+        try (var ignored = AtomicFiles.acquireDataLock(dataDir, 0L, null)) {
             Path outbox = dataDir.resolve("pending-added.jsonl");
             if (!Files.isRegularFile(outbox, LinkOption.NOFOLLOW_LINKS)) return List.of();
             List<String> lines = Files.readAllLines(outbox, StandardCharsets.UTF_8);
