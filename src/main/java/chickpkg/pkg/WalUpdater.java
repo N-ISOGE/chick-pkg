@@ -3,6 +3,7 @@ package chickpkg.pkg;
 import chickpkg.ipfs.KuboClient;
 import chickpkg.ipfs.PathSafety;
 import chickpkg.json.JsonCodec;
+import chickpkg.util.AtomicFiles;
 import chickpkg.util.DebugLog;
 
 import java.io.IOException;
@@ -151,7 +152,7 @@ public final class WalUpdater {
             throw new IOException("Corrupt tx.journal: invalid packageName: " + e.getMessage(), e);
         }
         Object rawKind = obj.get("kind");
-        if (!obj.containsKey("kind")) {
+        if (!obj.containsKey("kind") || "apply".equals(rawKind)) {
             validateRelativePathList(obj, "backups");
             validateRelativePathList(obj, "createdTargets");
             if (obj.get("prevRecord") != null
@@ -247,6 +248,20 @@ public final class WalUpdater {
      * Retains tx.journal if any restore/delete fails.
      */
     public boolean recoverIfNeeded() throws IOException {
+        // No journal, nothing to recover: do not wait for a transfer that holds the WAL lock.
+        if (!ChickPkgConfig.hasPendingJournal(dataDir)) return false;
+        if (AtomicFiles.holdsDataLock(dataDir)) {
+            if (!AtomicFiles.holdsWalLock(dataDir))
+                throw new IllegalStateException("Recovery requires WAL before data lock");
+            return recoverLocked();
+        }
+        try (var wal = AtomicFiles.holdsWalLock(dataDir) ? null : AtomicFiles.acquireWalLock(dataDir);
+             var data = AtomicFiles.acquireDataLock(dataDir)) {
+            return recoverLocked();
+        }
+    }
+
+    private boolean recoverLocked() throws IOException {
         Path jf = journalFile();
         if (!Files.isRegularFile(jf, LinkOption.NOFOLLOW_LINKS)) return false;
 
@@ -384,79 +399,107 @@ public final class WalUpdater {
             String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
             ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress, StagingVerifier verifier) throws IOException {
-        return apply(state, record, targetCid, manifest, plan, seeding, includeBga, cancel, progress, verifier, null);
+        try (var wal = AtomicFiles.acquireWalLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                cancel == null ? null : cancel::isCancelled)) {
+            recoverIfNeeded();
+            return applyLocked(null, state, record, targetCid, manifest, plan, seeding, includeBga, cancel,
+                    progress, verifier, null, false, null);
+        }
     }
 
-    ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
-            String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
-            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
-            KuboClient.ProgressCallback progress, StagingVerifier verifier, String prefetchedToml) throws IOException {
-        return apply(state, record, targetCid, manifest, plan, seeding, includeBga, cancel, progress, verifier,
-                prefetchedToml, false);
-    }
-
-    /**
-     * PARTIAL_APPLY: installs a subset of a generation. Out-of-scope files, chart index entries,
-     * pins and the recorded policy stay as they are. Only managed files in this subset can gain pins.
-     */
-    ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
-            String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, boolean includeBga,
-            KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress, StagingVerifier verifier)
+    // Trust can depend on other packages with the same delegated address. Recheck the package set,
+    // but merge onto fresh peer, publication and reconciliation data written during the transfer.
+    static ChickPkgConfig.State recheck(Path dataDir, ChickPkgConfig cfg, ChickPkgConfig.State before)
             throws IOException {
-        return applyPartial(state, record, targetCid, subset, plan, ChickPkgConfig.Seeding.none, includeBga,
-                cancel, progress, verifier);
+        if (ChickPkgConfig.hasPendingJournal(dataDir)) throw new IOException("Pending transaction during transfer");
+        if (cfg != null) {
+            var latest = ChickPkgConfig.load(dataDir);
+            if (!cfg.subscriptions.equals(latest.subscriptions) || !cfg.ipfsRoot.equals(latest.ipfsRoot)
+                    || cfg.includeBga != latest.includeBga || cfg.preserveOrig != latest.preserveOrig
+                    || cfg.seeding != latest.seeding || !cfg.kuboEndpoint.equals(latest.kuboEndpoint)
+                    || !cfg.authTokenEnv.equals(latest.authTokenEnv)
+                    || !Objects.equals(cfg.kuboBearerToken, latest.kuboBearerToken))
+                throw new IOException("Configuration changed during transfer");
+        }
+        var current = ChickPkgConfig.State.loadSnapshot(dataDir);
+        if (!before.packages.keySet().equals(current.packages.keySet()))
+            throw new IOException("Package set changed during transfer");
+        for (var e : before.packages.entrySet()) {
+            if (!e.getValue().toMap().equals(current.packages.get(e.getKey()).toMap()))
+                throw new IOException("Package changed during transfer");
+        }
+        return current;
     }
 
-    ApplyResult applyPartial(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
-            String targetCid, ChickPkgManifest subset, ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding,
-            boolean includeBga, KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
-            StagingVerifier verifier) throws IOException {
-        var existingRec = state.packages.get(record.id);
-        if (existingRec != null && !existingRec.installRoot.isBlank()
+    @FunctionalInterface
+    interface AfterInstall {
+        void run(ApplyResult result) throws IOException;
+    }
+
+    ApplyResult applyLocked(ChickPkgConfig cfg, ChickPkgConfig.State snapshot,
+            ChickPkgConfig.State.PackageRecord record, String targetCid, ChickPkgManifest manifest,
+            ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding, boolean includeBga,
+            KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
+            StagingVerifier verifier, String prefetchedToml, boolean partial, AfterInstall after) throws IOException {
+        if (!AtomicFiles.holdsWalLock(dataDir) || AtomicFiles.holdsDataLock(dataDir))
+            throw new IllegalStateException("Staging requires only the WAL lock");
+        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
+        checkCancelled(cancel);
+        var existingRec = snapshot.packages.get(record.id);
+        if (partial && existingRec != null && !existingRec.installRoot.isBlank()
                 && !ipfsRoot.equals(Path.of(existingRec.installRoot).toAbsolutePath().normalize()))
             throw new IOException("Refusing partial install across different installRoot: "
                     + existingRec.installRoot + " -> " + ipfsRoot);
-        return apply(state, record, targetCid, subset, plan, seeding, includeBga, cancel,
-                progress, verifier, null, true);
-    }
-
-    private ApplyResult apply(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
-            String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan,
-            ChickPkgConfig.Seeding seeding, boolean includeBga, KuboClient.CancellationToken cancel,
-            KuboClient.ProgressCallback progress, StagingVerifier verifier, String prefetchedToml,
-            boolean partial) throws IOException {
-        long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
-        recoverIfNeeded();
-        checkCancelled(cancel);
-        PackageIndexStore.invalidateStatCache(dataDir, record.id);
-
         String safePkgName = PathSafety.validatePackageName(record.name);
         PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
         Files.createDirectories(ipfsRoot);
-        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
         Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
-        Path payloadDir = stagingDir.resolve("payload");
-        Path rollbackDir = stagingDir.resolve("rollback");
+        // No journal or live package changes until staging and verification succeed.
+        deleteTree(stagingDir);
+        try {
+            var downloads = stage(stagingDir.resolve("payload"), record.id, targetCid, plan,
+                    cancel, progress, verifier, prefetchedToml);
+            try (var data = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled)) {
+                var current = recheck(dataDir, cfg, snapshot);
+                checkCancelled(cancel);
+                ApplyResult result;
+                try {
+                    result = commit(current, record, targetCid, manifest, plan, seeding, includeBga,
+                            cancel, partial, downloads, t0);
+                } catch (IOException | RuntimeException failure) {
+                    // Standalone callers may inspect/recover an interrupted transaction themselves.
+                    if (cfg != null) {
+                        try {
+                            recoverLocked();
+                        } catch (IOException | RuntimeException recovery) {
+                            failure.addSuppressed(recovery);
+                        }
+                    }
+                    throw failure;
+                }
+                snapshot.packages.put(record.id, record);
+                if (after != null) after.run(result);
+                return result;
+            }
+        } catch (IOException | RuntimeException failure) {
+            if (!ChickPkgConfig.hasPendingJournal(dataDir)) {
+                try {
+                    deleteTree(stagingDir);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+    }
 
-        // Snapshot previous PackageRecord for exact state rollback on crash
-        ChickPkgConfig.State.PackageRecord existingInState = state.packages.get(record.id);
-        Map<String, Object> prevRecordSnapshot = existingInState == null ? null : existingInState.toMap();
-
-        List<String> backupRels = new ArrayList<>();
-        List<String> plannedCreatedRels = new ArrayList<>();
-        List<Path> addedCharts = new ArrayList<>();
-        // Three-way diff warnings carry no UI key yet; they are shown verbatim.
-        List<LocalizedMessage> warnings = new ArrayList<>(plan.warnings().stream().map(LocalizedMessage::fallbackOnly).toList());
+    private Map<String, KuboClient.CatResult> stage(Path payloadDir, String id, String targetCid,
+            ThreeWayDiff.DiffPlan plan, KuboClient.CancellationToken cancel, KuboClient.ProgressCallback progress,
+            StagingVerifier verifier, String prefetchedToml) throws IOException {
         Map<String, KuboClient.CatResult> downloadedResults = new LinkedHashMap<>();
         int downloaded = 0;
-        int deleted = 0;
-        int origBackups = 0;
-
-        // Stage 1: STAGING (fetch into isolated payloadDir; verify size/hash/limits + force)
-        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
-        deleteTree(stagingDir);
         Files.createDirectories(payloadDir);
-        Files.createDirectories(rollbackDir);
         long cumulative = 0;
         int totalDownloads = plan.downloads().size();
         for (ThreeWayDiff.PlannedAction act : plan.downloads()) {
@@ -493,19 +536,54 @@ public final class WalUpdater {
             try {
                 verifier.verify(payloadDir);
                 if (customVerifier) {
-                    DebugLog.log("staging.verify", "pkg=" + record.id + " outcome=pass");
+                    DebugLog.log("staging.verify", "pkg=" + id + " outcome=pass");
                 }
             } catch (IOException | RuntimeException e) {
-                deleteTree(stagingDir);
-                ChickPkgConfig.deleteWithBackoff(journalFile());
+                // No journal exists yet, so the staging tree is not part of any transaction.
+                deleteTree(payloadDir.getParent());
                 if (customVerifier) {
-                    DebugLog.log("staging.verify", "pkg=" + record.id + " outcome=fail cleaned=true err="
+                    DebugLog.log("staging.verify", "pkg=" + id + " outcome=fail cleaned=true err="
                             + e.getClass().getSimpleName());
                 }
                 throw e;
             }
         }
 
+        return downloadedResults;
+    }
+
+    private ApplyResult commit(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord record,
+            String targetCid, ChickPkgManifest manifest, ThreeWayDiff.DiffPlan plan, ChickPkgConfig.Seeding seeding,
+            boolean includeBga, KuboClient.CancellationToken cancel, boolean partial,
+            Map<String, KuboClient.CatResult> downloadedResults, long t0) throws IOException {
+        int downloaded = downloadedResults.size();
+        long cumulative = downloadedResults.values().stream().mapToLong(KuboClient.CatResult::bytes).sum();
+        String safePkgName = PathSafety.validatePackageName(record.name);
+        PathSafety.rejectSymlinkOrReparsePoint(ipfsRoot);
+        Path packageDir = PathSafety.validateContainedChildDir(ipfsRoot, safePkgName);
+        Path stagingDir = PathSafety.validateContainedChildDir(ipfsRoot, ".staging-" + safePkgName);
+        Path payloadDir = stagingDir.resolve("payload");
+        Path rollbackDir = stagingDir.resolve("rollback");
+        for (var entry : downloadedResults.entrySet()) {
+            Path staged = PathSafety.resolveContained(payloadDir, entry.getKey());
+            if (!Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(staged) != entry.getValue().bytes())
+                throw new IOException("Staged file changed before commit: " + entry.getKey());
+        }
+        PackageIndexStore.invalidateStatCache(dataDir, record.id);
+        // Snapshot previous PackageRecord for exact state rollback on crash
+        ChickPkgConfig.State.PackageRecord existingInState = state.packages.get(record.id);
+        Map<String, Object> prevRecordSnapshot = existingInState == null ? null : existingInState.toMap();
+
+        List<String> backupRels = new ArrayList<>();
+        List<String> plannedCreatedRels = new ArrayList<>();
+        List<Path> addedCharts = new ArrayList<>();
+        // Three-way diff warnings carry no UI key yet; they are shown verbatim.
+        List<LocalizedMessage> warnings = new ArrayList<>(plan.warnings().stream().map(LocalizedMessage::fallbackOnly).toList());
+        int deleted = 0;
+        int origBackups = 0;
+        writeJournal(Stage.STAGING, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        Files.createDirectories(rollbackDir);
         Files.createDirectories(packageDir);
 
         // Pre-compute plannedCreatedRels and reserve all planned download paths against .orig collisions

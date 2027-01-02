@@ -95,7 +95,8 @@ public final class ChickPkgTestSuite {
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
         run("GUI save and display, CLI compatibility and host byte progress (Group 42)", ChickPkgGuiCliPolishTest::runAll);
-        run("Pure 2-file schema v1 freeze, reserved paths, TOML [x.*] extensions, and Kubo streaming limits (Group 43)",
+        run("WAL/data lock separation and read-only diagnostic export", ChickPkgOpV010Test::runAll);
+        run("Pure 2-file schema v1 freeze, reserved paths, TOML [x.*] extensions, and Kubo streaming limits",
                 ChickPkgTestSuite::testTwoFileSchemaFreeze);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
@@ -790,9 +791,16 @@ public final class ChickPkgTestSuite {
                     session.send(chartResolve(31, "{\"sha256\":\"" + shaB + "\"}"));
                     check("local_hit".equals(JsonCodec.asObject(session.await(31, 1500), "result").get("status")),
                             "control lane answers while a download waits");
-                    long t = System.nanoTime();
-                    expectIOException("already in progress", () -> svc.syncSubscriptions(null, null, null));
-                    long syncWaitNs = System.nanoTime() - t;
+                    // Let the daemon release WAL first so the sync times out specifically on L0.
+                    var error = JsonCodec.asObject(session.await(30, 10000), "error");
+                    var sync = new FutureTask<>(() -> {
+                        long start = System.nanoTime();
+                        expectThrows(AtomicFiles.LockBusyException.class, "sync L0 contention",
+                                () -> svc.syncSubscriptions(null, null, null));
+                        return System.nanoTime() - start;
+                    });
+                    new Thread(sync, "sync-l0-contention").start();
+                    long syncWaitNs = sync.get(6, TimeUnit.SECONDS);
                     check(syncWaitNs >= 1_500_000_000L && syncWaitNs < 5_000_000_000L,
                             "sync waits up to bounded 2s L0 backoff: " + (syncWaitNs / 1_000_000L) + "ms");
                     long tImmediate = System.nanoTime();
@@ -800,12 +808,11 @@ public final class ChickPkgTestSuite {
                             () -> ChickPkgConfig.appendPendingAddedCharts(data, List.of(gammaB)));
                     check(System.nanoTime() - tImmediate < 1_000_000_000L, "outbox writes fail without waiting");
                     var cliSync = JsonCodec.parseObject(cli(data, 1, "sync"));
-                    check(cliSync.get("error").toString().contains("already in progress"), "CLI writes fail immediately");
+                    check(cliSync.get("error").toString().contains("already in progress"), "CLI sync times out on L0");
                     var cliLookup = JsonCodec.parseObject(cli(data, 0, "lookup", "--game-dir", root.toString(),
                             "--sha256", shaB));
                     check(Boolean.TRUE.equals(cliLookup.get("ok")) && "local_hit".equals(cliLookup.get("status")),
                             "CLI lookup is lock-free");
-                    var error = JsonCodec.asObject(session.await(30, 10000), "error");
                     check(error != null && Long.valueOf(StdioDaemon.ERR_PLACEMENT).equals(error.get("code"))
                             && error.get("message").toString().contains("2000 ms")
                             && url.equals(JsonCodec.asObject(error, "data").get("fallbackUrl")),
@@ -3414,9 +3421,19 @@ public final class ChickPkgTestSuite {
             var state = new ChickPkgConfig.State();
             state.packages.put(record.id, record);
             state.save(data);
+            var sawAppendTransfer = new AtomicBoolean();
             TestBody append = () -> new PackageService(data, root).downloadByRequest(
-                    sha256(chart), null, null, ROOT_CID, List.of(md5("parent")), null, null);
+                    sha256(chart), null, null, ROOT_CID, List.of(md5("parent")), null, bytes -> {
+                        try {
+                            check(AtomicFiles.holdsWalLock(data) && !AtomicFiles.holdsDataLock(data)
+                                    && Files.notExists(data.resolve("tx.journal")), "append stages under WAL alone");
+                            sawAppendTransfer.set(true);
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
             expectIOException("Refusing to overwrite existing file", append);
+            check(sawAppendTransfer.get(), "append transfer observed before collision");
             check(Files.notExists(first) && Files.readString(second).equals("old"), "late collision leaves base intact");
 
             cfg.preserveOrig = true;
@@ -5106,10 +5123,10 @@ public final class ChickPkgTestSuite {
                 svc.syncSubscriptions(null, null, null);
                 String stateBeforeCatFault = Files.readString(dataDir.resolve("state.json"), StandardCharsets.UTF_8);
 
-                // Case 1: Kubo cat failure during on-demand staging after tx.journal is written
+                // Case 1: Kubo cat failure during on-demand staging, before any tx.journal is written
                 expectIOException("simulated kubo cat error", () -> svc.downloadByRequest(
                         sha256(onDemandChart), null, cidOnDemand, null, List.of(), null, null));
-                check(sawJournalDuringCatFault.get(), "on-demand rollback: tx.journal existed when cat faulted");
+                check(!sawJournalDuringCatFault.get(), "on-demand rollback: no tx.journal while staging transfers run");
                 check(sawStagingDuringCatFault.get(), "on-demand rollback: .staging-cid-* existed when cat faulted");
                 check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cat fault");
                 check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
@@ -5123,7 +5140,7 @@ public final class ChickPkgTestSuite {
                                 && !ChickPkgConfig.State.load(dataDir).packages.containsKey("sub-cat"),
                         "on-demand rollback: removeSubscription succeeds immediately after cat fault");
 
-                // Case 2: Cancellation during on-demand staging after tx.journal is written
+                // Case 2: Cancellation during on-demand staging, before any tx.journal is written
                 failOnDemandChartCat.set(false);
                 var cancelTok = new KuboClient.CancellationToken();
                 KuboClient.ProgressCallback cancelAfterFirstFile = new KuboClient.ProgressCallback() {
@@ -5142,7 +5159,7 @@ public final class ChickPkgTestSuite {
                 expectThrows(KuboClient.CancelledException.class, "on-demand cancelled during staging",
                         () -> svc.downloadByRequest(
                                 sha256(onDemandChart), null, cidOnDemand, null, List.of(), cancelTok, cancelAfterFirstFile));
-                check(sawJournalDuringCancel.get(), "on-demand rollback: tx.journal existed when cancelled");
+                check(!sawJournalDuringCancel.get(), "on-demand rollback: no tx.journal when cancelled during staging");
                 check(Files.notExists(dataDir.resolve("tx.journal")), "on-demand rollback: tx.journal removed after cancel");
                 check(Files.notExists(gameDir.resolve("ipfs/.staging-" + onDemandPkgId)),
                         "on-demand rollback: .staging-cid-* removed after cancel");

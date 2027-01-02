@@ -250,19 +250,22 @@ public final class PackageService {
             KuboClient.CancellationToken cancel,
             KuboClient.ProgressCallback progress
     ) throws IOException {
-        // Same 2 s L0 backoff as download; in the daemon both run serialized on the download worker.
-        try (AutoCloseable ignored = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+        try (var wal = AtomicFiles.acquireWalLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
                 cancel == null ? null : cancel::isCancelled)) {
-            ChickPkgConfig cfg = config();
-            Path ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+            ChickPkgConfig cfg;
+            Path ipfsRoot;
+            ChickPkgConfig.State state;
+            try (var data = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS,
+                    cancel == null ? null : cancel::isCancelled)) {
+                cfg = config();
+                ipfsRoot = cfg.resolveIpfsRoot(gameBaseDir);
+                new WalUpdater(dataDir, ipfsRoot, null).recoverIfNeeded();
+                state = ChickPkgConfig.State.loadSnapshot(dataDir);
+                cfg.updateSubscriptions(state, dataDir);
+            }
             List<SyncSummary> results = new ArrayList<>();
-            List<Path> allAddedCharts = new ArrayList<>();
-            Throwable syncFailure = null;
             try (KuboClient kubo = openKubo(cfg)) {
                 WalUpdater updater = new WalUpdater(dataDir, ipfsRoot, kubo, WalUpdater.FaultInjector.NONE);
-                updater.recoverIfNeeded();
-                ChickPkgConfig.State state = ChickPkgConfig.State.load(dataDir);
-                cfg.updateSubscriptions(state, dataDir);
                 for (ChickPkgConfig.Subscription sub : cfg.subscriptions) {
                     if (!sub.enabled()) continue;
                     if (targetIdOrNull != null && !targetIdOrNull.isBlank() && !sub.id().equals(targetIdOrNull)) {
@@ -270,25 +273,9 @@ public final class PackageService {
                     }
                     SyncSummary s = syncOne(sub, cfg, state, ipfsRoot, kubo, updater, cancel, progress);
                     results.add(s);
-                    allAddedCharts.addAll(s.addedCharts());
-                }
-            } catch (IOException | RuntimeException e) {
-                syncFailure = e;
-                throw e;
-            } finally {
-                // Earlier packs are already committed even if a later pack failed or was cancelled.
-                try {
-                    ChickPkgConfig.appendPendingAddedChartsLocked(dataDir, allAddedCharts);
-                } catch (IOException flushFailure) {
-                    if (syncFailure == null) throw flushFailure;
-                    syncFailure.addSuppressed(flushFailure);
                 }
             }
             return results;
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage(), e);
         }
     }
 
@@ -328,7 +315,7 @@ public final class PackageService {
             resolvedCid = snapshot ? parsed.target() : kubo.resolveName(parsed.target(), cancel);
         } catch (IOException e) {
             if (kindChanged) throw e;
-            return offlineFallback(state, rec, e);
+            return offlineFallback(cfg, state, rec, e);
         }
 
         Set<String> metadata;
@@ -336,7 +323,7 @@ public final class PackageService {
             metadata = probeRootMetadata(kubo, resolvedCid, cancel).names();
         } catch (IOException e) {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
-            return offlineFallback(state, rec, e);
+            return offlineFallback(cfg, state, rec, e);
         }
         if (!metadata.contains(ChickPkgIndex.FILE_NAME)) {
             throw new IOException("Missing required " + ChickPkgIndex.FILE_NAME + " in remote package root: " + resolvedCid);
@@ -352,7 +339,7 @@ public final class PackageService {
             generation = readGeneration(kubo, resolvedCid, rec.id, rec.name, cancel, metadata);
         } catch (IOException e) {
             if (kindChanged || !isConnectivityFailure(e)) throw e;
-            return offlineFallback(state, rec, e);
+            return offlineFallback(cfg, state, rec, e);
         }
         boolean signed = generation.signature() != null;
         if (!signed && (trust.requiresSignature() || !snapshot)) {
@@ -378,9 +365,13 @@ public final class PackageService {
             rec.lifecycle = rec.lastCid == null || rec.lastCid.isBlank() ? ChickPkgConfig.PackageLifecycle.UNINSTALLED
                     : same || "PARTIAL".equals(rec.installedScope) ? ChickPkgConfig.PackageLifecycle.INSTALLED
                     : ChickPkgConfig.PackageLifecycle.UPDATE_AVAILABLE;
-            saveGeneration(rec, generation);
-            state.packages.put(rec.id, rec);
-            state.save(dataDir);
+            try (var data = AtomicFiles.acquireDataLock(dataDir)) {
+                var current = WalUpdater.recheck(dataDir, cfg, state);
+                saveGeneration(rec, generation);
+                current.packages.put(rec.id, rec);
+                current.save(dataDir);
+                state.packages.put(rec.id, rec);
+            }
             return new SyncSummary(rec.id, rec.name, resolvedCid, sameIndex, 0, 0, 0, List.of(),
                     fallbacks(extraWarnings), extraWarnings);
         }
@@ -393,21 +384,15 @@ public final class PackageService {
         rec.installedScope = cfg.includeBga ? "FULL" : "NON_BGA";
         rec.pendingIndexCid = "";
         rec.lifecycle = ChickPkgConfig.PackageLifecycle.APPLYING;
-        WalUpdater.ApplyResult applied;
-        try {
-            applied = updater.apply(state, rec, resolvedCid, manifest, plan, cfg.seeding, cfg.includeBga, cancel,
-                    progress, WalUpdater.StagingVerifier.NONE, generation.toml());
-        } catch (IOException | RuntimeException failure) {
-            // Roll back incomplete moves before the failed job becomes visible to the caller.
-            try {
-                updater.recoverIfNeeded();
-            } catch (IOException | RuntimeException recovery) {
-                failure.addSuppressed(recovery);
-            }
-            throw failure;
-        }
-        saveGeneration(rec, generation);
-        saveStats(rec, packageDir);
+        var installed = rec;
+        var verified = generation;
+        var applied = updater.applyLocked(cfg, state, rec, resolvedCid, manifest, plan, cfg.seeding,
+                cfg.includeBga, cancel, progress, WalUpdater.StagingVerifier.NONE,
+                generation.toml(), false, result -> {
+                    saveGeneration(installed, verified);
+                    saveStats(installed, packageDir);
+                    ChickPkgConfig.appendPendingAddedChartsLocked(dataDir, result.addedOrUpdatedCharts());
+                });
         // Apply-layer warnings arrive structured from their source; nothing is parsed back from English text.
         List<LocalizedMessage> allWarnings = new ArrayList<>(extraWarnings);
         allWarnings.addAll(applied.warningMessages());
@@ -429,7 +414,7 @@ public final class PackageService {
         return messages.stream().map(LocalizedMessage::fallback).toList();
     }
 
-    private SyncSummary offlineFallback(ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
+    private SyncSummary offlineFallback(ChickPkgConfig cfg, ChickPkgConfig.State state, ChickPkgConfig.State.PackageRecord rec,
             IOException failure) throws IOException {
         if (failure instanceof KuboClient.CancelledException) throw failure;
         var prior = state.packages.get(rec.id);
@@ -437,9 +422,13 @@ public final class PackageService {
         String cid = prior.resolvedCid;
         if (cid.isBlank() && prior.installedScope.isBlank()) cid = prior.lastCid;
         if (cid == null || cid.isBlank()) throw failure;
-        PackageIndexStore.markStale(dataDir, prior.id);
-        prior.stale = true;
-        state.save(dataDir);
+        try (var data = AtomicFiles.acquireDataLock(dataDir)) {
+            var current = WalUpdater.recheck(dataDir, cfg, state);
+            PackageIndexStore.markStale(dataDir, prior.id);
+            prior.stale = true;
+            current.packages.put(prior.id, prior);
+            current.save(dataDir);
+        }
         String reason = String.valueOf(failure.getMessage());
         var warning = LocalizedMessage.of("msg.sync.offlineFallback",
                 "Resolution failed; keeping cached CID " + cid + ": " + reason, cid, reason);
@@ -1104,7 +1093,7 @@ public final class PackageService {
     }
 
     public static Path quarantineCorruptJournal(Path dataDir) throws IOException {
-        try (var lock = AtomicFiles.acquireDataLock(dataDir)) {
+        try (var wal = AtomicFiles.acquireWalLock(dataDir); var lock = AtomicFiles.acquireDataLock(dataDir)) {
             Path journal = dataDir.resolve("tx.journal");
             if (!Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("Missing or unsafe tx.journal");
@@ -1282,11 +1271,15 @@ public final class PackageService {
 
         /** Wire form NONE/PARTIAL/FULL; pre-epic installs stored "" but do have a lastCid. */
         String wireInstalledScope() {
-            String raw = Objects.toString(installedScope, "");
-            if ("PARTIAL".equals(raw)) return "PARTIAL";
-            if ("FULL".equals(raw) || "NON_BGA".equals(raw)) return "FULL";
-            return Objects.toString(lastCid, "").isBlank() ? "NONE" : "FULL";
+            return PackageService.wireInstalledScope(installedScope, lastCid);
         }
+    }
+
+    static String wireInstalledScope(String installedScope, String lastCid) {
+        String raw = Objects.toString(installedScope, "");
+        if ("PARTIAL".equals(raw)) return "PARTIAL";
+        if ("FULL".equals(raw) || "NON_BGA".equals(raw)) return "FULL";
+        return Objects.toString(lastCid, "").isBlank() ? "NONE" : "FULL";
     }
 
     public record PublishedReconcileEntry(
@@ -1482,6 +1475,23 @@ public final class PackageService {
 
     public ReconcileReport reconcile(ChickPkgConfig overrideCfg, String targetIdOrNull, boolean verifyHashes,
             KuboClient.CancellationToken cancel) throws IOException {
+        return reconcile(overrideCfg, targetIdOrNull, verifyHashes, cancel, true);
+    }
+
+    /** Same audit, but takes no locks and never writes state.json. An unusable journal does not block it. */
+    public ReconcileReport reconcileReadOnly(KuboClient.CancellationToken cancel) throws IOException {
+        try (var ignored = DebugLog.suppressForCurrentThread()) {
+            return reconcile(null, null, false, cancel, false);
+        }
+    }
+
+    private java.io.Closeable auditLock(boolean persist, KuboClient.CancellationToken token) throws IOException {
+        return !persist ? null
+                : AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled);
+    }
+
+    private ReconcileReport reconcile(ChickPkgConfig overrideCfg, String targetIdOrNull, boolean verifyHashes,
+            KuboClient.CancellationToken cancel, boolean persist) throws IOException {
         long t0 = DebugLog.isEnabled() ? System.nanoTime() : 0L;
         var token = cancel == null ? new KuboClient.CancellationToken() : cancel;
         token.throwIfCancelled();
@@ -1489,9 +1499,9 @@ public final class PackageService {
         ChickPkgConfig.State state;
         Path journal = dataDir.resolve("tx.journal");
         boolean journalPresent;
-        try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
+        try (var lock = auditLock(persist, token)) {
             cfg = overrideCfg == null ? config() : overrideCfg;
-            state = ChickPkgConfig.State.load(dataDir);
+            state = persist ? ChickPkgConfig.State.load(dataDir) : ChickPkgConfig.State.loadSnapshot(dataDir);
             journalPresent = Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
         }
         Path root = cfg.resolveIpfsRoot(gameBaseDir);
@@ -1615,7 +1625,7 @@ public final class PackageService {
             }
             token.throwIfCancelled();
             long checkedAt = System.currentTimeMillis();
-            try (var lock = AtomicFiles.acquireDataLock(dataDir, AtomicFiles.DEFAULT_LOCK_WAIT_MS, token::isCancelled)) {
+            try (var lock = auditLock(persist, token)) {
                 // Reload without the transient journal lifecycle overlay. Merge only audit metadata.
                 var snapshot = ChickPkgConfig.State.loadSnapshot(dataDir);
                 boolean journalChanged = journalPresent != Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
@@ -1645,13 +1655,13 @@ public final class PackageService {
                                 "msg.reconcile.recheckPublication", "RECHECK: publication changed during audit")));
                     }
                 }
-                if (overrideCfg == null) {
+                if (persist && overrideCfg == null) {
                     if (!peerId.isBlank() && snapshot.lastActivePeerId.isBlank()) snapshot.lastActivePeerId = peerId;
                     snapshot.lastReconciledEpochMs = Math.max(snapshot.lastReconciledEpochMs, checkedAt);
                     snapshot.save(dataDir);
                 }
             }
-            if (DebugLog.isEnabled()) {
+            if (persist && DebugLog.isEnabled()) {
                 var allDrifts = EnumSet.noneOf(DriftKind.class);
                 allDrifts.addAll(keys.drifts);
                 packages.forEach(p -> allDrifts.addAll(p.drifts()));
