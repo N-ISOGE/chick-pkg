@@ -7,6 +7,7 @@ import org.tomlj.TomlArray;
 import org.tomlj.TomlParseError;
 import org.tomlj.TomlParseResult;
 import org.tomlj.TomlTable;
+import org.tomlj.TomlVersion;
 import org.tomlj.TomlWriteOptions;
 
 import java.io.IOException;
@@ -169,16 +170,20 @@ public final class TomlCodec {
         return out;
     }
 
+    private static final String TOML_1_0_HINT =
+            " (TOML 1.0.0 only; TOML 1.1.0 syntax such as multiline/trailing-comma inline tables, \\e/\\xHH escapes, or HH:MM times is not supported)";
+
     private static TomlParseResult parseStrict(String text) throws IOException {
         if (text == null) {
             throw new IOException("TOML input is null");
         }
-        TomlParseResult result = Toml.parse(text);
+        TomlParseResult result = Toml.parse(text, TomlVersion.V1_0_0);
         if (result.hasErrors()) {
             StringBuilder sb = new StringBuilder("Invalid TOML syntax:");
             for (TomlParseError err : result.errors()) {
                 sb.append(' ').append(err).append(';');
             }
+            sb.append(TOML_1_0_HINT);
             throw new IOException(sb.toString());
         }
         return result;
