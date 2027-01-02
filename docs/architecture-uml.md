@@ -10,13 +10,13 @@ This document describes the modular architecture of `chick-pkg` under beatoraja 
 
 | Layer / Module | Package / Classes | Responsibility | Enforced Boundary |
 | --- | --- | --- | --- |
-| **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.JsonCodec`, `chickpkg.toml.TomlCodec`, `chickpkg.ipfs.PathSafety` | Forced temporary writes and per-file replacement (atomic where supported) & NTFS backoff retries, the 2-tier lock hierarchy (`L1` per-IPNS-ID lock `locks/ipns-<id>.lock` acquired before `L0` `chick-pkg.lock`, 25 ms / 2 s backoff, immediate failure on `L0` → `L1`), opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid> <job=…|dl=…>]`, separate `debug.log.lock` for multi-process rotation, Unicode line-separator and query-token redaction), encapsulated Gson (`Strictness.STRICT`) & TomlJ (lossless layout/comment-preserving) codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package; `com.google.gson.*` is confined to `chickpkg.json` and `org.tomlj.*` to `chickpkg.toml` (`verifyArchitectureBoundaries`). |
+| **Leaf Utilities (0 domain deps)** | `chickpkg.util` (`AtomicFiles`, `DebugLog`), `chickpkg.json.JsonCodec`, `chickpkg.toml.TomlCodec`, `chickpkg.ipfs.PathSafety` | Forced temporary writes and per-file replacement (atomic where supported) & NTFS backoff retries, the lock hierarchy `L1 (IPNS or WAL) -> L0 (DATA)` (`locks/ipns-<id>.lock` or `locks/wal.lock` acquired before `chick-pkg.lock`, never both `L1` locks at once, 25 ms / 2 s backoff, `IllegalStateException` on `L0` → `L1`), opt-in 2 MiB rotating redacted `debug.log` (`[<mode>:<pid> <job=…|dl=…>]`, separate `debug.log.lock` for multi-process rotation, Unicode line-separator and query-token redaction), encapsulated Gson (`Strictness.STRICT`) & TomlJ (lossless layout/comment-preserving) codecs, containment & filename guards. | `util`, `json`, `toml` cannot import any other `chickpkg.*` package; `com.google.gson.*` is confined to `chickpkg.json` and `org.tomlj.*` to `chickpkg.toml` (`verifyArchitectureBoundaries`). |
 | **M1. Standalone GUI (`--gui`)** | `chickpkg.ui` (`ChickPkgGui`, `PublishBanner`, `PackageTreeRow`, `PanelText`) | Dependency-free JavaFX 17 Modena 4-card window (`tool.json` `"gui"`): Connection & Storage, Subscriptions/CIDs `TreeView`, Policy, collapsed Publish (with scrollable multi-job `PublishBanner` above Step 1, `absorb_nested`, newline authors, unsaved-form guard, 2-tier **Publisher key** + conditional **Pack IPNS key** selectors, **Manage keys...** dialog with Rename/Delete/Recovery export & import (listing uses sidecars for paired keys and reads single-file legacy records), endpoint+PeerID export snapshot), and 2-row footer (wrapping variable-height status row + priority `Debug log`/`Close` row). | Runs in its own JVM process; zero Kubo RPC on open; single serialized daemon worker; cannot import `chickpkg.rpc`. |
-| **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`download`, `library/added`, control RPCs), `--gui` standalone window, and `--cli` one-shot JSON scripting commands (including 2-tier key lifecycle commands `key-gen`, `key-list`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-recovery`, `key-import-kubo`, and operator commands `remove [--keep-pins]`, `mfs-detach`, `journal-quarantine`). `StdioDaemon` serializes the `L0` transfer writers (`download`, `pack.syncNow`) on a dedicated download worker, runs maintenance jobs (`pack.reconcile`, `ipfs.pinControl` `pin`/`unpin`) on a separate maintenance worker, and read-only controls on a 2-thread pool. | `stdout` strictly NDJSON/JSON; logs strictly on `stderr` (or opt-in `debug.log`). `chickpkg.rpc` cannot import `javafx.*` or `chickpkg.ui`. |
-| **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgManifest`, `ChickPkgIndex`, `BgaClassifier`, `GlobMatcher`, `ThreeWayDiff`) | `./chick-pkg.toml` fail-closed typed parsing (single `<year>-<month>-<day>[-<tag>]` version grammar), OS-independent `GlobMatcher` (`/` separator, case-insensitive, `\` escapes, `**` segments) shared by `[ignore].patterns`, `[bga].include`/`exclude` and `[preserve].paths`, leaf chart reverse-tracing for BGA ownership at any depth, video BGA detection with author overrides for non-video files, 2-tier ignores, reserved-metadata-path guards (`PathSafety.isReservedMetadataPath` rejects every case variant of root `chick-pkg.toml`, `chick-pkg-index.json` and `chick-pkg-sig.json` as payload) and data-directory overlap guards, the derived package index `chick-pkg-index.json` (`ChickPkgIndex`, `schemaVersion: 1`; `files[]`, `toml` descriptor and `charts[]` cross-checked against `files[]`), 3-way SHA-256 diff planning with an optional stat-cache hint. | Pure classification, index parsing and diff planning with no Kubo RPC mutations. |
-| **M4. Identity & Trust** | `chickpkg.crypto` (`ChickPkgKeyStore`, `PackageSigner`, `PublisherProfileMeta`, `PublisherSigner`, `PublisherIdentityStore`, `KeySyncBackend`) | 2-tier TUF-lite portable keystore (`<dataDir>/keys/<keyId>.meta.json` public metadata checked against the secret at load + `<keyId>.json` secret record with best-effort POSIX `0600` / Windows owner-only ACL hardening; offline `publisher` keys never exported to Kubo; optional online `package` keys bound 1:1 via `bound_package_id` and never signing packages; `chickpkg-key-v1:` PBKDF2-HMAC-SHA256 + AES-256-GCM recovery codes; reserved `KeySyncBackend` slot), `k51...` CIDv1 derivation, `chick-pkg-sig.json` (`SIG_SCHEMA = 1`, `chick-pkg-sig-v3` payload with unconditional `delegated_ipns`; files digest excludes `chick-pkg-index.json` and `chick-pkg-sig.json`; signature reuse, monotonic `signed_at`, post-sign self-verification), `AuthoringState` (`DRAFT`/`INDEXED`/`SIGNED`/`DIRTY`/`INVALID`), 2-layer delegated IPNS + TOFU verification, rollback & subpackage chain verification. | Clean public/secret boundary (`PublisherProfileMeta` / `PublisherSigner` / `PublisherIdentityStore`); uses `util.AtomicFiles` directly; forbidden from importing `ChickPkgConfig` (`verifyArchitectureBoundaries`). |
-| **M5. Domain Core (State, WAL, Pin/MFS, Sync, Download, Publish)** | `chickpkg.pkg` (`ChickPkgConfig`, `PackageService`, `PackageIndexStore`, `ChartDownloadService`, `WalUpdater`, `PinOwnership`, `PackagePublisher`) | `config.toml` (`[[subscriptions]]` `source_kind` = `snapshot`\|`subscription`, `mode` = `full_install`\|`index_only`) & `state.json` v2 (per-PeerID Kubo tracking, `OwnerKey`, `resolvedPins`, `installRoot`, `keyExportPendingPeerId`, `.v1.bak`, fail-closed `schemaVersion`, indexed-sync `PackageRecord` fields `installedScope`, `resolvedCid`, `resolvedAtEpochMs`, `stale`, `pendingIndexCid`, and 2-tier `PublishedRecord` fields `keyId`, `signerIpnsId`, `ipnsKeyId`, `ipnsKeyName`, `ipnsId`), local 4-stage WAL + idempotent `ROLLED_BACK` recovery + `PARTIAL_APPLY` for song-unit installs (`WalUpdater`), remote Kubo pin/MFS guard (`PinOwnership`), indexed subscription sync (`RESOLVING` then `STAGING`), 2-layer `ipns://k51...` verification, offline fallback, `verifyOffline`, `reconcile` (Kubo key drift checks `package` keys only; `IPNS_PENDING` only when `!ipnsPublished && !ipnsId.isBlank()`) and explicit `convertSubscriptionSource` (`PackageService`), per-subscription artifacts `<dataDir>/indexes/<id>.json`, `signatures/<id>.json` and the volatile stat cache `cache/<id>.json` (`PackageIndexStore`), the four-step on-demand `download`, lock-free read-only `chart.resolve` and append diffs (`ChartDownloadService`), and 2-tier signing/streaming upload/delegated IPNS publishing (`PackagePublisher`). `state.json` records keep unknown nested fields across rewrites. | Clean separation of local file WAL (`WalUpdater`) vs remote Kubo pins/MFS (`PinOwnership`) vs on-demand downloads (`ChartDownloadService`) vs per-subscription artifacts (`PackageIndexStore`). Signatures and indexes are never written inside `<ipfsRoot>/<name>/`. |
-| **M6. IPFS / Kubo Transport** | `chickpkg.ipfs` (`KuboClient`, `MultipartDirectoryStream`, `PathSafety`) | POST-only Kubo HTTP RPC v0 client (loopback discovery, single-stream 256 KiB buffered `MultipartDirectoryStream` that records a per-file SHA-256 and size while uploading with `pin=false`, 64-arg batched `findMissingPins`, `pinType`, `pinAddResolved`, `filesStat`/`filesRmIfMatches`/`mfsLinkPathChecked`, `tryPeerId`, `namePublish` (verifies the returned `Name`/`Value`; a lost response is `RemoteOutcomeUnknownException`), idle watchdog, bulk log noise suppression). | `chickpkg.ipfs` may import only `chickpkg.json` and `chickpkg.util` (never higher layers). |
+| **M2. Protocol & CLI Entrypoint** | `chickpkg.Main`, `chickpkg.rpc.StdioDaemon` | Entrypoint for `--stdio` persistent NDJSON JSON-RPC 2.0 daemon (`download`, `library/added`, control RPCs), `--gui` standalone window, and `--cli` one-shot JSON scripting commands (including 2-tier key lifecycle commands `key-gen`, `key-list`, `key-rename`, `key-delete`, `key-export-recovery`, `key-import-recovery`, `key-import-kubo`, and operator commands `remove [--keep-pins]`, `mfs-detach`, `journal-quarantine`, `diag-export`). `StdioDaemon` serializes the WAL-lock transfer writers (`download`, `pack.syncNow`) on a dedicated download worker, runs maintenance jobs (`pack.reconcile`, `ipfs.pinControl` `pin`/`unpin`) on a separate maintenance worker, and read-only controls on a 2-thread pool. | `stdout` strictly NDJSON/JSON; logs strictly on `stderr` (or opt-in `debug.log`). `chickpkg.rpc` cannot import `javafx.*` or `chickpkg.ui`. |
+| **M3. Metadata & Classifier** | `chickpkg.pkg` (`ChickPkgToml`, `ChickPkgIndex`, `BgaClassifier`, `GlobMatcher`, `ThreeWayDiff`) | `./chick-pkg.toml` fail-closed typed TOML 1.0.0 parsing (unknown keys rejected outside `[etc.*]`, single `<year>-<month>-<day>[-<tag>]` version grammar), OS-independent `GlobMatcher` (`/` separator, case-insensitive, `\` escapes, `**` segments) shared by `[ignore].patterns`, `[bga].include`/`exclude` and `[preserve].paths`, leaf chart reverse-tracing for BGA ownership at any depth, video BGA detection with author overrides for non-video files, 2-tier ignores, reserved-metadata-path guards (`PathSafety.isReservedMetadataPath` rejects every case variant of root `chick-pkg.toml` and `chick-pkg-index.json` and of the retired names `chick-pkg-sig.json`, `chick-pkg.sig.json`, `chick-pkg.json` and `chick-pkg.manifest.json` as payload) and data-directory overlap guards, the derived package index `chick-pkg-index.json` (`ChickPkgIndex`, `schemaVersion: 1`; `files[]`, `toml` descriptor, `charts[]` matched 1:1 with the chart files, and the embedded `signature`), 3-way SHA-256 diff planning with an optional stat-cache hint. | Pure classification, index parsing and diff planning with no Kubo RPC mutations. |
+| **M4. Identity & Trust** | `chickpkg.crypto` (`ChickPkgKeyStore`, `PackageSigner`, `PublisherProfileMeta`, `PublisherSigner`, `PublisherIdentityStore`, `KeySyncBackend`) | 2-tier TUF-lite portable keystore (`<dataDir>/keys/<keyId>.meta.json` public metadata checked against the secret at load + `<keyId>.json` secret record with best-effort POSIX `0600` / Windows owner-only ACL hardening; offline `publisher` keys never exported to Kubo; optional online `package` keys bound 1:1 via `bound_package_id` and never signing packages; `chickpkg-key-v1:` PBKDF2-HMAC-SHA256 + AES-256-GCM recovery codes; reserved `KeySyncBackend` slot), `k51...` CIDv1 derivation, the `signature` object embedded in `chick-pkg-index.json` (`chick-pkg-sig-v4` payload with unconditional frames over `files_digest` and `charts_digest`; `files_digest` excludes `chick-pkg-index.json`; signature reuse, monotonic `signed_at`, post-sign self-verification), `AuthoringState` (`DRAFT`/`INDEXED`/`SIGNED`/`DIRTY`/`INVALID`), 2-layer delegated IPNS + TOFU verification, rollback & subpackage chain verification. | Clean public/secret boundary (`PublisherProfileMeta` / `PublisherSigner` / `PublisherIdentityStore`); uses `util.AtomicFiles` directly; forbidden from importing `ChickPkgConfig` (`verifyArchitectureBoundaries`). |
+| **M5. Domain Core (State, WAL, Pin/MFS, Sync, Download, Publish)** | `chickpkg.pkg` (`ChickPkgConfig`, `PackageService`, `PackageIndexStore`, `ChartDownloadService`, `WalUpdater`, `PinOwnership`, `PackagePublisher`) | `config.toml` (`[ui] locale`, `[[subscriptions]]` `source_kind` = `snapshot`\|`subscription`, `mode` = `full_install`\|`index_only`) & `state.json` v2 (per-PeerID Kubo tracking, `OwnerKey`, `resolvedPins`, `installRoot`, `keyExportPendingPeerId`, `.v1.bak`, fail-closed `schemaVersion`, indexed-sync `PackageRecord` fields `installedScope`, `resolvedCid`, `resolvedAtEpochMs`, `stale`, `pendingIndexCid`, and 2-tier `PublishedRecord` fields `keyId`, `signerIpnsId`, `ipnsKeyId`, `ipnsKeyName`, `ipnsId`), local 4-stage WAL + idempotent `ROLLED_BACK` recovery + `PARTIAL_APPLY` for song-unit installs + the `append` journal kind for legacy diffs (`WalUpdater`), remote Kubo pin/MFS guard (`PinOwnership`), indexed subscription sync (`RESOLVING` then `STAGING`), 2-layer `ipns://k51...` verification, offline fallback, `verifyOffline`, `reconcile` (Kubo key drift checks `package` keys only; `IPNS_PENDING` only when `!ipnsPublished && !ipnsId.isBlank()`) and explicit `convertSubscriptionSource` (`PackageService`), per-subscription artifacts `<dataDir>/indexes/<id>.json` (with the embedded signature) and the volatile stat cache `cache/<id>.json` (`PackageIndexStore`), the four-step on-demand `download`, lock-free read-only `chart.resolve` and append diffs (`ChartDownloadService`), and 2-tier signing/streaming upload/delegated IPNS publishing (`PackagePublisher`). Package, publication and peer records keep unknown fields across rewrites; file entries carry only explicit fields such as `sourceCid`. | Clean separation of local file WAL (`WalUpdater`) vs remote Kubo pins/MFS (`PinOwnership`) vs on-demand downloads (`ChartDownloadService`) vs per-subscription artifacts (`PackageIndexStore`). Verified indexes are never written inside `<ipfsRoot>/<name>/`. |
+| **M6. IPFS / Kubo Transport** | `chickpkg.ipfs` (`KuboClient`, `MultipartDirectoryStream`, `PathSafety`) | POST-only Kubo HTTP RPC v0 client (loopback discovery, single-stream 256 KiB buffered `MultipartDirectoryStream` that records a per-file SHA-256 and size while uploading with `pin=false`, 64-arg batched `findMissingPins` and `pinType` (explicit pins only, `type=recursive` then `type=direct`), `pinAddResolved`, `filesStat`/`filesRmIfMatches`/`mfsLinkPathChecked`, `tryPeerId`, `namePublish` (verifies the returned `Name`/`Value`; a lost response is `RemoteOutcomeUnknownException`), idle watchdog, bulk log noise suppression). | `chickpkg.ipfs` may import only `chickpkg.json` and `chickpkg.util` (never higher layers). |
 
 ```mermaid
 flowchart TB
@@ -24,7 +24,7 @@ flowchart TB
     M1["M1. Standalone GUI (--gui)<br/>ChickPkgGui · PublishBanner · PackageTreeRow · PanelText"]
     M2["M2. Protocol & CLI (--stdio / --cli)<br/>Main · StdioDaemon"]
     M5["M5. Domain Core (pkg)<br/>PackageService · ChartDownloadService · PackagePublisher<br/>PackageIndexStore · WalUpdater · PinOwnership · ChickPkgConfig"]
-    M3["M3. Metadata & Diff (pkg)<br/>ChickPkgToml · ChickPkgManifest · ChickPkgIndex · BgaClassifier · ThreeWayDiff"]
+    M3["M3. Metadata & Diff (pkg)<br/>ChickPkgToml · ChickPkgIndex · BgaClassifier · ThreeWayDiff"]
     M4["M4. Identity & Trust (crypto)<br/>ChickPkgKeyStore · PackageSigner<br/>PublisherIdentityStore · PublisherProfileMeta · PublisherSigner · KeySyncBackend"]
     M6["M6. IPFS Transport (ipfs)<br/>KuboClient · MultipartDirectoryStream · PathSafety"]
     LEAF["Zero-Domain Leaves<br/>util.AtomicFiles · util.DebugLog · json.JsonCodec · toml.TomlCodec"]
@@ -68,7 +68,7 @@ flowchart LR
     subgraph Core["Shared Core inside chick-pkg.jar (Java 17 + Gson 2.15.0 + TomlJ 2.2.0, no other runtime deps)"]
         SVC["PackageService (Indexed Sync, verifyOffline, Source Conversion, Snapshot Reconcile, UnpinScope, Remove/releasePins, MFS Detach, Journal Quarantine, Key Gate)"]
         CDS["ChartDownloadService (4-step download, chart.resolve, StagingVerifier, appendIpfs)"]
-        IDX["PackageIndexStore + ChickPkgIndex (indexes/, signatures/, cache/)"]
+        IDX["PackageIndexStore + ChickPkgIndex (indexes/, cache/)"]
         PUB["PackagePublisher (Meta, Sign, Upload, MFS, IPNS, publishIpnsOnly)"]
         PIN["PinOwnership (Shared-CID Pins, CID-Guarded MFS)"]
         WAL["WalUpdater (4-Stage Local WAL v3, PARTIAL_APPLY, ROLLED_BACK, Junction-Safe deleteTree)"]
@@ -77,8 +77,8 @@ flowchart LR
         UTIL["AtomicFiles + DebugLog"]
     end
 
-    subgraph Storage["Local Filesystem (Shared Data Dir + L1 locks/ipns-id.lock → L0 chick-pkg.lock)"]
-        DATA["tools/chick-pkg/data/ (config.toml, state.json v2, tx.journal v3, keys/<keyId>.meta.json + .json, indexes/<id>.json, signatures/<id>.json, cache/<id>.json, locks/, debug.log, debug.log.lock)"]
+    subgraph Storage["Local Filesystem (Shared Data Dir + L1 locks/ipns-id.lock or locks/wal.lock → L0 chick-pkg.lock)"]
+        DATA["tools/chick-pkg/data/ (config.toml, state.json v2, tx.journal v3, keys/<keyId>.meta.json + .json, indexes/<id>.json, cache/<id>.json, locks/, debug.log, debug.log.lock)"]
         GAME["<gameRoot>/ipfs/<pack>/ (Songs, Charts, Stagefiles, Optional Video BGA)"]
     end
 
@@ -200,17 +200,19 @@ classDiagram
         +int schemaVersion
         +String id
         +String version
+        +String packageKind
+        +FileEntry toml
         +List~ChartEntry~ charts
         +List~FileEntry~ files
+        +Signature signature
         +parse(json)$ ChickPkgIndex
         +fromScan(scan, dir)$ ChickPkgIndex
-        +toManifestFiles() Map
+        +files() Map
     }
 
     class PackageIndexStore {
-        +saveVerifiedGeneration(dataDir, stored, rawSig)$ void
+        +saveVerifiedGeneration(dataDir, stored)$ void
         +loadIndex(dataDir, id)$ Optional~StoredIndex~
-        +loadSignature(dataDir, id)$ Optional~String~
         +markStale(dataDir, id)$ void
         +deletePackageArtifacts(dataDir, id)$ void
         +loadStatCache(...)$ Map~String,CachedStat~
@@ -229,7 +231,7 @@ classDiagram
         +signLocalPackage(dir, dataDir, key, minPreviousSignedAt, delegatedIpns) SignedEnvelope
         +canReuseExistingSignature(dir, scan, key, delegatedIpns) SignedEnvelope
         +verifyLocalPackage(dir, trusted, expectedDelegatedIpns) VerificationResult
-        +verifyEnvelope(env, id, version, scope, digest, subs, trusted, expectedDelegatedIpns) VerificationResult
+        +verifyEnvelope(env, id, version, packageKind, scope, filesDigest, chartsDigest, sabun, subs, trusted, expectedDelegatedIpns) VerificationResult
         +evaluateAuthoringState(dir) AuthoringState
     }
 
@@ -301,7 +303,7 @@ classDiagram
 
     class WalUpdater {
         +recoverIfNeeded() boolean
-        +apply(state, rec, cid, manifest, plan, seeding, includeBga, cancel, progress, verifier) ApplyResult
+        +apply(state, rec, cid, files, plan, seeding, includeBga, cancel, progress, verifier) ApplyResult
         ~applyPartial(state, rec, cid, subset, plan, includeBga, cancel, progress, verifier) ApplyResult
         +nextOrigPath(pkgDir, target, reserved) Path
         +deleteTree(dir) void
@@ -455,18 +457,21 @@ sequenceDiagram
     Gui->>Pub: publish(publisherKeyId, ipnsKeyId, ..., approval, token, progress)
     Pub->>KS: loadKey(publisherKey) + verifyKeyPair (offline publisher key only)
     opt publishIpns == true
-        Pub->>KS: loadKey(ipnsKey) + verifyKeyPair (package-scope key only, 1:1 bound_package_id)
+        Pub->>KS: loadKey(ipnsKey) + verifyKeyPair + checkBinding (read-only, package-scope key, 1:1 bound_package_id)
     end
     Pub->>Signer: scanLocalPackage + canReuseExistingSignature(delegatedIpns), else signLocalPackage(..., delegatedIpns)
-    Note over Signer: chick-pkg-sig-v3 with delegated_ipns; signed_at = max(now, prev + 1); post-sign self-verification
+    Note over Signer: chick-pkg-sig-v4 over files_digest and charts_digest, signed_at = max(now, prev + 1)
+    Signer->>Signer: write chick-pkg-index.json once with the embedded signature, re-read and self-verify
+    opt publishIpns == true
+        Pub->>KS: bindPackageId (short L0 section, only after self-verification)
+    end
     Pub->>Kubo: id (PeerID pre-check when seeding is kept, detects an unavailable peer before upload; no lock held)
-    Pub->>Kubo: POST /api/v0/add (256 KiB single-stream MultipartDirectoryStream incl. chick-pkg-index.json + chick-pkg-sig.json, pin=false)
+    Pub->>Kubo: POST /api/v0/add (256 KiB single-stream MultipartDirectoryStream incl. chick-pkg-index.json, pin=false, explicit unixfs-v1-2025 parameters)
     Kubo-->>Pub: root CID + streamed per-file SHA-256 and sizes (UploadProgress updates PublishBanner every >=180ms)
-    Pub->>Pub: write chick-pkg-index.json (derived from the scan) before signing
-    Pub->>Pub: compare streamed hashes with the signed index, chick-pkg-index.json bytes and chick-pkg-sig.json bytes (abort before any commit)
+    Pub->>Pub: compare streamed hashes with the scanned files and the exact chick-pkg-index.json bytes (abort before any commit)
     Note over Pub,Pin: Phase 1 commit, one L0 section (2 s backoff, not held during the upload): republish guard, then pin/add + release old pin + MFS link + state.json commit
     Pub->>Pin: replacePins + safeMfsLink(/chick-pkg/pub/<id>) [files/stat + filesRmIfMatches guard, and after a failed replacement files/stat decides whether the old link is restored]
-    Pub->>Pub: Persist state.json v2 (published.<id> with keyId, signerIpnsId, ipnsKeyId, ipnsKeyName, ipnsId, publishedFilesDigest, signedAtEpochMs, cidProfile; ipnsPublished=false) BEFORE IPNS, then report CID_COMMITTED
+    Pub->>Pub: Persist state.json v2 (published.<id> with keyId, signerIpnsId, ipnsKeyId, ipnsKeyName, ipnsId, publishedFilesDigest, signedAtEpochMs, cidProfile, lastSignerIpnsId, lastPublishedIpnsId; ipnsPublished=false) BEFORE IPNS, then report CID_COMMITTED
     opt publishIpns == true
         Note over Pub,Kubo: Phase 2: take L1 (per package IPNS ID, cancellable), re-check the current CID in a short L0 section, then work OUTSIDE L0
         Pub->>Kubo: key/list -> (if absent: verifyKeyExportTarget + key/import package key ONLY) -> name/publish (up to 5 min)
@@ -491,23 +496,27 @@ sequenceDiagram
     participant Diff as ThreeWayDiff
     participant Wal as WalUpdater
 
+    Note over Svc: take L1 locks/wal.lock for the whole sync, then a short L0 section recovers the journal and loads a snapshot
     Note over Svc: source_kind (snapshot or subscription) must match the address
     Svc->>Kubo: name/resolve (subscription) or literal CID (snapshot)
-    alt resolution or root listing unreachable and a recorded generation exists
+    alt name/resolve (IPNS or DNSLink) fails and a recorded generation exists
         Svc->>Store: markStale(id)
-        Svc-->>Svc: keep recorded CID, record.stale = true, upToDate = true + warning
+        Svc-->>Svc: keep recorded CID, record.stale = true, resolvedAtEpochMs unchanged, upToDate = true + warning
+    else root or metadata unreachable after resolution and a recorded generation exists
+        Svc-->>Svc: keep recorded CID, stale unchanged, upToDate = true + warning
     else reachable
-        Note over Svc,Kubo: RESOLVING reads only 3 small files
-        Svc->>Kubo: cat chick-pkg-index.json, chick-pkg.toml, chick-pkg-sig.json (16 MiB cap each)
-        Svc->>Svc: ChickPkgIndex.parse, bind TOML, rebuild files_digest, verify Ed25519 signature and trust rules
+        Note over Svc,Kubo: RESOLVING reads only 2 small files
+        Svc->>Kubo: cat chick-pkg-index.json, chick-pkg.toml (16 MiB cap each)
+        Svc->>Svc: ChickPkgIndex.parse, bind TOML, rebuild files_digest and charts_digest, verify the embedded Ed25519 signature and trust rules
         alt mode = index_only
-            Svc->>Store: saveVerifiedGeneration (signature first, index last)
+            Svc->>Store: saveVerifiedGeneration (one atomic index write)
             Svc->>Svc: pendingIndexCid = resolvedCid, no installed file, pin or MFS change
         else mode = full_install
             Svc->>Store: loadStatCache (only if same CID, digest and ipfs_root)
             Svc->>Diff: compute(H1, H2, dir, includeBga, preserveOrig, hints)
-            Note over Svc,Wal: STAGING fetches only changed files once, TOML reused from RESOLVING
+            Note over Svc,Wal: STAGING download and StagingVerifier run outside L0, changed files once, TOML reused from RESOLVING
             Svc->>Wal: apply(...), installedScope = FULL or NON_BGA
+            Note over Wal: one L0 section: re-check, STAGING journal, BACKUP_OLD, MOVED_NEW, reconcilePins, state.save, COMMITTED
             Wal-->>Svc: COMMITTED (stat cache invalidated at start)
             Svc->>Store: saveVerifiedGeneration + saveStatCache
         end
@@ -527,17 +536,17 @@ sequenceDiagram
 
     Host->>Daemon: chart.resolve {sha256 or md5, includeParent?}
     Daemon->>Cds: resolveReadOnly (control pool, 9 s deadline)
-    Note over Cds: no chick-pkg.lock, no WAL recovery, no network, no writes
+    Note over Cds: no lock, no WAL recovery, no network, no writes
     Cds->>Store: read indexes/*.json (tx.journal checked before and after)
     Cds-->>Host: status local_hit / index_hit / not_found / stale_local, at most 32 candidates
 
     Host->>Daemon: download {sha256 or md5, hints}
     Daemon->>Cds: downloadByRequest (download worker, independent of the maintenance worker)
-    Cds->>Cds: acquire data lock (25 ms polls up to 2,000 ms, else -32004 + fallbackUrl)
+    Cds->>Cds: acquire locks/wal.lock, then short L0 sections (25 ms polls up to 2,000 ms, else -32004 + fallbackUrl)
     Cds->>Cds: 1. local chartHashIndex, fresh hash verify (at most 16 MiB)
     Cds->>Cds: 2. resolveChartSource over indexes (signed, then config order, then ID)
     alt a stored index lists the chart
-        Cds->>Kubo: fetch only the chart's song unit
+        Cds->>Kubo: fetch only the chart's song unit (outside L0)
         Cds->>Wal: applyPartial + StagingVerifier (requested hash must match)
         opt seeding = installed_only
             Wal->>Kubo: add song file pins, retain earlier generations (no MFS)
@@ -561,7 +570,7 @@ sequenceDiagram
     participant Svc as PackageService
     participant Kubo as Kubo RPC
 
-    Note over Host,Kubo: pack.syncNow holds L0 across its transfer, so it runs on DW in arrival order with download
+    Note over Host,Kubo: pack.syncNow holds locks/wal.lock (not L0) across its transfer, so it runs on DW in arrival order with download
     Host->>Daemon: pack.reconcile
     Daemon-->>Host: accepted, jobId, jobState ACCEPTED
     Daemon->>MW: job (one at a time, FIFO)
@@ -574,7 +583,7 @@ sequenceDiagram
     Svc->>Svc: short L0 section (2 s backoff) merges lastReconciledEpochMs and a blank lastActivePeerId
     Svc->>Svc: entries changed since the snapshot get the RECHECK drift, IPNS_PENDING marks unpublished CIDs
     MW-->>Host: chickpkg/jobStatus SUCCEEDED with the ReconcileReport
-    Note over Host,Kubo: unpin uses the maintenance queue too. Its Kubo ownership changes can hold L0 and delay downloads.
+    Note over Host,Kubo: unpin uses the maintenance queue too. Its Kubo ownership changes can hold L0 and delay the commit of a download.
 ```
 
 ---
@@ -610,11 +619,11 @@ flowchart LR
 
 ### 5.1b Publisher Two-Axis State (Authoring × Publication)
 
-The local authoring state (derived from the files and `chick-pkg-sig.json`) and the publication state (derived from the saved `PublishedRecord`) are independent. A package can be `DIRTY` locally while its last upload is `PUBLISHED_IPNS`. Files excluded by ignore rules never cause `DIRTY`.
+The local authoring state (derived from the files and the signature embedded in `chick-pkg-index.json`) and the publication state (derived from the saved `PublishedRecord`) are independent. A package can be `DIRTY` locally while its last upload is `PUBLISHED_IPNS`. Files excluded by ignore rules never cause `DIRTY`.
 
 ```mermaid
 stateDiagram-v2
-    state "Axis 1: local AuthoringState (files_digest vs signature)" as Local {
+    state "Axis 1: local AuthoringState (digests vs embedded signature)" as Local {
         [*] --> DRAFT : no chick-pkg.toml
         DRAFT --> INDEXED : chick-pkg.toml created
         INDEXED --> SIGNED : sign
@@ -644,7 +653,7 @@ stateDiagram-v2
     UNINSTALLED --> SYNCING : sync requested
     INSTALLED --> UPDATE_AVAILABLE : remote CID changed
     UPDATE_AVAILABLE --> SYNCING : sync requested
-    SYNCING --> APPLYING : manifest & signature verified
+    SYNCING --> APPLYING : index & signature verified
     SYNCING --> INSTALLED : download/verify failed (local intact)
     SYNCING --> UNINSTALLED : initial sync failed
     APPLYING --> INSTALLED : WAL COMMITTED + cleanup ok
@@ -657,16 +666,18 @@ stateDiagram-v2
 ```
 
 - **WAL Crash Idempotency:** During recovery of `STAGING` / `BACKUP_OLD` / `MOVED_NEW`, `WalUpdater.recoverIfNeeded()` validates all backup and created paths first, restores files and previous `PackageRecord`, persists durable `Stage.ROLLED_BACK` to `tx.journal`, and only then deletes `.staging-<name>` and `tx.journal`. A crash mid-cleanup resumes cleanly as `ROLLED_BACK`. Kubo pin and MFS calls precede `COMMITTED`. Local recovery cannot reverse remote effects. `reconcile` reports drift without repairing it.
-- **Journal validation & quarantine:** state load and `recoverIfNeeded()` share one validator (`schemaVersion` present and `2` or `3`, known `stage`) and fail closed. `PackageService.quarantineCorruptJournal` (`--cli journal-quarantine`) is the only way out: under `L0` it renames a journal that fails validation to `tx.journal.corrupt-<epochMs>` and refuses a valid one.
+- **Journal validation & quarantine:** state load and `recoverIfNeeded()` share one validator (`schemaVersion` present and `2` or `3`, known `kind` and `stage`, valid `packageName`, correct types, contained paths) and fail closed. `PackageService.quarantineCorruptJournal` (`--cli journal-quarantine`) is the only way out: under `L0` it renames a journal that fails validation to `tx.journal.corrupt-<epochMs>` and refuses a valid one.
+- **Locking:** the transaction holds `locks/wal.lock` from start to end. The staging download and the `StagingVerifier` run before any journal exists and outside `L0`. `L0` is held once, from the `STAGING` journal write to `COMMITTED` and cleanup.
+- **Journal kinds:** `apply` covers installs and updates, and `append` covers legacy diffs. Both pass `STAGING` → `BACKUP_OLD` → `MOVED_NEW` → `COMMITTED` or `ROLLED_BACK`. An append journals its `.orig` destinations, new files and new directories before it copies anything.
 - **Junction Safety:** `WalUpdater.deleteTree` uses `Files.walkFileTree` (`NOFOLLOW_LINKS`) and calls `PathSafety.rejectSymlinkOrReparsePoint` on every visited directory so nested NTFS junctions cannot delete files outside the package folder.
 
 ### 5.3 File 3-Way Tracking
 
 ```mermaid
 stateDiagram-v2
-    [*] --> MANAGED : matches manifest SHA-256
+    [*] --> MANAGED : matches index SHA-256
     [*] --> EXCLUDED_BY_POLICY : video BGA skipped (include_bga=false)
-    [*] --> UNTRACKED : local file absent from manifest
+    [*] --> UNTRACKED : local file absent from index
 
     MANAGED --> MODIFIED_BY_USER : local SHA-256 differs
     MANAGED --> EXCLUDED_BY_POLICY : BGA toggled OFF (unmodified removed)
@@ -682,7 +693,7 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Resolved: RESOLVING (index + TOML + signature verified, resolvedCid recorded)
+    [*] --> Resolved: RESOLVING (TOML + index with embedded signature verified, resolvedCid recorded)
     Resolved --> IndexOnly: mode = index_only (pendingIndexCid set, files untouched)
     Resolved --> Installing: mode = full_install (STAGING fetches changed files once)
     Installing --> Full: installedScope FULL (include_bga = true)
@@ -692,14 +703,14 @@ stateDiagram-v2
     Partial --> NonBga: later full sync
     Full --> IndexOnly: mode switched, local files kept
     NonBga --> IndexOnly: mode switched, local files kept
-    Full --> Stale: resolution failed offline (stale = true, CID kept)
-    NonBga --> Stale: resolution failed offline
-    IndexOnly --> Stale: resolution failed offline
+    Full --> Stale: IPNS or DNSLink resolution failed (stale = true, CID kept)
+    NonBga --> Stale: IPNS or DNSLink resolution failed
+    IndexOnly --> Stale: IPNS or DNSLink resolution failed
     Stale --> Resolved: next successful sync clears stale
 ```
 
-- **Source kind:** `snapshot` (literal CID, signature optional, no trust history between CIDs) and `subscription` (IPNS or DNSLink, indexed releases must be signed, TOFU and rollback rules apply) are never converted implicitly. `convertSubscriptionSource` requires confirmation for a kind or signer change and then deletes the stored index, signature and stat cache while keeping installed files and pins.
+- **Source kind:** `snapshot` (literal CID, signature optional, no trust history between CIDs) and `subscription` (IPNS or DNSLink, releases must be signed, TOFU and rollback rules apply) are never converted implicitly. `convertSubscriptionSource` requires confirmation for a `snapshot` trust reset (`Snapshot source change requires confirmation`, clearing pinned trust) or a `subscription`-to-`subscription` pointer change (`Package pointer change requires confirmation; the trusted publisher will be retained`, retaining pinned publisher trust), and deletes the stored index and stat cache while keeping installed files and pins.
 - **Seeding by scope (`index_only` × `PARTIAL`):** an `index_only` sync creates 0 pins and 0 MFS links under every `seeding` value, and `full_install` → `index_only` keeps existing pins and MFS until an explicit unpin or removal. A `PARTIAL` song install under `installed_only` adds direct `<cid>/<path>` pins that accumulate across generations (0 MFS); under `none` it adds none; under `full_pack` it skips seeding with a warning. `lifecycleOf` does not report `UPDATE_AVAILABLE` for a `PARTIAL` record while the source CID equals its `resolvedCid`, and `ReconcileReport` exposes `installedScope` (`NONE`, `PARTIAL`, `FULL`).
-- **Offline self-verification (`verifyOffline`, `--cli verify-offline`):** stage 1 checks the stored index/signature pair, signer and recorded trust (a generation pair mismatch is `INCOMPLETE`); stage 2 hashes the installed files in `FULL`, `NON_BGA` or `INSTALLED_ONLY` scope without the stat cache and ends in `PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`.
+- **Offline self-verification (`verifyOffline`, `--cli verify-offline`):** stage 1 checks the stored index, its embedded signature, both digests, the signer and the recorded trust (a missing signature is `INCOMPLETE`); stage 2 hashes the installed files in `FULL`, `NON_BGA` or `INSTALLED_ONLY` scope without the stat cache and ends in `PASS`, `DRIFT`, `INCOMPLETE` or `FAIL`.
 
-See also: [Overview & Setup](README.md), [Host Protocol v1, Settings, State & CLI](protocol.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table IPFS Rules](legacy-table-ipfs.md).
+See also: [Overview & Setup](README.md), [Host Protocol v1, Settings, State & CLI](protocol.md), [Package Format](package-format.md), [Publishing Guide](publishing.md), [Legacy Table IPFS Rules](legacy-table-ipfs.md), [Release Cutline](release-cutline.md).
