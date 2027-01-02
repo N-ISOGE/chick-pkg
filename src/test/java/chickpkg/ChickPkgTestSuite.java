@@ -94,7 +94,7 @@ public final class ChickPkgTestSuite {
                 chickpkg.ui.ChickPkgUiModelTest::runAll);
         run("TOML 1.0.0 boundary and TomlCodec error hint (Group 40)", ChickPkgTestSuite::testToml10Boundary);
         run("Core validation, WAL recovery, peer ownership, upgrades and UnixFS (Group 41)", ChickPkgWave1bTest::runAll);
-        run("Kubo I/O bounds, WAL fsync/hash perf, and POSIX case-only renames (Group 42)",
+        run("Kubo I/O bounds, WAL fsync/hash perf, and POSIX case-only renames",
                 ChickPkgTestSuite::testKuboIoWalPerfAndPosixCaseRename);
         System.out.println("ALL TESTS PASSED (" + passed + " groups)");
     }
@@ -5902,7 +5902,7 @@ public final class ChickPkgTestSuite {
                     .count();
             check(watchdogThreads == 1L, "G40: single shared watchdog thread, got=" + watchdogThreads);
 
-            // 2. WalUpdater deferred staging fsync, coalesced journals, Stage 2 mutation check, .orig, legacy MD5 reuse
+            // 2. WalUpdater deferred staging fsync, unconditional BACKUP_OLD journal, Stage 2 mutation check, .orig, legacy MD5 reuse
             String cid1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
             String cid2 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
             String cid3 = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7llz";
@@ -5972,6 +5972,9 @@ public final class ChickPkgTestSuite {
                 expectIOException("fault at MOVED_NEW", () -> failAtMoved.apply(st, rec, cid2, m2, plan2, false, true, null, null));
                 check(seenStages.equals(List.of(WalUpdater.Stage.BACKUP_OLD, WalUpdater.Stage.MOVED_NEW)),
                         "G40 WAL: both BACKUP_OLD and MOVED_NEW hooks invoked");
+                Map<String, Object> backupJournal = JsonCodec.parseObject(Files.readString(wal.journalFile()));
+                check("BACKUP_OLD".equals(backupJournal.get("stage")) && "G40Pack".equals(backupJournal.get("packageName")),
+                        "G40 WAL: unconditional BACKUP_OLD journal persisted with packageName");
                 check(wal.recoverIfNeeded() && Files.notExists(ipfsRoot.resolve("G40Pack/s/c.bms"))
                         && bV1.equals(Files.readString(ipfsRoot.resolve("G40Pack/s/b.bms"))),
                         "G40 WAL: recovery after MOVED_NEW fault");

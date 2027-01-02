@@ -590,19 +590,17 @@ public final class WalUpdater {
                 }
             }
         }
-        if (!plannedOrigCopies.isEmpty()) {
-            writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
-            for (var origCopy : plannedOrigCopies.entrySet()) {
-                checkCancelled(cancel);
-                ChickPkgConfig.copyWithBackoff(origCopy.getKey(), origCopy.getValue());
-                origBackups++;
-            }
+        writeJournal(Stage.BACKUP_OLD, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
+        for (var origCopy : plannedOrigCopies.entrySet()) {
+            checkCancelled(cancel);
+            ChickPkgConfig.copyWithBackoff(origCopy.getKey(), origCopy.getValue());
+            origBackups++;
         }
 
         // Single durability barrier on staged payload files before moving into packageDir and journaling MOVED_NEW.
         flushStagedFiles(payloadDir, plan.downloads(), prefetchedToml != null, cancel);
 
-        // Stage 3: MOVED_NEW (coalesced journal written before any move/delete; move payloadDir -> packageDir)
+        // Stage 3: MOVED_NEW (journal written before any move/delete; move payloadDir -> packageDir)
         checkCancelled(cancel);
         faultInjector.beforeStageTransition(Stage.MOVED_NEW);
         writeJournal(Stage.MOVED_NEW, record.id, safePkgName, targetCid, backupRels, plannedCreatedRels, prevRecordSnapshot);
